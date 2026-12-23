@@ -2,10 +2,10 @@ import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 
-// The Personal Agents home: the agent list (main agent first, with a star,
-// a status line each), one continuous conversation per agent (an intro and a
-// ready composer before the first message), the routines-and-runs side panel,
-// the settings page, and — in Threads — personal-agent threads grouped under
+// The Personal Agents home: the agent list (main agent first, a status line
+// each), one continuous conversation per agent (an intro and a ready composer
+// before the first message), the panel beside it (Routines · Runs · Memory ·
+// Setup), and — in Threads — personal-agent threads grouped under
 // the agent's NAME with what started each one.
 // Everything agent-side is route-mocked: no agent CLI runs.
 
@@ -27,6 +27,21 @@ const LAST_ACTIVE = at(-HOUR);
 async function setScheme(page: Page, scheme: 'light' | 'dark'): Promise<void> {
   await page.evaluate((s) => localStorage.setItem('otto_scheme', s), scheme);
   await page.reload();
+}
+
+const row = (page: Page, id: string) => page.locator(`[data-testid="pa-agent-row"][data-agent-id="${id}"]`);
+const pick = (page: Page, id: string) => row(page, id).locator('.side-row-main').click();
+/** An entry of the page's ⋯ (the open agent's Routines, History, Settings). */
+async function headerMenu(page: Page, name: string): Promise<void> {
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
+  // "Agent panel" is a checkbox item.
+  await expect(page.getByRole('menu').locator('[role^="menuitem"]').first()).toBeFocused();
+  await page.getByRole('menu').getByRole('menuitem', { name, exact: true }).click();
+}
+
+async function openPanel(page: Page): Promise<void> {
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
+  await page.getByRole('menuitemcheckbox', { name: /^Agent panel/ }).click();
 }
 
 async function setup(page: Page): Promise<string> {
@@ -82,65 +97,103 @@ async function setup(page: Page): Promise<string> {
   return ws;
 }
 
-test('Focus keeps one conversation with agent switching and contextual sheets — light and dark', async ({ page }, info) => {
+test('the list switches agents, and one conversation stays put while the panel opens, closes and changes tab — light and dark', async ({ page }, info) => {
   await setup(page);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/#/personal-agents');
-  const picker = page.getByTestId('pa-agent-switcher');
-  await expect(picker).toContainText('Otto');
+  const agents = page.getByTestId('pa-agents');
+  await expect(agents.getByTestId('pa-agent-row').first()).toContainText('Otto');
+  await expect(row(page, MAIN)).toContainText('Main agent. Ready');
+  await expect(row(page, MAIN).locator('.side-row-main')).toHaveAttribute('aria-current', 'true');
+  await expect(row(page, SCOUT)).toContainText('Working');
   await expect(page.getByTestId('pa-rail')).toHaveCount(0);
-  await expect(page.getByTestId('pa-side-panel')).toHaveCount(0);
   await expect(page.locator('h1')).toHaveCount(1);
-  await picker.click();
-  await expect(page.getByRole('menuitem').first()).toContainText('Otto');
+  await row(page, SCOUT).locator('.side-row-main').click({ button: 'right' });
+  await expect(page.getByRole('menuitem', { name: 'Delete…', exact: true })).toBeVisible();
   await expectFullyInViewport(page, page.getByRole('menu'));
-  await page.getByRole('menuitem', { name: /Otto · Main agent/ }).click();
+  await page.keyboard.press('Escape');
+  await pick(page, MAIN);
   await expect(page).toHaveURL(new RegExp(`#/personal-agents/${MAIN}$`));
-  await page.getByRole('button', { name: 'What are my agents up to?' }).click();
+  // With work in the conversation the starter prompts wait behind one button.
+  await page.getByTestId('pa-conversation').getByRole('button', { name: 'Suggestions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'What are my agents up to?' }).click();
   await expect(page.getByTestId('pa-composer')).toHaveValue('What are my agents up to?');
   await expect(page.getByTestId('pa-handoffs')).toContainText('Scout');
-  await picker.click();
-  await page.getByRole('menuitem', { name: 'Scout · Working' }).click();
+  await pick(page, SCOUT);
   await expect(page).toHaveURL(new RegExp(`#/personal-agents/${SCOUT}$`));
   await expect(page.getByTestId('pa-composer')).toHaveAttribute('aria-label', 'Message Scout');
   await expect(page.getByTestId('pa-latest-result')).toContainText('Two builds failed on main');
-  await picker.click();
-  await page.getByRole('menuitem', { name: /Otto · Main agent/ }).click();
+  await pick(page, MAIN);
   await expect(page.getByTestId('pa-composer')).toHaveAttribute('aria-label', 'Message Otto');
   await expect(page.getByTestId('pa-composer')).toHaveValue('What are my agents up to?');
-  await picker.click();
-  await page.getByRole('menuitem', { name: 'Scout · Working' }).click();
+  await pick(page, SCOUT);
   await expect(page.getByTestId('pa-composer')).toHaveAttribute('aria-label', 'Message Scout');
   await expect(page.getByTestId('pa-composer')).toHaveValue('');
   await page.getByTestId('pa-composer').fill('Keep this draft while I look around');
   await page.getByTestId('pa-composer').evaluate((el) => el.setAttribute('data-continuity-probe', 'original'));
 
-  await page.getByRole('button', { name: 'Routines', exact: true }).click();
-  // Routines is the page's Detail pane beside the chat (✕ or the button closes it).
-  const routines = page.getByTestId('pa-routines-pane');
-  await expect(routines.getByTestId('pa-routines')).toContainText('Morning brief');
-  await expect(routines.getByTestId('pa-routines')).toContainText('next ');
-  await expect(routines.getByTestId('pa-activity')).toContainText('Working…');
-  await expectFullyInViewport(page, routines);
+  // The panel is the page's Detail pane beside the chat, open to start with.
+  const panel = page.getByTestId('pa-routines-pane');
+  const tab = (name: string) => panel.getByRole('tab', { name, exact: true });
+  await expect(tab('Routines')).toHaveAttribute('aria-selected', 'true');
+  await expect(panel.getByTestId('pa-routines')).toContainText('Morning brief');
+  await expect(panel.getByTestId('pa-routines')).toContainText('Next ');
+  // The handed-over work is a card in the conversation, not a second time here.
+  await expect(page.getByTestId('pa-handoffs').locator('.state')).toHaveText(/^\s*Working, 1 h\s*$/);
+  await expect(panel.getByTestId('pa-activity')).toHaveCount(0);
+  // Its task is read in full in the list, and its card names the step it is at.
+  const task = row(page, SCOUT).locator('.side-row-meta');
+  await expect(task).toHaveText(/^\s*Working: Why did the nightly build fail\?\s*$/);
+  expect(await task.evaluate((el) => el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await page.evaluate(async () => {
+    const source = '/src/lib/live.ts';
+    const { appLive } = await import(source);
+    appLive.dispatch({ type: 'agent_runtime_event', event: {
+      sequence: 2, ts: new Date().toISOString(), session_id: 'thr-del', type: 'turn_item.updated',
+      turn_item: { id: 'i1', turn_id: 'u1', ordinal: 1, status: 'running', title: 'Reading the build log', type: 'dynamic_tool', tool_name: 'Read', input: {}, parent_item_id: null },
+    } });
+  });
+  await expect(page.getByTestId('pa-handoffs').locator('.state')).toHaveText(/^\s*Reading the build log, 1 h\s*$/);
+  await page.screenshot({ path: info.outputPath('pa-panel-routines.png') });
+  // Forced colors drop fills and shadows: the selected tab keeps an edge of its own.
+  await page.emulateMedia({ forcedColors: 'active' });
+  const edge = (name: string) => tab(name).evaluate((el) => getComputedStyle(el, '::before').borderTopStyle);
+  expect([await edge('Routines'), await edge('Memory')]).toEqual(['solid', 'none']);
+  await page.screenshot({ path: info.outputPath('pa-panel-forced-colors.png') });
+  await page.emulateMedia({ forcedColors: 'none' });
+  // Too narrow, the tabs scroll behind a "More tabs" button; it goes again as
+  // soon as they fit without it, not only when they fit beside it.
+  const strip = panel.locator('.otabs').first();
+  const natural = await strip.locator('.otabs-row').evaluate((el) => (el as HTMLElement).offsetWidth);
+  await strip.evaluate((el) => { el.style.inlineSize = '150px'; });
+  await expect(panel.getByTestId('tabs-more')).toBeVisible();
+  await strip.evaluate((el, w) => { el.style.inlineSize = `${w + 6}px`; }, natural);
+  await expect(panel.getByTestId('tabs-more')).toHaveCount(0);
+  await strip.evaluate((el) => { el.style.removeProperty('inline-size'); });
+  await expectFullyInViewport(page, panel);
   await page.getByTestId('pa-routines-pane-close').click();
-  await expect(routines).toBeHidden();
-  await expect(page.getByRole('button', { name: 'Routines', exact: true })).toBeFocused();
+  await expect(panel).toBeHidden();
+  await openPanel(page);
+  await expect(panel).toBeVisible();
+  await page.getByTestId('pa-routines-pane-close').click();
+  await expect(panel).toBeHidden();
+  await expect(page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true })).toBeFocused();
   await expect(page.getByTestId('pa-composer')).toHaveAttribute('data-continuity-probe', 'original');
   await expect(page.getByTestId('pa-composer')).toHaveValue('Keep this draft while I look around');
 
-  await page.getByRole('button', { name: 'History', exact: true }).click();
-  const history = page.getByRole('dialog', { name: 'History · Scout', exact: true });
-  await expect(history).toContainText('Two builds failed on main');
-  await expect(history.getByRole('tab', { name: 'Runs', exact: true })).toHaveAttribute('aria-selected', 'true');
-  await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: 'Settings for Scout' }).click();
-  const settings = page.getByRole('dialog', { name: 'Settings · Scout', exact: true });
-  await expect(settings.getByRole('tab', { name: 'About', exact: true })).toHaveAttribute('aria-selected', 'true');
-  await expect(settings.getByTestId('pa-personality').getByLabel('Tone')).toHaveValue('nerdy');
-  await settings.getByRole('tab', { name: 'Memory', exact: true }).click();
+  await headerMenu(page, 'History');
+  await expect(tab('Runs')).toHaveAttribute('aria-selected', 'true');
+  await expect(panel).toContainText('Two builds failed on main');
+  await headerMenu(page, 'Settings');
+  await expect(tab('Setup')).toHaveAttribute('aria-selected', 'true');
+  await expect(panel.getByTestId('pa-personality').getByLabel('Tone')).toHaveValue('nerdy');
+  await tab('Memory').click();
   await expect(page).toHaveURL(new RegExp(`#/personal-agents/${SCOUT}/memory$`));
   await expect(page.getByTestId('pa-conversation')).toHaveCount(1);
+  // The focus is in the panel, so Escape closes it.
   await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(page).toHaveURL(new RegExp(`#/personal-agents/${SCOUT}$`));
   await expect(page.getByTestId('pa-composer')).toHaveAttribute('data-continuity-probe', 'original');
   await expect(page.getByTestId('pa-composer')).toHaveValue('Keep this draft while I look around');
 
@@ -149,10 +202,11 @@ test('Focus keeps one conversation with agent switching and contextual sheets �
     await expect(page.getByTestId('pa-composer')).toBeVisible();
     await expectNoHorizontalOverflow(page);
     await page.screenshot({ path: info.outputPath(`pa-focus-${scheme}.png`) });
-    await page.getByRole('button', { name: 'Settings for Scout' }).click();
-    await expect(settings.getByTestId('pa-personality')).toBeVisible();
+    await headerMenu(page, 'Settings');
+    await expect(panel.getByTestId('pa-personality')).toBeVisible();
     await page.screenshot({ path: info.outputPath(`pa-focus-settings-${scheme}.png`) });
-    await page.keyboard.press('Escape');
+    await page.getByTestId('pa-routines-pane-close').click();
+    await expect(panel).toBeHidden();
   }
 
   await page.getByTestId('page-header').getByRole('button', { name: 'New agent', exact: true }).click();
@@ -166,25 +220,20 @@ test('Focus keeps one conversation with agent switching and contextual sheets �
 
   for (const width of [1024, 390, 320]) {
     await page.setViewportSize({ width, height: 844 });
-    await expectFullyInViewport(page, picker);
+    // A phone shows the chat; its list is one Back away.
+    await expectFullyInViewport(page, width > 640 ? agents : page.getByTestId('phone-back'));
     await expectNoHorizontalOverflow(page);
-    const routinesAction = page.getByRole('button', { name: 'Routines', exact: true });
-    const historyAction = page.getByRole('button', { name: 'History', exact: true });
-    await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
-    const overflow = page.getByRole('menu');
-    // Both actions can fit beside ⋯, so wait for the menu itself before reading it.
-    await expect(overflow.getByRole('menuitem').first()).toBeFocused();
-    await expect(historyAction.or(overflow.getByText('History', { exact: true }))).toBeVisible();
-    const routinesOverflow = overflow.getByText('Routines', { exact: true });
-    if (await routinesOverflow.isVisible()) {
-      await routinesOverflow.click();
-    } else {
-      await page.keyboard.press('Escape');
-      await routinesAction.click();
-    }
-    await expectFullyInViewport(page, routines);
+    // History and Routines are both in reach at every width.
+    await headerMenu(page, 'History');
+    await expect(tab('Runs')).toHaveAttribute('aria-selected', 'true');
+    await expectFullyInViewport(page, panel);
     await page.getByTestId('pa-routines-pane-close').click();
-    await expect(routines).toBeHidden();
+    await expect(panel).toBeHidden();
+    await headerMenu(page, 'Routines');
+    await expect(panel.getByTestId('pa-routines')).toContainText('Morning brief');
+    await expectFullyInViewport(page, panel);
+    await page.getByTestId('pa-routines-pane-close').click();
+    await expect(panel).toBeHidden();
     await page.screenshot({ path: info.outputPath(`pa-focus-${width}.png`) });
   }
 });
@@ -195,19 +244,21 @@ test('phone Focus keeps settings, memory, history and nested routine forms usabl
     await page.setViewportSize({ width, height });
     await page.goto(`/#/personal-agents/${SCOUT}`);
     await page.getByTestId('pa-composer').fill('Keep my phone draft');
-    await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
-    await page.getByRole('menu').getByRole('menuitem', { name: 'Settings', exact: true }).click();
-    const settings = page.getByRole('dialog').filter({ has: page.getByRole('tablist', { name: 'Agent sections', exact: true }) });
-    for (const name of ['Memory', 'Runs', 'About']) {
-      await settings.getByRole('tab', { name, exact: true }).click();
-      await expect(settings.getByRole('tab', { name, exact: true })).toHaveAttribute('aria-selected', 'true');
-      await expectFullyInViewport(page, settings);
+    await headerMenu(page, 'Settings');
+    const panel = page.getByTestId('pa-routines-pane');
+    await expect(panel.getByRole('tablist', { name: 'Agent sections', exact: true })).toBeVisible();
+    for (const name of ['Memory', 'Runs', 'Setup']) {
+      await panel.getByRole('tab', { name, exact: true }).click();
+      await expect(panel.getByRole('tab', { name, exact: true })).toHaveAttribute('aria-selected', 'true');
+      await expectFullyInViewport(page, panel);
       await expectNoHorizontalOverflow(page);
     }
     await page.screenshot({ path: info.outputPath(`pa-phone-settings-${width}.png`) });
     await page.keyboard.press('Escape');
-    await page.getByRole('button', { name: 'Routines', exact: true }).click();
-    await page.getByRole('button', { name: 'Add routine', exact: true }).click();
+    await expect(panel).toBeHidden();
+    await headerMenu(page, 'Routines');
+    await expect(panel.getByRole('tab', { name: 'Routines', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await panel.getByRole('button', { name: 'Add routine', exact: true }).click();
     const form = page.getByRole('dialog', { name: 'New routine for Scout', exact: true });
     await expectFullyInViewport(page, form);
     await form.getByLabel('What should it do?').fill('Send me a daily summary');
@@ -216,9 +267,10 @@ test('phone Focus keeps settings, memory, history and nested routine forms usabl
     await expectFullyInViewport(page, form.getByRole('button', { name: 'Add routine', exact: true }));
     await page.screenshot({ path: info.outputPath(`pa-phone-routine-${width}.png`) });
     await form.getByRole('button', { name: 'Cancel', exact: true }).click();
-    // Routines is the Detail pane: a sheet on a phone, inline when it fits.
-    await expect(page.getByTestId('pa-routines-pane')).toBeVisible();
+    // The panel is the Detail pane: a sheet on a phone, inline when it fits.
+    await expect(panel).toBeVisible();
     await page.keyboard.press('Escape');
+    await expect(panel).toBeHidden();
     await expect(page.getByTestId('pa-composer')).toHaveValue('Keep my phone draft');
   }
 });
@@ -235,7 +287,7 @@ test('a paused agent says its routines won’t run, with Resume right there', as
   }, SCOUT);
   await expect(page.getByTestId('pa-paused-banner')).toContainText('its routines won’t run');
   await expect(page.getByTestId('pa-paused-banner').getByRole('button', { name: 'Resume' })).toBeVisible();
-  await page.getByRole('button', { name: 'Routines', exact: true }).click();
+  await expect(row(page, SCOUT)).toContainText('Paused');
   await expect(page.getByTestId('pa-side-panel').getByTestId('pa-routines')).toContainText('Won’t run — the agent is paused');
 });
 
@@ -244,6 +296,8 @@ test('no chat yet: a running routine replaces the intro, and its first result op
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`/#/personal-agents/${SCOUT}`);
   await expect(page.getByTestId('pa-intro')).toBeVisible();
+  // The first read of its runs is in: its answer sets the flag this test sets.
+  await expect(page.getByTestId('pa-latest-result')).toBeVisible();
   const store = async (fn: string) =>
     page.evaluate(async ([id, body]) => {
       const path = '/src/lib/stores/personalAgents.svelte.ts';
@@ -285,24 +339,29 @@ test('Threads keeps an agent’s chat under its NAME, folds its runs into “Age
   }
 });
 
-test('phone: agent switcher and conversation fit without a permanent rail', async ({ page }, info) => {
+test('phone: the list pushes to one conversation, and Back returns to it', async ({ page }, info) => {
   await setup(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/personal-agents/${SCOUT}`);
-  await expect(page.getByTestId('pa-agent-switcher')).toBeVisible();
   await expect(page.getByTestId('pa-rail')).toHaveCount(0);
   await expect(page.getByTestId('pa-conversation')).toBeVisible();
+  await expect(page.getByTestId('pa-agents')).toBeHidden();
   await expectNoHorizontalOverflow(page);
   await page.screenshot({ path: info.outputPath('pa-home-phone.png') });
+  await page.getByTestId('phone-back').click();
+  await expect(row(page, MAIN)).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+  await pick(page, MAIN);
+  await expect(page.getByTestId('pa-composer')).toHaveAttribute('aria-label', 'Message Otto');
 });
 
-test('settings keyboard tabs retain selected focus when unsaved navigation is declined', async ({ page }) => {
+test('the panel’s keyboard tabs retain selected focus when unsaved navigation is declined', async ({ page }) => {
   await setup(page);
   await page.route('**/api/v1/personal-agents/*/context', (route) => route.fulfill({ json: {
     content: 'Saved context', version: 'v1', path: '/tmp/context.md', exists: true,
   } }));
   await page.goto(`/#/personal-agents/${SCOUT}/memory`);
-  const sheet = page.getByRole('dialog', { name: 'Settings · Scout', exact: true });
+  const sheet = page.getByTestId('pa-routines-pane');
   await sheet.getByTestId('agent-document').getByRole('button', { name: 'Edit context', exact: true }).click();
   await sheet.getByRole('textbox', { name: 'Context Markdown' }).fill('Unsaved context');
   const memory = sheet.getByRole('tab', { name: 'Memory', exact: true });

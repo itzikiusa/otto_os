@@ -210,7 +210,7 @@ test('⌘K keeps one "Go to" entry per moved section, at its new home, behind th
 
 test('every moved section names its new home in ⌘K', () => {
   for (const s of movedSections(root)) assert.ok(s.movedLabel, `${s.id} has no movedLabel`);
-  assert.equal(movedSections(root).find((s) => s.id === 'mcp-servers')?.movedLabel, 'MCP servers (Control Plane)');
+  assert.equal(movedSections(root).find((s) => s.id === 'mcp-servers')?.movedLabel, 'MCP servers');
 });
 
 test('Appearance is searchable by the layout setting and individual looks', () => {

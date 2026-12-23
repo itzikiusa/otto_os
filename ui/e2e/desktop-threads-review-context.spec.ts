@@ -93,7 +93,8 @@ test('review conversations and selected diffs stack in the owning draft and send
   // A delayed read for A must disappear immediately when switching to B;
   // the old surface cannot provide a chip into B while B's read is pending.
   delayDetail = true;
-  await page.getByTestId('threads-tab-pr').click();
+  await page.getByTestId('threads-tab-more').click();
+  await page.getByTestId('threads-surface-pr').click();
   await expect.poll(() => !!releaseDetail).toBe(true);
   const releaseA = releaseDetail!;
   const requestsBefore = detailRequests;

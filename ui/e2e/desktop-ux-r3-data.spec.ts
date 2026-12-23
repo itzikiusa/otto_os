@@ -1,9 +1,14 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
-import { openPage, openApiEditor, expectNoHorizontalOverflow, setDbView } from './helpers';
+import { chooseBodyView, openPage, openApiEditor, expectNoHorizontalOverflow, setDbView } from './helpers';
 import { mkdirSync } from 'node:fs';
 test.use({serviceWorkers:'block'});
 test.setTimeout(45000);
+// A cluster's views are the tabs of its one header.
+const clusterView = (page: Page, name: string) => page.getByRole('tablist', { name: 'Kafka cluster views' }).getByRole('tab', { name });
+// The group list is read as one catalog (`?view=catalog`).
+const GROUPS = /\/groups\?view=catalog$/;
+const catalog = (groups: object[]) => ({ generation: 1, seq: 1, lag_pending: false, groups });
 async function setup(page: Page, kind: 'broker' | 'database') {
   const {ctx, base} = await apiCtx();
   const id = await seedWorkspace(ctx, base);
@@ -16,8 +21,8 @@ async function setup(page: Page, kind: 'broker' | 'database') {
     await page.route('**/brokers/clusters/*/overview', r => r.fulfill({json:{brokers:[],topic_count:2,internal_topic_count:0,partition_count:2,consumer_group_count:2,controller_id:0}}));
     await page.route('**/brokers/clusters/*/test', r => r.fulfill({json:{ok:true,latency_ms:1}}));
     await page.route('**/brokers/clusters/*/metrics', r => r.fulfill({json:{messages_per_sec:0,throughput:[]}}));
-    await openPage(page, 'brokers');
-    await page.locator('.cluster .cn', {hasText:`Review Kafka ${id}`} ).click();
+    await page.goto(`/#/brokers/${entity.id}`);
+    await expect(page.locator('.brokers-page')).toBeVisible({ timeout: 30_000 });
   } else {
     await page.route('**/db/capabilities', r => r.fulfill({json:{engine:'mysql',query_language:'sql',version:'8.0',can_write:true,explain:true}}));
     await page.route('**/db/schema**', r => r.fulfill({json:[]}));
@@ -70,7 +75,7 @@ test('Saving a query preserves its original tab when another query becomes activ
   await page.locator('.qe-edit .cm-content').fill('SELECT 41');
   await page.getByTestId('page-header').getByRole('button',{name:'More actions'}).click();
   await page.getByRole('menuitem',{name:/^Save query…/}).click();
-  await page.getByPlaceholder('Query name').fill('Original query');
+  await page.getByLabel('Query name',{exact:true}).fill('Original query');
   await page.locator('.save-bar').getByRole('button',{name:'Save',exact:true}).click();
   await expect.poll(() => sent).toBe(true);
   await page.getByRole('button',{name:'New query tab',exact:true}).click();
@@ -86,10 +91,10 @@ test('Saving a query preserves its original tab when another query becomes activ
 test('Consumer groups adapt to their available width and resize using RTL keyboard arrows', async ({page}) => {
   await page.setViewportSize({width:1440,height:900});
   await page.addInitScript(() => localStorage.setItem('otto_direction','rtl'));
-  await page.route('**/groups', r => r.fulfill({json:[{group_id:'customer-notification-consumers',state:'Stable',members:2}]}));
+  await page.route(GROUPS, r => r.fulfill({json:catalog([{group_id:'customer-notification-consumers',state:'Stable',members:2}])}));
   await page.route('**/groups/*', r => r.fulfill({json:{group_id:'customer-notification-consumers',state:'Stable',members:[],offsets:[{topic:'customer-notifications',partition:0,current_offset:98432,high_watermark:98652,lag:220}],total_lag:220}}));
   await setup(page,'broker');
-  await page.locator('.tabs button',{hasText:'Groups'}).click();
+  await clusterView(page,'Groups').click();
   await expect(page.locator('.detail .gid.big')).toBeVisible();
   const groups = page.locator('.groups-container');
   const list = page.getByTestId('brokers-groups-list');
@@ -137,12 +142,12 @@ test('Completed offset reset cannot replace another selected group', async ({pag
   let release!: () => void;
   const held = new Promise<void>(resolve => release=resolve);
   const detail = (id:string) => ({group_id:id,state:'Stable',members:[],offsets:[],total_lag:0});
-  await page.route('**/groups',r=>r.fulfill({json:[{group_id:'alpha',state:'Stable',members:0},{group_id:'beta',state:'Stable',members:0}]}));
+  await page.route(GROUPS,r => r.fulfill({json:catalog([{group_id:'alpha',state:'Stable',members:0},{group_id:'beta',state:'Stable',members:0}])}));
   await page.route('**/groups/*',r=>r.fulfill({json:detail(r.request().url().split('/').pop()!)}));
   let started=false;
   await page.route('**/groups/alpha/reset',async r=>{started=true;await held;return r.fulfill({json:detail('alpha')});});
   await setup(page,'broker');
-  await page.locator('.tabs button',{hasText:'Groups'}).click();
+  await clusterView(page,'Groups').click();
   await expect(page.locator('.detail .gid.big')).toHaveText('alpha');
   await page.getByRole('button',{name:'Reset',exact:true}).click();
   const dialog = page.getByRole('dialog');
@@ -187,7 +192,8 @@ for (const variant of [
 });
 
 test('Saved query retry cannot replace the next workspace list', async ({page}) => {
-  const {ctx,base}=await apiCtx(); await seedWorkspace(ctx,base); await ctx.dispose();
+  const next=`Next workspace ${Date.now()}`;
+  const {ctx,base}=await apiCtx(); await seedWorkspace(ctx,base,next); await ctx.dispose();
   let original=''; let phase='fail'; let release!:()=>void;
   const held=new Promise<void>(resolve=>release=resolve);
   await page.route('**/saved-queries',async r=>{
@@ -200,7 +206,13 @@ test('Saved query retry cannot replace the next workspace list', async ({page}) 
   await page.getByRole('tablist',{name:'Sidebar view'}).getByRole('tab',{name:'Saved',exact:true}).click();
   phase='hold';
   await page.getByTestId('db-side').getByRole('button',{name:'Retry',exact:true}).click();
-  await page.getByRole('button',{name:'E2E WS',exact:true}).first().click();
+  const switcher=page.getByTestId('nav-ws-switcher').filter({visible:true});
+  await switcher.click();
+  await expect(page.getByRole('menu',{name:'Context menu'})).toBeVisible();
+  const find=page.getByRole('textbox',{name:'Switch workspace…'});
+  if(await find.isVisible()) await find.fill(next);
+  await page.getByRole('menuitemcheckbox',{name:next}).click();
+  await expect(switcher).toHaveAccessibleName(new RegExp(`^${next}`));
   await page.getByRole('tablist',{name:'Sidebar view'}).getByRole('tab',{name:'Saved',exact:true}).click();
   await expect(page.getByRole('button',{name:'Current workspace query',exact:true})).toBeVisible();
   const done=page.waitForResponse(r=>r.url()===original);
@@ -272,8 +284,10 @@ test('RTL API JSON response keeps code direction while chrome mirrors', async ({
   await openApiEditor(page);
   await page.getByLabel('Request URL',{exact:true}).fill('https://fixture.invalid/customers');
   await page.getByRole('button',{name:'Send',exact:true}).click();
-  await page.getByRole('button',{name:'Pretty',exact:true}).click();
-  await expect(page.locator('.cm-content')).toHaveCSS('direction','ltr');
+  await chooseBodyView(page,'Pretty');
+  // The database page behind this one keeps its own editor.
+  const response=page.getByLabel(/^Code editor for response/);
+  await expect(response).toHaveCSS('direction','ltr');
   await expect(page.locator('html')).toHaveAttribute('dir','rtl');
-  await expect(page.locator('.cm-content')).toContainText('customer');
+  await expect(response).toContainText('customer');
 });

@@ -1,15 +1,15 @@
 import { test, expect, type Page } from '@playwright/test';
-import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openThreadPanel } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // A calmer Threads (desktop-browser, MOCK mode — ui/src/lib/api/mock-runtime.ts
 // serves the rows), after T3 Code's layout:
-//   1. the toolbar keeps four controls (sidebar, title, right panel, ⋯); the
-//      project card, terminal drawer, layout and New thread moved into ⋯;
-//   2. subagents live in the details card; relay / rooms are ONE ⋯ item
+//   1. the toolbar keeps its few controls (sidebar, title, git step, right
+//      panel, ⋯); the terminal, layout and New thread moved into ⋯;
+//   2. subagents live at the side panel's foot; relay / rooms are ONE ⋯ item
 //      and popover (no Peers tab, no "To:" bar, no header chip);
-//   3. the right panel's + menu has no Terminal / Peers, and no Connections
-//      until the thread touched a database;
+//   3. the right panel is four tabs; its More has no Terminal / Peers, and no
+//      Connections until the thread touched a database;
 //   4. a split pane's header has no phone button (⋯ › Continue on phone);
 //   5. the composer shows its draft state only on failure;
 //   6. all of it fits a phone with no sideways scroll.
@@ -59,19 +59,28 @@ test('the toolbar keeps four controls; the rest is one ⋯ away', async ({ page 
   const menu = page.locator('.ctx-menu');
   await expectFullyInViewport(page, menu, 'toolbar ⋯ menu');
   // New thread is the sidebar's pencil while the sidebar shows; layout and
-  // the thread details card sit in View.
+  // the thread details sit in View.
   await expect(menu.getByRole('menuitem', { name: 'Send to another thread…' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'New thread' })).toHaveCount(0);
-  await expect(menu.getByRole('menuitemcheckbox', { name: 'Terminal drawer' })).toHaveCount(1);
+  await expect(menu.getByRole('menuitemcheckbox', { name: /^\s*Terminal\b/ })).toHaveCount(1);
   await menu.getByRole('menuitem', { name: 'View', exact: true }).click();
   const view = page.locator('.ctx-submenu');
   for (const name of ['Thread details', 'Single thread', 'Split', 'Grid']) {
     await expect(view.getByRole('menuitemcheckbox', { name })).toBeVisible();
   }
-  // The details card floats by default; ⋯ › View › Thread details hides it.
+  // Nothing floats: ⋯ › View › Thread details opens the side panel with them
+  // at its foot, and then folds them to one line.
+  await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
+  await expect(view.getByRole('menuitemcheckbox', { name: 'Thread details' })).not.toBeChecked();
+  await view.getByRole('menuitemcheckbox', { name: 'Thread details' }).click();
+  const card = page.getByTestId('threads-inspector').getByTestId('thread-details-card');
+  await expect(card.getByTestId('details-folder')).toBeVisible();
+  await page.getByTestId('threads-thread-menu').click();
+  await menu.getByRole('menuitem', { name: 'View', exact: true }).click();
   await expect(view.getByRole('menuitemcheckbox', { name: 'Thread details' })).toBeChecked();
   await view.getByRole('menuitemcheckbox', { name: 'Thread details' }).click();
-  await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
+  await expect(card.getByTestId('details-summary')).toBeVisible();
+  await expect(card.getByTestId('details-folder')).toHaveCount(0);
   // Light and dark.
   await page.screenshot({ path: test.info().outputPath('threads-clean-light.png'), animations: 'disabled' });
   await page.emulateMedia({ colorScheme: 'dark' });
@@ -79,7 +88,7 @@ test('the toolbar keeps four controls; the rest is one ⋯ away', async ({ page 
   await page.emulateMedia({ colorScheme: 'light' });
 });
 
-test('subagents sit in the details card; ⋯ › Send to another thread… holds relay and rooms', async ({ page }) => {
+test('subagents sit in the side panel; ⋯ › Send to another thread… holds relay and rooms', async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 900 });
   await openThreads(page, [LEAD, WORKER, SOLO]);
   await expect(page.getByTestId('runtime-thread-rt_lead')).toBeVisible({ timeout: 15_000 });
@@ -87,8 +96,8 @@ test('subagents sit in the details card; ⋯ › Send to another thread… holds
   await expect(page.locator('[data-testid^="pane-peer-bar-"]')).toHaveCount(0);
   await expect(page.getByTestId('threads-related-chip')).toHaveCount(0);
 
-  // The details card lists the subagent with its status word.
-  const subs = page.getByTestId('thread-details-card').getByTestId('details-subagents');
+  // The panel's details list the subagent with its status word.
+  const subs = (await openThreadPanel(page, 'more')).getByTestId('thread-details-card').getByTestId('details-subagents');
   await expect(subs).toContainText('Subagents · 1 working');
   const sub = subs.getByTestId('details-subagent');
   await expect(sub).toContainText('Codex worker');
@@ -114,9 +123,18 @@ test('subagents sit in the details card; ⋯ › Send to another thread… holds
   await pop.getByRole('button', { name: 'Open Codex worker beside' }).click();
   await expect(page.getByTestId('thread-pane-rt_worker')).toBeVisible();
   await expect(page.locator('[data-testid^="pane-continue-phone-"]')).toHaveCount(0);
+  // Beside the open panel the panes are narrow: the terminal is in the pane's ⋯.
+  const worker = page.getByTestId('thread-pane-rt_worker');
+  await worker.getByRole('button', { name: 'More thread actions' }).click();
+  await expect(page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: /^\s*Terminal\b/ })).toBeVisible();
+  await page.keyboard.press('Escape');
+  // With the panel closed they have the room, and the button is in the header.
+  await page.getByTestId('open-side-panel').click();
+  await expect(page.getByTestId('threads-inspector')).toHaveCount(0);
   await expect(page.locator('[data-testid^="pane-terminal-btn-"]').first()).toBeVisible();
+  await openThreadPanel(page, 'more');
 
-  // A solo thread: no Subagents section; ⋯ still opens the popover.
+  // A solo thread: Subagents says None; ⋯ still opens the popover.
   await more.click();
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
   await page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name: 'Single thread' }).click();
@@ -124,6 +142,7 @@ test('subagents sit in the details card; ⋯ › Send to another thread… holds
   await expect(page.getByTestId('runtime-thread-rt_solo')).toBeVisible();
   await expect(page.getByTestId('thread-details-card')).toBeVisible();
   await expect(page.getByTestId('details-subagents')).toHaveCount(0);
+  await expect(page.getByTestId('details-no-subagents')).toBeVisible();
   await more.click();
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Send to another thread…' }).click();
   await expect(page.getByTestId('threads-related-popover')).toContainText('No other threads yet');
@@ -132,15 +151,14 @@ test('subagents sit in the details card; ⋯ › Send to another thread… holds
 test('the right panel offers no Terminal, Peers or (without DB work) Connections', async ({ page }) => {
   await openThreads(page, [SOLO]);
   await expect(page.getByTestId('runtime-thread-rt_solo')).toBeVisible({ timeout: 15_000 });
-  await page.getByTestId('open-side-panel').click();
-  const launcher = page.getByTestId('threads-surface-launcher');
+  const panel = await openThreadPanel(page, 'more');
+  // Four tabs, always the same ones.
+  await expect(panel.getByTestId('threads-inspector-tabs').getByRole('tab')).toHaveText([/^\s*Changes/, /^\s*Files/, 'Browser', 'More']);
+  const launcher = panel.getByTestId('threads-surface-launcher');
   await expect(launcher).toBeVisible();
   await expect(page.getByTestId('threads-surface-terminal')).toHaveCount(0);
-  await page.getByTestId('threads-surface-add').click();
-  const menu = page.locator('.ctx-menu');
-  await expect(menu.getByRole('menuitem', { name: /^Files/ })).toBeVisible();
-  for (const gone of [/Terminal/, /Peers/, /Connections/]) await expect(menu.getByRole('menuitem', { name: gone })).toHaveCount(0);
-  await page.keyboard.press('Escape');
+  await expect(launcher.getByRole('button', { name: /^Side chat/ })).toBeVisible();
+  for (const gone of [/Terminal/, /Peers/, /Connections/]) await expect(launcher.getByRole('button', { name: gone })).toHaveCount(0);
 });
 
 test('the composer is quiet: no "Saved" line while the draft is fine', async ({ page }) => {

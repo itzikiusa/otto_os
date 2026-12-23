@@ -305,6 +305,8 @@ test('connections module encodes connection, section, and workspace IDs in API p
     api: mockApi,
     loadErrorText: String,
     toastError() {},
+    nestsInItself: () => false,
+    toasts: { error() {} },
   });
   await page.test({ id: 'c/1?a=b', kind: 'ssh' });
   await page.moveTo({ id: 'c/1', section_id: null, name: 'n', kind: 'ssh', params: {}, first_command: null, environment: 'dev', read_only: false }, 'sec-2');
@@ -321,12 +323,15 @@ test('connections module encodes connection, section, and workspace IDs in API p
   await prompts.promptConnection({ action: 'removeProfile', profile: { id: 'c/2', name: 'Prod' } }, 'ws/1', () => true, async () => {});
   await prompts.promptConnection({ action: 'create' }, 'ws/1', () => true, async () => {});
 
+  const went: string[] = [];
   const cmds = loadSource(src('modules/connections/paletteCommands.ts'), {
     '../../lib/api/client': { api: mockApi },
-    '../../lib/stores/workspace.svelte': { ws: { addSession() {} } },
-    '../../lib/toast.svelte': { toasts: { success() {} } },
+    '../../lib/router.svelte': { router: { go: (route: string) => went.push(route) } },
   });
   await cmds.loadConnectionCommands('ws/1');
+  // "Connect to …" goes to the connection; the workbench opens it there.
+  cmds.connectionCommands([{ id: 'c/3', name: 'orders', kind: 'mysql' }])[0].run();
+  assert.deepEqual(went, ['database/c%2F3']);
 
   assert.deepEqual(routes, [
     '/connections/c%2F1%3Fa%3Db/test',

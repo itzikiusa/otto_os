@@ -36,7 +36,7 @@ test('an unsent request stays editable after a module switch even when Collectio
   await expect(page.locator('.req-tab')).toHaveCount(1);
   await expectNoHorizontalOverflow(page);
   if (phone) {
-    await page.getByRole('button', { name: 'Back to Collections' }).tap();
+    await page.getByRole('button', { name: 'Back to Requests' }).tap();
     await expect(url).toBeHidden();
     const resume = page.getByRole('button', { name: 'Resume draft' });
     await expectFullyInViewport(page, resume, 'Resume draft');
@@ -47,7 +47,7 @@ test('an unsent request stays editable after a module switch even when Collectio
     // A clean tab must not hide a different edited request after Back.
     await page.getByRole('button', { name: 'New request tab', exact: true }).tap();
     await expect(url).toHaveValue('');
-    await page.getByRole('button', { name: 'Back to Collections' }).tap();
+    await page.getByRole('button', { name: 'Back to Requests' }).tap();
     await resume.tap();
     await expect(url).toHaveValue(draft);
     await expect(page.locator('.req-tab')).toHaveCount(2);

@@ -48,7 +48,7 @@ for (const scheme of ['light', 'dark'] as const) test(`inbox → run → step �
   await expect(live).toHaveAttribute('data-state', 'running');
   await expect(live).toContainText(/Working/);
   if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/inbox-phone-' + scheme + '.png' });
-  // A canceled run is not a completed one: it sits in its own fold, after Completed.
+  // A canceled run is not a completed one: it sits in its own group, after Finished.
   await expect(page.getByTestId('wf-runs-canceled').locator(`[data-run-id="${done}"]`)).toBeVisible();
   await expect(page.getByTestId('wf-runs-canceled')).toContainText('Canceled');
   await expect(page.getByTestId('wf-runs-recent').locator(`[data-run-id="${done}"]`)).toHaveCount(0);

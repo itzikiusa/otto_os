@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedGitRepo } from './seed';
-import { expectNoHorizontalOverflow, openApiEditor } from './helpers';
+import { expectNoHorizontalOverflow, openApiEditor, openApiHeaderMenu } from './helpers';
 
 test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } });
 
@@ -71,7 +71,8 @@ test('failed collection pull stays open and Retry closes only after success', as
     ? r.fulfill({ status: 503, json: { message: 'Repository unavailable' } })
     : r.fulfill({ json: { files: [] } }));
   await openApiEditor(page);
-  await page.getByRole('button', { name: 'Sync with Git…', exact: true }).click();
+  await openApiHeaderMenu(page);
+  await page.getByRole('menuitem', { name: 'Sync with Git…', exact: true }).click();
   const modal = page.getByRole('dialog', { name: 'Sync collections with Git' });
   await modal.getByRole('button', { name: 'Pull', exact: true }).click();
   await expect(modal).toBeVisible();
@@ -106,9 +107,9 @@ test('a tablet keeps the URL visible, and each phone tab retains its response an
   expect(await url.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await send.click();
   await expect(response).toContainText('Status response');
-  const show = page.getByRole('button', { name: 'Show Collections' });
+  const show = page.getByRole('button', { name: 'Show Requests' });
   await show.click();
-  const drawer = page.getByRole('dialog', { name: 'Collections' });
+  const drawer = page.getByRole('dialog', { name: 'Requests' });
   await expect(drawer).toBeVisible();
   await expect(drawer).toBeInViewport({ ratio: 1 });
   await page.screenshot({ path: test.info().outputPath('collections-tablet.png'), animations: 'disabled' });

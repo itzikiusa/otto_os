@@ -46,7 +46,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   }, wsA);
 });
 
-/** The Agents inbox's "No workspace" rows (each row names it on line 1). */
+/** The Agents inbox's "No workspace" rows (its heading names them). */
 function scratchGroup(page: Page) {
   const rows = page.locator('[data-testid="agents-list"] .ai-row[data-workspace="scratch"] .tr-main');
   return { label: rows.first(), rows };

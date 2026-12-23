@@ -37,6 +37,8 @@ async function bootLight(page: Page, route: string, hidden: string[] = []): Prom
 
 const bottomNav = (page: Page) => page.locator('nav.bottomnav');
 const more = (page: Page) => bottomNav(page).getByTestId('bottomnav-menu');
+/** The label drawn under the Menu glyph (the light version draws none). */
+const menuLabel = (page: Page) => more(page).locator('.bn-label');
 const sheet = (page: Page) => page.locator('.drawer[aria-label="Navigator"]');
 const navIds = (page: Page) =>
   bottomNav(page).locator('[data-nav-id]').evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.navId));
@@ -46,7 +48,7 @@ test('full app by default; one tap to the light version and one tap back', async
   test.skip(!(await portrait(page)), 'the bottom nav is the phone-portrait shell');
 
   // Default: the full app's bar (four tabs + a labelled Menu).
-  await expect(more(page)).toContainText('Menu');
+  await expect(menuLabel(page)).toHaveText('Menu');
   expect((await navIds(page)).length).toBeGreaterThan(0);
 
   // Menu → Light version: lands on Threads, five tabs, a compact Menu glyph.
@@ -57,7 +59,11 @@ test('full app by default; one tap to the light version and one tap back', async
   await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/threads');
   await expect(page.getByTestId('threads-page')).toBeVisible();
   await expect.poll(() => navIds(page)).toEqual(LIGHT_TABS);
-  await expect(more(page)).not.toContainText('Menu');
+  // No label is drawn; the word stays for screen readers only, clipped to a pixel.
+  await expect(menuLabel(page)).toHaveCount(0);
+  await expect(more(page)).toHaveAccessibleName(/^Menu\b/);
+  const word = (await more(page).getByText('Menu', { exact: true }).boundingBox())!;
+  expect(Math.max(word.width, word.height), 'the word Menu is not drawn').toBeLessThanOrEqual(1);
   // Compact, still a 44 px target.
   expect(Math.round((await more(page).boundingBox())!.width)).toBeGreaterThanOrEqual(44);
   expect(await page.evaluate(() => localStorage.getItem('otto_phone_light'))).toBe('1');
@@ -77,7 +83,7 @@ test('full app by default; one tap to the light version and one tap back', async
     await expect(sheet(page).getByRole('button', { name }).first()).toBeAttached();
   }
   await sheet(page).getByTestId('light-toggle').click();
-  await expect(more(page)).toContainText('Menu');
+  await expect(menuLabel(page)).toHaveText('Menu');
   await expect.poll(async () => (await navIds(page)).length).toBeLessThanOrEqual(4);
   expect(await page.evaluate(() => localStorage.getItem('otto_phone_light'))).toBe('0');
 });
@@ -160,7 +166,7 @@ test('⌘K "Go to" lists only the six modules', async ({ page }) => {
     await expect(goTo(label)).toHaveCount(0);
   }
   // Settings sections that moved into a hidden module are not offered either.
-  for (const moved of ['Bundled skills (Skills Lab)', 'Evaluator defaults', 'MCP servers (Control Plane)']) {
+  for (const moved of ['Bundled skills (Skills Lab)', 'Evaluator defaults', 'MCP servers']) {
     await search.fill(`Go to ${moved}`);
     await expect(palette.getByRole('option', { name: `Ask Otto: "Go to ${moved}"` })).toBeVisible();
     await expect(palette.locator('.pal-item-title').filter({ hasText: `Go to ${moved}` }).filter({ hasNotText: 'Ask Otto' })).toHaveCount(0);

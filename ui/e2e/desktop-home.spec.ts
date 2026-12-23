@@ -2,12 +2,12 @@ import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport, openFloatingBar } from './helpers';
 
-// Home: one centred reading column over the ambient backdrop — the greeting,
-// "Needs you" and "Working" as inbox rows with status words, Up next / Recent
-// only when non-empty, the floating bar docked under it as the one primary —
-// then a "Pinned" section: spaces 01–04 (Home's views) of up to 8 live widgets
-// on a 12-column grid, switched by tabs / ←→ / ⌘K with a 30 s cycle, per-widget
-// resize (grid units) and zoom-to-fill.
+// Home: a headline that says how many things need you, one list with three views
+// (Now / Catch up / Timeline; desktop-home-views.spec.ts), working / next / limits
+// in a side column only when non-empty, the floating bar docked under it as the
+// one primary — then a "Pinned" section: spaces 01–04 (Home's views) of up to 8
+// live widgets on a 12-column grid, switched by tabs / ←→ / ⌘K with a 30 s
+// cycle, per-widget resize (grid units) and zoom-to-fill.
 //
 // Layout is per device (localStorage), so every test starts from a clean
 // storage; the boxes themselves talk to the isolated daemon (empty workspace →
@@ -33,8 +33,12 @@ async function boot(page: Page, route = 'home'): Promise<void> {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });
 }
 
+/** The tabs of the Pinned spaces (Home's own view tabs are another list). */
+const spaces = (page: Page) => page.getByRole('tablist', { name: 'Spaces' });
 /** The active space's tab (its accessible name includes the visible number). */
-const current = (page: Page) => page.getByRole('tab', { selected: true });
+const current = (page: Page) => spaces(page).getByRole('tab', { selected: true });
+/** The headline has its answer: Today's sources were read. */
+const HEADLINE = /^(Nothing needs you|\d+ things? needs? you)$/;
 
 async function addView(page: Page, name: string): Promise<void> {
   await page.getByRole('button', { name: 'Add space' }).click();
@@ -57,7 +61,7 @@ test('Home is the first sidebar entry and seeds a default view of live boxes', a
   // The sidebar (collapsed rail or expanded navigator) carries a Home entry
   // and it routes here.
   await page.goto('/#/agents');
-  await page.locator('.rail-btn[aria-label="Home"], .sidebar-material button:has-text("Home")').first().click();
+  await page.locator('[data-nav-id="home"]').first().click();
   await expect(page).toHaveURL(/#\/home$/);
   const home = page.getByRole('region', { name: 'Home dashboard' });
   await expect(home).toBeVisible();
@@ -70,25 +74,26 @@ test('Home is the first sidebar entry and seeds a default view of live boxes', a
   await expect(home.locator('.stage')).toContainText('This space is empty');
   await expect(home.locator('.btn.primary')).toHaveCount(0);
   // A single space: no cycling control; one numbered tab.
-  await expect(page.getByRole('tab')).toHaveCount(1);
+  await expect(spaces(page).getByRole('tab')).toHaveCount(1);
   await expect(current(page)).toHaveAccessibleName('01 Overview');
   await expect(current(page)).toContainText('01');
   await expect(page.getByRole('button', { name: /Auto-rotate/ })).toHaveCount(0);
-  // Today: the greeting, then "Needs you" and "Working" always (a line when
-  // empty); Up next / Recent only with rows (none here). One 760 px column.
+  // Today: the headline is the answer, and a group with nothing in it is not
+  // drawn (next / recent have nothing here). Pinned below is as wide as the page.
   const today = home.getByRole('region', { name: 'Today' });
-  await expect(today.locator('.hello')).toContainText(/Good (morning|afternoon|evening)/);
-  await expect(today.locator('[data-card="needs"]')).toContainText('Needs you');
-  await expect(today.locator('[data-card="running"]')).toContainText('Working');
+  await expect(today.locator('.hello')).toHaveText(HEADLINE);
   await expect(today.locator('[data-card="next"], [data-card="recent"]')).toHaveCount(0);
-  expect((await today.boundingBox())!.width).toBeLessThanOrEqual(760 + 2 * 16);
-  // A row that needs you says so in words.
-  const needsRows = today.locator('[data-card="needs"] [data-testid^="home-row-"]');
-  if ((await needsRows.count()) > 0) await expect(needsRows.first().locator('.tr-status')).toHaveText(/Needs you|Approval/);
+  const pinned = (await home.locator('.view:not([hidden])').boundingBox())!;
+  expect(pinned.width).toBeGreaterThanOrEqual((await today.boundingBox())!.width - 1);
+  // The headline and the list agree, and a row that needs you says why in words.
+  const needsRows = today.locator('[data-card="needs"] [data-state="needs"]');
+  const nothing = (await today.locator('.hello').textContent()) === 'Nothing needs you';
+  await expect(today.locator('[data-card="needs"]')).toHaveCount(nothing ? 0 : 1);
+  if (!nothing) await expect(needsRows.first().locator('.hr-sub')).toHaveText(/\S/);
   // Notices (the fake CLIs' "re-login needed") are the bell's, not needs-you:
   // Home counts what the status bar counts (design review 2, H6/N4), and the
   // sidebar carries no second "Needs you" pill.
-  await expect(today.locator('[data-card="needs"]')).not.toContainText('Notice');
+  await expect(today.locator('.main')).not.toContainText('Notice');
   await expect(page.getByTestId('statusbar-needs-you')).toHaveCount(0);
   await expect(today.locator('.line')).not.toContainText('need');
   await expect(page.locator('.needs-you-filter')).toHaveCount(0);
@@ -127,7 +132,7 @@ test('spaces: add (max 4), switch with tabs / keys, rename, delete, persist', as
   // space before that would make it the only one.
   await expect(current(page)).toHaveAccessibleName('01 Overview', { timeout: 15_000 });
   await addView(page, 'Second');
-  await expect(page.getByRole('tab')).toHaveCount(2);
+  await expect(spaces(page).getByRole('tab')).toHaveCount(2);
   await expect(current(page)).toHaveAccessibleName('02 Second');
   await expect(current(page)).toContainText('02');
   // A new space starts empty with the add-widget empty state (+ quick adds).
@@ -167,7 +172,7 @@ test('spaces: add (max 4), switch with tabs / keys, rename, delete, persist', as
   // Cap at 4.
   await addView(page, 'Three');
   await addView(page, 'Four');
-  await expect(page.getByRole('tab')).toHaveCount(4);
+  await expect(spaces(page).getByRole('tab')).toHaveCount(4);
   await expect(page.getByRole('button', { name: 'Add space' })).toHaveCount(0);
   // Every space stays mounted: the off-screen ones are hidden + inert (their
   // boxes keep their data and pause), so a slide never remounts/re-fetches.
@@ -192,14 +197,14 @@ test('spaces: add (max 4), switch with tabs / keys, rename, delete, persist', as
   // Persistence across reload (no init-script reset this time).
   await page.reload();
   await expect(page.locator('.shell')).toBeVisible();
-  await expect(page.getByRole('tab')).toHaveCount(4);
+  await expect(spaces(page).getByRole('tab')).toHaveCount(4);
   await expect(current(page)).toHaveAccessibleName('04 Four');
   await expect(page.getByRole('button', { name: /Auto-rotate/ })).toHaveAttribute('aria-pressed', 'false');
   // Delete the current space.
   await page.getByRole('button', { name: 'Space options' }).click();
   await page.getByRole('menuitem', { name: /Delete space/ }).click();
   await page.getByRole('button', { name: 'Delete' }).click();
-  await expect(page.getByRole('tab')).toHaveCount(3);
+  await expect(spaces(page).getByRole('tab')).toHaveCount(3);
 });
 
 test('widgets: add from the picker (max 8), resize in grid units, zoom, remove', async ({ page }) => {
@@ -303,7 +308,7 @@ test('zooming a loaded widget reuses it: no second mount, no new request', async
   await expect(home.locator('section.hbox[data-kind="sessions"]')).toBeVisible();
   // Today sits above the widgets and gets shorter once loaded: a click in that
   // moment lands beside the button.
-  await expect(home.getByRole('region', { name: 'Working', exact: true })).toBeVisible();
+  await expect(home.locator('.hello')).toHaveText(HEADLINE);
   await expect(home.getByRole('region', { name: 'Today', exact: true }).locator('.ls-loading')).toHaveCount(0);
   await home.getByRole('button', { name: 'Add widget' }).click();
   await page.getByRole('dialog').locator('.kind', { hasText: 'Insights' }).click();
@@ -387,10 +392,11 @@ test('Today says nothing waits only once its sources have answered', async ({ pa
   await boot(page);
   const needs = page.locator('[data-card="needs"]');
   await expect(needs).toBeVisible();
-  await expect(needs.getByText('Nothing needs you right now.')).toHaveCount(0);
-  await expect(page.locator('.today .line')).not.toContainText('All quiet');
+  const headline = page.locator('.today .hello');
+  await expect(headline).not.toHaveText('Nothing needs you');
+  await expect(headline).toHaveText(/^(Checking what needs you|\d+ things? needs? you)$/);
   release();
-  await expect(needs.locator('.sec-empty, .sec-card').first()).toBeVisible();
+  await expect(headline).toHaveText(HEADLINE);
 });
 
 test('busy Home filters existing requests without fetching again', async ({ page }) => {
@@ -425,7 +431,7 @@ test('busy Home filters existing requests without fetching again', async ({ page
   await expect(page.getByTestId('home-row-approval:request-8')).toBeVisible();
   await page.goto('/#/agents');
   await expect(input).toHaveCount(0);
-  await page.locator('.rail-btn[aria-label="Home"], .sidebar-material button:has-text("Home")').first().click();
+  await page.locator('[data-nav-id="home"]').first().click();
   await expect(input).toHaveValue('Accounts task');
   await expect(needs.getByRole('button', { name: 'Show less' })).toBeVisible();
   await expect(page.getByTestId('home-row-approval:request-8')).toBeVisible();

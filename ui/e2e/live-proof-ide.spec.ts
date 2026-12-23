@@ -164,7 +164,7 @@ test('Vault: a docs run deleted elsewhere leaves the runs list', async ({ browse
     `INSERT INTO vault_docs_runs (id, vault_id, ws_id, kind, state, prompt, payload, started_at, finished_at, updated_at) VALUES ('${run}', ${id}, '${ws}', 'docs', 'done', 'Describe the live run', '${payload}', '${now}', '${now}', '${now}');`]);
   const view = a.page.locator('.docs-agents');
   const row = view.locator('.run-row').filter({ hasText: 'Describe the live run' });
-  await a.page.getByRole('button', { name: 'Docs agent', exact: true }).first().click();
+  await a.page.getByRole('tab', { name: 'Docs agent', exact: true }).click();
   await expect(row).toBeVisible({ timeout: 15_000 });
   await prove({
     row: 'B/U2', what: 'DELETE /vault/docs-agents/runs/{id}', a,

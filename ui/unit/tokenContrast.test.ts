@@ -274,6 +274,11 @@ for (const combo of COMBOS) {
     assert.ok(fill, `--field-fill is an rgba() (got ${all['--field-fill']})`);
     const field = mixSrgb([Number(fill[1]), Number(fill[2]), Number(fill[3])] as Rgb, bg, Number(fill[4]));
     atLeast(fails, hex(v, '--text-dim'), field, 4.5, '--text-dim on --field-fill over --bg');
+    // The same fill is the track of tabs and switches, on any surface.
+    for (const g of GROUNDS) {
+      const track = mixSrgb([Number(fill[1]), Number(fill[2]), Number(fill[3])] as Rgb, hex(v, g), Number(fill[4]));
+      atLeast(fails, hex(v, '--text-dim'), track, 4.5, `--text-dim on the track over ${g}`);
+    }
     for (const t of ['--tint-work', '--tint-automate', '--tint-build', '--tint-infra', '--tint-insight']) {
       atLeast(fails, resolve(t), sidebar, 3, `${t} on --bg-sidebar`);
       atLeast(fails, resolve(t), sel, 3, `${t} on --sel-fill`);

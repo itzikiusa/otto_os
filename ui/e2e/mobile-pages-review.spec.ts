@@ -50,10 +50,11 @@ test('phone Vault opens note details only on request and keeps them reachable', 
   await vaultPage(page);
   await page.locator('.tree').getByText('auth-api', { exact: true }).click();
   await expect(page.locator('.read').getByRole('heading', { name: 'Overview' })).toBeVisible();
-  // A phone's Detail pane is a full-width sheet, opened only by its toggle.
+  // A phone's Detail pane is a full-width sheet, opened only from the note's ⋯.
   const details = page.getByRole('dialog', { name: 'Note details', exact: true });
   await expect(details).toBeHidden();
-  await page.getByTestId('vault-details-toggle').tap();
+  await page.getByRole('button', { name: 'More note actions' }).tap();
+  await page.getByRole('menuitemcheckbox', { name: /^Note details/ }).tap();
   await expect(details).toBeVisible();
   await expect(details).toContainText('Backlinks');
   await expectFullyInViewport(page, details);
@@ -114,7 +115,8 @@ test('phone Connections can create and edit a profile and use its terminal', asy
   await expectFullyInViewport(page, form);
   await form.getByLabel('Name', { exact: true }).fill(name);
   await form.locator('#cf-template').fill('/bin/sh');
-  await form.getByRole('button', { name: 'Create connection', exact: true }).click();
+  // The button's name ends with its ⌘↵ hint.
+  await form.getByRole('button', { name: /^Create connection/ }).click();
   await expect(form).toHaveCount(0);
   const row = page.locator('.conn-row', { hasText: name });
   // A full-page row keeps its ⋯ visible on touch (its long-press menu has the same actions).
@@ -124,7 +126,7 @@ test('phone Connections can create and edit a profile and use its terminal', asy
   const edit = page.getByRole('dialog', { name: `Edit ${name}`, exact: true });
   await expect(edit.locator('#cf-template')).toHaveValue('/bin/sh');
   await capture(page, info, 'connections-edit');
-  await edit.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await edit.getByRole('button', { name: /^Save changes/ }).click();
   await expect(edit).toHaveCount(0);
   const opened = page.waitForResponse(r => r.url().endsWith('/open') && r.request().method() === 'POST' && r.ok());
   await row.locator('.tr-main').click();
@@ -140,7 +142,14 @@ test('phone Connections can create and edit a profile and use its terminal', asy
   await terminal.scrollIntoViewIfNeeded();
   await expectNoHorizontalOverflow(page);
   await capture(page, info, 'connections-terminal');
-  await page.getByRole('button', { name: 'Close terminal tab', exact: true }).click();
+  // A phone shows one open connection at a time; closing it is in its ⋯ and ends the running shell, so it asks.
+  await page.getByRole('button', { name: `More actions for ${name}` }).click();
+  await page.getByRole('menuitem', { name: /^Close( tab)?$/ }).click();
+  const ask = page.getByRole('dialog', { name: 'Close session', exact: true });
+  await expectFullyInViewport(page, ask);
+  await ask.getByRole('button', { name: 'Close', exact: true }).last().click();
+  await expect(ask).toHaveCount(0);
+  await expect(terminal).toHaveCount(0);
 });
 
 test('phone Product supports a populated story, draft editing and every workflow group', async ({ page }, info) => {

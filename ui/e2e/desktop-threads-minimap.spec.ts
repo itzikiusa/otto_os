@@ -89,7 +89,7 @@ test('a short thread has no minimap', async ({ page }) => {
   await expect(thread.getByTestId('runtime-minimap')).toHaveCount(0);
 });
 
-test('the rail stays beside the reading column, clear of the floating details card, 1280–1920 px', async ({ page }) => {
+test('the rail stays beside the reading column, inside the conversation’s own column, 1280–1920 px', async ({ page }) => {
   const { items, turns } = longThread(8);
   await mockThread(page, workspaceId, 'mm-card', items, turns);
   for (const width of [1280, 1440, 1600, 1920]) {
@@ -102,12 +102,10 @@ test('the rail stays beside the reading column, clear of the floating details ca
     const r = (await rail.boundingBox())!;
     const col = (await thread.locator('.rt-col').boundingBox())!;
     expect(r.x, `rail starts at the column edge at ${width}`).toBeGreaterThanOrEqual(col.x + col.width - 24);
-    const card = page.getByTestId('thread-details-card');
-    if (await card.isVisible()) {
-      const c = (await card.boundingBox())!;
-      const overlap = r.x < c.x + c.width && c.x < r.x + r.width && r.y < c.y + c.height && c.y < r.y + r.height;
-      expect(overlap, `rail and details card overlap at ${width}`).toBe(false);
-    }
+    // Nothing floats there any more: the thread's details are the side panel's foot.
+    await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
+    const centre = (await page.locator('.th-center-col').boundingBox())!;
+    expect(r.x + r.width, `rail stays in the conversation's column at ${width}`).toBeLessThanOrEqual(centre.x + centre.width + 1);
     if (SHOTS && (width === 1280 || width === 1920)) {
       mkdirSync(SHOTS, { recursive: true });
       await page.screenshot({ path: `${SHOTS}/minimap-card-${width}.png`, animations: 'disabled' });

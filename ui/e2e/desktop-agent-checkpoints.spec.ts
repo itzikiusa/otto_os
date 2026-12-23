@@ -70,7 +70,7 @@ test('checkpoint restores only approved lines and preserves later work and other
       generation: cursor && reset ? 2 : 1, checkpoint_rev: 1, next_cursor: cursor ? null : 'later/step+1',
     } });
   });
-  await page.getByTestId('agents-inbox-more').click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
   await page.getByRole('menuitem', { name: 'Session overview…' }).click();
   const modal = page.getByRole('dialog', { name: 'Session overview' });
   await modal.getByRole('button', { name: 'File checkpoints…' }).click();

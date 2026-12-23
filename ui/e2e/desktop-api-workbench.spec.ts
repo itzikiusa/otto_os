@@ -1,6 +1,6 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
-import { expectFullyInViewport, expectNoHorizontalOverflow, openPage } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openApiRequestName, openPage, renameOpenApiRequest } from './helpers';
 import { taskEvidence, taskTheme } from './task-evidence';
 
 test.use({ serviceWorkers: 'block' });
@@ -114,14 +114,16 @@ test('find a saved request, edit parameters, send once, inspect JSON, then recov
   await page.setViewportSize({ width: 1360, height: 900 });
   const f = await fixture(page);
   const search = page.getByLabel('Search collections and requests');
-  const method = page.getByLabel('Filter by HTTP method');
+  const method = page.locator('.method-filter');
   await search.fill('billing refund');
-  await method.selectOption('POST');
+  await method.click();
+  await page.getByRole('menuitemcheckbox', { name: 'POST', exact: true }).click();
+  await expect(method).toHaveAccessibleName('Filter by method: POST');
   await expect(page.locator('.req-open')).toHaveCount(1);
   await search.press('Enter');
-  await expect(page.getByLabel('Request name')).toHaveValue('Create refund');
+  await expect(openApiRequestName(page)).toHaveText('Create refund');
   await search.press('Escape');
-  await expect(method).toHaveValue('ALL');
+  await expect(method).toHaveAccessibleName('Filter by method');
   await page.locator('.req-open', { hasText: 'List orders' }).click();
   const url = page.getByLabel('Request URL', { exact: true });
   await expect(url).toHaveValue('{{host}}/v1/orders?status=shipped&limit=25');
@@ -136,6 +138,7 @@ test('find a saved request, edit parameters, send once, inspect JSON, then recov
   await expectFullyInViewport(page, response.getByRole('button', { name: 'Copy', exact: true }));
   expect(f.calls).toHaveLength(1);
   await limit.blur();
+  await response.getByRole('button', { name: 'Search the response', exact: true }).click();
   await expectReadablePlaceholder(response.getByLabel('Search response text or JSONPath'));
   await taskEvidence(page, 'api-workbench');
   await page.setViewportSize({ width: 390, height: 844 });
@@ -167,14 +170,14 @@ test('open tabs, environments and prior failures can be searched without sending
   const f = await fixture(page);
   for (const name of ['Get order', 'Create order', 'Update customer']) {
     await page.locator('.req-open', { hasText: name }).click();
-    await expect(page.getByLabel('Request name')).toHaveValue(name);
+    await expect(openApiRequestName(page)).toHaveText(name);
     // Clean saved tabs are reusable. Keep each of these open as an edited draft.
-    await page.getByLabel('Request name').fill(name + ' draft');
+    await renameOpenApiRequest(page, name + ' draft');
   }
   await page.getByRole('button', { name: 'Find an open request' }).click();
   await page.getByPlaceholder('Find an open request').fill('Get order');
   await page.getByRole('menuitem', { name: /Get order/ }).click();
-  await expect(page.getByLabel('Request name')).toHaveValue('Get order draft');
+  await expect(openApiRequestName(page)).toHaveText('Get order draft');
   await page.getByRole('tab', { name: 'History' }).click();
   await page.getByLabel('Filter history by result').selectOption('failed');
   await expect(page.locator('.hist-row')).toHaveCount(2);

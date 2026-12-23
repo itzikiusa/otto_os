@@ -22,7 +22,7 @@ test('Git keeps each destination and the branch list accessible beside Files', a
   await expect(side).toHaveAttribute('aria-expanded', 'true');
   await expect.poll(() => git.evaluate(el => el.clientWidth)).toBeLessThan(640);
   const views = git.locator('.git-views');
-  await expect(views.getByRole('tab')).toHaveText(['History', 'Pull requests', 'Review']);
+  await expect(views.getByRole('tab')).toHaveText([/^\s*Changes/, 'History', /^\s*Pull requests/, 'Review']);
   // Measuring before any clicks matters. A click can scroll clipped tabs into view.
   await expect.poll(() => views.getByRole('tab').evaluateAll(tabs => tabs.filter(tab => {
     const r = tab.getBoundingClientRect();
@@ -49,16 +49,15 @@ test('Git keeps each destination and the branch list accessible beside Files', a
   await taskEvidence(page, 'history-after-files');
 });
 
-test('a working tree remains selectable without covering History after narrowing', async ({ page }) => {
+test('the uncommitted files stay one step from History without covering it after narrowing', async ({ page }) => {
   await taskTheme(page);
   await page.setViewportSize({ width: 1360, height: 844 });
   await page.addInitScript(() => localStorage.setItem('otto_mock', '1'));
   await page.goto('/#/git/rep_otto/graph');
   const views = page.locator('.git-views');
   const wip = page.locator('.gitpage .wip-row');
-  await expect(wip).toHaveAttribute('aria-pressed', 'false');
   await wip.click();
-  await expect(wip).toHaveAttribute('aria-pressed', 'true');
+  await expect(views.getByRole('tab', { name: /^Changes/ })).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('.wip-panel')).toBeVisible();
   await views.getByRole('tab', { name: 'Review' }).click();
   await expect(wip).toBeHidden();
@@ -69,9 +68,9 @@ test('a working tree remains selectable without covering History after narrowing
   await taskEvidence(page, 'tablet-restored-history');
   await wip.press('Enter');
   await expect(page.locator('.wip-panel')).toBeVisible();
-  await page.keyboard.press('Escape');
+  await views.getByRole('tab', { name: 'History' }).click();
   await expect(page.locator('.wip-panel')).toBeHidden();
-  await expect(wip).toBeFocused();
+  await expect(wip).toBeVisible();
 });
 
 test('History keeps the graph first and distinguishes long branch, worktree and file names', async ({ page }) => {
@@ -120,7 +119,7 @@ test('History keeps the graph first and distinguishes long branch, worktree and 
   await expect(target).toHaveText(current);
   const first = page.locator('.graph-row[data-sha]').first();
   await expect(first.locator('.graph-select')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.locator('.wip-row')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('.wip-row')).toContainText('1 uncommitted file');
   const files = page.locator('.cf-row[data-path]');
   await expect(files).toHaveCount(2);
   const worktree = page.locator('[aria-label="Worktrees"] .is-worktree').filter({ hasText: folder });
@@ -147,7 +146,7 @@ test('History keeps the graph first and distinguishes long branch, worktree and 
   await expect(page.locator('.dl-code').first()).toBeVisible();
   await taskEvidence(page, 'history-file');
   await target.click();
-  const picker = page.getByRole('dialog', { name: 'Quick switch' });
+  const picker = page.getByRole('dialog', { name: 'Go to a branch, worktree or repository' });
   const input = picker.getByRole('combobox');
   await input.fill('1842 responses');
   await expect(picker.getByRole('option')).toHaveCount(2);

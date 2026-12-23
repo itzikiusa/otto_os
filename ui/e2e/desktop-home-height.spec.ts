@@ -34,7 +34,7 @@ test('Home holds fractional Today growth while a pinned widget has focus', async
   expect(await size(400)).toBe(450.875);
   await expect(widget).toBeFocused();
   await taskEvidence(page, 'pinned-height-held');
-  await page.getByRole('tab', { selected: true }).focus();
+  await page.getByRole('tablist', { name: 'Spaces' }).getByRole('tab', { selected: true }).focus();
   await expect.poll(() => today.evaluate(el => el.getBoundingClientRect().height)).toBe(400);
   expect(errors).toEqual([]);
 });

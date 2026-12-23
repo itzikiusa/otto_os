@@ -25,7 +25,7 @@ async function setup(page: Page) {
 }
 
 const value = (page: Page) => page.getByRole('textbox', { name: 'Value of base_url', exact: true });
-const home = (page: Page) => page.getByRole('navigation', { name: /^(Navigator|Modules)$/ }).getByRole('button', { name: 'Home', exact: true });
+const home = (page: Page) => page.getByRole('navigation', { name: /^(Navigator|Modules)$/ }).locator('[data-nav-id="home"]');
 
 test('environment draft guards request tabs, close, module, workspace, selection and creation without persisting secrets', async ({ page }) => {
   const fixture = await setup(page);

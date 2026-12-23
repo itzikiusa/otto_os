@@ -81,7 +81,7 @@ for (const provider of RUNTIME_PROVIDERS) {
     const transport = provider === 'claude' ? 'Stream JSON' : provider === 'codex' ? 'Codex app-server' : provider === 'pi' ? 'Pi RPC' : 'ACP';
     await expect(setup).toContainText(transport);
     await expect(setup).toContainText(cwd);
-    await expect(setup).toContainText('Supervised');
+    await expect(setup).toContainText('Asks before acting');
     await expect(setup.getByTestId('agent-setup-input')).toContainText('Latest turn · Submitted');
     await expect(setup.getByTestId('agent-setup-input')).toContainText('Subagent instructions');
     await expect(setup.getByTestId('pending-agent-setup')).toHaveCount(0);
@@ -109,7 +109,7 @@ test('turning off subagent instructions in Settings applies to an open conversat
   await page.locator('.ctx-submenu').getByRole('menuitem', { name: 'Agent setup…' }).click();
   const input = page.getByTestId('agent-setup-input');
   await expect(input).toContainText('Latest turn · Submitted');
-  await expect(input).toContainText('Supervised');
+  await expect(input).toContainText('Asks before acting');
   await expect(input.getByText('None', { exact: true })).toBeVisible();
 });
 

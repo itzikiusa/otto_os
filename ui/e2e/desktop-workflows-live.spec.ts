@@ -124,7 +124,7 @@ test('an open step survives live step transitions — same DOM node, no reset', 
   const row = page.getByTestId('wf-runs-running').locator(`[data-testid="wf-run-row"][data-run-id="${runId}"]`);
   await expect(row).toBeVisible({ timeout: 15_000 });
   await row.click();
-  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
+  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open full run', exact: true }).click();
   const run = runPage(page, runId);
   await expect(run).toBeVisible({ timeout: 10_000 });
 
@@ -203,7 +203,7 @@ test('viewing another run is not stomped by an in-flight run started from the pa
   // inspect it while the new one keeps running in the background.
   await page.getByTestId('page-header').getByRole('button', { name: 'Workflows', exact: true }).click();
   await runRow(page, oldRunId).click();
-  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
+  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open full run', exact: true }).click();
   const old = runPage(page, oldRunId);
   await expect(old).toHaveAttribute('data-state', 'succeeded', { timeout: 10_000 });
 
@@ -312,7 +312,7 @@ test('human-approval pause is announced promptly; approve resumes to success', a
 
   // Open the run: the approval card is up; approve it.
   await row.click();
-  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
+  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open full run', exact: true }).click();
   const run = runPage(page, runId);
   const card = run.locator('[data-testid="wf-run-card"][data-kind="approval"]');
   await expect(card).toBeVisible({ timeout: 10_000 });
@@ -347,7 +347,7 @@ test('the failed step opens by itself; a person\'s pick is never fought by updat
   const row = runRow(page, runId);
   await expect(row).toBeVisible({ timeout: 15_000 });
   await row.click();
-  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
+  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open full run', exact: true }).click();
   const run = runPage(page, runId);
 
   // The bad step fails while the delay branch is still going…

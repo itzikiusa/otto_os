@@ -11,6 +11,7 @@ import { test, expect, type Locator, type Page } from '@playwright/test';
 //   • unfavoriting puts a module back in its own section;
 //   • edit mode: a star toggle (aria-pressed) per row, arrows inside Favorites;
 //     a saved favorite the user can't see (unknown id) is skipped;
+//   • what the other sections do under favorites: desktop-sidebar-folds.spec.ts;
 //   • sections reorder (edit-mode arrows + the header context menu), persist,
 //     and "Reset to default" restores the order and clears favorites;
 //   • ⌘K toggles the current page in Favorites.
@@ -38,6 +39,8 @@ async function boot(page: Page, route: string, seed: Record<string, string> = {}
       'otto_sidebar_order',
       'otto_sidebar_hidden',
       'otto_sidebar_groups_collapsed',
+      'otto_sidebar_groups_opened',
+      'otto_sidebar_more_groups',
       'otto_sidebar_favorites',
       'otto_sidebar_group_order',
     ]) {
@@ -217,6 +220,10 @@ test('edit mode: star toggles, arrows inside Favorites, unknown saved ids skippe
   await star('vault').click();
   await page.getByTestId('sidebar-edit-toggle').click();
   expect(await favIds(page)).toEqual(['usage']);
+  // Vault is back in its own section, one line under the favorites until opened.
+  await expect(group(page, 'build')).toHaveAttribute('data-open', 'false');
+  await expect(head(page, 'build')).toContainText('Vault');
+  await head(page, 'build').click();
   await expect(rowIn(group(page, 'build'), 'vault')).toHaveCount(1);
 });
 
@@ -255,6 +262,8 @@ test('sections reorder from edit mode and the header menu; persist; reset restor
   // Reset restores the shipped section order and clears favorites.
   await page.getByTestId('sidebar-edit-toggle').click();
   await page.getByTestId('sidebar-reset').click();
+  // It clears the Favorites too, so it asks first.
+  await page.getByRole('dialog', { name: 'Reset sidebar to default?' }).getByRole('button', { name: 'Reset sidebar', exact: true }).click();
   await page.getByTestId('sidebar-edit-toggle').click();
   expect(await sectionIds(page)).toEqual(DEFAULT_SECTIONS);
   expect(await ls(page, 'otto_sidebar_favorites')).toEqual([]);

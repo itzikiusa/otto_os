@@ -84,8 +84,9 @@ test('phone: ⋯ has no layouts or hand-off; the details drawer is compact', asy
   await expect(card).toBeVisible();
   await expectFullyInViewport(page, card, 'details card (drawer)');
   await expect(panel.getByRole('button', { name: /Widen panel|Restore panel width/ })).toHaveCount(0);
-  await expect(panel.locator('.ti-key').first()).toBeHidden();
-  await expect(panel.getByTestId('threads-surface-changes')).toContainText('Changes');
+  await expect(panel.getByTestId('threads-tab-changes')).toContainText('Changes');
+  await panel.getByTestId('threads-tab-more').click();
+  await expect(panel.locator('.tm-key').first()).toBeHidden();
   await shot(page, 'details-drawer');
 });
 

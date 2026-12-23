@@ -189,27 +189,21 @@ async function isPhoneLayout(page: Page): Promise<boolean> {
   return (await page.evaluate(() => window.innerWidth)) <= 640;
 }
 
-/** Select the seeded cluster in the cluster list (on a phone the list is the
- *  page and the cluster is pushed over it). */
+/** Open the seeded cluster: its old link leads to the Connections workbench. */
 async function selectCluster(page: Page): Promise<void> {
-  await page.goto('/#/brokers');
+  await page.goto(`/#/brokers/${clusterId}`);
   await expect(page.locator('.brokers-page')).toBeVisible({ timeout: 30_000 });
-  const row = page.locator('.cluster .cn', { hasText: clusterName }).first();
-  await expect(row).toBeVisible({ timeout: 15_000 });
-  await row.click();
-  await expect(page.locator('.cluster-head .ph-title', { hasText: clusterName })).toBeVisible({
-    timeout: 15_000,
-  });
+  await expect(page.getByRole('tab', { name: clusterName }).first()).toBeVisible({ timeout: 15_000 });
 }
 
 /** The cluster's view tabs are on screen (the cluster is open). */
 async function ensureContentOpen(page: Page): Promise<void> {
-  await expect(page.locator('.tabs')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.brokers-page .otabs').first()).toBeVisible({ timeout: 10_000 });
 }
 
 async function clickTab(page: Page, label: string): Promise<void> {
   await ensureContentOpen(page);
-  await page.locator('.tabs button', { hasText: label }).first().click();
+  await page.locator('.brokers-page .otab', { hasText: label }).first().click();
 }
 
 // ── 1. Overview shows REAL cluster/broker data ──────────────────────────────
@@ -408,7 +402,7 @@ test('wide content scrolls internally; page never overflows across all tabs', as
   const tabs = ['Overview', 'Topics', 'Consumer Groups', 'Schema Registry', 'Replay', 'Lag Alerts'];
   for (const t of tabs) {
     await clickTab(page, t);
-    await expect(page.locator('.tab-body')).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('.cv-body')).toBeVisible({ timeout: 15_000 });
     // Give the panel a beat to fetch/render.
     await page.waitForTimeout(300);
     await assertPageFitsWidth(page);

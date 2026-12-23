@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { expectNoHorizontalOverflow } from './helpers';
+import { usageMore } from './usage-page-fixture';
 test.use({ serviceWorkers: 'block', actionTimeout: 10_000 });
 test.describe.configure({ timeout: 120_000 });
 const report = { kind: 'daily', period_start: '2026-09-24', period_end: '2026-09-24', summary: '# Original report', html_path: '', created_at: '2026-09-25T08:00:00Z' };
@@ -16,7 +17,7 @@ test('Insights waits for initial report identity before allowing generation', as
   let release!: () => void;
   await usageFixture(page);
   await page.goto('/#/usage');
-  await expect(page.getByRole('button', { name: 'Edit budgets', exact: true })).toBeVisible();
+  await expect(page.getByText('No usage in this window', { exact: true })).toBeVisible();
   await page.route('**/api/v1/insights/reports', async r => { await new Promise<void>(resolve => { release = resolve; }); return r.fulfill({ json: [report] }); });
   await page.evaluate(() => { location.hash = '#/insights'; });
   await expect.poll(() => !!release).toBe(true);
@@ -26,7 +27,7 @@ test('Insights waits for initial report identity before allowing generation', as
 });
 test('Usage duplicate scope caps are explained before saving', async ({ page }) => {
   await usageFixture(page); await page.goto('/#/usage');
-  await page.getByRole('button', { name: 'Edit budgets', exact: true }).click();
+  await usageMore(page, 'Budgets…');
   for (let i = 0; i < 2; i++) {
     await page.getByRole('button', { name: 'Add provider cap' }).click();
     await page.getByRole('combobox', { name: 'Provider', exact: true }).nth(i).selectOption('codex');
@@ -70,7 +71,7 @@ test('Usage auto-refresh cannot restore an old budget after save completes', asy
   await page.locator('[data-testid="page-header"] .ph-more').click();
   await expect(page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Refresh every minute' })).toHaveAttribute('aria-checked', 'true');
   await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: 'Edit budgets', exact: true }).click();
+  await usageMore(page, 'Budgets…');
   const days = page.getByLabel('Compare spend over the last'); await days.fill('7');
   await page.getByRole('button', { name: 'Save budgets', exact: true }).click();
   await expect.poll(() => !!releasePut).toBe(true);
@@ -79,7 +80,7 @@ test('Usage auto-refresh cannot restore an old budget after save completes', asy
   releasePut(); await expect(page.getByText('Budgets saved', { exact: true })).toBeVisible();
   releaseGet(); await page.waitForTimeout(150);
   // The sheet closed on the clean save; reopened, it holds the saved value.
-  await page.getByRole('button', { name: 'Edit budgets', exact: true }).click();
+  await usageMore(page, 'Budgets…');
   await expect(days).toHaveValue('7');
 });
 

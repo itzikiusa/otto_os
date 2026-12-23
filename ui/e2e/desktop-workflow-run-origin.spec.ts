@@ -90,7 +90,7 @@ test('the run header names who started it; the ids stay in the title; Open in Sl
   await expect(page.getByTestId('wf-run-origin-link')).toHaveCount(0);
 });
 
-test('every Runs row says who started it after the workflow and repository; Open in Slack is in its menu', async ({ page }) => {
+test('every Runs row says who started it: beside the workflow when it wasn’t started here, else in its tooltip; Open in Slack is in its menu', async ({ page }) => {
   const wf = await createWorkflow(api, 'E2E Origin rows', chain(agentStep('a', 'Answer')));
   const [slack, manual, scheduled] = [await startRun(api, wf), await startRun(api, wf), await startRun(api, wf)];
   for (const id of [slack, manual, scheduled]) await waitRun(api, id, settled);
@@ -103,10 +103,12 @@ test('every Runs row says who started it after the workflow and repository; Open
   });
   await runsTab(page);
   const ctx = (id: string) => runRow(page, id).getByTestId('wf-run-row-context');
-  await expect(ctx(slack)).toHaveText('E2E Origin rows · Dana Levi in #payments (Slack)');
+  await expect(runRow(page, slack).locator('.tr-title')).toHaveText('E2E Origin rows');
+  await expect(ctx(slack)).toHaveText('Dana Levi in #payments (Slack)');
   await expect(ctx(slack)).toHaveAttribute('title', /U03D6L7RH/);
-  await expect(ctx(manual)).toHaveText(/^E2E Origin rows · by \S/);
-  await expect(ctx(scheduled)).toHaveText('E2E Origin rows · scheduled');
+  await expect(ctx(manual)).toHaveCount(0);
+  await expect(runRow(page, manual).locator('.tr-main')).toHaveAttribute('title', /^E2E Origin rows · by \S/);
+  await expect(ctx(scheduled)).toHaveText('scheduled');
   await shoot(page, 'runs-list');
 
   await runRow(page, slack).click({ button: 'right' });

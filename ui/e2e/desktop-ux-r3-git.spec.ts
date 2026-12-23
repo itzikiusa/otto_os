@@ -104,7 +104,7 @@ test('five long repo and branch identities use available width at 2048px', async
   await page.screenshot({ path: testInfo.outputPath('five-long-tabs.png') });
   const layout = await page.locator('.git-tabs').evaluate(el => ({
     truncated: [...el.querySelectorAll('.git-tab-name, .git-tab-branch-name')].some(e => e.scrollWidth > e.clientWidth + 1),
-    spare: el.closest('.ph-navigation')!.getBoundingClientRect().right - el.querySelector('.git-tab-new')!.getBoundingClientRect().right,
+    spare: el.closest('.ph-tabs-inline')!.getBoundingClientRect().right - el.querySelector('.git-tab-new')!.getBoundingClientRect().right,
   }));
   expect(layout.truncated && layout.spare > 80, JSON.stringify(layout)).toBe(false);
   await expectFullyInViewport(page, page.locator('.git-tab-new'));

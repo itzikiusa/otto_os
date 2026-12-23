@@ -1,7 +1,7 @@
 // "Show what he uses" (lib/sidebarMore.ts): pinned + used + badged + current stay; the rest go under More.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SHOWN, barOrder, shownModules, splitMore, usedModules } from '../src/lib/sidebarMore.ts';
+import { DEFAULT_SHOWN, barOrder, foldSections, sectionStartsOpen, shownModules, splitMore, usedModules } from '../src/lib/sidebarMore.ts';
 
 const navId = (m: string) => (m === 'database' || m === 'brokers' ? 'connections' : m);
 
@@ -76,4 +76,28 @@ test('split: sections keep shown modules in order, emptied sections drop, the re
   ]);
   assert.deepEqual(more.map((m) => m.id), ['rooms', 'loops', 'workflows']);
   assert.equal(sections[0].modules.length, 3, 'the input is not mutated');
+});
+
+test('fold: every section stays, with the pages not used lately apart, in order', () => {
+  const sections = [
+    { group: 'work', modules: [{ id: 'home' }, { id: 'agents' }, { id: 'rooms' }] },
+    { group: 'automate', modules: [{ id: 'loops' }, { id: 'workflows' }] },
+  ];
+  const ids = (list: { id: string }[]) => list.map((m) => m.id);
+  assert.deepEqual(foldSections(sections, new Set(['agents', 'home'])).map((s) => [s.group, ids(s.modules), ids(s.rest)]), [
+    ['work', ['home', 'agents'], ['rooms']],
+    ['automate', [], ['loops', 'workflows']],
+  ]);
+  assert.equal(sections[0].modules.length, 3, 'the input is not mutated');
+});
+
+test('a section starts folded under favorites, or when none of its pages was used; the hand decides after that', () => {
+  const open = (o: Partial<Parameters<typeof sectionStartsOpen>[0]>) =>
+    sectionStartsOpen({ id: 'build', shown: 2, favorites: false, collapsed: [], opened: [], ...o });
+  assert.equal(open({}), true);
+  assert.equal(open({ collapsed: ['build'] }), false);
+  assert.equal(open({ favorites: true }), false);
+  assert.equal(open({ favorites: true, opened: ['build'] }), true);
+  assert.equal(open({ shown: 0 }), false);
+  assert.equal(open({ shown: 0, opened: ['build'] }), true);
 });

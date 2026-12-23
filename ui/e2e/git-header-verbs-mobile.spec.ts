@@ -3,8 +3,8 @@ import { EXPECT, seedVerbRepos, type VerbState } from './git-header-verbs-fixtur
 import { expectFingerSized, expectNoHorizontalOverflow } from './helpers';
 
 // Phone: the four everyday verbs are a second row of finger-sized buttons
-// under the header (icon + short label, counts shown) on History — also
-// through the legacy Changes link; the view switch stays where it is.
+// under the header (icon + short label, counts shown) on History and on
+// Changes; the view switch stays where it is.
 
 test.use({ serviceWorkers: 'block' });
 const SHOTS = process.env.OTTO_E2E_SHOTS;
@@ -55,8 +55,9 @@ for (const s of ['synced', 'dirty', 'ahead', 'behind'] as VerbState[]) {
         await page.emulateMedia({ colorScheme: 'light' });
       }
     }
-    // The legacy Changes link opens a sheet over History.
-    await page.getByRole('button', { name: 'Close Changes', exact: true }).tap();
+    // The Changes link opens the view itself, with nothing to close over it.
+    await expect(page.locator('.rv-tabs').getByRole('tab', { name: /^Changes/ })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByRole('button', { name: 'Close Changes', exact: true })).toHaveCount(0);
     // Not on Pull requests (no git verbs belong there).
     await page.locator('.rv-tabs').getByRole('tab', { name: /^Pull requests/ }).click();
     await expect(page.getByTestId('git-verbs-row')).toHaveCount(0);

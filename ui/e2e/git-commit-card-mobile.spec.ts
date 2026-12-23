@@ -3,11 +3,11 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, expect } from '@playwright/test';
 import { expectFullyInViewport, expectNoHorizontalOverflow, openPage } from './helpers';
-import { openChangesAndDraft, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
+import { openChangesAndDraft, openView, pickCommit, pickDiffOption, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
 
 // The commit card on a phone (G1/G5): open Changes from History's
-// WIP row (the Detail pane's sheet over the graph), the composer sits
-// below the files with 44 px targets, one tap commits and pushes.
+// first row, the composer sits below the files with 44 px targets, and
+// Commit and push is in the commit button's arrow.
 
 // The forge is stubbed with page.route: keep the app's service worker out
 // of the way (on WebKit its fetches bypass the routes).
@@ -34,7 +34,7 @@ test('phone: leaving one file out keeps the others included', async ({ page }, i
   await expect(page.getByRole('checkbox', { name: /notes\.txt$/ })).toBeChecked();
 });
 
-test('phone: History → Changes → one tap commits and pushes', async ({ page }, info) => {
+test('phone: History → Changes → commit and push', async ({ page }, info) => {
   test.skip(!PHONES.includes(info.project.name), 'phone projects only');
   await stubForge(page);
   await openPage(page, `git/${repo.id}`);
@@ -42,6 +42,9 @@ test('phone: History → Changes → one tap commits and pushes', async ({ page 
   const primary = page.getByTestId('commit-card').locator('.wc-commit');
   const box = (await primary.boundingBox())!;
   expect(box.height).toBeGreaterThanOrEqual(44);
+  await expect(primary).toHaveText('Commit 2 files');
+  const arrow = (await page.getByTestId('commit-choices').boundingBox())!;
+  expect(Math.min(arrow.width, arrow.height)).toBeGreaterThanOrEqual(44);
   const files = (await page.locator('.wip-panel .wp-scroll').boundingBox())!;
   expect((await page.getByTestId('commit-card').boundingBox())!.y).toBeGreaterThanOrEqual(files.y + files.height - 1);
   await expectNoHorizontalOverflow(page);
@@ -54,16 +57,16 @@ test('phone: History → Changes → one tap commits and pushes', async ({ page 
       .map((el) => `${el.className} ${el.scrollWidth}>${el.clientWidth}`),
   );
   expect(sideways, 'inner horizontal scrollers').toEqual([]);
-  // Finger-sized (44 px): the view switch, Customize, ⋯, a file's include box and the
-  // Included header's Unstage all / Discard all (design review 2, H8).
-  for (const t of [page.locator('.git-views [role="tab"]').first(), page.locator('.gitpage').getByRole('button', { name: 'Customize view' }), page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }), page.locator('.wp-check-hit').first(), ...(await page.locator('.wp-sec-btn').all())]) {
+  // Finger-sized (44 px): the view switch, Customize, ⋯, a file's include box, its
+  // name, and the commit card's ⋯ with what acts on every file (design review 2, H8).
+  for (const t of [page.locator('.git-views [role="tab"]').first(), page.locator('.gitpage').getByRole('button', { name: 'Customize view' }), page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }), page.locator('.wp-check-hit').first(), page.locator('.wp-name').first(), page.getByRole('button', { name: 'Commit options', exact: true })]) {
     const b = (await t.boundingBox())!;
     expect(Math.min(b.width, b.height), await t.evaluate((el) => el.className)).toBeGreaterThanOrEqual(44);
   }
-  // One ✕ on a phone: the sheet's header closes the panel, not a second one inside.
+  // Changes is a view, left through the view switch: no ✕ of its own.
   await expect(page.getByRole('button', { name: 'Close the changes panel' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Close Changes' })).toHaveCount(1);
-  await primary.tap();
+  await expect(page.getByRole('button', { name: 'Close Changes' })).toHaveCount(0);
+  await pickCommit(page, 'Commit and push');
   await expect.poll(() => remoteSubject(repo), { timeout: 20_000 }).toBe('feat: ship the commit card');
   await expect(page.getByTestId('commit-card-primary')).toHaveAttribute('data-kind', 'create-pr', { timeout: 15_000 });
   // The commit's detail takes the same sheet, with its one Close.
@@ -99,7 +102,7 @@ test('short phone viewport keeps Changes actions and a long history search reach
   await primary.scrollIntoViewIfNeeded();
   await expectFullyInViewport(page, primary, 'commit button');
   await page.getByRole('button', { name: 'Back to files', exact: true }).tap();
-  await page.getByRole('button', { name: 'Close Changes', exact: true }).tap();
+  await openView(page, 'History');
   const search = page.locator('.gsb-input');
   await search.fill('needle');
   const list = page.getByRole('listbox', { name: 'Matching commits' });
@@ -133,10 +136,14 @@ test('a short phone shows the code on the first tap and returns to the same file
   await expect(file).toBeFocused();
   await file.press('Enter');
   await expect(diff).toBeFocused();
-  const search = diff.getByRole('textbox', { name: 'Search files and diff content' });
+  // Search is in ⋯; its Escape closes the search, the next one the diff.
+  await pickDiffOption(page, /^Find in diff/);
+  const search = page.getByPlaceholder(/^Find/).last();
+  await expect(search).toBeFocused();
   await search.fill('edit');
   await page.keyboard.press('Escape');
-  await expect(search).toHaveValue('');
+  await expect(search).toBeHidden();
+  await expect(diff).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(file).toBeFocused();
   await file.tap();
@@ -163,16 +170,18 @@ test('landscape Changes opens with complete rows, with a return from writing the
   await page.goto('/#/git/rep_otto/changes');
   const row = page.locator('.wp-name').first();
   const edit = page.locator('.wc-resume');
-  await expect(page.locator('.wp-stage-all')).toBeVisible();
-  await expect(page.locator('.wp-view-btn')).toBeVisible();
   await expect(row).toBeInViewport({ ratio: 0.99 });
   await expect(page.locator('.wp-name').nth(1)).toBeInViewport({ ratio: 0.99 });
   await expect(edit).toBeInViewport({ ratio: 0.99 });
+  // Include all and Group by folder are in the commit card's ⋯, once the message is open.
   if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/git-667-list-${info.project.name}.png`, scale: 'css' });
   await edit.tap();
   const summary = page.getByRole('textbox', { name: 'Commit summary' });
   await expect(summary).toBeFocused();
   await summary.fill('Keep my message');
+  await page.getByRole('button', { name: 'Commit options', exact: true }).tap();
+  for (const name of ['Include all', 'Group by folder']) await expect(page.locator('.ctx-menu').getByText(name, { exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
   await expect(page.locator('.wc-commit')).toBeInViewport({ ratio: 0.99 });
   await expectNoHorizontalOverflow(page);
   if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/git-667-edit-${info.project.name}.png`, scale: 'css' });
@@ -199,6 +208,7 @@ test('nested staging targets own all four corners at 320px', async ({ page }, in
   for (const dir of ['a', 'a/b', 'a/b/c']) writeFileSync(join(r.dir, dir, 'edit.txt'), 'edit');
   await page.setViewportSize({ width: 320, height: 568 });
   await stubForge(page);
+  await page.addInitScript(() => localStorage.setItem('otto.git.wip.view', 'tree'));
   await openPage(page, 'git/' + r.id + '/changes');
   for (const [path, count] of [['folder a', 3], ['folder a/b', 2], ['folder a/b/c', 1], ['a/b/c/edit.txt', 1]] as const) {
     const box = page.locator('.wp-check').and(page.getByRole('checkbox', { name: new RegExp(path + '$') })).first();
@@ -235,7 +245,7 @@ test('review-first layout stages two hunks and returns to the third file across 
     const header = page.locator('.wp-diff .dfile-head');
     await expect(header).toContainText(name);
     if (i === 2) break;
-    const stage = page.locator('.hunk-header').getByRole('button', { name: 'Stage hunk' });
+    const stage = page.locator('.hunk-header').getByRole('button', { name: 'Include this part' });
     await expect(stage).toBeInViewport();
     expect((await stage.boundingBox())!.height).toBeGreaterThanOrEqual(44);
     await stage.tap();

@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { mcpThreads } from './threads-mcp-fixture';
+import { openThreadPanel } from './helpers';
 
 const PROBE = fileURLToPath(new URL('./fixtures/mcp-probe.mjs', import.meta.url));
 
@@ -13,7 +14,7 @@ const t = mcpThreads('desktop-browser');
 test('an approval-gated Otto tool asks in the thread, and Allow once runs the waiting call', async ({ page }) => {
   const { thread, dock } = await t.askBroadcast(page, 'MCP approve', 'hello from the dock');
   // The inbox says what the thread waits on, like any other approval.
-  await expect(page.getByRole('complementary', { name: 'Threads' }).getByRole('button', { name: /MCP approve/ }).first()).toContainText('Approval');
+  await expect(page.getByRole('complementary', { name: 'Threads' }).getByRole('button', { name: /MCP approve/ }).first()).toContainText(/Needs you\s*: wants to /);
   await expect(dock.getByRole('button', { name: 'Deny', exact: true })).toBeVisible();
   await dock.getByRole('button', { name: 'Allow once', exact: true }).click();
   await expect(dock).toBeHidden({ timeout: 15_000 });
@@ -44,10 +45,8 @@ test('⌘K › MCP servers for this thread lists what the agent has, each with a
   expect(made.ok(), await made.text()).toBeTruthy();
   const { thread } = await t.send(page, 'MCP list', 'hello');
   await expect(thread.getByText('echo: hello')).toBeVisible({ timeout: 30_000 });
-  // The details card's row says it in one line and opens the same list
-  // (the card heads the right panel when it doesn't float).
-  const detailsRow = page.getByTestId('details-mcp').first();
-  if (!(await detailsRow.isVisible())) await page.getByTestId('open-side-panel').click();
+  // The side panel's More says it in one line and opens the same list.
+  const detailsRow = (await openThreadPanel(page, 'more')).getByTestId('details-mcp');
   await expect(detailsRow).toContainText(/MCP · \d+ servers · \d+ needs? attention/);
   await detailsRow.click();
   const sheet = page.getByTestId('runtime-mcp-servers');

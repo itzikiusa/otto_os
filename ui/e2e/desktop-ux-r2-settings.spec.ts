@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
+import { openEveryTool } from './mcp-catalog-fixture';
 import { expectNoHorizontalOverflow } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
@@ -290,8 +291,9 @@ test('MCP delayed attachment save does not overwrite a newly selected workspace'
     await route.fulfill({ json: { workspace_id: a, attached: false } });
   });
   await page.route(`**/api/v1/workspaces/${b}/mcp/session-attach`, route => route.fulfill({ json: { workspace_id: b, attached: true } }));
-  // MCP opens on its Overview; the attach switch lives with Otto's tools.
+  // MCP opens on Requests; the attach switch lives with Otto's tools.
   await page.goto('/#/mcp/otto');
+  await openEveryTool(page, 'sessions');
   const toggle = page.getByTestId('mcp-session-attach');
   await expect(toggle).toBeChecked();
   await toggle.uncheck();
@@ -343,7 +345,7 @@ test('synthetic loaded pages remain readable across five themes and responsive d
         await expect(page.getByLabel('Plugin source')).toHaveCSS('direction', 'ltr');
         await expect(page.locator('.plist .psrc')).toHaveCSS('direction', 'ltr');
       } else if (surface === 'mcp') {
-        await expect(page.locator('.otto .grp-name').first()).toBeVisible();
+        await expect(page.getByTestId('mcp-tool-counts')).toBeVisible();
       } else {
         await expect(page.getByRole('group', { name: 'Scheme', exact: true })).toBeVisible();
       }
@@ -391,6 +393,7 @@ test('MCP catalog error retries and failed exposure update preserves saved state
   await expect(page.getByTestId('mcp-outward-enabled')).toHaveCount(0);
   failLoad = false;
   await error.getByRole('button', { name: 'Retry' }).click();
+  await openEveryTool(page, 'outside');
   const toggle = page.getByTestId('mcp-outward-enabled');
   await expect(toggle).toBeEnabled();
   const before = await toggle.isChecked();

@@ -76,7 +76,7 @@ test('discard confirmation cannot follow a file switch while the old diff stays 
     confirmer: { ask: async () => true }, toasts: { info() {} }, stageErrorToast() {},
     api: { post: async (url: string) => posts.push(url) },
   });
-  const pending = viewer.applyHunk({ path: 'a' }, 0, { header: '@@' }, 'discard');
+  const pending = viewer.applyHunk({ path: 'a', fingerprint: 'fp' }, 0, { header: '@@' }, 'discard');
   viewer.wip = undefined;
   await pending;
   assert.deepEqual(posts, []);

@@ -264,12 +264,12 @@ test('Older goal loops: a history deleted elsewhere, from the list and while it 
   await a.close();
 });
 
-const openPanel = async (page: Page, name: string): Promise<void> => { await page.getByRole('button', { name }).first().click(); };
+const openPanel = async (page: Page, name: string): Promise<void> => { await page.getByRole('tab', { name, exact: true }).click(); };
 
 test('Home: the open Morning briefing gets a new report', async ({ browser }) => {
   seedInsights();
   const a = await openWindow(browser, 'home', ws);
-  await openPanel(a.page, 'Morning briefing');
+  await openPanel(a.page, 'Catch up');
   const panel = a.page.getByTestId('morning-briefing');
   const done = panel.locator('[data-briefing-section="completed"]');
   await expect(done).toBeVisible({ timeout: 60_000 });
@@ -286,9 +286,9 @@ test('Home: the open Morning briefing gets a new report', async ({ browser }) =>
     },
     shows: async () => (await item.count()) === 1,
     reads: () => text(done),
-    reopen: () => openPanel(a.page, 'Morning briefing'),
+    reopen: () => openPanel(a.page, 'Catch up'),
   });
-  await expect(done, 'the section the person opened stays open').toHaveAttribute('open', '');
+  await expect(done.locator('details'), 'the section the person opened stays open').toHaveAttribute('open', '');
   await a.close();
 });
 
@@ -302,7 +302,7 @@ test('Home: the open Work timeline gets a commit made in a terminal', async ({ b
   git('commit', '-q', '-m', 'First commit');
   await api.post(`/workspaces/${ws}/repos`, { path: root, name: 'live-timeline' });
   const a = await openWindow(browser, 'home', ws);
-  await openPanel(a.page, 'Work timeline');
+  await openPanel(a.page, 'Timeline');
   const panel = a.page.getByTestId('work-timeline');
   await expect(panel).toContainText('First commit', { timeout: 60_000 });
   const search = panel.getByRole('searchbox', { name: 'Search work timeline' });
@@ -312,7 +312,7 @@ test('Home: the open Work timeline gets a commit made in a terminal', async ({ b
     change: async () => git('commit', '-q', '--allow-empty', '-m', 'Second commit'),
     shows: async () => (await panel.innerText()).includes('Second commit'),
     reads: () => text(panel.locator('.tl-list')),
-    reopen: () => openPanel(a.page, 'Work timeline'),
+    reopen: () => openPanel(a.page, 'Timeline'),
   });
   await expect(search).toHaveValue('commit');
   await expect(search).toBeFocused();

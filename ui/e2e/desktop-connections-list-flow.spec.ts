@@ -40,7 +40,7 @@ test('list → open → run → rows', async ({ page }) => {
   await mockDbRoutes(page, connId);
   await page.goto('/#/connections');
   const row = page.locator('.conn-row', { hasText: name });
-  await expect(row).toContainText('Not checked');
+  await expect(row).toContainText('Never used');
   await row.getByRole('button', { name: 'Show details for ' + name }).click();
   await expect(page).toHaveURL(/#\/connections$/);
   await expect(page.getByRole('region', { name: 'Connection details' }).getByRole('heading', { name })).toBeVisible();
@@ -56,7 +56,7 @@ test('list → open → run → rows', async ({ page }) => {
   await expect(page.locator('.grid tbody tr').first()).toBeVisible();
   // Back on the list, the row now says what the workbench learned.
   await page.getByRole('button', { name: 'All connections', exact: true }).click();
-  await expect(page.locator('.conn-row', { hasText: name })).toContainText(/Connected|Can’t connect|Not checked/);
+  await expect(page.locator('.conn-row', { hasText: name })).toContainText(/Connected|Can’t connect|Open/);
 });
 
 test('opening the list as root makes no capability requests, even on hover', async ({ page }) => {

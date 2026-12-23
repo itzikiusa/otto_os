@@ -111,8 +111,11 @@ test.beforeEach(async ({ page }, info) => {
 test('a server that needs sign-in signs in through the browser and then lists its tools', async ({ page, context }) => {
   await page.goto('/#/mcp/servers');
   const row = page.getByTestId('mcp-server-row').filter({ hasText: 'oauth-fake' });
-  await expect(row).toContainText('Needs sign-in', { timeout: 30_000 });
-  await row.getByTestId('mcp-server-sign-in').click();
+  await expect(row).toContainText('Sign in', { timeout: 30_000 });
+  await row.locator('button').first().click();
+  const server = page.getByTestId('mcp-server-page').filter({ hasText: 'oauth-fake' });
+  await expect(server).toContainText('Needs sign-in');
+  await server.getByTestId('mcp-server-sign-in').click();
 
   // The confirm names the server, its host and the authorization host first.
   const dialog = page.getByRole('dialog');
@@ -126,9 +129,10 @@ test('a server that needs sign-in signs in through the browser and then lists it
 
   await expect(page.getByText('Signed in', { exact: true }).first()).toBeVisible({ timeout: 15_000 });
   expect(tokensIssued).toEqual(['authorization_code']);
-  await expect(row).not.toContainText('Needs sign-in');
+  await expect(server).not.toContainText('Needs sign-in');
+  await expect(row).not.toContainText('Sign in');
 
   // The daemon attaches the bearer: discovery now succeeds.
-  await row.getByRole('button', { name: 'Discover' }).click();
+  await server.getByRole('button', { name: 'Discover', exact: true }).click();
   await expect(page.getByText('1 tool from oauth-fake')).toBeVisible({ timeout: 15_000 });
 });

@@ -226,15 +226,16 @@ test('F7: Help links reach first connection, updated Home guide, and first saved
   await page.goBack();
   await expect(article).toHaveAttribute('data-guide-id', 'connections');
 
-  // Home guide matches Working + Morning briefing + Work timeline + PR review queue and reaches Home
+  // Home guide matches Working + Catch up + Timeline + PR review queue and reaches Home
   await page.goto('/#/walkthroughs/home');
   await expect(article).toHaveAttribute('data-guide-id', 'home');
-  await expect(article).toContainText('Morning briefing (on-demand)');
-  await expect(article).toContainText('Work timeline (on-demand)');
+  await expect(article).toContainText('Working, Next and Limits');
+  await expect(article).toContainText('Catch up (on-demand)');
+  await expect(article).toContainText('Timeline (on-demand)');
   await expect(article).toContainText('PR review queue');
   await page.getByRole('button', { name: 'Open Home' }).click();
   await expect(page).toHaveURL(/#\/home/);
-  await expect(page.getByTestId('home-briefing-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByTestId('home-briefing-toggle')).toHaveAttribute('aria-selected', 'false');
 
   // Insights guide reaches visible first-report entry point
   await page.goto('/#/walkthroughs/insights');

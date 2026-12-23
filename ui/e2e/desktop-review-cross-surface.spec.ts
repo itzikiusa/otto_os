@@ -410,7 +410,7 @@ test.describe('R2 & R3 independent cross-surface verification (notifications, ed
 
       // 2. Notification feed & bell inbox: unrelated sentinel renders, while exact backend ID
       // comparison proves zero notifications tied to this unchanged carried report appeared.
-      const bell = page.locator('button.bell-btn').first();
+      const bell = page.locator('button.bell-btn').filter({ visible: true });
       await expect(bell).toBeVisible();
       await expect(bell.locator('.count-bubble')).toBeVisible({ timeout: 10_000 });
       const afterNotices = await fetchBackendNotices();
@@ -454,16 +454,10 @@ test.describe('R2 & R3 independent cross-surface verification (notifications, ed
       // 4. Editor badges / Status strip / Problems dock: zero security diagnostics on Project A
       await page.getByRole('button', { name: 'Back to IDE' }).click();
       await expect(page.getByTestId('ide-project-tree')).toBeVisible({ timeout: 20_000 });
-      const statusProblems = page.getByTestId('ide-status-problems');
-      await expect(statusProblems).toBeVisible({ timeout: 15_000 });
-      await expect(statusProblems.locator('.st-err')).toHaveCount(0);
-      await expect(statusProblems.locator('.st-warn')).toHaveCount(0);
       const problemsTab = page.getByTestId('ide-tab-problems');
-      if (!(await problemsTab.isVisible().catch(() => false))) {
-        await statusProblems.click();
-      }
-      await expect(problemsTab).toBeVisible({ timeout: 10_000 });
-      await expect(problemsTab.locator('.dock-badge, .badge, .count')).toHaveCount(0);
+      await expect(problemsTab).toBeVisible({ timeout: 15_000 });
+      await expect(problemsTab).not.toHaveAttribute('title', /error|warning/);
+      await expect(problemsTab.locator('.otab-count, .dock-badge, .badge, .count')).toHaveCount(0);
       await expect(problemsTab).not.toContainText('1');
       await expect(problemsTab).not.toContainText('2');
     };
@@ -500,14 +494,9 @@ test.describe('R2 & R3 independent cross-surface verification (notifications, ed
     // Return to IDE on Project B -> open finding DOES produce an editor error badge (1) in status strip & Problems tab
     await page.getByRole('button', { name: 'Back to IDE' }).click();
     await expect(page.getByTestId('ide-project-tree')).toBeVisible({ timeout: 20_000 });
-    const statusProblemsB = page.getByTestId('ide-status-problems');
-    await expect(statusProblemsB).toBeVisible({ timeout: 15_000 });
-    await expect(statusProblemsB.locator('.st-err')).toContainText('1', { timeout: 10_000 });
     const problemsTabB = page.getByTestId('ide-tab-problems');
-    if (!(await problemsTabB.isVisible().catch(() => false))) {
-      await statusProblemsB.click();
-    }
-    await expect(problemsTabB).toBeVisible({ timeout: 10_000 });
+    await expect(problemsTabB).toBeVisible({ timeout: 15_000 });
+    await expect(problemsTabB).toHaveAttribute('title', /^1 error, /, { timeout: 10_000 });
     await expect(problemsTabB).toContainText('1', { timeout: 10_000 });
 
     await expectNoHorizontalOverflow(page);

@@ -42,13 +42,14 @@ const threadsNav = (w: Win) => w.page.locator('.navigator [data-nav-id="threads"
 const SURFACES = [
   { name: 'status bar', shows: async (w: Win) => /[1-9]\d* working/.test(await statusBar(w).innerText()), reads: (w: Win) => text(statusBar(w)) },
   { name: 'sidebar Threads badge', shows: async (w: Win) => /[1-9]\d* working/.test((await threadsNav(w).getAttribute('title')) ?? ''), reads: async (w: Win) => `${await threadsNav(w).getAttribute('title')} | ${await text(threadsNav(w))}` },
-  { name: 'Home Working', shows: async (w: Win) => (await w.page.locator('[data-card="running"]').innerText()).includes('Runs long'), reads: (w: Win) => text(w.page.locator('[data-card="running"]')) },
+  { name: 'Home Working', shows: async (w: Win) => (await w.page.locator('[data-card="running"]').allInnerTexts()).join('').includes('Runs long'), reads: (w: Win) => text(w.page.locator('[aria-label="Today"]')) },
 ];
 for (const s of SURFACES) {
   test(`2: a structured thread that is running counts as working: ${s.name}`, async ({ browser }) => {
     const id = await thread('Runs long');
     const a = await openWindow(browser, 'home', ws, { otto_rail_expanded: '1' });
-    await expect(a.page.locator('[data-card="running"]')).toBeVisible({ timeout: 30_000 });
+    // "Working" is not drawn while nothing works: the headline says Home is up.
+    await expect(a.page.locator('.today .hello')).toBeVisible({ timeout: 30_000 });
     await expect(threadsNav(a)).toBeVisible();
     await prove({
       row: `A/N working: ${s.name}`, what: 'a prompt sent over REST keeps a codex (fake) thread working', a,
@@ -66,7 +67,7 @@ for (const s of SURFACES) {
         await b.close();
         expect((await api.get(`/runtime-sessions/${id}`)).status).toBe('working');
         await a.page.reload();
-        await expect(a.page.locator('[data-card="running"]')).toBeVisible({ timeout: 30_000 });
+        await expect(a.page.locator('.today .hello')).toBeVisible({ timeout: 30_000 });
         await a.page.waitForTimeout(3_000); // ui-guards: allow — the reloaded page reads its sessions
       },
     });
@@ -148,8 +149,8 @@ test('5: a thread closed in A, then reopened and renamed in B', async ({ browser
   const row = side.getByTestId(`thread-row-${id}`);
   await expect(row).toBeVisible({ timeout: 30_000 });
   await row.locator('.tr-main').click({ button: 'right' });
-  await a.page.locator('.ctx-menu').getByRole('menuitem', { name: /^Close thread/ }).click();
-  await a.page.getByRole('dialog').getByRole('button', { name: 'Close thread' }).click();
+  await a.page.locator('.ctx-menu').getByRole('menuitem', { name: /^End thread/ }).click();
+  await a.page.getByRole('dialog').getByRole('button', { name: 'End thread' }).click();
   await expect.poll(async () => (await api.get(`/runtime-sessions/${id}`)).status, { timeout: 20_000 }).toBe('closed');
   const open = side.getByTestId('threads-active-list').getByTestId(`thread-row-${id}`);
   await expect(open).toHaveCount(0, { timeout: 15_000 });

@@ -122,7 +122,7 @@ test('MCP tester validates JSON, policy creation validates keys, and approvals r
  await page.route('**/api/v1/access/mcp_server/synthetic-server/capabilities*', r => r.fulfill({ json: { kind: 'mcp_server', resource_id: server.id, user_id: 'root', child: null, mode: 'legacy', operations: {} } }));
  // Per-tool decisions come in one batch (`…/capabilities/batch`, {children}).
  await page.route('**/api/v1/access/mcp_server/synthetic-server/capabilities/batch', r => r.fulfill({ json: (r.request().postDataJSON() as { children: string[] }).children.map(child => ({ kind: 'mcp_server', resource_id: server.id, user_id: 'root', child, mode: 'legacy', operations: {} })) }));
- await page.route('**/api/v1/mcp/servers/synthetic-server/tools', r => r.fulfill({ json: [tool] }));
+ await page.route('**/api/v1/mcp/servers/synthetic-server/tools*', r => r.fulfill({ json: [tool] }));
  let invokes = 0; await page.route('**/api/v1/mcp/servers/*/tools/*/invoke', r => { invokes++; return r.fulfill({ json: { decision: 'pending_approval', reason: 'Review required by policy', dry_run: true, approval_id: 'approval-one' } }); });
  const approval = { id: 'approval-one', kind: 'tool_call', title: 'Preview synthetic report', status: 'pending', server_id: server.id, server_name: server.name, tool: tool.name, requested_by: 'synthetic-agent', requested_by_kind: 'agent', args_redacted_json: '{"report":"fixture"}', created_at: stamp, risk_label: 'read' };
  let decided = false; let fail = true; let note: unknown;
@@ -135,21 +135,22 @@ test('MCP tester validates JSON, policy creation validates keys, and approvals r
  await page.route('**/api/v1/access/mcp_server/synthetic-server', r => { if(r.request().method() === 'PUT') accessPolicy = { ...r.request().postDataJSON().policy, revision: 2 }; return r.fulfill({ json: accessPolicy }); });
  await page.route('**/api/v1/access/mcp_server/synthetic-server/subjects', r => r.fulfill({ json: { users: [{ id: 'fixture-user', username: 'reader', display_name: 'Fixture Reader' }], groups: [{ id: 'fixture-group', name: 'Report readers' }], roles: [{ id: 'fixture-role', name: 'Read reports', kind: 'mcp_server', operations: ['view', 'invoke'], grantable_operations: [] }] } }));
  await page.route('**/api/v1/access/mcp_server/synthetic-server/preview', r => r.fulfill({ json: { token: 'fixture-preview', revision: 1, issues: [], changes: [{ user_id: 'fixture-user', display_name: 'Fixture Reader', before: { invoke: { allowed: false } }, after: { invoke: { allowed: true } }, children: [] }] } }));
- await page.goto('/#/mcp/servers');
+ await page.goto('/#/mcp/servers'); await page.getByTestId('mcp-server-row').locator('button').first().click();
  await page.getByRole('button', { name: 'More actions for Synthetic reports' }).click(); await page.getByRole('menuitem', { name: 'Manage access…', exact: true }).click();
  const access = page.getByRole('region', { name: 'Resource access' }); await access.getByRole('button', { name: 'Add rule', exact: true }).click(); await access.getByLabel('Copy role preset', { exact: true }).selectOption('fixture-role');
  await expect(access.getByRole('button', { name: 'Save access', exact: true })).toBeDisabled(); await access.getByRole('button', { name: 'Review changes', exact: true }).click(); await expect(access.getByRole('region', { name: 'Access comparison' })).toContainText('Denied → Allowed');
  await access.getByRole('button', { name: 'Save access', exact: true }).click(); await expect(page.getByText('Access saved', { exact: true })).toBeVisible(); expect(accessPolicy.rules).toHaveLength(1); await expect(access).toHaveCount(0);
- await page.getByTitle('View tools', { exact: true }).click(); await page.getByRole('button', { name: 'Test a tool', exact: true }).click();
+ // The server's tools are on its page.
+ await page.getByRole('button', { name: 'Test a tool', exact: true }).click();
  await page.getByLabel('Arguments (JSON)').fill('{'); await page.getByRole('button', { name: 'Run', exact: true }).click(); await expect(page.getByText(/Arguments must be valid JSON/)).toBeVisible(); expect(invokes).toBe(0);
  await page.getByLabel('Arguments (JSON)').fill('{"report":"fixture"}'); await page.getByRole('button', { name: 'Run', exact: true }).click(); await expect(page.locator('.pending')).toContainText('approval-one');
  await page.screenshot({ path: '/tmp/otto-ux-r4-settings-mcp-tester.png' }); await expectNoHorizontalOverflow(page); await page.screenshot({ path: '/tmp/otto-ux-r4-settings-mcp-tester-phone.png' });
- // On a phone Rules sits in the header's ⋯.
- await page.locator('header').getByRole('button', { name: 'More actions', exact: true }).click(); await page.getByRole('menuitem', { name: 'Rules', exact: true }).click();
- await page.getByRole('button', { name: 'Policies', exact: true }).click(); await page.getByRole('button', { name: 'New policy', exact: true }).click();
+ // On a phone Policies sits in the header's ⋯.
+ await page.locator('header').getByRole('button', { name: 'More actions', exact: true }).click(); await page.getByRole('menuitem', { name: 'Policies', exact: true }).click();
+ await page.getByTestId('mcp-rules-drawer').getByRole('button', { name: 'Policies', exact: true }).click(); await page.getByRole('button', { name: 'New policy', exact: true }).click();
  await page.getByRole('dialog', { name: 'New policy' }).getByLabel('Name', { exact: true }).fill('Review reports'); await page.getByLabel('Match (JSON)', { exact: false }).fill('{"unknown":true}'); await page.getByRole('button', { name: 'Create', exact: true }).click(); await expect(page.getByLabel('Match (JSON)', { exact: false })).toHaveAccessibleDescription(/Unknown match key/); await expect(page.getByTestId('announcer-assertive')).toContainText('Unknown match key');
  await page.getByLabel('Match (JSON)', { exact: false }).fill('{"tool_glob":"reports.*"}'); await page.getByRole('button', { name: 'Create', exact: true }).click(); await expect(page.getByRole('dialog', { name: 'New policy' })).toHaveCount(0); expect(policyBody).toMatchObject({ name: 'Review reports', effect: 'require_approval', match: { tool_glob: 'reports.*' } });
- await page.getByRole('button', { name: 'Close Rules', exact: true }).click(); await page.getByRole('tab', { name: /^Approvals/ }).click(); await page.getByLabel('Decision note (optional)').fill('Reviewed synthetic fixture'); await page.getByRole('button', { name: 'Approve', exact: true }).click(); await expect(page.getByText('Synthetic decision failed', { exact: true })).toBeVisible(); await expect(page.getByLabel('Decision note (optional)')).toHaveValue('Reviewed synthetic fixture');
+ await page.getByRole('button', { name: 'Close Allowlists and policies', exact: true }).click(); await page.getByRole('tab', { name: /^Requests/ }).click(); await page.getByLabel('Decision note (optional)').fill('Reviewed synthetic fixture'); await page.getByRole('button', { name: 'Approve', exact: true }).click(); await expect(page.getByText('Synthetic decision failed', { exact: true })).toBeVisible(); await expect(page.getByLabel('Decision note (optional)')).toHaveValue('Reviewed synthetic fixture');
  fail = false; await page.getByRole('button', { name: 'Approve', exact: true }).click(); await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0); expect(note).toEqual({ approved: true, note: 'Reviewed synthetic fixture' });
 });
 test('saving an access group locks selection until the saved group returns', async ({ page }) => {

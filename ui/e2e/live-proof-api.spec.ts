@@ -30,7 +30,7 @@ async function shown(w: Win): Promise<Record<string, unknown>> {
   return {
     method: await methodOf(w).inputValue(),
     url: await urlOf(w).inputValue(),
-    edited: await w.page.locator('.edited').isVisible(),
+    edited: await w.page.locator('.req-tab.active .req-tab-dirty').isVisible(),
     toast: await text(w.page.locator('.toast')),
     dialog: await text(w.page.getByRole('dialog')),
   };
@@ -38,7 +38,7 @@ async function shown(w: Win): Promise<Record<string, unknown>> {
 async function openRequest(browser: Browser): Promise<Win> {
   const w = await openWindow(browser, 'api', ws);
   await expect(urlOf(w)).toHaveValue(ORIGINAL.url, { timeout: 30_000 });
-  await expect(w.page.locator('.edited')).toHaveCount(0);
+  await expect(w.page.locator('.req-tab.active .req-tab-dirty')).toHaveCount(0);
   return w;
 }
 async function save(w: Win): Promise<void> {

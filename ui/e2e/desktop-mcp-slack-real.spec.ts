@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport } from './helpers';
+import { openAccessRules } from './mcp-catalog-fixture';
 
 // "As you: send without asking" against the REAL daemon: no mocked Otto route.
 // The Slack account is written into the throwaway daemon's secret file, as
@@ -72,12 +73,12 @@ async function openTool(page: Page, tool = POST) {
   await page.goto('/#/mcp/otto');
   await page.getByRole('searchbox', { name: 'Search tools' }).fill(tool);
   await page.getByTestId(`mcp-tool-details-${tool}`).click();
-  const dialog = page.getByRole('dialog', { name: tool });
-  await expect(dialog).toBeVisible();
-  return dialog;
+  const pane = page.getByTestId('mcp-tool-pane-body');
+  await expect(pane.getByTestId('mcp-tool-detail')).toContainText(tool);
+  return pane;
 }
 
-const row = (page: Page) => page.locator('.tc-tool').filter({ hasText: POST }).locator('.t-state');
+const line = (page: Page, part: 'what' | 'why') => page.locator(`[data-tool="${POST}"]`).getByTestId(`mcp-tool-${part}`);
 
 for (const colorScheme of ['light', 'dark'] as const) {
   test(`one switch per sender: the label tells the truth and the daemon follows it (${colorScheme})`, async ({ page }) => {
@@ -101,7 +102,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await page.getByRole('dialog', { name: 'Auto-approve' }).getByRole('button', { name: 'Auto-approve' }).click();
     }
     await expect(asBot).toHaveAttribute('aria-checked', 'true');
-    await expect(row(page)).toHaveText('Bot won’t ask · posts as you still ask');
+    await expect(line(page, 'why')).toHaveText('Bot won’t ask · posts as you still ask');
     await shot(page, `${colorScheme}-1-bot-only`);
     expect((await invoke({ ...dm, channel: 'D00000002' })).decision).toBe('pending_approval');
 
@@ -110,7 +111,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await asYou.click();
     await expect(confirm).toContainText('message anyone as you (dana in Acme) without asking first');
     await expect(confirm).toContainText('Direct messages are included');
-    await expect(confirm).toContainText(`MCP → Tools → ${POST} → Details`);
+    await expect(confirm).toContainText(`MCP → Access → ${POST}`);
     await shot(page, `${colorScheme}-2-confirm`);
     await confirm.getByRole('button', { name: 'Cancel' }).click();
     await expect(asYou).toHaveAttribute('aria-checked', 'false');
@@ -119,7 +120,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await asYou.click();
     await confirm.getByRole('button', { name: 'Send without asking' }).click();
     await expect(asYou).toHaveAttribute('aria-checked', 'true');
-    await expect(row(page)).toHaveText('Runs without asking');
+    await expect(line(page, 'what')).toHaveText('Runs');
+    await expect(dialog.getByTestId('mcp-tool-sentence')).toHaveText('Runs without asking, as the bot and as you.');
     await shot(page, `${colorScheme}-3-both`);
     for (const channel of ['D00000001', 'U00000009', 'C00000001']) {
       const ran = await invoke({ ...dm, channel });
@@ -130,8 +132,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     expect(audit.filter((r: { decision: string }) => r.decision === 'auto_approved')).toHaveLength(3);
 
     // The rules panel says whose it is, in words.
-    await page.keyboard.press('Escape');
-    const panel = page.getByTestId('mcp-auto-approve-panel');
+    const panel = await openAccessRules(page);
     const rule = panel.locator('.rule').filter({ hasText: 'Slack posts as dana in Acme' });
     if (!(await rule.isVisible())) await panel.locator('.title').click();
     await expect(rule).toContainText('Slack as you');
@@ -145,7 +146,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await openTool(page);
     await asYou.click();
     await expect(asYou).toHaveAttribute('aria-checked', 'false');
-    await expect(row(page)).toHaveText('Bot won’t ask · posts as you still ask');
+    await expect(line(page, 'why')).toHaveText('Bot won’t ask · posts as you still ask');
     await expect(panel).toContainText('Bot only, posts as you still ask');
     expect((await invoke({ ...dm, channel: 'D00000003' })).decision).toBe('pending_approval');
     expect(errors, errors.join('\n')).toEqual([]);
@@ -212,7 +213,7 @@ test('two accounts get one switch each; no account says where to connect one', a
   await expect(dialog).not.toContainText('Runs without asking');
   await shot(page, 'phone-1-two-accounts');
   await page.keyboard.press('Escape');
-  await expect(page.locator('.tc-tool').filter({ hasText: POST }).locator('.compact-state')).toBeVisible();
+  await expect(line(page, 'what')).toBeVisible();
   await shot(page, 'phone-3-list');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
 

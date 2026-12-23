@@ -52,6 +52,8 @@ async function boot(
       'otto_sidebar_order',
       'otto_sidebar_hidden',
       'otto_sidebar_groups_collapsed',
+      'otto_sidebar_groups_opened',
+      'otto_sidebar_more_groups',
       'otto_sidebar_favorites',
       'otto_sidebar_group_order',
     ]) {
@@ -66,8 +68,9 @@ async function boot(
 
 const group = (page: Page, id: string) => page.getByTestId(`sidebar-group-${id}`);
 const head = (page: Page, id: string) => page.getByTestId(`sidebar-group-head-${id}`);
-const row = (page: Page, label: string) =>
-  page.locator('.navigator [data-testid="sidebar-modules"]').getByRole('button', { name: label, exact: true });
+/** By module id: a row's accessible name also says its live fact. */
+const row = (page: Page, id: string) =>
+  page.locator(`.navigator [data-testid="sidebar-modules"] .nav-item[data-nav-id="${id}"]`);
 const collapsedLs = (page: Page) =>
   page.evaluate(() => JSON.parse(localStorage.getItem('otto_sidebar_groups_collapsed') || '[]') as string[]);
 
@@ -83,29 +86,36 @@ test('sections render in order, each module in exactly one', async ({ page }) =>
   expect(ids).toEqual(ORDER);
   await expect(head(page, 'infra')).toContainText('Infrastructure');
 
-  await expect(group(page, 'work').getByRole('button', { name: 'Rooms', exact: true })).toBeVisible();
-  await expect(group(page, 'automate').getByRole('button', { name: 'Workflows', exact: true })).toBeVisible();
-  await expect(group(page, 'build').getByRole('button', { name: 'Vault', exact: true })).toBeVisible();
-  await expect(group(page, 'infra').getByRole('button', { name: 'Connections', exact: true })).toBeVisible();
-  await expect(group(page, 'insight').getByRole('button', { name: 'Usage', exact: true })).toBeVisible();
+  for (const [section, id, name] of [
+    ['work', 'rooms', 'Rooms'],
+    ['automate', 'workflows', 'Workflows'],
+    ['build', 'vault', 'Vault'],
+    ['infra', 'connections', 'Connections'],
+    ['insight', 'usage', 'Usage'],
+  ] as const) {
+    const item = group(page, section).locator(`.nav-item[data-nav-id="${id}"]`);
+    await expect(item).toBeVisible();
+    await expect(item.locator('.grow')).toHaveText(name);
+  }
 
   // No module label appears in two sections.
   const labels = await page
     .locator('[data-testid="sidebar-modules"] .nav-group > .nav-item, [data-testid="sidebar-modules"] .nav-group > .nav-item-row > .nav-item')
-    .evaluateAll((els) => els.map((e) => e.textContent!.trim()));
+    .evaluateAll((els) => els.map((e) => e.querySelector('.grow')!.textContent!.trim()));
+  expect(labels.length).toBeGreaterThanOrEqual(15);
   expect(new Set(labels).size).toBe(labels.length);
 
   // Selection is the accent tint, never the old hard-coded lime.
-  await row(page, 'Home').waitFor();
-  const bg = await row(page, 'Home').evaluate((el) => getComputedStyle(el).backgroundColor);
+  await row(page, 'home').waitFor();
+  const bg = await row(page, 'home').evaluate((el) => getComputedStyle(el).backgroundColor);
   expect(bg).not.toBe('rgb(126, 231, 135)');
 });
 
 test('folding a section persists across reload', async ({ page }) => {
   await boot(page, 'home');
-  await expect(row(page, 'Usage')).toBeVisible();
+  await expect(row(page, 'usage')).toBeVisible();
   await head(page, 'insight').click();
-  await expect(row(page, 'Usage')).toHaveCount(0);
+  await expect(row(page, 'usage')).toHaveCount(0);
   await expect(group(page, 'insight')).toHaveAttribute('data-open', 'false');
   await expect(head(page, 'insight')).toHaveAttribute('aria-expanded', 'false');
   expect(await collapsedLs(page)).toContain('insight');
@@ -113,28 +123,28 @@ test('folding a section persists across reload', async ({ page }) => {
   await page.reload();
   await expect(page.locator('.navigator')).toBeVisible();
   await expect(group(page, 'insight')).toHaveAttribute('data-open', 'false');
-  await expect(row(page, 'Usage')).toHaveCount(0);
+  await expect(row(page, 'usage')).toHaveCount(0);
 
   await head(page, 'insight').click();
-  await expect(row(page, 'Usage')).toBeVisible();
+  await expect(row(page, 'usage')).toBeVisible();
   expect(await collapsedLs(page)).not.toContain('insight');
 });
 
 test('the active section is never folded; navigating into a folded one opens it', async ({ page }) => {
   await boot(page, 'home');
   await head(page, 'build').click();
-  await expect(row(page, 'Vault')).toHaveCount(0);
+  await expect(row(page, 'vault')).toHaveCount(0);
 
   await page.goto('/#/vault');
   await expect(group(page, 'build')).toHaveAttribute('data-open', 'true');
-  await expect(row(page, 'Vault')).toHaveClass(/active/);
+  await expect(row(page, 'vault')).toHaveClass(/active/);
   // The unfold is persisted, not just displayed.
   await expect.poll(() => collapsedLs(page)).not.toContain('build');
 
   // Its header can't fold it while it holds the current page.
   await head(page, 'build').click();
   await expect(group(page, 'build')).toHaveAttribute('data-open', 'true');
-  await expect(row(page, 'Vault')).toBeVisible();
+  await expect(row(page, 'vault')).toBeVisible();
   expect(await collapsedLs(page)).not.toContain('build');
 });
 
@@ -142,30 +152,30 @@ test('the active row is scrolled into view when the list overflows', async ({ pa
   await page.setViewportSize({ width: 1280, height: 560 });
   await boot(page, 'home');
   const scroller = page.locator('.navigator .nav-scroll');
-  const inView = async (label: string) => {
+  const inView = async (id: string) => {
     const s = (await scroller.boundingBox())!;
-    const r = (await row(page, label).boundingBox())!;
+    const r = (await row(page, id).boundingBox())!;
     return r.y >= s.y - 1 && r.y + r.height <= s.y + s.height + 1;
   };
   // The list is taller than the scroller at this height.
   expect(await scroller.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
-  expect(await inView('Usage')).toBe(false);
+  expect(await inView('usage')).toBe(false);
 
   // Navigate from outside the sidebar (hash change) → Usage scrolls into view.
   await page.evaluate(() => (window.location.hash = '#/usage'));
-  await expect(row(page, 'Usage')).toHaveClass(/active/);
-  await expect.poll(() => inView('Usage')).toBe(true);
+  await expect(row(page, 'usage')).toHaveClass(/active/);
+  await expect.poll(() => inView('usage')).toBe(true);
 
   // …and back to the top of the list.
   await page.evaluate(() => (window.location.hash = '#/home'));
-  await expect.poll(() => inView('Home')).toBe(true);
+  await expect.poll(() => inView('home')).toBe(true);
 });
 
 test('customize: moves stay in-section, hidden stays hidden, empty sections vanish', async ({ page }) => {
   await boot(page, 'home');
   // A folded section still lists every row while editing.
   await head(page, 'automate').click();
-  await expect(row(page, 'Workflows')).toHaveCount(0);
+  await expect(row(page, 'workflows')).toHaveCount(0);
   await page.getByTestId('sidebar-edit-toggle').click();
   await expect(page.getByTestId('sidebar-edit-row-workflows')).toBeVisible();
 
@@ -201,7 +211,7 @@ test('customize: moves stay in-section, hidden stays hidden, empty sections vani
   await head(page, 'automate').click();
   const order = await group(page, 'automate')
     .locator('.nav-item')
-    .evaluateAll((els) => els.map((e) => e.textContent!.trim()));
+    .evaluateAll((els) => els.map((e) => e.querySelector('.grow')!.textContent!.trim()));
   expect(order.slice(0, 2)).toEqual(['Personal Agents', 'Workflows']);
   await page.locator('.navigator').getByRole('button', { name: 'Collapse sidebar' }).click();
   await expect(page.locator('.rail')).toBeVisible();
@@ -212,8 +222,10 @@ test('customize: moves stay in-section, hidden stays hidden, empty sections vani
   await page.locator('.rail').getByRole('button', { name: 'Expand sidebar' }).click();
   await page.getByTestId('sidebar-edit-toggle').click();
   await page.getByTestId('sidebar-reset').click();
+  // It clears the Favorites too, so it asks first.
+  await page.getByRole('dialog', { name: 'Reset sidebar to default?' }).getByRole('button', { name: 'Reset sidebar', exact: true }).click();
   await page.getByTestId('sidebar-edit-toggle').click();
-  await expect(row(page, 'Usage')).toBeVisible();
+  await expect(row(page, 'usage')).toBeVisible();
   expect(await collapsedLs(page)).toEqual([]);
 });
 
@@ -275,7 +287,7 @@ test('⌘K reaches Vault, Workflows and Rooms (derived from the registry)', asyn
     // The module, or the item a list/detail module opens on (Mission Control
     // lands on its first work item when the daemon has any: `#/mission-control/<id>`).
     await expect.poll(() => page.evaluate(() => window.location.hash)).toMatch(new RegExp(`^#/${route}(?:/[^/]+)?$`));
-    await expect(row(page, label)).toHaveClass(/active/);
+    await expect(row(page, route)).toHaveClass(/active/);
   }
   // Tools no longer masquerade as session commands.
   await openFloatingBar(page);

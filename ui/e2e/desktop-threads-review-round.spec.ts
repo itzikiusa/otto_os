@@ -7,7 +7,7 @@ import { apiCtx } from './seed';
 // ─────────────────────────────────────────────────────────────────────────────
 // The design review's findings in Threads, on REAL fake-agent turns (desktop):
 //   • Full access always shows its amber chip (thread and stage alike); only a
-//     calm default (Supervised / Auto-accept edits) hides the chip;
+//     calm default (Asks before acting / Auto-accept edits) hides the chip;
 //   • with the agent working and a draft typed, the primary says "Queue";
 //   • a review sent from the Changes panel reads in the timeline as one
 //     "Review · N notes" block (plain text to the agent);
@@ -75,7 +75,7 @@ async function open(page: Page, provider: string, title: string, access?: string
 const overlaps = (a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }): boolean =>
   a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
-test('Full access always shows its amber chip, in a thread and on the stage; Supervised (a calm default) shows none', async ({ page }) => {
+test('Full access always shows its amber chip, in a thread and on the stage; Asks before acting (a calm default) shows none', async ({ page }) => {
   const { thread } = await open(page, 'codex', 'Full access thread', 'full-access');
   const chip = thread.getByTestId('runtime-access');
   await expect(chip).toContainText('Full access');
@@ -84,7 +84,7 @@ test('Full access always shows its amber chip, in a thread and on the stage; Sup
   const stage = page.getByTestId('new-thread-stage');
   await expect(stage).toBeVisible({ timeout: 30_000 });
   const sChip = stage.getByTestId('runtime-access');
-  if (await sChip.count()) await expect(sChip).toContainText(/Full access|Auto-accept/); // never a chip for Supervised as the default
+  if (await sChip.count()) await expect(sChip).toContainText(/Full access|Auto-accept/); // never a chip for Asks before acting as the default
   await shot(page, 'access-stage');
 });
 

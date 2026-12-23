@@ -69,6 +69,7 @@ test('an Agents row holds a place only while it is on screen', async () => {
     imports: {
       '../../lib/stores/now.svelte': { rel: String },
       '../../lib/stores/repoStatuses.svelte': { useRepoStatuses: (f: typeof ids) => { ids = f; } },
+      '../../lib/sessionRow': { sessionRowIcon: () => 'terminal' },
       '../../lib/onScreen': { onScreen: (f: typeof seen) => { seen = f; return () => {}; } },
     },
   });

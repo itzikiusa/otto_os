@@ -267,7 +267,7 @@ test('homeBoxesData, connectionRows & diagnose-prompt: O(n) Date.parse sorts & h
     const connRows = loadSource(
       new URL('../src/modules/connections/connectionRows.ts', import.meta.url),
       {
-        '../../lib/statusWords.ts': { resourceWord: () => ({ word: 'ok', tone: 'ok' }) },
+        '../../lib/resourceWords.ts': { resourceWord: () => ({ word: 'ok', tone: 'ok' }) },
         '../../lib/database/connectionTarget.ts': { connectionRoute: () => '/connections', hostOf: () => 'host' },
         '../../lib/database/kindLabel.ts': { KIND_LABEL: { postgres: 'Postgres', mysql: 'MySQL' } },
         '../../lib/commandSearch.ts': { fuzzyMatch: () => true },

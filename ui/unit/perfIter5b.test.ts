@@ -184,7 +184,7 @@ test('threads/runtime council, childThreads, mcpAsks, mcpServers: 0 per-call Int
 test('Slice B Intl convergence: podDiagnostics, cadence, storageView, machineSettings, sessionArchive do 0 per-call Intl allocs', () => {
   const intl = instrumentIntl();
   const podMod = loadSource(u('modules/kubernetes/podDiagnostics.ts'), {}, { Intl: intl.MockIntl }) as unknown as typeof import('../src/modules/kubernetes/podDiagnostics.ts');
-  const cadMod = loadSource(u('modules/personal-agents/cadence.ts'), { '../../lib/cadenceFields.ts': { pickerTime: () => null }, '../../lib/cadence.ts': {} }, { Intl: intl.MockIntl }) as unknown as typeof import('../src/modules/personal-agents/cadence.ts');
+  const cadMod = loadSource(u('modules/personal-agents/cadence.ts'), { '../../lib/cadenceFields.ts': { pickerTime: () => null }, '../../lib/cadence.ts': {}, '../../lib/zonedTime.ts': {} }, { Intl: intl.MockIntl }) as unknown as typeof import('../src/modules/personal-agents/cadence.ts');
   const storMod = loadSource(
     u('modules/settings/storageView.ts'),
     {

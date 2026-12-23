@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { expectFullyInViewport, openPage } from './helpers';
-import { openChangesAndDraft, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
+import { openChangesAndDraft, openView, pickCommit, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
 
 // History → Changes → Commit and push → Create pull request → Open pull request.
 
@@ -29,29 +29,31 @@ test('dirty repo: History → Changes → Commit and push → Create pull reques
   await expectFullyInViewport(page, card, 'commit card');
   const files = (await page.locator('.wip-panel .wp-scroll').boundingBox())!;
   expect.soft((await card.boundingBox())!.y).toBeGreaterThanOrEqual(files.y + files.height - 1);
-  // The file count belongs to the WIP row and Changes header.
+  // The file count belongs to the Changes tab.
   await expect(page.getByTestId('git-state')).not.toContainText('files changed');
   await expect(page.locator('.wip-panel .wp-count')).toHaveCount(0);
   // Repository tabs carry words, never a bare status dot.
   await expect(page.locator('.git-tab-dot')).toHaveCount(0);
   // The first file's diff is open beside the list.
   await expect(page.locator('.wip-panel .wp-diff')).toBeVisible();
-  // A one-file diff: its file header names it with its counts, the toolbar does not repeat them (review 2, N5).
+  // A one-file diff: its file header names it with its counts, and there is no second bar to repeat them (review 2, N5).
   await expect(page.locator('.wip-panel .wp-diff .dfile-head').first()).toBeVisible();
-  await expect(page.locator('.wip-panel .wp-diff .diff-stats')).not.toContainText(/file|\+1/);
+  await expect(page.locator('.wip-panel .wp-diff .diff-stats')).toHaveCount(0);
+  await expect(page.locator('.wip-panel .wp-diff-bar')).not.toContainText(/file|\+1/);
   if (process.env.OTTO_E2E_SHOTS) for (const s of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: s });
     await expect(page.locator('html')).toHaveAttribute('data-scheme', s);
     await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/git-changes-1440-${s}.png`, animations: 'disabled' });
   }
   await page.emulateMedia({ colorScheme: 'light' });
-  // One primary; Commit only is the secondary.
+  // One primary, which names the files; its arrow holds Commit and push.
   await expect(card.locator('.btn.primary')).toHaveCount(1);
-  await expect(card.locator('.wc-commit')).toHaveText(/Commit and push/);
-  await expect(card.locator('.wc-commit-only')).toHaveText('Commit only');
+  await expect(card.locator('.wc-commit')).toHaveText('Commit 2 files');
+  await card.getByTestId('commit-choices').click();
+  await expect(page.locator('.ctx-menu').getByRole('menuitem', { name: 'Commit only' })).toBeVisible();
 
-  // One click: committed AND pushed to the remote.
-  await card.locator('.wc-commit').click();
+  // One click there: committed AND pushed to the remote.
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Commit and push' }).click();
   await expect.poll(() => remoteSubject(repo), { timeout: 20_000 }).toBe('feat: ship the commit card');
 
   // History selects the new commit, and offers the next step: the pull request.
@@ -89,7 +91,8 @@ test('dirty repo: History → Changes → Commit and push → Create pull reques
 
 // A clean default branch has no pull-request step: History must not mount
 // the step card there (each mount asks the forge for accounts and open PRs).
-test('clean main: History opens on HEAD without asking the forge', async ({ page }, info) => {
+// The one question is how many are open, for the Pull requests tab.
+test('clean main: History opens on HEAD and asks the forge only for the tab’s count, once', async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
   const r = await seedCardRepo('e2e-card-clean-main');
   execFileSync('git', ['-C', r.dir, 'stash', 'push', '-q', '-u']);
@@ -100,11 +103,11 @@ test('clean main: History opens on HEAD without asking the forge', async ({ page
   await openPage(page, 'git/' + r.id);
   await expect(page.locator('.detail-subject')).toHaveText('init', { timeout: 20_000 });
   await page.waitForTimeout(1500); // ui-guards: allow — a step card would ask the forge now
-  expect(forge).toEqual([]);
+  expect(forge).toEqual([expect.stringMatching(new RegExp('/repos/' + r.id + '/prs\\?state=open&page=1&per_page=50$'))]);
   await expect(page.getByTestId('commit-card-next')).toHaveCount(0);
 });
 
-// "Commit only" on a branch with no upstream: Publish is the next step, so
+// Only committing on a branch with no upstream: Publish is the next step, so
 // the header's Publish carries the accent (it stayed a plain verb).
 test('unpublished branch: after Commit only, Publish is the primary', async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
@@ -114,39 +117,34 @@ test('unpublished branch: after Commit only, Publish is the primary', async ({ p
   await stubForge(page);
   await openPage(page, 'git/' + r.id);
   await openChangesAndDraft(page);
-  await page.getByTestId('commit-card').locator('.wc-commit-only').click();
+  await page.getByTestId('commit-card').locator('.wc-commit').click();
   await expect(page.locator('.wip-row')).toHaveCount(0, { timeout: 15_000 });
   await expect(page.locator('.git-header .ph-actions').getByRole('button', { name: /^Publish/ })).toHaveClass(/primary/, { timeout: 15_000 });
 });
 
-// 1100 px with the right panel open: the Detail pane is a sheet over the
-// graph, the diff's layout switch wraps into view in it, and the branches
-// keep their list pane.
-test('narrow pane: the diff toolbar fits in the Detail sheet and the branches stay listed', async ({ page }, info) => {
+// 1100 px with the right panel open: the diff's layout switch wraps into view
+// in Changes, and History's branches keep their list pane.
+test('narrow pane: the diff toolbar fits in Changes and the branches stay listed', async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
   await page.addInitScript(() => { localStorage.setItem('otto_right_open', '1'); localStorage.setItem('otto_right_tab', 'git'); localStorage.setItem('otto_right_width', '300'); });
   await page.setViewportSize({ width: 1100, height: 900 });
   const r = await seedCardRepo('e2e-card-narrow');
   await stubForge(page);
   await openPage(page, 'git/' + r.id);
-  // No room beside the graph: History waits for the WIP row's click.
   await page.locator('.wip-row').click();
-  const sheet = page.getByRole('dialog', { name: 'Changes' });
-  await expect(sheet).toBeVisible();
-  await sheet.locator('.wp-name').first().click();
+  const panel = page.locator('.wip-panel');
+  await expect(panel).toBeVisible();
+  // The first file's diff opens with the view; its name keeps it open or opens it.
+  const name = panel.locator('.wp-name').first();
+  if (await name.getAttribute('aria-expanded') !== 'true') await name.click();
   await expect(page.locator('.wp-diff')).toBeVisible({ timeout: 15_000 });
   await expectFullyInViewport(page, page.locator('.wp-diff').getByRole('button', { name: 'Side by side' }), 'diff layout switch');
-  await sheet.getByRole('button', { name: 'Close Changes' }).click();
-  await expect(sheet).toHaveCount(0);
+  await openView(page, 'History');
+  await expect(panel).toHaveCount(0);
   await expect(page.locator('.refs-panel')).toBeVisible();
   await expect(page.locator('.refs-panel')).toContainText(r.branch.split('/').pop()!);
-  const changes = page.locator('.git-header [data-verb="changes"]');
-  if (await changes.isVisible()) await changes.click();
-  else {
-    await page.locator('.git-header .ph-more').click();
-    await page.getByRole('menuitem', { name: 'Open changes', exact: true }).click();
-  }
-  await expect(sheet).toBeVisible();
+  await openView(page, 'Changes');
+  await expect(panel).toBeVisible();
 });
 
 test('commit refusal keeps the draft, a later push refusal clears the locally committed message', async ({ page }, info) => {
@@ -163,14 +161,17 @@ test('commit refusal keeps the draft, a later push refusal clears the locally co
   await openChangesAndDraft(page);
   const draft = () => page.evaluate((id) => localStorage.getItem(`otto_commit_composer:${id}`), repo.id);
   const commit = page.getByTestId('commit-card').locator('.wc-commit');
-  await commit.click();
+  await pickCommit(page, 'Commit and push');
   await expect(page.getByTestId('commit-failure')).toContainText('fixture hook rejected this subject');
   expect(await draft()).toContain('ship the commit card');
   await page.reload();
-  await page.locator('.wip-row').click();
+  // The view is remembered with the repository's tab.
+  await openView(page, 'Changes');
   const subject = page.locator('.wip-panel .subject-input');
   await expect(subject).toHaveValue('feat: ship the commit card');
   await subject.fill('feat: revise the message');
+  // The choice was kept with the repository, and the button says so.
+  await expect(commit).toHaveText('Commit 2 files and push');
   const push = page.waitForResponse('**/api/v1/repos/*/push');
   await commit.click();
   expect((await push).status()).toBe(502);
@@ -196,7 +197,7 @@ test('header and composer share a push preview, and push verifies the new HEAD a
   const original = execFileSync('git', ['-C', repo.dir, 'rev-parse', 'HEAD']).toString().trim();
   expect((await initial.json()).source_sha).toBe(original);
   expect(requests).toBe(1);
-  const [verified] = await Promise.all([preview(), page.locator('.wc-commit').click()]);
+  const [verified] = await Promise.all([preview(), pickCommit(page, 'Commit and push')]);
   await expect.poll(() => remoteSubject(repo)).toBe('feat: ship the commit card');
   const head = execFileSync('git', ['-C', repo.dir, 'rev-parse', 'HEAD']).toString().trim();
   expect(head).not.toBe(original);
@@ -220,7 +221,7 @@ test('the optimistic file count cannot commit or draft against the previous inde
     await page.getByRole('checkbox', { name: /notes\.txt$/ }).click();
     await expect(card.getByTestId('commit-card-included')).toHaveText('1 of 2 included');
     expect(await card.locator('.wc-commit').isDisabled()).toBe(true);
-    await expect(card.locator('.wc-commit-only')).toBeDisabled();
+    await expect(card.getByTestId('commit-choices')).toBeDisabled();
     await expect(card.getByTestId('commit-card-draft')).toHaveAttribute('aria-disabled', 'true');
   } finally {
     release();
@@ -234,7 +235,7 @@ test('the optimistic file count cannot commit or draft against the previous inde
     await page.evaluate((k) => localStorage.setItem(k, JSON.stringify({ subject: 'next change', body: '' })), key);
     await route.continue();
   });
-  await card.locator('.wc-commit-only').click();
+  await card.locator('.wc-commit').click();
   await expect(page.locator('.detail-subject')).toHaveText('feat: ship the commit card');
   expect(await page.evaluate((k) => localStorage.getItem(k), key)).toContain('next change');
 });

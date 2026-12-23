@@ -1,4 +1,5 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { selectSessions } from './helpers';
 import { apiCtx, seedWorkspace } from './seed';
 
 // Regression net for the Agents redesign (the owner's daily driver): six
@@ -47,23 +48,24 @@ test('six sessions: tile, tabs ⇄ tiled ⇄ free layout, reload, shortcuts', as
   await expect(page.locator(`.ai-row[data-workspace="${wsId}"]`)).toHaveCount(6, { timeout: 30_000 });
 
   // Tile all six from the inbox's select mode.
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   for (const t of TITLES) await page.getByLabel(`Select ${t}`).check();
   await page.getByTestId('agents-select-more').click();
   await page.getByRole('menuitem', { name: 'Tile' }).click();
   await expect(tiles(page)).toHaveCount(6, { timeout: 30_000 });
 
   // Tabs: a strip of six; ⌃3 jumps to the third tab (⌃1–⌃9, unchanged).
-  await page.locator('button[aria-label="Tabbed view"]').click();
+  await page.getByTestId('agents-view-one').click();
   await expect(page.locator('.tab')).toHaveCount(6, { timeout: 15_000 });
   await page.locator('.tab').first().locator('.tab-main').click();
   await page.keyboard.press('Control+3');
   await expect(page.locator('.tab').nth(2)).toHaveClass(/active/);
 
   // Back to tiled, then the free layout (split tree of the tiles).
-  await page.locator('button[aria-label="Tiled view"]').click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(tiles(page)).toHaveCount(6, { timeout: 15_000 });
-  await page.getByRole('button', { name: /Free layout/ }).click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Free layout' }).click();
   await expect(page.locator('[data-pane-key]')).toHaveCount(6, { timeout: 15_000 });
 
   // A reload finds every session and the layout again.

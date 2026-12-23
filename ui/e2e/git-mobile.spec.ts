@@ -160,19 +160,23 @@ async function openWip(page: Page): Promise<void> {
   await page.goto(`/#/git/${dirtyRepoId}/graph`);
   const wip = page.locator('.wip-row');
   await expect(wip).toBeVisible({ timeout: 25_000 });
-  if (await wip.getAttribute('aria-pressed') === 'false') await wip.tap();
-  await expect(wip).toHaveAttribute('aria-pressed', 'true', { timeout: 25_000 });
+  await wip.tap();
+  await expect(page.locator('.rv-tabs [role="tab"]', { hasText: 'Changes' })).toHaveAttribute('aria-selected', 'true', { timeout: 25_000 });
   await expect(page.locator('.wip-panel')).toBeVisible({ timeout: 15_000 });
 }
 
 /** Tap a commit: its detail opens in the Detail pane — beside the graph, or a
- *  sheet that slides in (measure once it has landed). */
+ *  sheet that slides in (measure once the slide is over: WebKit can paint one
+ *  more frame from its start after the sheet already reached its place). */
 async function openCommitDetail(page: Page): Promise<void> {
   await page.locator('.graph-row').nth(1).click();
   const pane = page.locator('.detail-panel');
   await expect(pane).toBeVisible({ timeout: 15_000 });
   const vw = page.viewportSize()!.width;
-  await expect.poll(async () => { const b = await pane.boundingBox(); return b ? Math.round(b.x + b.width) : vw * 2; }).toBeLessThanOrEqual(vw + 1);
+  await expect.poll(() => pane.evaluate((el) => {
+    const sliding = el.closest('.drawer')?.getAnimations().length;
+    return sliding ? Infinity : Math.round(el.getBoundingClientRect().right);
+  })).toBeLessThanOrEqual(vw + 1);
 }
 
 /** A phone (or a phone on its side): the list pushes its content. */
@@ -259,16 +263,19 @@ test('graph: phone opens directly on the commit graph, Branches opens on demand,
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-// DEEP LINKS — the legacy #/git/<repo>/changes and #/git/<repo>/history both
-// land on History (the graph); there is no Changes view any more.
+// DEEP LINKS — #/git/<repo>/changes opens Changes, and the legacy
+// #/git/<repo>/history lands on History (the graph).
 // ────────────────────────────────────────────────────────────────────────────
 
 test('changes/history deep links land on their views', async ({ page }) => {
   await page.goto(`/#/git/${repoId}/changes`);
   await expect(page.locator('.gitpage')).toBeVisible({ timeout: 30_000 });
-  await expect(page.locator('.rv-tabs [role="tab"]', { hasText: 'History' })).toHaveAttribute('aria-selected', 'true', { timeout: 25_000 });
-  await expect(page.locator('.rv-tabs [role="tab"]', { hasText: 'Changes' })).toHaveCount(0);
-  // A clean tree: the commit list (on a phone, behind its Branches list), nothing selected.
+  await expect(page.locator('.rv-tabs [role="tab"]', { hasText: 'Changes' })).toHaveAttribute('aria-selected', 'true', { timeout: 25_000 });
+  // A clean tree says so, with the way to History.
+  await expect(page.getByText('No uncommitted changes', { exact: true })).toBeVisible();
+  await expectFitsWidth(page);
+  await page.getByRole('button', { name: 'Open History', exact: true }).tap();
+  await expect(page.locator('.rv-tabs [role="tab"]', { hasText: 'History' })).toHaveAttribute('aria-selected', 'true');
   await showGraph(page);
   await expectFitsWidth(page);
   await page.goto(`/#/git/${repoId}/history`);
@@ -319,16 +326,22 @@ test.describe('pull requests: review state', () => {
     // Nothing reaches the real forge: per-row reads (diff stats, …) answer 404.
     await page.route(`**/api/v1/repos/${r.repoId}/prs/**`, (route) => route.fulfill({ status: 404, json: { error: 'stub' } }));
     await page.goto(`/#/git/${r.repoId}/prs`);
-    await expect(page.getByTestId('pr-word')).toHaveCount(5, { timeout: 25_000 });
-    const word = (n: number) => page.locator(`.pr-row[data-pr="${n}"]`).getByTestId('pr-word');
-    await expect(word(1)).toHaveText('Ready to merge');
+    await expect(page.getByTestId('pr-review-state')).toHaveCount(5, { timeout: 25_000 });
+    const word = (n: number) => page.locator(`.pr-row[data-pr="${n}"]`).getByTestId('pr-review-state');
+    await expect(word(1)).toHaveText('Approved');
     await expect(word(2)).toHaveText('Changes requested');
     await expect(word(3)).toHaveText('Waiting for review');
-    await expect(word(4)).toHaveText('Open');
-    await expect(word(5)).toHaveText('Review requested');
-    // The one that asks you leads, under "Needs you".
+    await expect(word(4)).toHaveText('Not started');
+    await expect(word(5)).toHaveText('Waiting for you');
+    // The one that asks you leads: under "Needs you" where the rows stack.
     await expect(page.locator('.pr-row').first()).toHaveAttribute('data-pr', '5');
-    await expect(page.getByRole('region', { name: 'Needs you' })).toContainText('Pull request 5');
+    if (await page.getByRole('list', { name: 'Pull requests', exact: true }).count()) {
+      await expect(page.getByRole('region', { name: 'Needs you' })).toContainText('Pull request 5');
+      const review = (await page.getByRole('button', { name: 'Review #5', exact: true }).boundingBox())!;
+      expect(review.height).toBeGreaterThanOrEqual(44);
+    } else {
+      await expect(page.getByRole('table', { name: 'Pull requests', exact: true })).toBeVisible();
+    }
     await word(1).scrollIntoViewIfNeeded();
     await expect(word(1)).toBeInViewport();
     await expectFitsWidth(page);
@@ -371,9 +384,9 @@ test('diffviewer: a WIP file diff fits and its code is reachable', async ({ page
   await expect(diff.locator('.dl-code, td.code, .vrow .code').first()).toBeVisible({ timeout: 15_000 });
   await expectFitsWidth(page);
   await expectDiffCodeReachable(page);
-  // It stays in the Detail pane under the list (no second sheet); ✕ goes back.
+  // It stays in the view over its list (no sheet); ‹ Files goes back.
   await expect(page.getByTestId('wip-diff-sheet')).toHaveCount(0);
-  await diff.getByRole('button', { name: 'Close diff' }).click();
+  await diff.getByRole('button', { name: 'Close diff and return to files' }).click();
   await expect(diff).toHaveCount(0);
   await expect(panel.locator('.wp-name').first()).toBeVisible();
 });
@@ -433,11 +446,11 @@ test('shell: repo tab strip + new-tab + sub-route nav + toolbar fit', async ({ p
     await expect(page.locator('.git-tab-new')).toBeVisible();
     await expectElemFits(page, '.git-tab-new');
   }
-  // The ONE view switch (History · Pull requests · Review; Focus is
+  // The ONE view switch (Changes · History · Pull requests · Review; Focus is
   // a page-level view) renders with all views and never overflows the
   // document (it scrolls within its own strip).
   await expect(page.locator('.rv-tabs')).toBeVisible({ timeout: 15_000 });
-  await expect(page.locator('.rv-tabs [role="tab"]')).toHaveText(['History', 'Pull requests', 'Review']);
+  await expect(page.locator('.rv-tabs [role="tab"]')).toHaveText([/^\s*Changes/, 'History', /^\s*Pull requests/, 'Review']);
   // The git verbs (Fetch/Pull/Push/Stash/Pop): a row of their own on a phone,
   // the page header's actions on a tablet.
   if (page.viewportSize()!.height <= 500) {
@@ -448,7 +461,7 @@ test('shell: repo tab strip + new-tab + sub-route nav + toolbar fit', async ({ p
     await expect(fetch).toBeInViewport();
     await page.keyboard.press('Escape');
   } else {
-    await expect(page.getByTestId('git-verbs-row').or(page.locator('.git-header .ph-actions .tbtn')).first()).toBeVisible();
+    await expect(page.getByTestId('git-verbs-row').or(page.getByTestId('git-sync')).first()).toBeVisible();
   }
   await expectFitsWidth(page);
 });
@@ -501,7 +514,7 @@ test('shell: many open repo tabs scroll instead of overflowing the page', async 
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-// WIP — staging / commit flow on a dirty working tree (History's WIP row)
+// WIP — staging / commit flow on a dirty working tree (the Changes view)
 // ────────────────────────────────────────────────────────────────────────────
 
 test('WIP: dirty tree shows file rows + a touch-friendly commit composer', async ({ page }) => {

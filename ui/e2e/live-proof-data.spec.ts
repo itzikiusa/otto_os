@@ -52,7 +52,7 @@ test('Connections: an SSH connection added while a network profile is being made
   await expect(name).toBeFocused();
 });
 
-test('Connections: one opened elsewhere moves up in Recent', async ({ browser }) => {
+test('Connections: one opened elsewhere moves up when sorted by last use', async ({ browser }) => {
   const older = await dead('opened first');
   const newer = await dead('opened second');
   await api.post(`/connections/${older.id}/opened`);
@@ -62,12 +62,14 @@ test('Connections: one opened elsewhere moves up in Recent', async ({ browser })
   const a = await openWindow(browser, 'connections', ws);
   const rows = a.page.locator('.conn-row');
   const recent = async () => {
-    await a.page.getByRole('tablist', { name: 'Library view' }).getByRole('tab', { name: /^Recent/ }).click();
+    await a.page.getByTestId('conn-filter').click();
+    await a.page.getByRole('menuitem', { name: 'Sort by', exact: true }).click();
+    await a.page.getByRole('menuitemcheckbox', { name: 'Last used', exact: true }).click();
     await a.page.mouse.move(5, 5);
     await expect(rows.first()).toContainText('opened second', { timeout: 30_000 });
   };
   await recent();
-  await expect(rows).toHaveCount(2);
+  await expect(rows.filter({ hasText: 'Used ' })).toHaveCount(2);
   await prove({
     row: 'B/C2', what: 'POST /connections/{id}/opened, as another window does', a,
     change: () => api.post(`/connections/${third.id}/opened`),
@@ -132,11 +134,14 @@ test('MCP: an external server\'s tools and health, and the per-tool stats', asyn
 
   const a = await openWindow(browser, 'mcp/servers', ws);
   const row = a.page.getByTestId('mcp-server-row').filter({ hasText: 'live mock' });
-  await expect(row).toContainText(/healthy/i, { timeout: 30_000 });
+  const open = a.page.getByTestId('mcp-server-page').filter({ hasText: 'live mock' });
+  await row.locator('button').first().click({ timeout: 30_000 });
+  await expect(open).toContainText(/healthy/i, { timeout: 30_000 });
+  await expect(open).not.toContainText(/unhealthy/i);
   await expect(row).not.toContainText(/unhealthy/i);
   const tools = a.page.getByTestId('mcp-server-tools');
   const expand = async () => {
-    if (!(await tools.isVisible())) await row.locator('button').first().click();
+    if (!(await open.isVisible())) await row.locator('button').first().click();
     await expect(tools).toBeVisible({ timeout: 30_000 });
   };
   await expand();

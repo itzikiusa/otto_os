@@ -220,6 +220,18 @@ test('the waiting store: reads the old id-array shape, keeps titles, syncs to th
   assert.equal(ra.isRuntimeWaiting('new'), true);
   ra.syncRuntimeWaiting([{ id: 'new', title: 'Renamed' }]);
   assert.deepEqual(plain(ra.runtimeWaiting().map((w: { id: string; title: string }) => [w.id, w.title])), [['new', 'Renamed']]);
+  // A wait this window did not see begin counts from the row's last activity,
+  // then from the request itself, and keeps that through a list read.
+  const at = (id: string) => ra.runtimeWaiting().find((w: { id: string }) => w.id === id)?.at;
+  ra.noteRuntimeWaiting('seen-late', true, 'Late', '2026-01-01T10:08:00Z');
+  assert.equal(at('seen-late'), Date.parse('2026-01-01T10:08:00Z'));
+  ra.noteRuntimeAsked('seen-late', '2026-01-01T10:00:00Z');
+  ra.noteRuntimeAsked('seen-late', 'nonsense');
+  ra.noteRuntimeAsked('not-waiting', '2026-01-01T10:00:00Z');
+  ra.noteRuntimeWaiting('seen-late', true, 'Renamed too', '2026-01-01T10:09:00Z');
+  assert.equal(at('seen-late'), Date.parse('2026-01-01T10:00:00Z'));
+  assert.equal(at('not-waiting'), undefined);
+  ra.noteRuntimeWaiting('seen-late', false);
   ra.noteRuntimeWaiting('new', false);
   assert.equal(ra.runtimeFlagged({}), 0);
   assert.equal(JSON.parse(store.get('otto_runtime_waiting')!).length, 0);

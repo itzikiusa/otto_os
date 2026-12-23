@@ -101,8 +101,7 @@ test('kafka: groups, lag, topics, brokers, schemas and lag alerts follow the clu
   await page.route(new RegExp(c + '/schema-registry/subjects/orders-value/versions/latest'), (r) => r.fulfill({ json: subject(JSON.stringify({ title: 'schema-v' + w.version })) }));
   await page.route(new RegExp(c + '/lag-alerts$'), (r) => (r.request().method() === 'GET' ? r.fulfill({ json: w.alerts }) : r.fallback()));
   await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), seed.workspaceId);
-  await page.goto('/#/brokers');
-  await page.locator('.cluster', { hasText: seed.clusterName }).locator('[data-side-row]').click();
+  await page.goto(`/#/brokers/${seed.clusterId}`);
 
   await page.getByRole('tab', { name: 'Overview', exact: true }).click();
   await expect(page.getByText('kafka-host-1.example.com').first()).toBeVisible();

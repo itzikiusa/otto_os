@@ -143,7 +143,7 @@ test.describe('Rust: Clippy on save and Expand macro recursively', () => {
     page.on('close', dump);
     await boot(page, root, 'app/src/main.rs', 'light');
     // rust-analyzer answered initialize (with `check`): the switch below changes a running server.
-    await expect(page.getByTestId('ide-status-strip').getByText('rust-analyzer', { exact: true })).toBeVisible({ timeout: 120_000 });
+    await expect(page.getByTestId('ide-status-language')).toHaveAttribute('title', 'Rust: rust-analyzer is running', { timeout: 120_000 });
 
     await page.keyboard.press('Meta+,');
     const modal = page.getByTestId('ide-settings-modal');

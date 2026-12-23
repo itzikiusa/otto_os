@@ -11,8 +11,8 @@ import { expectNoHorizontalOverflow } from './helpers';
 // you (round 5, T-ATTENTION):
 //   • every sidebar row's dot + label come from the row itself: a pending
 //     request is "Needs you" (after a reload too), a failed last turn is
-//     "Failed" / "Limited", never idle; a parent speaks for its children
-//     and its family sorts by its most urgent member;
+//     "Failed" / "Limited", never idle; a parent speaks for its children;
+//     no state moves a row (newest first, by when it was started);
 //   • a folded project header says "N need you";
 //   • "Next that needs you" (chip and ⌥⌘N), ↑/↓ + Enter in the list;
 //   • a History row opens read-only (no revive) and expanding History never
@@ -39,18 +39,19 @@ const T = (min: number): string => new Date(Date.UTC(2026, 10, 16, 9, min)).toIS
 async function seedMock(page: Page): Promise<void> {
   await page.goto('/');
   await page.waitForFunction(() => typeof (window as unknown as { __mockRuntime?: { seed?: unknown } }).__mockRuntime?.seed === 'function');
-  await page.evaluate((t) => {
+  // Newest first by when each was started: Busy, Wait, Parent (Kid asks, Kid broke), Hit, All finished.
+  await page.evaluate(({ t, c }) => {
     const m = (window as unknown as { __mockRuntime: { seed: (r: Record<string, unknown>) => string } }).__mockRuntime;
-    m.seed({ id: 'rt_wait', title: 'Wait for approval', provider: 'codex', status: 'awaiting_permission', last_active_at: t[0] });
-    m.seed({ id: 'rt_work', title: 'Busy refactor', status: 'working', last_active_at: t[1] });
-    m.seed({ id: 'rt_fail', title: 'Hit the limit', status: 'idle', last_turn_status: 'failed', last_error_class: 'usage_limit', last_active_at: t[2] });
-    m.seed({ id: 'rt_done', title: 'All finished', status: 'idle', last_turn_status: 'completed', last_active_at: t[3] });
-    m.seed({ id: 'rt_par', title: 'Parent lead', status: 'idle', last_turn_status: 'completed', last_active_at: t[4] });
-    m.seed({ id: 'rt_kid1', title: 'Kid asks', provider: 'codex', status: 'awaiting_permission', parent_id: 'rt_par', meta: { child_of: { id: 'rt_par', by: 'person' } }, last_active_at: t[5] });
-    m.seed({ id: 'rt_kid2', title: 'Kid broke', provider: 'codex', status: 'idle', last_turn_status: 'failed', parent_id: 'rt_par', meta: { child_of: { id: 'rt_par', by: 'person' } }, last_active_at: t[6] });
-    m.seed({ id: 'rt_closed', title: 'Closed old work', status: 'closed', last_active_at: t[7] });
+    m.seed({ id: 'rt_wait', title: 'Wait for approval', provider: 'codex', status: 'awaiting_permission', created_at: c[1], last_active_at: t[0] });
+    m.seed({ id: 'rt_work', title: 'Busy refactor', status: 'working', created_at: c[0], last_active_at: t[1] });
+    m.seed({ id: 'rt_fail', title: 'Hit the limit', status: 'idle', last_turn_status: 'failed', last_error_class: 'usage_limit', created_at: c[5], last_active_at: t[2] });
+    m.seed({ id: 'rt_done', title: 'All finished', status: 'idle', last_turn_status: 'completed', created_at: c[6], last_active_at: t[3] });
+    m.seed({ id: 'rt_par', title: 'Parent lead', status: 'idle', last_turn_status: 'completed', created_at: c[2], last_active_at: t[4] });
+    m.seed({ id: 'rt_kid1', title: 'Kid asks', provider: 'codex', status: 'awaiting_permission', parent_id: 'rt_par', meta: { child_of: { id: 'rt_par', by: 'person' } }, created_at: c[3], last_active_at: t[5] });
+    m.seed({ id: 'rt_kid2', title: 'Kid broke', provider: 'codex', status: 'idle', last_turn_status: 'failed', parent_id: 'rt_par', meta: { child_of: { id: 'rt_par', by: 'person' } }, created_at: c[4], last_active_at: t[6] });
+    m.seed({ id: 'rt_closed', title: 'Closed old work', status: 'closed', created_at: c[7], last_active_at: t[7] });
     location.hash = '#/threads/rt_done';
-  }, [T(1), T(40), T(30), T(50), T(0), T(2), T(3), T(4)]);
+  }, { t: [T(1), T(40), T(30), T(50), T(0), T(2), T(3), T(4)], c: [58, 57, 56, 55, 54, 53, 52, 51].map(T) });
   await expect(page.getByTestId('runtime-thread-rt_done')).toBeVisible({ timeout: 15_000 });
 }
 
@@ -66,7 +67,7 @@ test.describe('mock rows', () => {
     });
   });
 
-  test('rows say needs you / working / failed / done; families rank by their most urgent member', async ({ page }) => {
+  test('rows say needs you / working / failed / done, and every one keeps its place', async ({ page }) => {
     await seedMock(page);
     const side = page.getByTestId('threads-sidebar');
     const state = (id: string) => side.getByTestId(`thread-row-${id}`).first();
@@ -77,8 +78,8 @@ test.describe('mock rows', () => {
     // Never colour alone: the row says it in a word; the tooltip says why.
     await expect(side.getByTestId('thread-status-rt_fail')).toHaveText('Limited'); // a usage limit is its own word
     await expect(state('rt_fail').locator('.tr-main')).toHaveAttribute('title', /usage limit/);
-    await expect(side.getByTestId('thread-status-rt_wait')).toHaveText('Approval');
-    // The parent (idle itself) says its subagent needs you and rises with it;
+    await expect(side.getByTestId('thread-status-rt_wait')).toHaveText('Needs you');
+    // The parent (idle itself) says its subagent needs you, where it stands;
     // its subagents are folded under it until opened.
     await expect(state('rt_par')).toHaveAttribute('data-state', 'idle');
     await expect(side.getByTestId('thread-status-rt_par')).toHaveText('Needs you');
@@ -88,19 +89,28 @@ test.describe('mock rows', () => {
     await expect(state('rt_kid2')).toHaveAttribute('data-state', 'failed');
     const main = side.getByTestId('threads-active-list');
     const ids = await main.locator('[data-testid^="thread-row-"]').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')!.slice('thread-row-'.length)));
-    expect(ids.indexOf('rt_par')).toBeLessThan(ids.indexOf('rt_fail'));
-    expect(ids.indexOf('rt_fail')).toBeLessThan(ids.indexOf('rt_done'));
-    // The working thread waits in "Working", not in the list.
-    expect(ids).not.toContain('rt_work');
-    await expect(side.getByTestId('threads-working-list').getByTestId('thread-row-rt_work')).toBeVisible();
+    // Newest first; needing you, working or failing lifts none of them.
+    expect(ids).toEqual(['rt_work', 'rt_wait', 'rt_par', 'rt_kid1', 'rt_kid2', 'rt_fail', 'rt_done']);
+    await expect(side.getByTestId('threads-active-list').getByTestId('thread-row-rt_work')).toBeVisible();
+    // The counts above the list say it, and filter it without a move.
+    await expect(side.getByTestId('threads-working-filter')).toHaveText('1 working');
+    await expect(side.getByTestId('threads-needs-filter')).toHaveText('2 needs you');
+    // A branch shows whole or not at all, also when no project stands before it.
+    const cut = await side.locator('.tr-places').evaluateAll((lines) => lines.flatMap((line) => {
+      const area = line.getBoundingClientRect();
+      const box = line.querySelector('.tr-branch')?.getBoundingClientRect();
+      return box && box.top < area.bottom - 1 && box.right > area.right + 1 ? [line.textContent] : [];
+    }));
+    expect(cut).toEqual([]);
+    await expect(state('rt_done').locator('.tr-main')).toHaveAttribute('title', / · on feat\/diff-viewer/);
     // Compact rows must exactly match the virtual slot's initial height.
-    // The status sits beside the title and provider context stays below.
+    // The title leads; the status word and provider context stay below.
     const wait = state('rt_wait');
     await expect(wait.locator('.tr-line')).toHaveCount(2);
     await expect(wait.locator('.tr-l2')).toContainText('Wait for approval');
     await expect(wait.locator('.tr-l3 .tr-prov')).toBeVisible();
     expect((await wait.locator('.tr-main').boundingBox())!.height).toBe(46);
-    await expect(side.getByTestId('thread-status-rt_wait')).toHaveText('Approval');
+    await expect(side.getByTestId('thread-status-rt_wait')).toHaveText('Needs you');
     await expect(state('rt_wait').locator('.tr-prov')).toBeVisible();
     await shot(page, 'sidebar-states');
 
@@ -122,8 +132,8 @@ test.describe('mock rows', () => {
   test('one move to the thread that needs you: ⌥⌘N, and ↓ + Enter in the list', async ({ page }) => {
     await seedMock(page);
     const side = page.getByTestId('threads-sidebar');
-    // The inbox puts what needs you first; ⌥⌘N opens it.
-    await expect(side.getByTestId('threads-active-list').locator('[data-testid^="thread-row-"]').first()).toHaveAttribute('data-testid', 'thread-row-rt_wait');
+    // What needs you stays where it is (the newest thread leads); ⌥⌘N opens it.
+    await expect(side.getByTestId('threads-active-list').locator('[data-testid^="thread-row-"]').first()).toHaveAttribute('data-testid', 'thread-row-rt_work');
     await page.keyboard.press('Alt+Meta+n');
     await expect(page).toHaveURL(/#\/threads\/rt_wait$/);
     await page.keyboard.press('Alt+Meta+n');
@@ -177,7 +187,7 @@ test.describe('mock rows', () => {
     await expect(page.locator('.ctx-menu')).toHaveCount(0);
 
     // Home names each waiting thread and opens that one.
-    const row = page.locator('[data-card="needs"] button.tr-main[title="Wait for approval"]');
+    const row = page.locator('[data-card="needs"] button[title="Wait for approval"]');
     await expect(row).toBeVisible({ timeout: 15_000 });
     await row.click();
     await expect(page).toHaveURL(/#\/threads\/rt_wait$/);
@@ -229,7 +239,9 @@ test.describe('real fake-agent turns', () => {
     // After a reload only a daemon with `last_turn_status` knows the crash
     // (the installed one before this round shows the row idle).
     await expect(side.getByTestId(`thread-row-${crash}`)).toHaveAttribute('data-state', /failed|stopped|idle/);
-    await expect(side.getByTestId(`thread-status-${asks}`)).toHaveText('Approval');
+    await expect(side.getByTestId(`thread-status-${asks}`)).toHaveText('Needs you');
+    // The row says what it wants, in the words Agents and Home use too.
+    await expect(side.getByTestId(`thread-row-${asks}`)).toContainText(/Needs you\s*: wants to run make clean/);
     await shot(page, 'real-turns');
     for (const id of [done, asks, crash]) await ctx.post(`${base}/api/v1/runtime-sessions/${id}/close`).catch(() => {});
     await ctx.dispose();

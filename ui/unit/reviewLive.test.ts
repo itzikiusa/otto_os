@@ -227,7 +227,7 @@ test('re-reading a finished review keeps the picks and adds new findings picked'
 test('the clean slate stays clean when a draft changes somewhere', async () => {
   let polled = 0;
   const s = componentFunctions(git('LocalReviewPanel.svelte'), ['refreshFromEvent'], {
-    repoId: 'r1', reviewGen: 1, disposed: false, alive: true, review: null, history: [], historyError: null, checked: {}, newer: null,
+    repoId: 'r1', reviewGen: 1, disposed: false, alive: true, review: null, history: [], historyError: null, checked: {}, board: { total: null, picked: 0 }, newer: null,
     poll: async () => { polled++; },
     api: { get: async () => [run('a')] },
     followLocalRuns: helpers.followLocalRuns, picksTouched: helpers.picksTouched, initChecked() {}, showRun() {},

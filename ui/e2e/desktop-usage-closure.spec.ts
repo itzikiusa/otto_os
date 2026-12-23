@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
+import { usageMore } from './usage-page-fixture';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -29,11 +30,13 @@ for (const scheme of ['light', 'dark']) {
       daily_models: empty ? [] : daily.map(d => ({ ...d, provider: 'codex', model: 'fixture-model' })), scope: 'all',
     } }));
     await page.goto('/#/usage');
-    // Tokens per day first, cost estimates one tap away; the Day picker says the day in words.
-    await expect(page.getByRole('heading', { name: 'Tokens per day' })).toBeVisible();
+    // Tokens first, cost estimates one tap away; the day strip says the day in words.
+    const spend = page.getByTestId('usage-spend');
+    await expect(spend.getByRole('heading', { name: /tokens in 30 days/ })).toBeVisible();
+    await page.getByLabel('Chart day').selectOption('2026-09-03');
     await expect(page.getByTestId('usage-daily-details')).not.toContainText('$');
     await page.getByRole('button', { name: 'Est. cost' }).click();
-    await expect(page.getByRole('heading', { name: 'Cost per day' })).toBeVisible();
+    await expect(spend.getByRole('heading', { name: /estimated in 30 days/ })).toBeVisible();
     const dailySelect = page.getByLabel('Chart day');
     await page.locator('.daily-svg .bar-hit').first().click();
     await expect(dailySelect).toHaveValue('2026-09-01');
@@ -45,19 +48,22 @@ for (const scheme of ['light', 'dark']) {
     await expect(page.getByTestId('usage-daily-details').getByRole('status')).toContainText('1,800');
     await expect(page.getByTestId('usage-daily-details').getByRole('status')).toContainText('$1.25');
     await page.getByRole('group', { name: 'Chart shows' }).getByRole('button', { name: 'Tokens' }).click();
-    await expect(page.getByRole('heading', { name: 'Tokens per day' })).toBeVisible();
+    await expect(spend.getByRole('heading', { name: /tokens in 30 days/ })).toBeVisible();
     await page.getByTestId('usage-where-model').click();
+    // The per-day chart by model belongs to the window, not to one day.
+    await page.getByRole('button', { name: 'Show all 30 days' }).click();
+    await page.getByText('Models per day', { exact: true }).click();
     const modelSelect = page.getByLabel('Model tokens day');
     await modelSelect.selectOption('2026-09-02');
     await expect(page.getByTestId('usage-model-details').getByRole('status')).toContainText('2026-09-02');
     await expect(page.getByTestId('usage-model-details').getByRole('status')).toContainText('fixture-model');
-    // Two-line rows: the cost is on line 1 and never scrolls out of its row.
-    for (const cost of await page.locator('.cost-row .bar-cost').all()) {
+    // The amount never scrolls out of its row.
+    for (const cost of await page.locator('.cost-row .amount').all()) {
       await expect(cost).toBeVisible();
       const box = (await cost.boundingBox())!;
       expect(box.x + box.width).toBeLessThanOrEqual(390);
     }
-    expect(await page.locator('.cost-row .bar-cost').count()).toBeGreaterThan(0);
+    expect(await page.locator('.cost-row .amount').count()).toBeGreaterThan(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     for (const selector of ['.daily-svg', '.model-svg']) {
       const svg = page.locator(selector);
@@ -67,14 +73,17 @@ for (const scheme of ['light', 'dark']) {
         expect(scale).toBeGreaterThanOrEqual(0.99);
       }
     }
-    await page.getByTestId('usage-daily-details').scrollIntoViewIfNeeded();
+    await page.locator('.model-svg').scrollIntoViewIfNeeded();
     await page.screenshot({ path: `test-results/usage-phone-${scheme}.png`, fullPage: true });
     empty = true;
     await page.reload();
     await expect(page.getByText('No usage in this window', { exact: true })).toBeVisible();
     await expect(page.getByLabel('Chart day')).toHaveCount(0);
-    // Budgets stay reachable in the details card even with nothing to show.
-    await expect(page.getByTestId('usage-details')).toContainText('Budgets');
+    // Budgets stay reachable even with nothing to show.
+    await usageMore(page, 'Budgets…');
+    await expect(page.getByRole('dialog', { name: 'Budgets' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: 'Budgets' })).toHaveCount(0);
     await page.route('**/usage/report?*', r => r.fulfill({ json: {
       days: 30, generated_at: '2026-09-30T12:00:00Z', otto_only: true, scope: 'all', priced_as_of: 'fixture',
       totals: { ...counts, total_tokens: 0 }, daily: [], monthly: [], models: [], daily_models: [], sessions: [],

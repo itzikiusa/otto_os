@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { importRunes, svelteClient } from './runesHarness.ts';
 
-type Clock = { rel: (ts: number, opts?: { compact?: boolean }) => string };
+type Clock = { rel: (ts: number, opts?: { compact?: boolean; long?: boolean }) => string };
 
 // The store starts its interval at import only when `window` exists: stand
 // in for the browser, capture the tick, and drive Date.now by hand.
@@ -91,4 +91,8 @@ test('compact style drops "ago" for past deltas but keeps "in …" for future on
   assert.equal(mod.rel(t0 - 3 * 60_000), '3m ago');
   assert.equal(mod.rel(t0 + 2 * 3_600_000, { compact: true }), 'in 2h');
   assert.equal(mod.rel(t0, { compact: true }), 'now');
+  // Inside a sentence the unit is a word of its own.
+  assert.equal(mod.rel(t0 - 12 * 60_000, { compact: true, long: true }), '12 min');
+  assert.equal(mod.rel(t0 - 2 * 3_600_000, { long: true }), '2 h ago');
+  assert.equal(mod.rel(t0 + 2 * 3_600_000, { long: true }), 'in 2 h');
 });

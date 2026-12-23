@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  groupItems, directoryGroups, recentIds, hostOf, liveRowWord, matches, rankItems, resolveActiveSearchItem, rowWord, scoreMatch, sectionPath, shortReason, stepSearchSelection, fromConnection, fromCluster, CHECK_FRESH_MS,
+  byLastUsed, groupItems, directoryGroups, recentIds, rowLine, spanText, targetText, usedText, hostOf, liveRowWord, matches, rankItems, resolveActiveSearchItem, rowWord, scoreMatch, sectionPath, shortReason, stepSearchSelection, fromConnection, fromCluster, CHECK_FRESH_MS,
 } from '../src/modules/connections/connectionRows.ts';
 import type { BrokerCluster, Connection, ConnectionSection } from '../src/lib/api/types';
 
@@ -216,7 +216,7 @@ test('pins are unique, precede connected sections, and leave each original folde
   const groups = groupItems(items, sections, false, i => i.id === 'two');
   assert.deepEqual(groups.map(g => g.label), ['Pinned', 'Beta', 'Alpha']);
   assert.deepEqual(groups.flatMap(g => g.items.map(i => i.id)), ['three', 'one', 'two']);
-  assert.equal(groups[2].allPinned, true);
+  assert.equal(groups[2].listedAbove, true);
   assert.equal(groups[0].items[1].sectionId, 'alpha');
   const filtered = rankItems(items, { q: '', kind: 'all', section: 'alpha' }, sections);
   assert.deepEqual(groupItems(filtered, sections, true).map(g => g.label), ['Pinned']);
@@ -257,15 +257,84 @@ test('stg matches staging but never the middle of PostgreSQL or unrelated produc
   assert.deepEqual(rankItems(items, { q: 'stg', kind: 'all', section: null }, []), [items[1]]);
 });
 
-test('library keeps pins in place and snapshots recent order separately', () => {
+test('one list: open rows first, then pinned, then sections in their own order, and nothing twice', () => {
+  // The saved position decides, not the name and not the order they arrive in.
+  const sections = [sec('e', 'Empty', null, 1), sec('p', 'Platform', null, 0)];
+  const items = [
+    fromConnection(conn({ id: 'orders', name: 'orders-db', section_id: 'p', pinned: true })),
+    fromConnection(conn({ id: 'bastion', name: 'bastion', kind: 'ssh', section_id: 'p' })),
+    fromConnection(conn({ id: 'events', name: 'events', pinned: true })),
+    fromConnection(conn({ id: 'edge', name: 'edge-01', kind: 'ssh' })),
+  ];
+  const open = new Set(['orders', 'bastion']);
+  const groups = directoryGroups(items, sections, { narrowed: false, flat: false, order: null, isOpen: (i) => open.has(i.id) });
+  assert.deepEqual(groups.map((g) => [g.label, g.items.map((i) => i.id)]), [
+    ['Open now', ['bastion', 'orders']],
+    ['Pinned', ['events']],
+    ['Platform', []],
+    ['Empty', []],
+    ['Ungrouped', ['edge']],
+  ]);
+  assert.deepEqual(groups.map((g) => !!g.listedAbove), [false, false, true, false, false], 'a section whose rows are above is not called empty');
+});
+
+test('sorted by last use the list is flat, and the never used come last by name', () => {
+  const items = ['b', 'a', 'd', 'c'].map((id) => fromConnection(conn({ id, name: id, last_opened_at: { a: '2026-01-02T00:00:00Z', b: '2026-01-03T00:00:00Z' }[id] })));
+  const sorted = byLastUsed(items, recentIds(items));
+  assert.deepEqual(sorted.map((i) => i.id), ['b', 'a', 'c', 'd']);
+  const groups = directoryGroups(sorted, [sec('p', 'P')], { narrowed: false, flat: true, order: { column: 'used', descending: false } });
+  assert.deepEqual(groups.map((g) => [g.label, g.items.map((i) => i.id)]), [[null, ['b', 'a', 'c', 'd']]]);
+});
+
+test('targetText names the engine and the database, host or broker count', () => {
+  assert.equal(targetText(fromConnection(conn({ params: { host: 'db.internal', database: 'shop' } }))), 'MySQL, shop');
+  assert.equal(targetText(fromConnection(conn({}))), 'MySQL, db.internal:3306');
+  assert.equal(targetText(fromConnection(conn({ kind: 'ssh', params: { host: 'bastion.internal' } }))), 'SSH, bastion.internal');
+  const cluster = (servers: string) => fromCluster({ id: 'k', name: 'kafka', bootstrap_servers: servers, environment: 'dev', read_only: false } as BrokerCluster);
+  assert.equal(targetText(cluster('b1:9092, b2:9092,b3:9092')), 'Kafka, 3 brokers');
+  assert.equal(targetText(cluster('b1:9092')), 'Kafka, 1 broker');
+});
+
+test('usedText counts calendar days; spanText is short', () => {
+  const now = new Date(2026, 11, 22, 9, 0).getTime();
+  const at = (...d: [number, number, number, number, number]) => new Date(...d).toISOString();
+  assert.equal(usedText(null, now), 'Never used');
+  assert.equal(usedText('not a date', now), 'Never used');
+  assert.equal(usedText(at(2026, 11, 22, 9, 0), now), 'Used just now');
+  assert.equal(usedText(at(2026, 11, 22, 8, 46), now), 'Used 14 min ago');
+  assert.equal(usedText(at(2026, 11, 22, 1, 0), now), 'Used 8 h ago');
+  assert.equal(usedText(at(2026, 11, 21, 23, 50), now), 'Used yesterday', 'ten hours ago, but the day before');
+  assert.match(usedText(at(2026, 11, 18, 9, 0), now), /^Used .*18/);
+  assert.match(usedText(at(2025, 11, 18, 9, 0), now), /2025/);
+  assert.deepEqual([30_000, 14 * 60_000, 3 * 3_600_000, 50 * 3_600_000, NaN].map(spanText), ['', '14 min', '3 h', '2 days', '']);
+});
+
+test('rowLine: what is open, why the last test failed, else when it was last used', () => {
+  const now = Date.parse('2026-01-10T12:00:00Z');
+  const row = { opened: false, drafts: 0, lastOpened: null as string | null };
+  const failedCheck = { ok: false, message: 'timeout', at: now - 60_000 };
+  assert.deepEqual(rowLine(null, row, now), { text: 'Testing…', tone: '' });
+  assert.deepEqual(rowLine(rowWord(failedCheck, now, ago), { ...row, check: failedCheck }, now), { text: 'Last test failed: timeout', tone: 'bad' });
+  assert.deepEqual(rowLine(rowWord(undefined, now, ago), row, now), { text: 'Never used', tone: '' });
+  const connected = liveRowWord('connected', 12, undefined, now, ago);
+  assert.deepEqual(rowLine(connected, { ...row, opened: true, drafts: 1 }, now), { text: 'Connected, 1 draft', tone: 'live' });
+  assert.deepEqual(rowLine(connected, { ...row, opened: true, since: now - 14 * 60_000 }, now), { text: 'Connected 14 min', tone: 'live' });
+  assert.deepEqual(rowLine(rowWord(undefined, now, ago), { ...row, opened: true }, now), { text: 'Open', tone: '' }, 'a tab restored but not dialed yet');
+  // A test you ran shows its result; the check an open leaves behind does not hide "Used …".
+  const good = { ok: true, latencyMs: 14, at: now - 60_000 };
+  assert.deepEqual(rowLine(rowWord(good, now, ago), { ...row, check: good }, now), { text: 'Reachable, 14 ms', tone: 'live' });
+  assert.equal(rowLine(rowWord(good, now, ago), { ...row, check: good, lastOpened: new Date(now - 62_000).toISOString() }, now).text, 'Used 1 min ago');
+});
+
+test('pins lead a sorted list and last use is a snapshot', () => {
   const items = Array.from({ length: 8 }, (_, n) => fromConnection(conn({
     id: String(n), name: String(n), last_opened_at: `2026-01-0${n + 1}T10:00:00Z`,
   })));
   items[7].conn!.pinned = true;
   const recent = recentIds(items);
-  const groups = directoryGroups(items, [], 'library', false, false, null);
-  assert.deepEqual(groups.map(g => g.items.map(i => i.id)), [['0', '1', '2', '3', '4', '5', '6', '7']]);
-  const sorted = directoryGroups(items, [], 'pinned', false, false, { column: 'name', descending: true });
+  const groups = directoryGroups(items, [], { narrowed: false, flat: false, order: null });
+  assert.deepEqual(groups.map(g => g.items.map(i => i.id)), [['7'], ['0', '1', '2', '3', '4', '5', '6']]);
+  const sorted = directoryGroups(items, [], { narrowed: false, flat: true, order: { column: 'name', descending: true } });
   assert.deepEqual(sorted[0].items.map(i => i.id), recent);
   items[2].lastOpened = '2026-02-01T00:00:00Z';
   assert.equal(recent[0], '7');

@@ -19,10 +19,10 @@ test('running, failed and finished rows', () => {
   assert.equal(workflowRow({ ...base, running_count: 1, last_run: lr({ id: 'r', status: 'running', overview_state: 'running' }) }, now).word, 'Working');
   assert.equal(workflowRow({ ...base, running_count: 3, last_run: lr({ id: 'r', status: 'running' }) }, now).word, 'Working');
   const failed = workflowRow({ ...base, last_run: lr({ id: 'r', status: 'error', ended_at: '2026-11-26T11:00:00Z', duration_ms: 125_000 }) }, now);
-  assert.deepEqual([failed.word, failed.tone, failed.time], ['Failed', 'danger', '1h ago']);
-  assert.equal(failed.duration, '2m 05s');
+  assert.deepEqual([failed.word, failed.tone, failed.time], ['Failed', 'danger', '1 h ago']);
+  assert.equal(failed.duration, '2 min 5 s');
   const done = workflowRow({ ...base, last_run: lr({ id: 'r', status: 'success', overview_state: 'succeeded', ended_at: '2026-11-26T11:58:00Z' }) }, now);
-  assert.deepEqual([done.word, done.time, done.duration], ['Done', '2m ago', '']);
+  assert.deepEqual([done.word, done.time, done.duration], ['Done', '2 min ago', '']);
   assert.equal(workflowRow({}, now).word, 'No runs yet');
 });
 

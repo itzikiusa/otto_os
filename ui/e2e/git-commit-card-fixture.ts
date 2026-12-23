@@ -63,25 +63,56 @@ export function remoteSubject(repo: CardRepo): string {
   return execFileSync('git', ['--git-dir', repo.bare, 'log', '-1', '--format=%s', repo.branch]).toString().trim();
 }
 
-/** History comes first on every device. Open Changes explicitly and verify
- *  the commit card starts with the changes included and no generated draft. */
+/** Open one of the repository's views (Changes, History, Pull requests, Review). */
+export async function openView(page: Page, name: string): Promise<void> {
+  const tab = page.locator('.git-views').getByRole('tab', { name: new RegExp('^' + name) });
+  await tab.click();
+  await expect(tab).toHaveAttribute('aria-selected', 'true');
+}
+
+/** Run one action from the sync button's arrow. */
+export async function pickSync(page: Page, name: string): Promise<void> {
+  await page.locator('.git-header').getByRole('button', { name: 'Sync options', exact: true }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name, exact: true }).click();
+}
+
+const pickFrom = async (page: Page, button: string, name: string | RegExp): Promise<void> => {
+  await page.locator('.wip-panel').getByRole('button', { name: button, exact: true }).click();
+  const menu = page.locator('.ctx-menu');
+  await menu.getByRole('menuitem', { name }).or(menu.getByRole('menuitemcheckbox', { name })).click();
+};
+/** An action of the open diff's ⋯ in Changes. */
+export const pickDiffOption = (page: Page, name: string | RegExp): Promise<void> => pickFrom(page, 'Diff options', name);
+/** An action of the commit card's ⋯: how to commit, and what acts on the whole file list. */
+export const pickCommitOption = (page: Page, name: string | RegExp): Promise<void> => pickFrom(page, 'Commit options', name);
+
+/** Commit through the arrow beside the button (it also becomes what the button
+ *  does in this repository from then on). */
+export async function pickCommit(page: Page, name: 'Commit only' | 'Commit and push'): Promise<void> {
+  await page.getByTestId('commit-card').getByRole('button', { name: 'More ways to commit', exact: true }).click();
+  await page.getByRole('menuitem', { name }).click();
+}
+
+/** History comes first on every device. Open Changes from its first row and
+ *  verify the commit card starts with the changes included and no generated draft. */
 export async function openChangesAndDraft(page: Page): Promise<void> {
   await expect(page.locator('.rv-tabs [role="tab"][aria-selected="true"]')).toHaveText('History', { timeout: 15_000 });
   const wip = page.locator('.wip-row');
-  await expect(wip).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await expect(wip).toContainText('2 uncommitted files', { timeout: 15_000 });
   await expect(page.locator('.graph-row[data-sha]').first()).toBeVisible();
   await expect(page.locator('.wip-panel')).toHaveCount(0);
   await wip.click();
-  await expect(wip).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
+  const view = page.locator('.rv-tabs [role="tab"][aria-selected="true"]');
+  await expect(view).toContainText('Changes', { timeout: 15_000 });
   const card = page.getByTestId('commit-card');
   await expect(card).toBeVisible();
-  // The count is said once, on the WIP row (design review 2, H4): the card
-  // says all is included, the Included header carries the +/− totals, and no
+  // The count is said once, on the Changes tab (design review 2, H4): the card
+  // says all is included with the +/− totals beside it, and no
   // lone "+2 −1" line floats between them.
-  await expect(wip).toContainText('2 files changed');
+  await expect(view).toContainText('2');
   await expect(card.getByTestId('commit-card-included')).toHaveText('all files included');
-  await expect(page.locator('[data-wp-section="staged"] .wp-sec-count')).toHaveCount(0);
-  await expect(page.getByTestId('wip-section-lines')).toHaveText(/\+2\s*−1/);
+  await expect(page.locator('.wip-panel :is(.wp-sec-count, .wp-count)')).toHaveCount(0);
+  await expect(card.getByTestId('wip-section-lines')).toHaveText(/\+2\s*−1/);
   await expect(page.locator('.wp-totals')).toHaveCount(0);
   // Nothing drafts by itself; the person asks.
   await expect(card.locator('.subject-input')).toHaveValue('');
@@ -126,7 +157,7 @@ export async function expectDraftStreams(page: Page, name: string): Promise<void
   await expect(subject).toHaveValue('feat(app): greet the world');
   await expect(body).toHaveValue('');
   await expect(card).toContainText('Drafted from the diff');
-  await card.locator('.wc-commit').click();
+  await pickCommit(page, 'Commit and push');
   await expect.poll(() => remoteSubject(repo), { timeout: 20_000 }).toBe('feat(app): greet the world');
 }
 

@@ -102,13 +102,13 @@ test.describe('all-workspaces sidebar + workspace management', () => {
     await row.click({ button: 'right' });
     await page.getByRole('menuitem', { name: new RegExp(`^New session in “${WS_B}`) }).click();
     await expect(page.getByRole('dialog', { name: 'New session' })).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByTestId('agents-current-ws')).toContainText(WS_B);
+    await expect(page.getByTestId('agents-current-ws')).toHaveAccessibleName(new RegExp(WS_B));
   });
 
   test('workspace context menu: rename and delete', async ({ page }) => {
     // Switch to B through the Navigator's switcher; its right-click menu
     // manages the current workspace.
-    const sw = page.getByTestId('nav-ws-switcher');
+    const sw = page.getByTestId('nav-ws-switcher').filter({ visible: true });
     await expect(sw).toBeVisible({ timeout: 15_000 });
     const narrow = async (name: string) => {
       await sw.click();

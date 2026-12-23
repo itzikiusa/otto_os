@@ -178,8 +178,8 @@ test('before a thread the dock is the start composer: pick the agent, model and 
   const draft = panel.getByTestId('embedded-runtime-draft');
   await expect(draft).toBeVisible({ timeout: 10_000 });
   await expect(draft.getByRole('button', { name: 'Explain this PR' })).toBeVisible();
-  await expect(draft.getByTestId('runtime-access')).toContainText('Supervised');
-  await expect(draft.getByTestId('embedded-draft-access-hint')).toContainText('asks before');
+  await expect(draft.getByTestId('runtime-access')).toContainText('Asks before acting');
+  await expect(draft.getByTestId('embedded-draft-access-hint')).toContainText(/asks before/i);
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/pr-dock-draft-light.png`, animations: 'disabled' });
   await page.emulateMedia({ colorScheme: 'dark' });
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/pr-dock-draft-dark.png`, animations: 'disabled' });
@@ -219,7 +219,7 @@ test('before a thread the dock is the start composer: pick the agent, model and 
   // New thread: this one closes, the start composer comes back.
   await panel.getByTestId('embedded-thread-new').click();
   await expect(panel.getByTestId('embedded-runtime-draft')).toBeVisible();
-  await expect(panel.getByTestId('runtime-access')).toContainText('Supervised');
+  await expect(panel.getByTestId('runtime-access')).toContainText('Asks before acting');
   await expectNoHorizontalOverflow(page);
 });
 

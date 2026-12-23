@@ -59,7 +59,7 @@ test('F7: Help guides unify project/workspace/session/thread/report/group/occurr
 
   const home = sections.get('home')!.raw;
   assert.ok(!home.includes('**Running:**'), 'home.md uses Working instead of stale Running label');
-  for (const phrase of ['**Working:**', '**Work updates & Snoozed:**', '**Recent & Continue:**', '**Morning briefing (on-demand):**', '**Work timeline (on-demand):**', '**PR review queue:**', '**Workflows:**']) {
+  for (const phrase of ['**Now:**', '**Working, Next and Limits:**', '**Updates & Snoozed:**', '**Recent & Continue:**', '**Catch up (on-demand):**', '**Timeline (on-demand):**', '**PR review queue:**', '**Workflows:**']) {
     assert.ok(home.includes(phrase), `home.md documents ${phrase}`);
   }
 

@@ -137,7 +137,7 @@ export function loadSource(
       }
       // Pure, dependency-free shared helpers (load-error copy, the HTML
       // escaper, the byte formatter, the git auto-fetch policy, Intl/RegExp/JSON/download helpers) run for real unless a test overrides them.
-      const pure = /(?:^|\/)(daemonReads|loadError|html|metric-format|plural|gitAutoFetchConfig|gitNextStep|personalAgentBadges|providerRegistry|runtimeAgents|factoryRuns|quietRefresh|freshRestart|fileUri|goBuildTags|intlCache|safeJson|regexCache|downloadBlob|heldRow|quietRead)(?:\.ts)?$/.exec(name);
+      const pure = /(?:^|\/)(daemonReads|loadError|html|metric-format|plural|gitAutoFetchConfig|gitChangeCount|gitNextStep|personalAgentBadges|providerRegistry|runtimeAgents|factoryRuns|quietRefresh|freshRestart|fileUri|goBuildTags|intlCache|safeJson|regexCache|downloadBlob|heldRow|quietRead|statusWords|workflowRunWords)(?:\.ts)?$/.exec(name);
       if (!(name in imports) && pure) {
         return loadSource(new URL(`../src/lib/${pure[1]}.ts`, import.meta.url), {}, globals);
       }
@@ -150,7 +150,7 @@ export function loadSource(
       // The working structured threads (stores/runtimeWorking): none, unless a
       // test stubs or loads the store itself.
       if (!(name in imports) && /(?:^|\/)runtimeWorking\.svelte$/.test(name)) {
-        return { runtimeWorking: { list: () => [], count: () => 0, applyEvent() {} } };
+        return { runtimeWorking: { list: () => [], count: () => 0, row: () => undefined, applyEvent() {} } };
       }
       // Cross-client list sync (lib/resourceSync.ts) registers at module load:
       // a store under test gets an inert registration unless a test stubs it.

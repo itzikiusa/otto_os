@@ -50,9 +50,9 @@ test('properties edit preserves note body and the local graph is reachable', asy
   await tree.getByText('services', {exact: true}).click();
   await tree.getByText('auth-api', {exact: true}).click();
   // Note details is the Detail pane: inline when the note keeps 480 px, else a
-  // sheet that opens on request (this window is too narrow for both).
-  const toggle = page.getByTestId('vault-details-toggle');
-  if ((await toggle.getAttribute('aria-pressed')) !== 'true') await toggle.click();
+  // sheet (this window is too narrow for both). It opens on request.
+  await page.getByRole('button', {name: 'More note actions'}).click();
+  await page.getByRole('menuitemcheckbox', {name: /^Note details/}).click();
   await page.locator('.right').getByRole('button', {name: /Properties/}).click();
   await page.getByRole('button', {name: 'Edit properties', exact: true}).click();
   await page.getByLabel('Property description', {exact: true}).fill('Updated through structured properties');
@@ -60,7 +60,7 @@ test('properties edit preserves note body and the local graph is reachable', asy
   await expect(page.getByRole('button', {name: 'Edit properties', exact: true})).toBeVisible();
   // A sheet covers the note: close it (Esc) before using the toolbar.
   if (await page.getByRole('dialog', {name: 'Note details'}).isVisible()) await page.keyboard.press('Escape');
-  await page.getByTitle('Graph view', {exact: true}).click();
+  await page.getByRole('tab', {name: 'Graph', exact: true}).click();
   const scope = page.getByRole('group', {name: 'Graph scope'});
   await expect(scope.getByRole('button', {name: 'Whole vault'})).toHaveAttribute('aria-pressed', 'true');
   const around = scope.getByRole('button', {name: 'Around note'});

@@ -96,14 +96,14 @@ test('minimal panes keep word + title + ⋯ and every button in the viewport', a
   expect(titleW, 'title width in a minimal pane').toBeGreaterThan(40);
   await expect(page.locator('.pane-title').first()).toHaveText('Baresi');
 
-  // Restart, and the ✕ this tier hid, are ⋯ rows.
+  // Restart and End are ⋯ rows.
   await page.locator('button[title="More…"]').first().click();
   const menu = page.locator('.ctx-menu');
   await expectFullyInViewport(page, menu, 'pane overflow menu');
   await menu.getByRole('menuitem', { name: 'Manage session' }).click();
   await expect(page.getByRole('menuitem', { name: 'Restart session' })).toBeVisible();
   await page.keyboard.press('Escape');
-  await expect(menu.getByRole('menuitem', { name: 'Close session' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'End session…' })).toBeVisible();
   await menu.getByRole('menuitem', { name: 'Details' }).hover();
   await expect(page.getByRole('menuitem', { name: /^Agent: shell/ })).toBeDisabled();
   await page.keyboard.press('Escape');
@@ -137,10 +137,10 @@ test('micro panes keep the title and fold close into ⋯', async ({ page }) => {
   await expect(menu.getByRole('menuitemcheckbox', { name: /^(Terminal|Chat) view/ })).toHaveCount(0);
   await page.keyboard.press('Escape');
 
-  // The ✕ is reachable from the ⋯ menu. Every pane here holds the SAME
-  // session (⌘D clones the focused one), so closing its tab empties the split.
+  // End is reachable from the ⋯ menu. Every pane here holds the SAME
+  // session (⌘D clones the focused one), so ending it empties the split.
   await page.locator('button[title="More…"]').first().click();
-  await menu.getByRole('menuitem', { name: 'Close session' }).click();
+  await menu.getByRole('menuitem', { name: 'End session…' }).click();
   await page.getByRole('button', { name: 'Delete session' }).click();
   await expect(page.locator('[data-pane-key]')).toHaveCount(0, { timeout: 15_000 });
 });

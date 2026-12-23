@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 
 test.use({ serviceWorkers: 'block' });
 
-test('Usage counts all sessions through the header menu and ignores an older summary failure', async ({ page }) => {
+test('Usage counts all sessions through the header and ignores an older summary failure', async ({ page }) => {
   let releaseInitial: (() => void) | undefined;
   let initial = true;
   const tokens = { events: 2, input_tokens: 100, output_tokens: 100, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 200, cost_usd: 7 };
@@ -23,14 +23,11 @@ test('Usage counts all sessions through the header menu and ignores an older sum
   await page.goto('/#/usage');
   await expect.poll(() => !!releaseInitial).toBe(true);
   await page.getByRole('group', { name: 'Time window' }).getByRole('button', { name: '7d', exact: true }).click();
-  const more = page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true });
-  await more.click();
-  const scope = page.getByRole('menuitemcheckbox', { name: 'Otto sessions only', exact: true });
-  await expect(scope).toBeChecked();
-  await scope.click();
+  const scope = page.getByRole('combobox', { name: 'Session scope' });
+  await expect(scope).toHaveValue('otto');
+  await scope.selectOption('all');
   releaseInitial!();
   await expect(page.getByTestId('usage-where').getByText('Codex', { exact: true })).toBeVisible();
   await expect(page.getByText('Stale thirty-day failure')).toHaveCount(0);
-  await more.click();
-  await expect(scope).not.toBeChecked();
+  await expect(scope).toHaveValue('all');
 });

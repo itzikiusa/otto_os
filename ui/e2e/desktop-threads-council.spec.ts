@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { openThreadPanel } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Council in Threads (desktop-browser, MOCK mode — ui/src/lib/api/mock-runtime.ts
@@ -124,8 +125,8 @@ test('a council is a group of threads: nested rows, side by side, synthesize and
   await expect(sidebar.getByTestId('thread-row-rt_s2')).toHaveText(/codex/);
   await expect(sidebar.getByTestId('thread-row-rt_s2')).not.toHaveText(/Cache plan/);
 
-  // The details card lists the other seats as subagents (one tap opens one).
-  await page.getByTestId('open-side-panel').click();
+  // Thread details list the other seats as subagents (one tap opens one).
+  await openThreadPanel(page, 'more');
   const seats = page.getByTestId('threads-inspector').getByTestId('details-subagents');
   await expect(seats).toBeVisible();
   // Seats that already answered sit under Previous.

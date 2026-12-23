@@ -1,5 +1,5 @@
-// The Threads sidebar inbox (threadInbox.ts): the words a row shows, the
-// Working fold, and the main list's order.
+// The Threads list (threadInbox.ts): the words a row shows, the workspace
+// headings its rows keep their place under, and the counts above it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
@@ -12,11 +12,16 @@ const hook =
   '}';
 register('data:text/javascript,' + encodeURIComponent(hook));
 
-const { inboxClass, inboxSections, statusWord, waitingWord, elapsed } = await import('../src/modules/threads/threadInbox.ts');
+const { familyCounts, inboxClass, inboxScore, splitPinnedFamilies, workspaceSections, statusWord, waitingWord, elapsed } = await import('../src/modules/threads/threadInbox.ts');
+const { inboxOrder, placedRows } = await import('../src/modules/threads/threadFamilies.ts');
+const { SCRATCH_ID } = await import('../src/lib/stores/sessionBuckets.ts');
 
 const s = (id: string, h: number, parent?: string): Session =>
   ({ id, title: id, last_active_at: `2026-11-23T${String(h).padStart(2, '0')}:00:00Z`, meta: parent ? { parent_session_id: parent } : {} }) as unknown as Session;
 const parentOf = (x: Session): string | null => ((x.meta as Record<string, unknown>).parent_session_id as string | undefined) ?? null;
+/** A thread of a workspace, started at hour `h`. */
+const made = (id: string, ws: string, h: number, parent?: string): Session =>
+  ({ ...s(id, h, parent), workspace_id: ws, created_at: `2026-11-20T${String(h).padStart(2, '0')}:00:00Z` }) as Session;
 
 test('a state and the unread flag give the class', () => {
   assert.equal(inboxClass('needs-you', true), 'needs');
@@ -37,7 +42,7 @@ test('the status word vocabulary', () => {
   assert.equal(statusWord('failed', { limited: true }), 'Limited');
   assert.equal(statusWord('done'), 'Done');
   assert.equal(statusWord('working'), 'Working');
-  assert.equal(statusWord('working', { workingSince: 1000, now: 19_500 }), 'Working 18s');
+  assert.equal(statusWord('working', { workingSince: 1000, now: 19_500 }), 'Working 18 s');
   assert.equal(statusWord('rest'), null);
   assert.equal(waitingWord(['question', 'mcp_elicitation']), 'Question');
   assert.equal(waitingWord(['question', 'file_change']), 'Approval');
@@ -45,12 +50,9 @@ test('the status word vocabulary', () => {
   assert.equal(elapsed(3_900_000), '1h 5m');
 });
 
-test('needs you, then failed, then done, then most recent; working folds away', () => {
-  const cls: Record<string, string> = { old: 'rest', recent: 'rest', done: 'done', fail: 'failed', ask: 'needs', run: 'working' };
-  const list = [s('old', 1), s('recent', 9), s('done', 2), s('fail', 3), s('ask', 4), s('run', 10)];
-  const { main, working } = inboxSections(list, (x) => cls[x.id] as never, parentOf);
-  assert.deepEqual(main.map((r) => r.session.id), ['ask', 'fail', 'done', 'recent', 'old']);
-  assert.deepEqual(working.map((r) => r.session.id), ['run']);
+test('the ⌘K switcher ranks needs you, working, failed, done, then the rest', () => {
+  const ranked = (['rest', 'done', 'failed', 'working', 'needs'] as const).map((c) => [c, inboxScore(c)] as const).sort((a, b) => a[1] - b[1]);
+  assert.deepEqual(ranked.map(([c]) => c), ['needs', 'working', 'failed', 'done', 'rest']);
 });
 
 test('subagents: their own words and the roll-up the parent shows', async () => {
@@ -70,15 +72,13 @@ test('subagents: their own words and the roll-up the parent shows', async () => 
   );
 });
 
-test('a family moves together: a working lead with a waiting worker stays in Working above idle pins', () => {
-  const cls: Record<string, string> = { lead: 'working', kid: 'needs', lead2: 'working', kid2: 'rest' };
-  const list = [s('lead', 5), s('kid', 4, 'lead'), s('lead2', 6), s('kid2', 3, 'lead2')];
-  const { main, working } = inboxSections(list, (x) => cls[x.id] as never, parentOf);
-  assert.deepEqual(main, []);
-  assert.deepEqual(working.map((r) => [r.session.id, r.child]), [['lead', false], ['kid', true], ['lead2', false], ['kid2', true]]);
-  const folded = inboxSections(list, (x) => cls[x.id] as never, parentOf, (id) => id === 'lead');
-  assert.deepEqual(folded.working.map((r) => r.session.id), ['lead', 'lead2', 'kid2']);
-  assert.deepEqual(folded.working[0].kids, ['kid']);
+test('a family stays together under its lead, and a folded lead still says who is under it', () => {
+  const list = [made('lead', 'w1', 5), made('kid', 'w1', 4, 'lead'), made('lead2', 'w1', 6), made('kid2', 'w1', 3, 'lead2')];
+  const rows = (folded?: (id: string) => boolean) => workspaceSections(list, parentOf, () => 'otto_os', folded)[0].rows;
+  assert.deepEqual(rows().map((r) => [r.session.id, r.child]), [['lead2', false], ['kid2', true], ['lead', false], ['kid', true]]);
+  const folded = rows((id) => id === 'lead');
+  assert.deepEqual(folded.map((r) => r.session.id), ['lead2', 'kid2', 'lead']);
+  assert.deepEqual(folded[2].kids, ['kid']);
 });
 
 // A thread waiting on the person is "Approval" in the main list, never in the
@@ -103,28 +103,89 @@ test('MCP ask: a waiting approval card counts as a pending permission request �
   assert.equal(waitingWord(kinds), 'Approval');
 });
 
-test('subagent approval: a working family with a waiting subagent stays in Working and its parent rolls up Needs you', async () => {
+test('subagent approval: a working family with a waiting subagent counts as both, and its parent rolls up Needs you', async () => {
   const { childRollup } = await import('../src/modules/threads/runtime/childThreads.ts');
   const { subagentWord } = await import('../src/modules/threads/threadInbox.ts');
   const kid = s('kid', 2, 'lead');
   const lead = s('lead', 1);
   const cls: Record<string, string> = { lead: 'working', kid: inboxClass('needs-you', false) };
-  const { main, working } = inboxSections([lead, kid], (x) => cls[x.id] as never, parentOf);
-  assert.deepEqual(main, []);
-  assert.equal(working.map((r) => r.session.id)[0], 'lead');
+  assert.deepEqual(familyCounts([lead, kid], parentOf, (x) => cls[x.id] === 'needs', (x) => cls[x.id] === 'working'), { needs: 1, working: 1 });
   // The parent's own row: its subagents' roll-up says one needs the person.
   assert.equal(childRollup([{ title: 'kid', word: subagentWord('needs-you') }]).needsYou, 1);
 });
 
-test('each thread is classed and dated once per pass, not once per sort comparison', () => {
-  // The sidebar's classOf walks a row's whole state (threadRowState); with a
-  // few hundred threads the sort's n·log n comparator calls dominated a switch.
+test('each thread is scored and dated once per pass, not once per sort comparison', () => {
+  // A score can walk a row's whole state (threadRowState); with a few hundred
+  // threads the sort's n·log n comparator calls dominated a switch.
   const list = Array.from({ length: 300 }, (_, i) => s('t' + i, i % 24, i % 7 === 0 && i > 0 ? 't' + (i - 7) : undefined));
-  const kinds = ['needs', 'working', 'failed', 'done', 'rest'];
-  let classed = 0;
+  let scored = 0;
   let dated = 0;
-  const { main, working } = inboxSections(list, (x) => (classed++, kinds[Number(x.id.slice(1)) % kinds.length]) as never, parentOf, undefined, (x) => (dated++, x.last_active_at));
-  assert.equal(main.length + working.length, list.length);
-  assert.ok(classed <= list.length, `classOf ran ${classed} times for ${list.length} threads`);
+  const rows = inboxOrder(list, (x) => (scored++, Number(x.id.slice(1)) % 5), parentOf, undefined, (x) => (dated++, x.last_active_at));
+  assert.equal(rows.length, list.length);
+  assert.ok(scored <= list.length, `score ran ${scored} times for ${list.length} threads`);
   assert.ok(dated <= list.length, `at ran ${dated} times for ${list.length} threads`);
+});
+
+const NAMES: Record<string, string> = { w1: 'otto_os', w2: 'Harbor' };
+const shape = (list: Session[], folded?: (id: string) => boolean) =>
+  workspaceSections(list, parentOf, (id) => NAMES[id] ?? 'No workspace', folded).map((g) => [g.label, g.count, g.rows.map((r) => r.session.id)]);
+
+test('rows sit under their workspace by name, newest created first, wherever their activity is', () => {
+  const list = [made('a', 'w1', 1), made('b', 'w1', 5), made('c', 'w2', 3), made('x', 'gone', 2)];
+  const expected = [['Harbor', 1, ['c']], ['No workspace', 1, ['x']], ['otto_os', 2, ['b', 'a']]];
+  assert.deepEqual(shape(list), expected);
+  // The same threads, active in another order and listed in another order: nothing moves.
+  const later = list.map((x, i) => ({ ...x, status: i % 2 ? 'working' : 'idle', last_active_at: `2026-11-24T0${9 - i}:00:00Z` }) as Session).reverse();
+  assert.deepEqual(shape(later), expected);
+});
+
+test('status, last activity and unread on several rows move no row and no workspace', () => {
+  const list = [
+    made('a', 'w1', 1), made('b', 'w1', 5), made('kid', 'w1', 6, 'a'), made('kid2', 'w1', 7, 'a'),
+    made('c', 'w2', 3), made('d', 'w2', 3), made('e', SCRATCH_ID, 9),
+  ];
+  const order = (rows: Session[]) => ({
+    list: shape(rows),
+    // Pinned rows and the "Group by project" folders are placed the same way.
+    placed: placedRows(rows, parentOf).map((r) => r.session.id),
+    pinned: placedRows(splitPinnedFamilies(rows, rows.filter((x) => x.id === 'a' || x.id === 'c'), parentOf).pinned, parentOf).map((r) => r.session.id),
+  });
+  const expected = {
+    list: [['Harbor', 2, ['c', 'd']], ['otto_os', 4, ['b', 'a', 'kid2', 'kid']], ['No workspace', 1, ['e']]],
+    placed: ['e', 'b', 'c', 'd', 'a', 'kid2', 'kid'],
+    pinned: ['c', 'a', 'kid2', 'kid'],
+  };
+  assert.deepEqual(order(list), expected);
+  const at = (h: number) => `2026-11-25T${String(h).padStart(2, '0')}:00:00Z`;
+  const changes: Record<string, Partial<Session>>[] = [
+    // The oldest starts working, another waits for the person, a third ends unread.
+    { a: { status: 'working', last_active_at: at(9) }, c: { status: 'needs_you' as never, meta: { runtime: 'structured', runtime_waiting: true } }, d: { status: 'exited', last_active_at: at(8), meta: { thread_seen_at: at(1) } } },
+    { kid: { status: 'working', last_active_at: at(12), meta: { parent_session_id: 'a', runtime_waiting: true } }, b: { status: 'exited', last_active_at: at(2) } },
+    { e: { status: 'working', last_active_at: at(20) }, d: { status: 'working', last_active_at: at(21), meta: { thread_seen_at: at(22) } } },
+  ];
+  let now = list;
+  for (const change of changes) {
+    now = now.map((x) => ({ ...x, ...change[x.id] }) as Session);
+    // The stores list the latest activity first, so the input order changes with it.
+    for (const input of [now, [...now].reverse(), [...now].sort((x, y) => y.last_active_at.localeCompare(x.last_active_at))]) assert.deepEqual(order(input), expected);
+  }
+});
+
+test('two threads made in the same moment keep one order, whatever order they load in', () => {
+  const pair = [made('p', 'w1', 4), made('q', 'w1', 4)];
+  assert.deepEqual(shape(pair), shape([...pair].reverse()));
+});
+
+test('a family stays whole in its lead’s workspace, and folds under it', () => {
+  const list = [made('lead', 'w1', 1), made('kid', 'w2', 9, 'lead'), made('other', 'w2', 2)];
+  assert.deepEqual(shape(list), [['Harbor', 1, ['other']], ['otto_os', 2, ['lead', 'kid']]]);
+  assert.deepEqual(shape(list, (id) => id === 'lead')[1], ['otto_os', 2, ['lead']]);
+});
+
+test('the counts add up families: a lead and its agents are one, and may both wait and work', () => {
+  const list = [made('lead', 'w1', 1), made('k1', 'w1', 2, 'lead'), made('k2', 'w1', 3, 'lead'), made('solo', 'w2', 4), made('calm', 'w2', 5)];
+  const waits = new Set(['k1']);
+  const works = new Set(['lead', 'k1', 'k2', 'solo']);
+  assert.deepEqual(familyCounts(list, parentOf, (x) => waits.has(x.id), (x) => works.has(x.id)), { needs: 1, working: 2 });
+  assert.deepEqual(familyCounts([], parentOf, () => true, () => true), { needs: 0, working: 0 });
 });

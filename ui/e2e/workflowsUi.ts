@@ -12,6 +12,12 @@ export const workflowRow = (page: Page, id: string): Locator => page.locator(`[d
 /** A Runs-inbox row. */
 export const runRow = (page: Page, runId: string): Locator => page.locator(`[data-testid="wf-run-row"][data-run-id="${runId}"]`);
 
+/** Pick one entry of the Runs tab's filter menu: a status, or a workflow's name. */
+export async function filterRuns(page: Page, item: string): Promise<void> {
+  await page.getByTestId('wf-runs-filter').click();
+  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: item, exact: true }).click();
+}
+
 /** The editor of one workflow, painted (canvas on desktop, outline on a phone). */
 export async function openEditor(page: Page, workflowId: string): Promise<void> {
   await page.goto(`/#/workflows/${workflowId}`);

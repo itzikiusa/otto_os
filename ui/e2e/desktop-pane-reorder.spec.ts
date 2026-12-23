@@ -169,7 +169,7 @@ test('⌘⌥S swaps the focused pane with the next', async ({ page }) => {
 
 test('tiled view: dragging the divider between two columns resizes them and a reload keeps it', async ({ page }) => {
   await openSession(page, 'Costacurta');
-  await page.locator('button[aria-label="Tiled view"]').click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(page.locator('[data-tile-id]')).toHaveCount(3, { timeout: 20_000 });
   const divider = page.getByTestId('tile-divider-col').first();
   await expect(divider).toBeVisible();
@@ -199,10 +199,11 @@ test('tiled view: dragging the divider between two columns resizes them and a re
 
 test('tiled view: "Free layout" turns the tiles into an equal split grid with a gutter per edge', async ({ page }) => {
   await openSession(page, 'Costacurta');
-  await page.locator('button[aria-label="Tiled view"]').click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(page.locator('[data-tile-id]')).toHaveCount(3, { timeout: 20_000 });
   const order = await page.locator('[data-tile-id]').evaluateAll((els) => els.map((el) => (el as HTMLElement).dataset.tileId));
-  await page.getByTestId('tiled-free-layout').click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Free layout' }).click();
   // Split view, same sessions in the same order, and a draggable gutter per edge.
   await expect(page.locator('[data-pane-key]')).toHaveCount(3, { timeout: 20_000 });
   await expect.poll(() => sessionOrderOf(page)).toEqual(order);
@@ -211,7 +212,7 @@ test('tiled view: "Free layout" turns the tiles into an equal split grid with a 
 
 test('tiled view: the corner grip resizes one tile (width vs its row neighbour, height vs the row below)', async ({ page }) => {
   await openSession(page, 'Costacurta');
-  await page.locator('button[aria-label="Tiled view"]').click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(page.locator('[data-tile-id]')).toHaveCount(3, { timeout: 20_000 });
   const box = (r: number, c: number) =>
     page.locator(`[data-tile-id][data-row="${r}"][data-col="${c}"]`).first().evaluate((el) => {
@@ -241,7 +242,7 @@ test('tiled view: the corner grip resizes one tile (width vs its row neighbour, 
 
 test('tiled view: drag a tile onto another reorders and a reload keeps it', async ({ page }) => {
   await openSession(page, 'Costacurta');
-  await page.locator('button[aria-label="Tiled view"]').click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(page.locator('[data-tile-id]')).toHaveCount(3, { timeout: 20_000 });
   const before = await page.locator('[data-tile-id]').evaluateAll((els) =>
     els.map((el) => (el as HTMLElement).dataset.tileId),

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { budgetHeadsUp, costRows, localDay, monthOutlook } from '../src/modules/usage/usageOutlook.ts';
+import { localDay, monthOutlook } from '../src/modules/usage/monthOutlook.ts';
+import { budgetHeadsUp, costRows } from '../src/modules/usage/usageOutlook.ts';
 
 const days = (from: string, n: number, cost: number) => {
   const start = new Date(`${from}T12:00:00`);

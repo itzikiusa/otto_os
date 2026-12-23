@@ -8,22 +8,23 @@ test.beforeEach(async ({}, info) => {
 
 test('MCP arrow keys move focus together with the selected tab', async ({ page }) => {
   await page.goto('/#/mcp');
-  // MCP opens on its Overview; Otto's own tools are the next section.
-  const overview = page.getByRole('tab', { name: /^Overview/ });
-  const tools = page.getByRole('tab', { name: 'Tools', exact: true });
-  const profiles = page.getByRole('tab', { name: 'Profiles', exact: true });
-  await overview.focus();
+  // MCP opens on what waits for you; what agents may do is the next section.
+  const requests = page.getByRole('tab', { name: /^Requests/ });
+  const access = page.getByRole('tab', { name: 'Access', exact: true });
+  const connections = page.getByRole('tab', { name: 'Connections', exact: true });
+  await requests.focus();
   await page.keyboard.press('ArrowRight');
-  await expect(tools).toHaveAttribute('aria-selected', 'true');
-  await expect(tools).toBeFocused();
+  await expect(access).toHaveAttribute('aria-selected', 'true');
+  await expect(access).toBeFocused();
   await page.keyboard.press('ArrowRight');
-  await expect(profiles).toHaveAttribute('aria-selected', 'true');
-  await expect(profiles).toBeFocused();
-  await page.keyboard.press('End');
-  // Activity is a legacy deep link. Audit is the last visible tab on the default route.
-  await expect(page.getByRole('tab', { name: 'Audit', exact: true })).toBeFocused();
+  await expect(connections).toHaveAttribute('aria-selected', 'true');
+  await expect(connections).toBeFocused();
   await page.keyboard.press('Home');
-  await expect(overview).toBeFocused();
+  await expect(requests).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(connections).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(requests).toBeFocused();
 });
 
 test('By-user membership load failure blocks role edits and offers Retry', async ({ page }) => {

@@ -234,7 +234,7 @@ test('double-click (checkout) never requests the diff and does not re-read histo
 async function fetchFromMenu(page: Page): Promise<void> {
   const fetch = page.locator('.git-header [data-verb="fetch"]');
   if (await fetch.isVisible()) return fetch.click();
-  await page.locator('.git-header').getByRole('button', { name: 'More actions', exact: true }).click();
+  await page.locator('.git-header').getByRole('button', { name: 'Sync options', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Fetch', exact: true }).click();
 }
 

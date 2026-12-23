@@ -16,9 +16,10 @@ const { threadOrigin, threadParentId, originGroups, EMBEDDED_THREAD_SOURCES } = 
 );
 
 let n = 0;
-const row = (meta: Record<string, unknown>, last = `2026-11-12T10:${String(n % 60).padStart(2, '0')}:00Z`) => ({
+const row = (meta: Record<string, unknown>, started = `2026-11-12T10:${String(n % 60).padStart(2, '0')}:00Z`, last = started) => ({
   id: `t${++n}`,
   title: 'x',
+  created_at: started,
   last_active_at: last,
   archived: false,
   meta,
@@ -62,8 +63,9 @@ test('a thread names the run it belongs to; a personal agent’s run id is not o
   assert.equal(factoryRunId(null), null);
 });
 
-test('groups: Agent runs first, newest first; helpers by label; main threads left out', () => {
-  const old = row({ source: 'personal_agent', run_id: 'r1' }, '2026-11-12T08:00:00Z');
+test('groups: Agent runs first, newest started first; helpers by label; main threads left out', () => {
+  // The older run is the latest to act: it stays under the newer one.
+  const old = row({ source: 'personal_agent', run_id: 'r1' }, '2026-11-12T08:00:00Z', '2026-11-12T12:00:00Z');
   const fresh = row({ source: 'personal_agent', run_id: 'r2' }, '2026-11-12T09:00:00Z');
   const pr = row({ source: 'pr-agent' });
   const conn = row({ source: 'connection-diagnose' });
@@ -76,6 +78,23 @@ test('groups: Agent runs first, newest first; helpers by label; main threads lef
   assert.equal(groups[1].key, 'helpers-pull-requests');
   assert.ok(groups.every((g: { items: { id: string }[] }) => !g.items.some((s) => s.id === mine.id)));
   assert.equal(originGroups([mine]).length, 0);
+});
+
+test('no group and no row of a group moves with activity, status or the order the threads came in', () => {
+  const list = [
+    row({ source: 'connection-diagnose' }), row({ source: 'channel' }), row({ source: 'pr-agent' }), row({ source: 'review' }),
+    row({ source: 'thread_flow', run_id: 'run1' }), row({ source: 'thread_flow', run_id: 'run2' }),
+    row({ source: 'personal_agent', run_id: 'r1' }), row({ source: 'personal_agent', run_id: 'r2' }),
+  ];
+  const shape = (rows: ReturnType<typeof row>[]) =>
+    Array.from(originGroups(rows), (g: { label: string; items: { id: string }[] }) => [g.label, Array.from(g.items, (s) => s.id)]);
+  const [conn, channel, pr, review, run1, run2, r1, r2] = list.map((s) => s.id);
+  const expected = [['Factory runs', [run2, run1]], ['Agent runs', [r2, r1]], ['Pull requests', [review, pr]], ['Connections', [conn]], ['Helpers', [channel]]];
+  assert.deepEqual(shape(list), expected);
+  for (let turn = 1; turn <= list.length; turn++) {
+    const busy = list.map((s, i) => ({ ...s, status: (i + turn) % 2 ? 'working' : 'idle', last_active_at: `2026-11-13T${String((i * turn) % 24).padStart(2, '0')}:00:00Z` }));
+    assert.deepEqual(shape([...busy.slice(turn), ...busy.slice(0, turn)]), expected);
+  }
 });
 
 test('a detached Flow worker still links to its root through metadata', () => {

@@ -190,11 +190,9 @@ async function mockKafka(page: Page, opts: KafkaMockOpts = {}): Promise<void> {
 }
 
 async function openCluster(page: Page, tab?: string): Promise<void> {
-  await page.goto('/#/brokers');
+  await page.goto(`/#/brokers/${kafkaClusterId}`);
   await expect(page.locator('.brokers-page')).toBeVisible({ timeout: 30_000 });
-  await page.locator('.cluster .cn', { hasText: CLUSTER }).first().click();
-  await expect(page.locator('.cluster-head .ph-title')).toBeVisible({ timeout: 15_000 });
-  if (tab) await page.locator('.tabs button', { hasText: tab }).first().click();
+  if (tab) await page.locator('.brokers-page .otab', { hasText: tab }).first().click();
 }
 
 /** Scroll `sel` to its end and wait two frames (the window follows on rAF). */

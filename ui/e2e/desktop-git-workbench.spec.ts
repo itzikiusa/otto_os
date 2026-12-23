@@ -83,10 +83,17 @@ test('a filtered list discloses all hidden included paths and scopes bulk inclus
   await visit(page, '/changes', 1440, 'dark');
   const panel = page.locator('.wip-panel');
   const filter = panel.getByRole('searchbox', { name: 'Filter changed files' });
+  await panel.locator('.wp-name').filter({ hasText: 'diff.ts' }).click();
   await expect(panel.locator('.dfile-head')).toBeVisible();
   await filter.fill('diff.ts');
   await expect(panel.locator('.wp-hidden')).toContainText('1 included file hidden');
-  await expect(panel.getByRole('button', { name: 'Include shown' })).toBeDisabled();
+  const includeShown = async () => {
+    await panel.getByRole('button', { name: 'Commit options', exact: true }).click();
+    return page.locator('.ctx-menu').getByRole('menuitem', { name: 'Include shown', exact: true });
+  };
+  await expect(await includeShown()).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await filter.focus();
   await filter.press('ArrowDown');
   const firstFile = panel.locator('.wp-name').first();
   await expect(firstFile).toBeFocused();
@@ -94,9 +101,10 @@ test('a filtered list discloses all hidden included paths and scopes bulk inclus
   await expect(filter).toBeFocused();
   await filter.fill('parse.rs');
   await expect(panel.locator('.wp-hidden')).toContainText('2 included files hidden');
-  await expect(panel.getByRole('button', { name: 'Include shown' })).toBeEnabled();
+  await expect(await includeShown()).toBeEnabled();
+  await page.keyboard.press('Escape');
   await expect(panel.locator('.wp-diff')).toBeHidden();
-  await expect(panel.locator('.wp-section')).toHaveCount(1);
+  await expect(panel.locator('.wp-name')).toHaveCount(1);
   await capture(page, 'filtered');
   await panel.getByRole('button', { name: 'Show all' }).click();
   await expect(filter).toHaveValue('');
@@ -125,13 +133,13 @@ test('narrow a PR queue to drafts or failing checks and use search by keyboard',
   await expect(list.locator('.pr-row')).toHaveCount(1);
   await expect(list.locator('.pr-row')).toHaveAttribute('data-pr', '49');
   await drafts.click();
-  const failing = list.getByRole('button', { name: 'Failing', exact: true });
+  const failing = list.getByRole('button', { name: /^Failing/ });
   await failing.click();
   await expect(list.locator('.pr-row')).toHaveCount(2);
   await capture(page, 'prs');
   await failing.click();
   const search = list.locator('.pr-search');
-  const review = list.getByRole('button', { name: 'To review' });
+  const review = list.getByRole('button', { name: /^To review/ });
   await review.click();
   await expect(list.locator('.pr-row')).toHaveCount(3);
   await search.fill('is:merged');

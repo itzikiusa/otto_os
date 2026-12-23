@@ -252,7 +252,7 @@ test('the old link format and the inbox row both land on the run page', async ({
   await expect(page.locator(`[data-testid="wf-run-page"][data-run-id="${run}"]`)).toBeVisible({ timeout: 20_000 });
   await runsTab(page);
   await runRow(page, run).getByRole('button').first().click();
-  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
+  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open full run', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`#/workflows/${wf}/runs/${run}$`));
   await expectNoHorizontalOverflow(page);
 });

@@ -20,7 +20,7 @@ function stage() {
     ['hydrateDraft', 'run', 'newAttachments', 'setDraft', 'handoff'], {
       assembleComposerMessage: (text: string, context: unknown[]) => [text, ...context.map((c) => JSON.stringify(c))].join('\n'),
       files, StageAttachments, stageCaps: { images: true }, runtime: true, councilOn: false,
-      hydratedKey: 'a', draftKey: 'a', prompt: 'review this', stageExtrasByKey: new Map(),
+      hydratedKey: 'a', hydratedOf: null, draftKey: 'a', prompt: 'review this', stageExtrasByKey: new Map(),
       untrack: (f: () => unknown) => f(), saveTransientComposerDraft, getTransientComposerDraft, getTransientComposerMode,
       busy: false, blocked: null, terminalReview: false, provider: 'claude', providerReadiness: () => ({ available: true }), ownError: '',
       councilReady: false, selectedModel: null, accountId: '', takesEffort: false,
@@ -43,6 +43,20 @@ test('a project draft remembers its own Plan choice through project and mode cha
   assert.equal(state.interactionMode, 'full');
   clearTransientComposerDrafts();
   assert.equal(getTransientComposerMode('a'), undefined);
+});
+
+test('text typed before the default folder settled stays; a picked folder or another workspace shows its own draft', () => {
+  const { state } = stage();
+  state.hydrateDraft('a', 'w1');
+  state.hydrateDraft('b', 'w1');
+  assert.equal(state.prompt, 'review this');
+  assert.equal(getTransientComposerDraft('a') ?? '', '');
+  state.hydrateDraft('c', null);
+  assert.equal(state.prompt, '');
+  state.hydrateDraft('b', 'w1');
+  assert.equal(state.prompt, 'review this');
+  state.hydrateDraft('d', 'w2');
+  assert.equal(state.prompt, '');
 });
 
 test('a slow file read follows its original draft across project switches', async () => {

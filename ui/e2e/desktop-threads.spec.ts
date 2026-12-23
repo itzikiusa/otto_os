@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openThreadPanel } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Threads experimental workspace (#/threads & #/threads/<sessionId>):
@@ -218,15 +218,14 @@ test('custom sidebar auto-discovers Threads, stage pickers + slash menu work, an
   await page.goto('/#/home');
   await expect(page.locator('.navigator')).toBeVisible({ timeout: 30_000 });
 
-  // Discovered = placed in the sidebar again. With no usage of it yet it may
-  // sit under the one visible "More" row (lib/sidebarMore.ts) — one click.
-  // Both can show at once (Threads in Work AND a More row for the rest), and
-  // the used-lately list lands after first paint and may move Threads under
-  // More, so re-check until the row is on screen.
-  const work = page.getByTestId('sidebar-group-work').getByRole('button', { name: 'Threads', exact: true });
-  const more = page.locator('.navigator').getByRole('button', { name: /^Show \d+ more modules$/ });
-  await expect(work.or(more).first()).toBeVisible();
-  const threadsNav = page.locator('.navigator').getByRole('button', { name: 'Threads', exact: true });
+  // Discovered = placed in the sidebar again, in Work. With no usage of it yet
+  // it may sit under that section's "More" line (lib/sidebarMore.ts) — one
+  // click. The used-lately list lands after first paint and may move Threads
+  // there, so re-check until the row is on screen.
+  const work = page.getByTestId('sidebar-group-work');
+  const more = work.getByTestId('sidebar-more-toggle-work');
+  const threadsNav = work.locator('.nav-item[data-nav-id="threads"]');
+  await expect(threadsNav.or(more).first()).toBeVisible();
   await expect(async () => {
     if (!(await threadsNav.isVisible())) await more.click({ timeout: 2_000 });
     await expect(threadsNav).toBeVisible({ timeout: 2_000 });
@@ -313,14 +312,14 @@ test('strict Threads vs Agents isolation, single pane header, interactive slash 
   await expect(page.getByTestId('threads-breadcrumb')).toContainText('Alpha Architect');
   await expect(paneA.locator('.tp-head')).toHaveCount(0);
   await expect(paneA.locator('.conv-head')).toHaveCount(0);
-  // The right panel starts closed (T3); its toggle opens the surface launcher.
+  // The right panel starts closed (T3); its toggle opens it, and More lists the rest.
   await expect(page.getByTestId('threads-inspector')).toHaveCount(0);
-  await page.getByTestId('open-side-panel').click();
+  await openThreadPanel(page, 'more');
   await expect(page.getByTestId('threads-surface-launcher')).toBeVisible();
-  await expect(page.getByTestId('threads-surface-files')).toBeEnabled();
+  await expect(page.getByTestId('threads-tab-files')).toBeEnabled();
   // Browser opens as an inspector tab — never the shell's Side panel beside
   // the inspector (that was two right columns).
-  await page.getByTestId('threads-surface-browser').click();
+  await page.getByTestId('threads-tab-browser').click();
   const insp = page.getByTestId('threads-inspector');
   await expect(insp.getByRole('tab', { name: 'Browser' })).toHaveAttribute('aria-selected', 'true');
   await expect(insp.locator('.browser')).toBeVisible({ timeout: 15_000 });
@@ -371,26 +370,21 @@ test('multi-session split canvas, pins, file viewer, and peer-to-peer message re
   await expect(canvas.getByTestId(`thread-pane-${sessionB}`)).toBeVisible();
 
   // Open README.md in PandaCode-style file tabs and inspect rendered Markdown.
-  if ((await page.getByTestId('threads-inspector').count()) === 0) {
-    await page.getByTestId('open-side-panel').click();
-  }
-  await page.getByTestId('threads-surface-add').click();
-  await page.getByRole('menuitem', { name: /^Files/ }).click();
+  await openThreadPanel(page, 'files');
   const fileTabs = page.getByTestId('inspector-files-tab');
   await expect(fileTabs).toBeVisible();
   await fileTabs.getByRole('treeitem', { name: 'README.md' }).first().click();
   await expect(fileTabs.getByRole('heading', { name: 'Threads Workspace' })).toBeVisible();
 
-  // Connections joins the + menu only once the thread has touched a
+  // Connections joins More only once the thread has touched a
   // database (MCP DB activity); this seeded thread hasn't. The Terminal is no
-  // longer a surface (it is ⋯ › Terminal drawer), and Peers moved into the
+  // longer in the panel (it is ⋯ › Terminal), and Peers moved into the
   // header's Related threads popover.
   const inspector = page.getByTestId('threads-inspector');
-  await inspector.getByTestId('threads-surface-add').click();
-  const surfaces = page.locator('.ctx-menu');
-  await expect(surfaces.getByRole('menuitem', { name: /^Files/ })).toBeVisible();
-  for (const gone of [/Connections/, /Peers/, /Terminal/]) await expect(surfaces.getByRole('menuitem', { name: gone })).toHaveCount(0);
-  await page.keyboard.press('Escape');
+  await inspector.getByTestId('threads-tab-more').click();
+  const more = inspector.getByTestId('threads-surface-launcher');
+  await expect(more.getByRole('button', { name: /^Side chat/ })).toBeVisible();
+  for (const gone of [/Connections/, /Peers/, /Terminal/]) await expect(more.getByRole('button', { name: gone })).toHaveCount(0);
 
   // Related threads (⋯ › Related threads…) relays a direct message Alpha → Beta.
   await canvas.getByTestId(`thread-pane-${sessionA}`).click();

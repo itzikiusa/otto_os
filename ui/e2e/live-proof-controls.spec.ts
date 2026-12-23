@@ -94,11 +94,11 @@ test('control: a tracked file changed on disk shows in the open repository', asy
   await menu.locator('.ctx-search-input').fill('live-control-repo');
   await menu.getByRole('menuitem', { name: 'live-control-repo' }).first().click();
   const wip = a.page.locator('.wip-row');
-  await expect(wip).toContainText('1 file changed', { timeout: 30_000 });
+  await expect(wip).toContainText('1 uncommitted file', { timeout: 30_000 });
   await prove({
     row: 'B/Git: status of the active repo (control)', what: 'tracked file changed on disk', a,
     change: async () => writeFileSync(join(dir, 'b.txt'), 'two\n'),
-    shows: async () => (await wip.innerText()).includes('2 files changed'),
+    shows: async () => (await wip.innerText()).includes('2 uncommitted files'),
     reads: () => text(wip),
   });
   await a.close();

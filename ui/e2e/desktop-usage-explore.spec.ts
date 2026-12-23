@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { routeUsage, usageSummary } from './usage-page-fixture';
+import { routeUsage, usageMore, usageSummary } from './usage-page-fixture';
 import { expectNoHorizontalOverflow, expectFullyInViewport } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
@@ -16,19 +16,20 @@ test('inspect the busiest day by keyboard, including models below the first 50',
   await page.goto('/#/usage');
   await page.getByRole('button', { name: /^Peak/ }).press('Enter');
   await expect(page.getByRole('combobox', { name: 'Chart day' })).toHaveValue(peak.day);
-  await page.getByRole('button', { name: /^Models on/ }).press('Enter');
-  const detail = page.getByTestId('usage-day-models');
-  await expect(detail.locator('li')).toHaveCount(50);
+  // The table shows that day: its models, the biggest 50 of them first.
+  await page.getByTestId('usage-where-model').press('Enter');
+  const detail = page.getByTestId('usage-models');
+  await expect(detail.locator('.cost-row')).toHaveCount(50);
   const filter = detail.getByRole('searchbox');
   await filter.fill('MODEL-79');
-  await expect(detail.locator('li')).toHaveCount(1);
-  await expect(detail).toContainText('921 tokens');
+  await expect(detail.locator('.cost-row')).toHaveCount(1);
+  await expect(detail.locator('.cost-row .amount')).toHaveText('921');
   await page.getByRole('button', { name: 'Est. cost' }).click();
   await expect(detail).toContainText('$0.01');
   await filter.clear();
   await page.locator('[data-daily-bar][aria-pressed="true"]').press('ArrowLeft');
   await expect(page.getByRole('combobox', { name: 'Chart day' })).toHaveValue(summary.daily[5].day);
-  await expect(detail.locator('li')).toHaveCount(1);
+  await expect(detail.locator('.cost-row')).toHaveCount(1);
   await expect(detail).toContainText('claude-opus');
   expect(calls.some(c => c.endsWith('/usage/report'))).toBe(false);
   await expectNoHorizontalOverflow(page);
@@ -70,7 +71,7 @@ test('report jumps focus into the requested section and keeps wide tables contai
     priced_as_of: '2026-11-01', otto_only: true,
   } }));
   await page.goto('/#/usage');
-  await page.getByRole('button', { name: 'Report', exact: true }).click();
+  await usageMore(page, 'Report…');
   await page.setViewportSize({ width: 390, height: 844 });
   const nav = page.getByRole('navigation', { name: 'Report sections' });
   await nav.getByRole('button', { name: 'By session' }).press('Enter');

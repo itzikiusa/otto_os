@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
-import { daemonCall, seedPolyglotFiles } from './ide-polyglot-fixtures';
+import { daemonCall, expandTreeRoot, seedPolyglotFiles } from './ide-polyglot-fixtures';
 import { apiCtx } from './seed';
 
 // IDE tool windows on a phone and a touch tablet (round 5, IDE-TREE-DOCK):
@@ -83,6 +83,13 @@ test.describe('IDE tool windows on phones and tablets', () => {
       expect((await page.getByTestId('ide-tree-filter').boundingBox())?.width ?? 0, `${p}: filter width`).toBeGreaterThanOrEqual(96);
       await expectFullyInViewport(page, page.getByTestId('ide-project-tree-more').or(page.getByTestId('page-header').first().getByRole('button', { name: 'More actions' })).first(), `${p}: explorer ⋯`);
       await shot(page, `${p}-tree-${scheme}.png`);
+      if (p === 'iphone-portrait') {
+        // The tools are reached from an open file; a project starts with its root folded and none open.
+        await expandTreeRoot(page);
+        const notes = tree.locator('button.tree-item[title="notes"]');
+        if ((await notes.getAttribute('aria-expanded')) !== 'true') await notes.click();
+        await tree.locator('button.tree-item[title="notes/roadmap.md"]').click();
+      }
 
       await showPane(page, 'tools');
       const dock = page.getByTestId('ide-bottom-dock');
@@ -97,13 +104,23 @@ test.describe('IDE tool windows on phones and tablets', () => {
         });
         expect(onTop, `${p}: ${id} is on top`).toBe(true);
       }
-      // No dead band: the selected tab's underline is the header's bottom edge.
-      const gap = await dock.evaluate((el) => {
-        const head = el.querySelector('.dock-header')!.getBoundingClientRect();
-        const tab = el.querySelector('[role="tab"][aria-selected="true"]')!.getBoundingClientRect();
-        return Math.round(head.bottom - tab.bottom);
-      });
-      expect(Math.abs(gap), `${p}: band under the tabs`).toBeLessThanOrEqual(3);
+      if (p === 'iphone-portrait') {
+        // No dead band: the selected tab's underline is the header's bottom edge.
+        const gap = await dock.evaluate((el) => {
+          const head = el.querySelector('.dock-header')!.getBoundingClientRect();
+          const tab = el.querySelector('[role="tab"][aria-selected="true"]')!.getBoundingClientRect();
+          return Math.round(head.bottom - tab.bottom);
+        });
+        expect(Math.abs(gap), `${p}: band under the tabs`).toBeLessThanOrEqual(3);
+      } else {
+        // A tablet: the tabs are pills centred in the bottom row.
+        const off = await page.getByTestId('ide-status-strip').evaluate((el) => {
+          const row = el.getBoundingClientRect();
+          const tab = el.querySelector('[role="tab"][aria-selected="true"]')!.getBoundingClientRect();
+          return Math.round((tab.top - row.top) - (row.bottom - tab.bottom));
+        });
+        expect(Math.abs(off), `${p}: the pill is centred`).toBeLessThanOrEqual(2);
+      }
       await page.getByTestId('ide-dock-tab-git').click();
       const gitView = page.getByTestId('ide-git-changes-view');
       await expect(gitView).toContainText('roadmap.md', { timeout: 15_000 });

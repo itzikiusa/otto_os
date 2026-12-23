@@ -1,7 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx } from './seed';
 import { expectFullyInViewport } from './helpers';
-import { remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
+import { pickCommit, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
 
 // The Agents right panel's Git tab is the Changes view with the commit card
 // on top (P5): a session working in a dirty checkout opens the panel and
@@ -102,7 +102,7 @@ test('a dirty session folder: the Git tab is Changes + the commit card; Commit a
   await expect(card).toBeVisible({ timeout: 20_000 });
   await expectFullyInViewport(page, card, 'commit card');
   await expect(card.getByTestId('commit-card-included')).toHaveText('all files included');
-  await expect(page.locator('[data-wp-section="staged"] .wp-sec-count')).toHaveCount(0);
+  await expect(page.locator('.wip-panel :is(.wp-sec-count, .wp-count)')).toHaveCount(0);
   await expect(card.locator('.subject-input')).toHaveValue('');
   await card.getByRole('button', { name: 'Draft with agent' }).click();
   await expect(card.locator('.subject-input')).toHaveValue('feat: ship the commit card', { timeout: 15_000 });
@@ -131,7 +131,7 @@ test('a dirty session folder: the Git tab is Changes + the commit card; Commit a
   // A file's diff on click.
   await page.locator('.wip-panel').getByText('app.txt', { exact: true }).click();
   await expect(page.locator('.wip-panel .wp-diff')).toBeVisible({ timeout: 15_000 });
-  await card.locator('.wc-commit').click();
+  await pickCommit(page, 'Commit and push');
   await expect.poll(() => remoteSubject(repo), { timeout: 20_000 }).toBe('feat: ship the commit card');
   await expect(page.getByTestId('commit-card-primary')).toHaveAttribute('data-kind', 'create-pr', { timeout: 15_000 });
 

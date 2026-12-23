@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { closeWindows, liveApi, openWindow, prove, text, type Api, type Win } from './live-proof';
+import { threadListAction } from './helpers';
 import { tempDir } from './seed';
 
 // What Threads shows about things outside a thread: files, worktrees, pull
@@ -245,7 +246,8 @@ test('the pull request tab follows the forge: title, checks, a comment, then mer
   const asked = forge.reads;
   await a.page.locator('#threads-insp-tab-changes').click();
   await expect(panel).toBeHidden();
-  await a.page.locator('#threads-insp-tab-pr').click();
+  await a.page.locator('#threads-insp-tab-more').click();
+  await a.page.getByTestId('threads-surface-pr').click();
   await expect(panel).toContainText('Second title');
   await expect(panel).toContainText('Looks right');
   expect(forge.reads).toBe(asked);
@@ -256,8 +258,8 @@ test('the pull request list follows the forge and keeps the search', async ({ br
   const id = await thread('Next to the list');
   const { a, forge, pr } = await mockForge(browser, id, {});
   const side = a.page.getByTestId('threads-sidebar');
-  await side.getByRole('button', { name: 'Threads actions' }).click({ timeout: 30_000 });
-  await a.page.getByRole('menuitem', { name: 'Pull requests' }).click();
+  await expect(side.getByTestId('threads-project-filter')).toBeVisible({ timeout: 30_000 });
+  await threadListAction(a.page, 'Pull requests');
   const list = a.page.getByTestId('threads-prs-view');
   await expect(list).toContainText('First title', { timeout: 30_000 });
   const search = a.page.getByTestId('threads-prs-search');

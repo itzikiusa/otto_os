@@ -106,15 +106,16 @@ test('Needs you expands every source in place', async ({ page }) => {
   const needs = page.locator('[data-card="needs"]');
   // The 7 approvals plus whatever else on the shared e2e daemon needs this
   // workspace (sessions other specs left waiting): 5 rows shown, the rest
-  // behind one "N more" that matches the section's own count.
-  await expect(needs.getByRole('button', { name: /^MCP Approval Approval 3/ })).toBeVisible();
+  // behind one "N more" that matches the headline's count.
+  await expect(needs.getByRole('button', { name: /^Approval 3/ })).toBeVisible();
   const more = needs.getByRole('button', { name: /^\d+ more$/ });
   await expect(more).toBeVisible();
   const count = async (l: import('@playwright/test').Locator) => Number(((await l.textContent()) ?? '').match(/\d+/)?.[0]);
-  await expect.poll(async () => (await count(more)) + 5 - (await count(needs.locator('.sec-count')))).toBe(0);
-  expect(await count(needs.locator('.sec-count'))).toBeGreaterThanOrEqual(7);
+  const headline = page.locator('.today .hello');
+  await expect.poll(async () => (await count(more)) + 5 - (await count(headline))).toBe(0);
+  expect(await count(headline)).toBeGreaterThanOrEqual(7);
   await more.click();
-  await expect(needs.getByRole('button', { name: /^MCP Approval Approval 7/ })).toBeVisible();
+  await expect(needs.getByRole('button', { name: /^Approval 7/ })).toBeVisible();
   await expect(page).toHaveURL(/#\/home$/);
 });
 

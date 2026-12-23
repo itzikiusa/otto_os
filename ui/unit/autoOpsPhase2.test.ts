@@ -11,7 +11,7 @@ import { agentCapabilityChips } from '../src/modules/personal-agents/agentCapabi
 import { normalizePolicyTrace, traceOutcomeTone } from '../src/modules/mcp/policyTrace.ts';
 import { AUTOMATION_DRAFT_KEY, buildAutomationDraft, stageAutomationDraft } from '../src/modules/insights/actionHandoff.ts';
 import { takeStagedGoalDraft } from '../src/modules/workflows/goal/goalDraft.ts';
-import { takeStagedTaskDraft } from '../src/modules/scheduled-tasks/actionDraft.ts';
+import { hasStagedTaskDraft, takeStagedTaskDraft } from '../src/modules/scheduled-tasks/actionDraft.ts';
 
 test('E-15: buildFiresNext merges tasks & agent routines in chronological order and skips paused items', () => {
   const tasks = [
@@ -167,6 +167,7 @@ test('E-22: Insights Action-to-Automation stages and consumes drafts cleanly per
   assert.ok(store.has(AUTOMATION_DRAFT_KEY));
   // Wrong target consumer must leave the draft intact.
   assert.equal(takeStagedTaskDraft(), null);
+  assert.equal(hasStagedTaskDraft(), false);
   const takenLoop = takeStagedGoalDraft();
   assert.ok(takenLoop);
   assert.equal(takenLoop?.title, 'Cut flaky E2E retries');
@@ -181,9 +182,12 @@ test('E-22: Insights Action-to-Automation stages and consumes drafts cleanly per
   );
   stageAutomationDraft(taskPayload);
   assert.equal(takeStagedGoalDraft(), null);
+  // Asking whether one waits leaves it for the form.
+  assert.equal(hasStagedTaskDraft(), true);
   const takenTask = takeStagedTaskDraft();
   assert.equal(takenTask?.title, 'Weekly dependency audit');
   assert.equal(takeStagedTaskDraft(), null);
+  assert.equal(hasStagedTaskDraft(), false);
 });
 
 test('Pause all waits for task discovery and does not claim a complete pause after a failed task load', async () => {

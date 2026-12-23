@@ -4,9 +4,9 @@ import { loadSource } from './sourceHarness.ts';
 import * as livePaths from '../src/lib/gitLivePaths.ts';
 import * as latest from '../src/lib/latest.ts';
 
-// The Git page has no Changes view any more: History's WIP row is the working
-// tree. A remembered "changes" tab, a #/git/<repo>/changes link and an old
-// setSubTab caller all resolve to History (which lands on the WIP row).
+// Changes is a view of its own beside History: a #/git/<repo>/changes link, a
+// setSubTab caller and a remembered "changes" tab all open it, and a repository
+// opened without naming a view still starts on History.
 
 function load(stored: Record<string, string> = {}) {
   const storage = new Map(Object.entries(stored));
@@ -25,20 +25,23 @@ function load(stored: Record<string, string> = {}) {
   return { git, storage };
 }
 
-test('a link or caller naming the old Changes tab opens History', () => {
+test('a link or caller naming Changes opens Changes, and History stays the default', () => {
   const { git } = load();
   git.openRepoTab('A', 'changes');
-  assert.equal(git.subTabFor('A'), 'graph');
+  assert.equal(git.subTabFor('A'), 'changes');
   git.setSubTab('A', 'prs');
+  assert.equal(git.subTabFor('A'), 'prs');
   git.setSubTab('A', 'changes');
-  assert.equal(git.subTabFor('A'), 'graph');
+  assert.equal(git.subTabFor('A'), 'changes');
+  git.openRepoTab('B');
+  assert.equal(git.subTabFor('B'), 'graph');
 });
 
-test('a remembered "changes" tab restores as History', () => {
+test('a remembered "changes" tab restores as Changes', () => {
   const { git, storage } = load({ otto_git_open_tabs: JSON.stringify({ openRepoIds: ['A', 'B'], activeRepoId: 'A', sub: { A: 'changes', B: 'review' } }) });
   git.allRepos = [{ id: 'A', name: 'a', path: '/w/a' }, { id: 'B', name: 'b', path: '/w/b' }];
   git.restoreOpenTabs();
-  assert.equal(git.subTabFor('A'), 'graph');
+  assert.equal(git.subTabFor('A'), 'changes');
   assert.equal(git.subTabFor('B'), 'review');
-  assert.equal(JSON.parse(storage.get('otto_git_open_tabs')!).sub.A, 'graph', 'the stale value is rewritten, not kept');
+  assert.equal(JSON.parse(storage.get('otto_git_open_tabs')!).sub.A, 'changes', 'the saved view is kept');
 });

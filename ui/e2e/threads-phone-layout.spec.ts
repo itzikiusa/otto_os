@@ -251,7 +251,7 @@ test('phone: the ⋯ menu is an opaque surface over the conversation', async ({ 
   expect(bg.bg.startsWith('rgba') && !bg.bg.endsWith(', 1)'), `opaque menu (${bg.bg})`).toBe(false);
   expect(bg.blur).toBe('none');
   // A checkable row with an icon has no empty check column before its icon.
-  const terminal = menu.getByRole('menuitemcheckbox', { name: /Terminal drawer/ });
+  const terminal = menu.getByRole('menuitemcheckbox', { name: /^Terminal/ });
   if (await terminal.count()) await expect(terminal.locator('.ctx-icon-gap')).toHaveCount(0);
   await shot(page, 'menu', ['light', 'dark']);
   await page.keyboard.press('Escape');

@@ -127,7 +127,7 @@ test('api: single-agent run skips the summarizer; refine registers a session', a
 
 test('ui: docs-agents panel runs and shows per-agent rows', async ({ page }) => {
   await openPage(page, 'vault');
-  await page.locator('button[title^="Docs agent"]').click();
+  await page.getByRole('tab', { name: 'Docs agent', exact: true }).click();
 
   const panel = page.locator('.docs-agents');
   await expect(panel).toBeVisible({ timeout: 15_000 });
@@ -268,7 +268,7 @@ test('ui: optional reviewers submit exact config and show the live review round'
   );
 
   await openPage(page, 'vault');
-  await page.locator('button[title^="Docs agent"]').click();
+  await page.getByRole('tab', { name: 'Docs agent', exact: true }).click();
   const panel = page.locator('.docs-agents');
   await expect(panel).toBeVisible({ timeout: 15_000 });
   await panel.locator('textarea').fill('No-review payload');

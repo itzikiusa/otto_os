@@ -28,8 +28,7 @@ async function openTopics(page: Page, readOnly = false, empty = false) {
       ],
     } }));
   }
-  await page.goto('/#/brokers');
-  await page.locator('.cluster', { hasText: seed.clusterName }).locator('[data-side-row]').click();
+  await page.goto(`/#/brokers/${seed.clusterId}`);
   await page.getByRole('tab', { name: 'Topics', exact: true }).click();
 }
 

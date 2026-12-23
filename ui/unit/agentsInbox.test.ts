@@ -78,18 +78,29 @@ test('a session is named by its workspace, and a scratch session by "No workspac
 
 test('recent activity: needs you, working, idle, then done; newest first within each status', () => {
   const status: Record<string, SessionListStatus> = { a: 'idle', b: 'working', c: 'done', d: 'needs', e: 'idle', f: 'done', g: 'working' };
-  const list = [s('a', old), s('b', old), s('c', old), s('d', old), s('e', latest), s('f', latest), s('g', recent)];
+  const list = [s('a', old), s('b', old), s('c', old), s('d', old), s('e', latest), s('f', latest), s('g', recent)].map((x) => ({ ...x, workspace_id: 'w1' }));
   const [group] = groupAgentSessions(list, (x) => status[x.id], 'single', 'w1', false, undefined, 'recent');
-  assert.equal(group.kind, 'flat');
+  assert.deepEqual([group.kind, group.key], ['workspace', 'w1']);
   assert.deepEqual(group.sessions.map((x) => x.id), ['d', 'g', 'b', 'e', 'a', 'f', 'c']);
 });
 
-test('six working sessions are the flat list itself', () => {
-  const list = ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => s(id));
+test('six working sessions are one list, in order, under their workspace', () => {
+  const list = ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => s(id, undefined, inWorkspace('w1')));
   const groups = groupAgentSessions(list, () => 'working', 'single', 'w1');
   assert.equal(groups.length, 1);
-  assert.equal(groups[0].kind, 'flat');
+  assert.deepEqual([groups[0].kind, groups[0].key], ['workspace', 'w1']);
   assert.deepEqual(groups[0].sessions, list);
+});
+
+test('one workspace shown: its heading stays above its rows in every order, "No workspace" last', () => {
+  const list = [s('x', latest, inWorkspace(SCRATCH_ID)), s('a', old, inWorkspace('w1')), s('b', recent, inWorkspace('w1'))];
+  const name = (id: string) => (id === SCRATCH_ID ? 'No workspace' : 'otto_os');
+  const shown = (keep: boolean, order: 'fixed' | 'recent') => groupAgentSessions(list, (x) => (x.id === 'a' ? 'needs' : 'idle'), 'single', 'w1', keep, name, order)
+    .map((g) => [g.kind, g.key, g.sessions.map((x) => x.id)]);
+  const under = (rows: string[]) => [['workspace', 'w1', rows], ['workspace', SCRATCH_ID, ['x']]];
+  assert.deepEqual(shown(false, 'fixed'), under(['b', 'a']));
+  assert.deepEqual(shown(false, 'recent'), under(['a', 'b']), 'the person asked for activity: what needs them leads');
+  assert.deepEqual(shown(true, 'fixed'), under(['a', 'b']), 'a manual or token order is kept as given');
 });
 
 test('an explicit manual or token sort keeps its input order whatever the status in single-workspace scope', () => {
@@ -284,10 +295,10 @@ test('agentsInboxState reads localStorage once per key, not on every preferences
   let reads = 0;
   const store = new Map<string, string>([['otto_agents_inbox:user-a', JSON.stringify({ hideThreads: true })]]);
   const inbox = loadSource(
-    new URL('../src/modules/agents/agentsInboxState.svelte.ts', import.meta.url),
+    new URL('../src/lib/stores/agentsInboxState.svelte.ts', import.meta.url),
     {
-      '../../lib/storage': { lsGet: (k: string) => { reads++; return store.get(k) ?? null; }, lsSet: (k: string, v: string) => void store.set(k, v) },
-      '../../lib/stores/auth.svelte': { auth: { me: { id: 'user-a' } } },
+      '../storage': { lsGet: (k: string) => { reads++; return store.get(k) ?? null; }, lsSet: (k: string, v: string) => void store.set(k, v) },
+      './auth.svelte': { auth: { me: { id: 'user-a' } } },
     },
     {},
     { relative: true },
@@ -320,13 +331,13 @@ test('agentsInboxState persists hideThreads per signed-in user alongside groupBy
   const auth = { me: { id: 'user-a' } as { id: string } | null };
   const loadInboxState = () =>
     loadSource(
-      new URL('../src/modules/agents/agentsInboxState.svelte.ts', import.meta.url),
+      new URL('../src/lib/stores/agentsInboxState.svelte.ts', import.meta.url),
       {
-        '../../lib/storage': {
+        '../storage': {
           lsGet: (k: string) => store.get(k) ?? null,
           lsSet: (k: string, v: string) => { store.set(k, v); },
         },
-        '../../lib/stores/auth.svelte': { auth },
+        './auth.svelte': { auth },
       },
       {},
       { relative: true },
@@ -417,15 +428,24 @@ test('hideThreads excludes runtime threads from live list, workspace counts, His
 test('the filter menu offers the sorts its grouping allows, and Hide threads', () => {
   const calls: unknown[] = [];
   const state: AgentsSort = { grouping: 'workspace', mode: 'fixed', hideThreads: false };
-  const items = (patch: Partial<AgentsSort> = {}, canUsage = false) => sortMenuItems({ ...state, ...patch, needsOnly: false, canUsage }, {
+  const items = (patch: Partial<AgentsSort> = {}, canUsage = false, selecting: boolean | null = false) => sortMenuItems({ ...state, ...patch, needsOnly: false, canUsage, selecting }, {
     setMode: (mode) => calls.push(mode), reset: () => calls.push('reset'), groupBy: (by) => calls.push(['group', by]),
     needsOnly: (on) => calls.push(['needs', on]), hideThreads: (on) => calls.push(['hide', on]),
+    select: (on) => calls.push(['select', on]),
   });
   const hide = items().find((i) => i.label === 'Hide threads');
   assert.equal(hide?.checked, false);
   hide?.action?.();
   items().find((i) => i.label === 'Only what needs you')?.action?.();
   assert.deepEqual(calls, [['hide', true], ['needs', true]]);
+  // Select mode is here in every grouping; it says how to leave while it is on.
+  for (const grouping of ['workspace', 'status', 'none', 'single'] as const) {
+    calls.length = 0;
+    items({ grouping }).find((i) => i.label === 'Select sessions')?.action?.();
+    items({ grouping }, false, true).find((i) => i.label === 'Done selecting')?.action?.();
+    assert.deepEqual(calls, [['select', true], ['select', false]], grouping);
+  }
+  assert.ok(!items({}, false, null).some((i) => /select/i.test(i.label ?? '')), 'nothing to select, no row for it');
   assert.ok(!items().some((i) => /workspaces?$/i.test(i.label ?? '') && !i.label?.startsWith('Group by')), 'the workspace scope is a switch above the list, not a menu item');
   // Rows under workspace headings have one order. Without them, it is a choice.
   const sorts = (list: ReturnType<typeof items>) => list.map((i) => i.label).filter((l) => l?.startsWith('Sort: '));
@@ -448,7 +468,7 @@ test('AgentsPage openNextNeedsYou skips hidden threads', async () => {
   const navigated: string[] = [];
   const toastsInfo: string[] = [];
   let ensuredFeeds = 0;
-  const pageCtx = componentFunctions(new URL('../src/modules/agents/AgentsPage.svelte', import.meta.url), ['openNextNeedsYou'], {
+  const pageCtx = componentFunctions(new URL('../src/modules/agents/AgentsPage.svelte', import.meta.url), ['attentionPool', 'openNextNeedsYou'], {
     agentsInboxState: { hideThreads: true },
     rt: { rows: () => [thread1] },
     nav: { threadClass: () => 'needs', threadLastKnownState: () => ({ key: 'needs' }) },

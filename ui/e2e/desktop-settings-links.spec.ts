@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, threadListAction } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -113,8 +113,7 @@ test('the command bar opens the font control and Back returns to the calling pag
 
 test('Threads settings can focus a font in its sheet without changing the underlying route', async ({ page }) => {
   await page.goto('/#/threads');
-  await page.getByTestId('threads-sidebar-more').click();
-  await page.getByRole('menuitem', { name: /Threads settings/ }).click();
+  await threadListAction(page, /Threads settings/);
   const sheet = page.getByTestId('threads-settings-sheet');
   await expect(sheet).toBeVisible();
   const before = page.url();

@@ -33,7 +33,7 @@ test('a failed SSH connection opens an embedded, approval-required diagnosis thr
   await expect(aside).toContainText(`Diagnosing ${f.name}`);
   const draft = aside.getByTestId('embedded-runtime-draft');
   await expect(draft.getByTestId('picker-agent')).toBeVisible();
-  await expect(draft.getByTestId('runtime-access')).toContainText('Supervised');
+  await expect(draft.getByTestId('runtime-access')).toContainText('Asks before acting');
   await draft.getByRole('button', { name: 'Start the diagnosis' }).click();
   await expect(aside.locator('[data-testid="runtime-thread-rt-diag-1"]')).toBeVisible({ timeout: 15_000 });
   expect(page.url()).toBe(before);

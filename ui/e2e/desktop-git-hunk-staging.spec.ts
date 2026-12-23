@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { openPage } from './helpers';
+import { pickDiffOption } from './git-commit-card-fixture';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Hunk / line staging on the WIP panel (R3, desktop-browser only).
@@ -56,7 +57,7 @@ async function seedRepo(
   return { dir, repoId };
 }
 
-/** Open the repo tab, select the WIP row, click `path` → its diff is shown. */
+/** Open the repo tab, then Changes from History's first row → `path`'s diff is shown. */
 async function openWipFile(page: Page, name: string, path: string) {
   await openPage(page, 'git');
   const existingTab = page.locator('.git-tab-name', { hasText: name });
@@ -69,21 +70,23 @@ async function openWipFile(page: Page, name: string, path: string) {
     await menu.getByRole('menuitem', { name }).first().click();
   }
   await expect(page.locator('.rv-tabs')).toBeVisible();
-  // Select the WIP row in History and every
-  // change virtually included; the open diff says how to get hunk tools
-  // (Pick hunks leaves every file out, so single hunks can be staged).
+  // Every change counts as included, so a hunk offers to be left out;
+  // Pick hunks leaves every file out, so single hunks can be included.
   const wipRow = page.locator('.wip-row');
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await expect(wipRow).toBeVisible({ timeout: 15_000 });
   await wipRow.click();
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   const panel = page.locator('.wip-panel');
   await expect(panel).toBeVisible();
   // The first file's diff opened with the panel (each seed has one file).
   await expect(panel.locator('.wp-diff')).toContainText(path);
-  await expect(panel.locator('.hunk-header').getByRole('button', { name: 'Stage hunk' })).toHaveCount(0);
-  await panel.locator('.wp-diff').getByRole('button', { name: 'Pick hunks' }).click();
+  await expect(panel.locator('.hunk-header').getByRole('button', { name: 'Include this part' })).toHaveCount(0);
+  await expect(panel.locator('.hunk-header').getByRole('button', { name: 'Leave this part out' }).first()).toBeVisible();
+  await pickDiffOption(page, 'Pick hunks');
   await expect(panel.getByTestId('commit-card-included')).toHaveText(/^0 of /);
-  await expect(panel.locator('.wp-diff').getByRole('button', { name: 'Pick hunks' })).toHaveCount(0);
+  await panel.locator('.wp-diff').getByRole('button', { name: 'Diff options', exact: true }).click();
+  await expect(page.locator('.ctx-menu').getByRole('menuitem', { name: 'Close diff' })).toBeVisible();
+  await expect(page.locator('.ctx-menu').getByRole('menuitem', { name: 'Pick hunks' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
   return panel;
 }
 
@@ -100,15 +103,15 @@ test('stage one of two hunks → commit → the other hunk stays in WIP', async 
   // Two separated hunks, each with its own actions.
   const headers = panel.locator('.hunk-header');
   await expect(headers).toHaveCount(2);
-  await headers.first().getByRole('button', { name: 'Stage hunk' }).click();
+  await expect(headers.first()).toContainText(/Lines? \d+/);
+  await headers.first().getByRole('button', { name: 'Include this part' }).click();
 
-  // The file is now in BOTH trees — that is what "partial" means (so the badge
-  // renders on the row in each tree).
+  // Part of the file is staged and part is not: one row that says so.
   await expect(panel.getByTestId('wip-partial').first()).toBeVisible({ timeout: 10_000 });
   await expect(panel.locator('.wp-diff')).toBeVisible();
 
   const commitBtn = panel.locator('.btn.primary');
-  await expect(commitBtn).toContainText('Commit (1)');
+  await expect(commitBtn).toContainText('Commit 1 file');
   await panel.locator('.subject-input').fill('feat: only the first hunk');
   await commitBtn.click();
 
@@ -132,7 +135,7 @@ test('discard one hunk restores only that hunk and keeps a backup in Recovery', 
   );
   const panel = await openWipFile(page, name, 'two.txt');
 
-  await panel.locator('.hunk-header').first().getByRole('button', { name: 'Discard hunk' }).click();
+  await panel.locator('.hunk-header').first().getByRole('button', { name: 'Discard this part' }).click();
   const sheet = page.locator('.sheet');
   await expect(sheet).toContainText('backup is kept in Recovery');
   // WIP is already visible before the command. Wait for this repository's
@@ -143,8 +146,7 @@ test('discard one hunk restores only that hunk and keeps a backup in Recovery', 
   expect((await discarded).ok()).toBe(true);
 
   // Only hunk 1 is reverted; hunk 2's change is untouched.
-  await expect(page.locator('.wip-row')).toBeVisible({ timeout: 15_000 });
-  await expect(panel.locator('.hunk-header')).toHaveCount(1);
+  await expect(panel.locator('.hunk-header')).toHaveCount(1, { timeout: 15_000 });
   const after = readFileSync(join(dir, 'two.txt'), 'utf8');
   expect(after).toBe(lines(false).replace('line 15\n', 'LINE FIFTEEN\n'));
   expect(after).toContain('LINE FIFTEEN\n');
@@ -172,7 +174,7 @@ test('a CRLF file staged by hunk leaves no follow-up worktree diff', async ({ pa
   );
   const panel = await openWipFile(page, name, 'crlf.txt');
 
-  await panel.locator('.hunk-header').first().getByRole('button', { name: 'Stage hunk' }).click();
+  await panel.locator('.hunk-header').first().getByRole('button', { name: 'Include this part' }).click();
   await expect(panel.getByTestId('wip-partial')).toHaveCount(0, { timeout: 10_000 });
 
   // A patch rebuilt from the `\r`-stripping parser would stage LF content and
@@ -205,7 +207,7 @@ test('same-coordinate edit after rendering rejects the stale hunk token', async 
     await route.continue();
   });
   const response = page.waitForResponse(r => r.url().endsWith(`/repos/${repoId}/stage-hunk`));
-  await panel.locator('.hunk-header').first().getByRole('button', { name: 'Stage hunk' }).click();
+  await panel.locator('.hunk-header').first().getByRole('button', { name: 'Include this part' }).click();
   expect((await response).status()).toBe(409);
   expect(gitOut(dir, 'diff', '--cached')).toBe('');
   expect(readFileSync(join(dir, 'two.txt'), 'utf8')).toBe(updated);
