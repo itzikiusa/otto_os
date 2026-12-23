@@ -37,7 +37,8 @@ async function place(page: Page): Promise<Place> {
   };
   const root = join(base, 'ws');
   const app = repo(join(root, 'app'));
-  const elsewhere = join(base, 'elsewhere');
+  // Deep enough that a search below the temporary folder, where other specs keep repositories, misses it.
+  const elsewhere = join(base, 'a', 'b', 'elsewhere');
   const lib = repo(join(elsewhere, 'payments', `checkout-gateway-${id}`));
   const { ctx, base: at } = await apiCtx();
   const api = `${at}/api/v1`;

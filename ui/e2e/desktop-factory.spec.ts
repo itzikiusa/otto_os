@@ -588,7 +588,7 @@ test('an item a restart paused has Resume on its row and is one that needs you; 
   await expect(needs.getByTestId('queue-row-F-7')).toContainText('Otto restarted while it ran. Resume it to go on.', { timeout: 20_000 });
   await expect(needs.getByTestId('queue-resume-F-7')).toHaveText('Resume');
   await expect(page.getByTestId('queue-row-F-9')).toContainText('1 working, 1 waiting for you (holds a slot)');
-  await expect(page.getByTestId('nav-factory').or(page.getByRole('button', { name: /^Factory/ })).first()).toContainText('1');
+  await expect(page.getByTestId('nav-factory').or(page.getByRole('button', { name: /^Factory(?!.*switch workspace)/ })).first()).toContainText('1');
   await shot(page, 'paused-by-restart');
 });
 
