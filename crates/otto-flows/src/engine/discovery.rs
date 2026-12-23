@@ -304,17 +304,15 @@ impl Stage<'_> {
     pub(super) async fn discover(&self) -> Result<Option<String>> {
         let config = &self.run.config;
         let passes = config.discovery_passes;
-        let mut roles = vec![config.roles.planner.clone()];
+        let scanner = config.roles.get(AgentRole::Scanner);
+        let mut roles = vec![scanner.clone()];
         if self.spec.multi_model {
             roles.extend(config.extra_planners.iter().cloned());
         }
         // Honor explicit role picks. A discovery target with a single
         // planner fans that same model out across complementary lenses.
         if roles.len() == 1 {
-            roles.resize(
-                self.parallel_agents().min(LENSES.len()),
-                config.roles.planner.clone(),
-            );
+            roles.resize(self.parallel_agents().min(LENSES.len()), scanner.clone());
         }
         let width = roles.len();
         let parallel = self.linked_parallel_agents().await;

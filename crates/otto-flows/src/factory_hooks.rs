@@ -147,6 +147,15 @@ pub struct Pick {
     pub problem: Option<String>,
 }
 
+/// The lighter model a start gives an empty collector, when there is one.
+pub async fn light_collector(
+    service: &FlowsService,
+    wid: &Id,
+    roles: &FlowRoles,
+) -> Option<FlowRoleAssignment> {
+    crate::plan::collector(service, wid, &roles.planner).await
+}
+
 /// `role` looked up as a start does (provider and model filled in).
 pub async fn pick(service: &FlowsService, wid: &Id, role: &FlowRoleAssignment) -> Pick {
     let (assignment, problem) = match service.executor.resolve(wid, role).await {

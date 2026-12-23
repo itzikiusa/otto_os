@@ -537,6 +537,7 @@ impl Stage<'_> {
         let folder = (self.service.worktrees.join(&self.run.id)).join("facts");
         let cwd = self.subdir(&folder);
         let mut call = Call::new(AgentRole::Scanner, &key, &prompt)
+            .assignment(self.run.config.roles.collecting().clone())
             .budget(COLLECTOR_SECS)
             .otto_tools(who.reach == Reach::Otto);
         if let Some(stamp) = &stamp {

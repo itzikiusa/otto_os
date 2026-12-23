@@ -2,12 +2,12 @@
 
 use otto_core::{Error, Id, Result};
 use otto_flows::factory_hooks as hooks;
-use otto_flows::types::{FlowPreset, FlowRoleAssignment};
+use otto_flows::types::FlowPreset;
 use serde_json::json;
 
 use crate::config::Choices;
 use crate::place::Asker;
-use crate::plan::{ROLES, assigned};
+use crate::plan::ROLES;
 use crate::service::Factory;
 use crate::types::*;
 
@@ -75,19 +75,11 @@ impl Factory {
             for (flow, kinds) in &flows {
                 let used = role == "planner"
                     || (flow.config.steps.iter().filter(|s| s.enabled))
-                        .any(|s| hooks::step_roles(s.kind).contains(&role));
+                        .any(|s| hooks::step_roles(s).contains(&role));
                 if !used {
                     continue;
                 }
-                let roles = &flow.config.roles;
-                // Checks go to the skeptic's model unless they have their own.
-                let named = assigned(roles, role) != &FlowRoleAssignment::default();
-                let from = if role == "verifier" && !named {
-                    "skeptic"
-                } else {
-                    role
-                };
-                let pick = hooks::pick(self.flows(), wid, assigned(roles, from)).await;
+                let (pick, _) = self.role_pick(wid, &flow.config.roles, role).await;
                 rows.push(RoleInFlow {
                     flow_id: flow.id.clone(),
                     flow_name: flow.name.clone(),

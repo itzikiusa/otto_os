@@ -141,6 +141,12 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
         cancel: CancelSignal,
     ) -> Result<AgentOutput>;
 
+    /// The model of `provider` that looks up facts as well as its flagship and
+    /// costs less, when it is known and enabled.
+    async fn lighter(&self, _provider: &str) -> Option<String> {
+        None
+    }
+
     /// Maximum open children in a group. Detached worktrees do not use a slot.
     async fn linked_capacity(&self) -> usize {
         usize::MAX
@@ -410,6 +416,17 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             model,
             effort: role.effort.clone(),
         })
+    }
+
+    async fn lighter(&self, provider: &str) -> Option<String> {
+        let registry = self.manager.providers();
+        if registry.cli_family(provider) != "claude" {
+            return None;
+        }
+        let catalog = probe_provider_models_cached(&ModelProbe::for_registry(registry)).await;
+        (catalog.get(provider)?.iter())
+            .find(|option| option.id == LIGHT_CLAUDE)
+            .map(|option| option.id.clone())
     }
 
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -896,6 +913,10 @@ impl Drop for PeerCleanup {
 }
 
 /// The first catalog model that is not a lower tier, else the catalog's first.
+/// Tested as a fact collector. The next lighter model named a wrong origin
+/// commit and was slower on files.
+const LIGHT_CLAUDE: &str = "claude-sonnet-5-6";
+
 fn flagship_model<'a>(models: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let models: Vec<&str> = models.collect();
     let flagship = models.iter().copied().find(|id| {

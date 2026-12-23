@@ -8997,8 +8997,12 @@ verification and review batches respect `thread_max_linked_open`.
 A token budget serializes unsettled turns. Completed workers release their
 linked slots and keep their receipts across retries.
 The role keys are `planner`, `plan_reviewer`, `implementer`, `task_reviewer`,
-`lens_reviewer`, `skeptic`, `fixer`, `summarizer` and `verifier` (runs as a
-skeptic agent; an empty pick falls back to `skeptic`). Session mode is `new`
+`lens_reviewer`, `skeptic`, `fixer`, `summarizer`, `verifier` (runs as a
+skeptic agent; an empty pick falls back to `skeptic`), `scanner` (the `scan`
+steps; an empty pick falls back to `planner`) and `collector` (the
+`collect_facts` step, runs as a scanner agent; an empty pick takes the lighter
+model of the planner's provider when that is known and enabled, for Claude
+`claude-sonnet-5-6`, else falls back to `planner`). Session mode is `new`
 (default) or `reuse`. Steps carry `key`, `title`, `kind`, `enabled`,
 `skippable`, `delegate_to_ai`, `multi_model`, `budget_secs`, and
 `description`. Kinds are `plan`, `plan_review`, `scan`, `task_list`,

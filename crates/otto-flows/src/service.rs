@@ -457,6 +457,18 @@ impl FlowsService {
                 *role = value;
             }
         }
+        let facts = |s: &FlowStepSpec| s.enabled && s.key == crate::engine::FACTS_STEP;
+        if config.steps.iter().any(facts)
+            && config.roles.collector == FlowRoleAssignment::default()
+            && let Some(light) = Box::pin(crate::plan::collector(
+                self,
+                &workspace,
+                &config.roles.planner,
+            ))
+            .await
+        {
+            config.roles.collector = light;
+        }
         let mut skills = config.skills.clone();
         skills.extend(req.skills);
         let mut seen = HashSet::new();

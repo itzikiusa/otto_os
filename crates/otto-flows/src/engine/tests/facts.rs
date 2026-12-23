@@ -255,3 +255,38 @@ async fn a_secret_never_reaches_the_sheet_or_a_prompt() {
         assert!(!saved.to_string().contains(KEY), "{saved}");
     }
 }
+
+/// Empty picks: the collector takes the lighter model of the planner's
+/// provider, the scanner the planner's; their own picks win.
+#[tokio::test]
+async fn scanner_and_collector_have_models_of_their_own() {
+    let opus = json!({"provider": "claude", "model": "opus"});
+    let other = json!({"provider": "other", "model": "big"});
+    for (roles, collects, scans) in [
+        (json!({"planner": opus}), "claude-light", "opus"),
+        (json!({"planner": other}), "big", "big"),
+        (
+            json!({"planner": opus, "collector": other, "scanner": {"provider": "claude", "model": "mid"}}),
+            "big",
+            "mid",
+        ),
+    ] {
+        let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
+            Some(_) => answer("GOOD", "a.txt:1", "base"),
+            None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("files", &["a?"])]),
+            None => json!({"summary": "ok"}),
+        });
+        let steps = vec![
+            facts_step(),
+            step("scan", StepKind::Scan),
+            step("plan", StepKind::Plan),
+        ];
+        let (done, _) = finished(&executor, steps, json!({"roles": roles})).await;
+        let calls = executor.calls.lock().unwrap();
+        let models: Vec<_> = (calls.iter())
+            .map(|t| t.assignment.model.as_deref().unwrap())
+            .collect();
+        let lead = done.run.config.roles.planner.model.as_deref().unwrap();
+        assert_eq!(models, [lead, collects, scans, lead]);
+    }
+}

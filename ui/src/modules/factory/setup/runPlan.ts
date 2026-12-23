@@ -64,7 +64,7 @@ export function planFromPreview(p: FactoryPreview): RunPlan {
 
 /** The roles at work in a step (otto-flows plan.rs `step_roles`). */
 const STEP_ROLES: Record<string, readonly string[]> = {
-  plan: ['planner'], scan: ['planner'], task_list: ['planner'], plan_review: ['plan_reviewer'], implement: ['implementer', 'fixer'], verify_gate: ['verifier'], task_review: ['task_reviewer'],
+  plan: ['planner'], scan: ['scanner'], task_list: ['planner'], plan_review: ['plan_reviewer'], implement: ['implementer', 'fixer'], verify_gate: ['verifier'], task_review: ['task_reviewer'],
   summary: ['summarizer'], final_summary: ['summarizer'], full_review: ['lens_reviewer', 'skeptic'], verify_findings: ['skeptic'], fix_loop: ['fixer', 'lens_reviewer', 'skeptic'],
 };
 
@@ -72,12 +72,13 @@ const STEP_ROLES: Record<string, readonly string[]> = {
 export function planFromConfig(c: FlowPresetConfig, changes: readonly string[], modelWords: (a: FlowPresetConfig['roles']['planner'] | null | undefined) => string): RunPlan {
   const fill = DEPTH_FILL[c.depth ?? 'standard'];
   const mine = (path: string): boolean => changes.some((k) => k === path || k.startsWith(`${path}.`));
-  const working = new Set(['planner', ...c.steps.filter((x) => x.enabled).flatMap((x) => STEP_ROLES[x.kind] ?? [])]);
+  const working = new Set(['planner', ...c.steps.filter((x) => x.enabled).flatMap((x) => (x.key === 'collect_facts' ? ['collector'] : (STEP_ROLES[x.kind] ?? [])))]);
   return {
     steps: c.steps.filter((s) => s.enabled).map((s) => flowStepWord(s.title)),
     // A run's settings keep the models, not who chose them: only the item's own are known.
     team: ROLE_INFO.filter((r) => working.has(r.role)).map(({ role, label }) => {
-      const a = role === 'verifier' && !c.roles[role]?.provider && !c.roles[role]?.model ? c.roles.skeptic : c.roles[role];
+      const other = role === 'verifier' ? c.roles.skeptic : role === 'scanner' || role === 'collector' ? c.roles.planner : undefined;
+      const a = other && !c.roles[role]?.provider && !c.roles[role]?.model ? other : c.roles[role];
       return { role, label, model: modelWords(a), effort: a?.effort ?? null, source: mine(`roles.${role}`) ? 'item' : '' };
     }),
     limits: limitRows({

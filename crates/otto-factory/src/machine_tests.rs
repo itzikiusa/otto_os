@@ -1020,9 +1020,11 @@ fn a_plan_is_shown_whole_and_a_huge_one_ends_on_a_line() {
     let mut s = snap(RunStatus::WaitingInput);
     let row = "| `src/cli.js` | parse the flag |\n";
     let table = row.repeat(300);
-    s.steps[0].output_summary = Some(table.clone());
+    let plan = s.steps.iter().position(|x| x.step_key == "plan");
+    let plan = plan.unwrap();
+    s.steps[plan].output_summary = Some(table.clone());
     assert_eq!(crate::mapping::plan(&s).approach, Some(table));
-    s.steps[0].output_summary = Some(row.repeat(3_000));
+    s.steps[plan].output_summary = Some(row.repeat(3_000));
     let cut = crate::mapping::plan(&s).approach.unwrap();
     assert!(cut.len() < 66_000);
     let (kept, note) = cut.rsplit_once("\n\n").unwrap();

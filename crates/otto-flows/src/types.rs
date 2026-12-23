@@ -294,12 +294,18 @@ pub struct FlowRoles {
     pub summarizer: FlowRoleAssignment,
     /// Runs as `AgentRole::Skeptic`; empty falls back to `skeptic`.
     pub verifier: FlowRoleAssignment,
+    /// Reads and measures before the plan; empty falls back to `planner`.
+    pub scanner: FlowRoleAssignment,
+    /// Collects facts (runs as `AgentRole::Scanner`); empty takes the lighter
+    /// model of the planner's provider, else falls back to `planner`.
+    pub collector: FlowRoleAssignment,
 }
 
 impl FlowRoles {
     pub(crate) fn get(&self, role: AgentRole) -> &FlowRoleAssignment {
         match role {
-            AgentRole::Conductor | AgentRole::Planner | AgentRole::Scanner => &self.planner,
+            AgentRole::Conductor | AgentRole::Planner => &self.planner,
+            AgentRole::Scanner => own_or(&self.scanner, &self.planner),
             AgentRole::PlanReviewer => &self.plan_reviewer,
             AgentRole::Implementer => &self.implementer,
             AgentRole::TaskReviewer => &self.task_reviewer,
@@ -308,6 +314,22 @@ impl FlowRoles {
             AgentRole::Fixer => &self.fixer,
             AgentRole::Summarizer => &self.summarizer,
         }
+    }
+
+    /// Who collects facts.
+    pub(crate) fn collecting(&self) -> &FlowRoleAssignment {
+        own_or(&self.collector, &self.planner)
+    }
+}
+
+fn own_or<'a>(
+    own: &'a FlowRoleAssignment,
+    other: &'a FlowRoleAssignment,
+) -> &'a FlowRoleAssignment {
+    if *own == FlowRoleAssignment::default() {
+        other
+    } else {
+        own
     }
 }
 
@@ -328,7 +350,8 @@ pub struct FlowStepSpec {
 #[serde(default)]
 pub struct FlowPresetConfig {
     pub steps: Vec<FlowStepSpec>,
-    pub roles: FlowRoles,
+    /// Boxed: a run's settings are copied into many futures.
+    pub roles: Box<FlowRoles>,
     pub extra_planners: Vec<FlowRoleAssignment>,
     pub review_lenses: Vec<String>,
     pub max_parallel_agents: usize,
@@ -462,7 +485,7 @@ impl Default for FlowPresetConfig {
     fn default() -> Self {
         Self {
             steps: Vec::new(),
-            roles: FlowRoles::default(),
+            roles: Box::default(),
             extra_planners: Vec::new(),
             review_lenses: [
                 "correctness",

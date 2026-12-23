@@ -107,6 +107,8 @@ const metaOf = (of: string | FieldMeta): FieldMeta | undefined => (typeof of ===
 
 export const ROLE_INFO: readonly { role: FlowRole; label: string; hint: string }[] = [
   { role: 'planner', label: 'Lead and planner', hint: 'Reads the code, writes the plan and leads the run' },
+  { role: 'collector', label: 'Fact collector', hint: 'Looks up code, history, settings, data and logs before the plan' },
+  { role: 'scanner', label: 'Scanner', hint: 'Searches the code for candidates' },
   { role: 'plan_reviewer', label: 'Plan reviewer', hint: 'Challenges the plan before work starts' },
   { role: 'implementer', label: 'Builder', hint: 'Writes the code, one task each' },
   { role: 'verifier', label: 'Verifier', hint: 'Runs the checks and records the proof' },

@@ -145,6 +145,8 @@ export function runIsLive(status: FlowRunStatus): boolean {
 
 export const FLOW_ROLES: readonly { role: FlowRole; label: string }[] = [
   { role: 'planner', label: 'Planner' },
+  { role: 'collector', label: 'Fact collector' },
+  { role: 'scanner', label: 'Scanner' },
   { role: 'plan_reviewer', label: 'Plan reviewer' },
   { role: 'implementer', label: 'Implementer' },
   { role: 'task_reviewer', label: 'Task reviewer' },
@@ -155,7 +157,7 @@ export const FLOW_ROLES: readonly { role: FlowRole; label: string }[] = [
   { role: 'summarizer', label: 'Summarizer' },
 ];
 
-const ROLE_LABEL: Record<string, string> = { conductor: 'Conductor', scanner: 'Scanner', ...Object.fromEntries(FLOW_ROLES.map((r) => [r.role, r.label])) };
+const ROLE_LABEL: Record<string, string> = { conductor: 'Conductor', ...Object.fromEntries(FLOW_ROLES.map((r) => [r.role, r.label])) };
 /** The checklist verifier runs as a skeptic agent; its jobs (`Verify · verifier-…`,
  *  `triage-…`, a metric's `baseline-…` / `…-measure` / `…-combined`) say it is the verifier. */
 export function isVerifierAgent(a: { role: string; label: string }): boolean {

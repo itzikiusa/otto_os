@@ -870,14 +870,14 @@ mod tests {
     #[test]
     fn a_layer_moves_a_role_whole_and_names_its_unknown_keys() {
         let base = FlowPresetConfig {
-            roles: FlowRoles {
+            roles: Box::new(FlowRoles {
                 planner: FlowRoleAssignment {
                     provider: Some("claude".into()),
                     model: Some("opus".into()),
                     effort: Some("high".into()),
                 },
                 ..FlowRoles::default()
-            },
+            }),
             ..FlowPresetConfig::default()
         };
         let moved = serde_json::json!({"roles":{"planner":{"provider":"codex"}}});

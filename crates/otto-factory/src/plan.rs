@@ -13,8 +13,10 @@ use crate::store::{ItemRow, StartAs};
 use crate::types::*;
 
 /// The roles a flow's settings name, as people read them.
-pub(crate) const ROLES: [(&str, &str); 9] = [
+pub(crate) const ROLES: [(&str, &str); 11] = [
     ("planner", "Lead and planner"),
+    ("collector", "Fact collector"),
+    ("scanner", "Scanner"),
     ("plan_reviewer", "Plan reviewer"),
     ("implementer", "Builder"),
     ("task_reviewer", "Task reviewer"),
@@ -34,8 +36,23 @@ pub(crate) fn assigned<'a>(roles: &'a FlowRoles, role: &str) -> &'a FlowRoleAssi
         "skeptic" => &roles.skeptic,
         "fixer" => &roles.fixer,
         "verifier" => &roles.verifier,
+        "scanner" => &roles.scanner,
+        "collector" => &roles.collector,
         "summarizer" => &roles.summarizer,
         _ => &roles.planner,
+    }
+}
+
+/// The role whose pick `role` runs with in `roles`: its own, or the one an
+/// empty pick takes.
+fn taken<'a>(roles: &FlowRoles, role: &'a str) -> &'a str {
+    if assigned(roles, role) != &FlowRoleAssignment::default() {
+        return role;
+    }
+    match role {
+        "verifier" => "skeptic",
+        "scanner" | "collector" => "planner",
+        role => role,
     }
 }
 
@@ -86,6 +103,25 @@ fn source_of(
 }
 
 impl Factory {
+    /// What `role` runs with, and whether that is the lighter model an empty
+    /// collector takes.
+    pub(crate) async fn role_pick(
+        &self,
+        wid: &Id,
+        roles: &FlowRoles,
+        role: &str,
+    ) -> (hooks::Pick, bool) {
+        let from = taken(roles, role);
+        let light = if role == "collector" && from != role {
+            hooks::light_collector(self.flows(), wid, roles).await
+        } else {
+            None
+        };
+        let asked = light.as_ref().unwrap_or(assigned(roles, from));
+        let pick = hooks::pick(self.flows(), wid, asked).await;
+        (pick, light.is_some())
+    }
+
     /// The flow the item runs: its own pick, the workspace's for its kind,
     /// else Otto's; with a warning when the workspace's was deleted.
     pub(crate) async fn flow_of(
@@ -190,7 +226,7 @@ impl Factory {
                 key: s.key.clone(),
                 title: s.title.clone(),
                 kind: s.kind,
-                roles: (hooks::step_roles(s.kind).iter().map(|r| r.to_string())).collect(),
+                roles: (hooks::step_roles(s).iter().map(|r| r.to_string())).collect(),
             })
             .collect();
         let mut team = Vec::new();
@@ -199,14 +235,8 @@ impl Factory {
             if role != "planner" && !steps.iter().any(|s| s.roles.iter().any(|r| r == role)) {
                 continue;
             }
-            // Checks go to the skeptic's model unless they have their own.
-            let own = assigned(&config.roles, role) != &FlowRoleAssignment::default();
-            let from = if role == "verifier" && !own {
-                "skeptic"
-            } else {
-                role
-            };
-            let pick = hooks::pick(self.flows(), wid, assigned(&config.roles, from)).await;
+            let from = taken(&config.roles, role);
+            let (pick, light) = self.role_pick(wid, &config.roles, role).await;
             if let Some(problem) = pick.problem {
                 let warning = format!("{label}: {}", otto_flows::plain_reason(&problem));
                 if !warnings.contains(&warning) {
@@ -221,7 +251,11 @@ impl Factory {
                 model: pick.assignment.model,
                 model_label: pick.model_label,
                 effort: pick.assignment.effort,
-                source: source_of(from, &choices, &settings, &flow.config.roles),
+                source: if light {
+                    ValueSource::Default
+                } else {
+                    source_of(from, &choices, &settings, &flow.config.roles)
+                },
             });
         }
         let limits = self.preview_limits(&config, place.as_ref()).await;

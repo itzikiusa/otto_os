@@ -119,6 +119,10 @@ impl FlowAgentExecutor for MockFlowExecutor {
         })
     }
 
+    async fn lighter(&self, provider: &str) -> Option<String> {
+        (provider == "claude").then(|| "claude-light".into())
+    }
+
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
         Ok(Some(
             run.root_session_id

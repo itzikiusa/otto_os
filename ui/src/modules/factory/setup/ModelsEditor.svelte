@@ -18,9 +18,10 @@
   const several = $derived(config.steps.filter((s) => s.enabled && s.multi_model));
 
   const fallback = (role: FlowRole): string => {
-    // The verifier runs on the skeptic's pick when it has none of its own.
-    const s = config.roles.skeptic;
-    return role === 'verifier' && (s?.provider || s?.model) ? `same as Skeptic, ${roleLabel(s)}` : roleLabel(null);
+    // These run on another role's pick when they have none of their own.
+    if (role === 'collector') return 'a lighter model of the Lead’s agent';
+    const s = role === 'verifier' ? config.roles.skeptic : role === 'scanner' ? config.roles.planner : null;
+    return s?.provider || s?.model ? `same as ${role === 'verifier' ? 'Skeptic' : 'Lead'}, ${roleLabel(s)}` : roleLabel(null);
   };
   function forAll(): void {
     const first = config.roles.planner ?? EMPTY;
