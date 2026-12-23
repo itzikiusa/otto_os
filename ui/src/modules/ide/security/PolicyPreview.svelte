@@ -104,7 +104,7 @@
             <p>This local preview uses the current report without contacting MCP.
               {data[0].false_positives === undefined ? 'The report omits the false positive count.' : 'False positives are included in Not relevant.'}</p>
             <pre dir="ltr">{JSON.stringify(savedReviewCounts(data[0]), null, 2)}</pre>
-            <p>In your MCP client, call <code>otto.security_review_status</code> with this report’s IDs. The tool returns counts only. Check availability in MCP → Tools → Otto tools. Workspace-pinned connections cannot use this tool.</p>
+            <p>In your MCP client, call <code>otto.security_review_status</code> with this report’s IDs. The tool returns counts only. Check availability in MCP → Access. Workspace-pinned connections cannot use this tool.</p>
             <button type="button" class="btn small report-ids" aria-expanded={showIds} onclick={() => showIds = !showIds}>
               {showIds ? 'Hide report IDs' : 'Show report IDs'}
             </button>

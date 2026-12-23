@@ -505,7 +505,7 @@
   .ws-proj-select { display: flex; align-items: center; gap: 10px; flex: 1; min-inline-size: 0; border: 0; background: transparent; color: inherit; text-align: start; padding: 0; cursor: pointer; }
   .ws-attached-row:hover { background: var(--hover); }
   .ws-attached-row.is-kb { background: var(--hover); outline: 1px solid var(--accent-line); outline-offset: -1px; }
-  .ws-attached-row.is-active { background: var(--accent-soft); border-color: var(--accent-line); }
+  .ws-attached-row.is-active { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .ws-branch-chip {
     display: inline-flex; align-items: center; gap: 4px; padding: 0 6px;
     border: 1px solid var(--border); border-radius: var(--radius-s);

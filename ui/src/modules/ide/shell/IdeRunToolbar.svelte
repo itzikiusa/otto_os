@@ -1,7 +1,8 @@
 <script lang="ts">
   // GoLand-style Run / Debug configuration selector & execution cluster:
-  // `[Config Selector ▾] [▶ Run] [🐞 Debug] [⏹ Stop] [⚙]`. Coverage lives in
-  // the IDE ⋯ menu. `compact` (the stacked phone layout) keeps only Run/Stop, as an icon:
+  // `[Config Selector ▾] [▶ Run] [🐞 Debug]`. While something runs or is being
+  // debugged, Stop takes Run's place; the selector's menu still starts another. Launch
+  // settings are in that menu too, Coverage in the IDE ⋯ menu. `compact` (the stacked phone layout) keeps only Run/Stop, as an icon:
   // Debug, Coverage and the configs move to ⋯ so the header stays one row.
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
@@ -12,6 +13,7 @@
   import { ATTACH_ONLY_TITLE, UNITY_ATTACH_RUNNER, unityTargetLabel } from '../debug/ideUnityAttach';
   import { unityAttach } from '../debug/ideUnityState.svelte';
   import { ideLayout } from './ideLayout.svelte';
+  import { ideShortcutLabel, type IdeShortcutId } from './ideShortcuts';
   import { api } from '../../../lib/api/client';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { stopChoices } from '../store/ideRunStop';
@@ -40,7 +42,12 @@
   const isRunning = $derived(ide.activeRun?.status === 'running');
   /** Stop was pressed and the run or debug session is still ending: Stop again kills it. */
   const isKilling = $derived((isRunning && Boolean(ide.activeRun?.stopping)) || ide.debugStopping);
-  const stopTitle = $derived(isKilling ? 'Still stopping: kill it now' : 'Stop active session (⌘F2; press again to kill)');
+  /** The command's key in the chosen keymap, in brackets, or nothing when it has none. */
+  function keyHint(id: IdeShortcutId): string {
+    const key = ideShortcutLabel(id, ide.keymapPreset);
+    return key ? ` (${key})` : '';
+  }
+  const stopTitle = $derived(isKilling ? 'Still stopping: kill it now' : `Stop active session${keyHint('stop')}; press again to kill`);
   const isDebugging = $derived(
     Boolean(ide.activeDebug && ide.activeDebug.state !== 'terminated' && ide.activeDebug.state !== 'error'),
   );
@@ -62,7 +69,7 @@
     ide.target.kind === 'local' && bridgeEnvCache.isProdBridge(ide.projectEnv?.network_bridge),
   );
   // Narrow tablets (iPad portrait 834 px, Android tablet 712 px) stay in workbench mode
-  // but tuck secondary launch chrome (`⚙`) into the popover so PageHeader stays uncluttered.
+  // but leave the device pill out so PageHeader stays uncluttered.
   const narrowWorkbench = $derived(ideLayout.width > 0 && ideLayout.width < 960);
   const mobileTarget = $derived(ideDevices.selectedDevice);
   const showDevicePill = $derived(!narrowWorkbench && ideDevices.hasMobileContext);
@@ -121,60 +128,47 @@
       onpointerenter={() => IdeRunConfigPopoverLazy.prefetch()}
       data-testid="ide-run-config-select"
     >
-      <Icon name="play" size={12} />
       <span class="run-cfg-label" dir="ltr">{selectorLabel}</span>
       <Icon name="chevronDown" size={12} />
     </button>
 
-    <button
-      type="button"
-      class="btn small"
-      class:primary={!isRunning && !isDebugging && !attachOnly}
-      disabled={attachOnly}
-      onclick={() => void ide.startRun()}
-      title={attachOnly ? ATTACH_ONLY_TITLE : 'Run selected target (⌃R)'}
-      data-testid="ide-run-btn"
-    >
-      <Icon name="play" size={12} />
-      Run
-    </button>
+    {#if isRunning || isDebugging}
+      <button
+        type="button"
+        class="btn small run-stop-btn"
+        aria-label={isKilling ? 'Kill active session now' : `Stop active session${keyHint('stop')}`}
+        title={stopTitle}
+        onclick={(e) => void stopClick(e)}
+        data-testid="ide-stop-btn"
+      >
+        <Icon name={isKilling ? 'zap' : 'stop'} size={12} />
+        {isKilling ? 'Kill now' : 'Stop'}
+      </button>
+    {:else}
+      <button
+        type="button"
+        class="btn small"
+        class:primary={!attachOnly}
+        disabled={attachOnly}
+        onclick={() => void ide.startRun()}
+        title={attachOnly ? ATTACH_ONLY_TITLE : `Run selected target${keyHint('run')}`}
+        data-testid="ide-run-btn"
+      >
+        <Icon name="play" size={12} />
+        Run
+      </button>
+    {/if}
 
     <button
       type="button"
       class="icon-btn"
-      aria-label="Debug selected target (⌃D)"
-      title="Debug selected target (⌃D)"
+      aria-label={`Debug selected target${keyHint('debug')}`}
+      title={`Debug selected target${keyHint('debug')}`}
       onclick={() => void ide.startDebug()}
       data-testid="ide-debug-btn"
     >
       <Icon name="bug" size={14} />
     </button>
-
-    <button
-      type="button"
-      class="icon-btn run-stop-btn"
-      class:is-live={isRunning || isDebugging}
-      disabled={!isRunning && !isDebugging}
-      aria-label={isKilling ? 'Kill active session now' : 'Stop active session (⌘F2)'}
-      title={stopTitle}
-      onclick={(e) => void stopClick(e)}
-      data-testid="ide-stop-btn"
-    >
-      <Icon name={isKilling ? 'zap' : 'stop'} size={14} />
-    </button>
-
-    {#if !narrowWorkbench}
-      <button
-        type="button"
-        class="icon-btn"
-        aria-label="Launch settings…"
-        title="Launch settings…"
-        onclick={() => ide.openEnvironmentsModal('configs')}
-        data-testid="ide-edit-configs-btn"
-      >
-        <Icon name="gear" size={14} />
-      </button>
-    {/if}
 
     <!-- Inside the cluster, not beside it: a direct child of the page header's
          actions row is an "action" its overflow fitter can collapse (it hid
@@ -238,12 +232,9 @@
     display: inline-flex; align-items: center; gap: 6px; max-inline-size: 170px;
     min-inline-size: 0; block-size: 26px; padding-inline: 8px; background: var(--surface-2);
     color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-s);
-    font-size: var(--fs-xs); font-weight: 500; cursor: pointer;
+    font-size: var(--fs-s); font-weight: 500; cursor: pointer;
   }
-  .run-stop-btn.is-live {
-    color: var(--danger);
-    background: var(--danger-soft);
-  }
+  .run-stop-btn { color: var(--danger); background: var(--danger-soft); }
   .run-cfg-btn:hover { border-color: var(--border-strong); background: var(--hover); }
   .run-bridge-btn {
     display: inline-flex; align-items: center; gap: 4px; max-inline-size: 168px;

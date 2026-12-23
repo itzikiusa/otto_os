@@ -108,7 +108,7 @@
   .entry, .up { color: var(--text); background: transparent; text-align: start; min-block-size: 34px; inline-size: 100%; border-radius: var(--radius-s); border: none; padding: var(--sp-3); }
   .up { color: var(--accent-text); overflow-wrap: anywhere; }
   .entry:hover, .up:hover { background: var(--hover); }
-  .entry[aria-current] { background: var(--accent-soft); color: var(--accent-text); font-weight: 550; }
+  .entry[aria-current] { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   small, footer, p { color: var(--text-dim); font-size: var(--fs-xs); }
   footer { padding: var(--sp-2); border-block-start: 1px solid var(--border); }
   @media (pointer: coarse) { .entry, .up, .segmented button, .review-row button { min-block-size: 42px; } }

@@ -1,9 +1,11 @@
 <script lang="ts">
   import { projectSecurity } from './security/projectSecurity.svelte';
   import { openExternal } from '../../lib/external';
-  // Workspace & current-file Diagnostics panel: grouped by file, filterable by
-  // Error / Warning / Info and search text, click-to-jump to line:col, and
-  // Quick Fix… (⌥⏎) anchored menu powered by LSP / code-actions.
+  // Workspace & current-file Diagnostics panel: one line per problem (or grouped by file),
+  // filterable by Error / Warning / Info and search text, click-to-jump to line:col, and
+  // Quick Fix… (⌥⏎) anchored menu powered by LSP / code-actions. On the workbench the dock's
+  // title row holds the filter button and a ⋯ with the rest; the filter row opens on demand.
+  // Stacked, the filter row with every control stays.
   import { tick } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -11,6 +13,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { scrollBehavior } from '../../lib/motion';
+  import { lsGet, lsSet } from '../../lib/storage';
   import { toasts } from '../../lib/toast.svelte';
   import {
     ide,
@@ -21,6 +24,9 @@
   } from './ideStore.svelte';
   import { quickFixActionsOnly } from './store/ideTypes';
   import { ideAgent } from './store/ideAgentController.svelte';
+  import { groupProblems } from './ideProblemGroups';
+  import { ideDockModel } from './ideDockModel.svelte';
+  import { ideLayout } from './shell/ideLayout.svelte';
   import { pushIdeNavLocation } from './editor/ideEditorStoreBridge.svelte';
 
   const allProblems = $derived(
@@ -42,6 +48,39 @@
   let fixingKey = $state<string | null>(null);
   let navProblemIdx = $state(-1);
   let bodyEl = $state<HTMLDivElement | null>(null);
+
+  const GROUPED_KEY = 'otto.ide.problemsGrouped';
+  let grouped = $state(lsGet(GROUPED_KEY) === '1');
+  let filterOpen = $state(false);
+  const filtering = $derived(severityFilter !== 'all' || currentFileOnly || query !== '');
+  const barShown = $derived(ideLayout.stack || filterOpen || filtering);
+
+  function toggleFilterRow(): void {
+    if (barShown) { resetFilters(); filterOpen = false; }
+    else filterOpen = true;
+  }
+  function toggleGrouped(): void {
+    grouped = !grouped;
+    lsSet(GROUPED_KEY, grouped ? '1' : '0');
+  }
+  function openPanelMenu(e: MouseEvent): void {
+    const none = flatOrderedProblems.length === 0;
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      { label: 'Next problem', icon: 'arrowDown', hint: '⌥F8', disabled: none, action: () => void stepProblem(1) },
+      { label: 'Previous problem', icon: 'arrowUp', hint: '⌥⇧F8', disabled: none, action: () => void stepProblem(-1) },
+      { separator: true },
+      { label: 'Group by file', checked: grouped, action: toggleGrouped },
+      ...(grouped ? [{ label: allCollapsed ? 'Expand all file groups' : 'Collapse all file groups', icon: allCollapsed ? 'unfold' as const : 'fold' as const, disabled: none, action: toggleCollapseAll }] : []),
+      { separator: true },
+      { label: 'Clear diagnostics', icon: 'trash', disabled: !hasClearableDiagnostics(), action: () => ide.clearProblems() },
+    ], { align: 'end' });
+  }
+
+  $effect(() => {
+    if (ideLayout.stack) return;
+    ideDockModel.titleTools = titleTools;
+    return () => { if (ideDockModel.titleTools === titleTools) ideDockModel.titleTools = null; };
+  });
 
   $effect(() => {
     const raw = query.trim().toLowerCase();
@@ -130,44 +169,7 @@
     return out;
   });
 
-  interface ProblemGroup {
-    path: string;
-    relPath: string;
-    items: Array<{ diag: IdeDiagnostic; flatIdx: number }>;
-    errors: number;
-    warnings: number;
-  }
-
-  const fileGroups = $derived.by((): ProblemGroup[] => {
-    const map = new Map<string, IdeDiagnostic[]>();
-    for (const d of filteredProblems) {
-      const list = map.get(d.path);
-      if (list) list.push(d);
-      else map.set(d.path, [d]);
-    }
-    const groups: ProblemGroup[] = [];
-    let flatIdx = 0;
-    for (const [path, items] of map.entries()) {
-      const sorted = [...items].sort((a, b) => a.line - b.line || (a.column ?? 1) - (b.column ?? 1));
-      let errors = 0;
-      let warnings = 0;
-      const wrapped: Array<{ diag: IdeDiagnostic; flatIdx: number }> = [];
-      for (let i = 0; i < sorted.length; i++) {
-        const x = sorted[i];
-        if (x.severity === 'error') errors++;
-        else if (x.severity === 'warning') warnings++;
-        wrapped.push({ diag: x, flatIdx: flatIdx++ });
-      }
-      groups.push({
-        path,
-        relPath: ide.relativePath(path) || ideBasename(path),
-        items: wrapped,
-        errors,
-        warnings,
-      });
-    }
-    return groups;
-  });
+  const fileGroups = $derived(groupProblems(filteredProblems, (path) => ide.relativePath(path) || ideBasename(path)));
 
   const flatOrderedProblems = $derived.by(() => {
     const out: IdeDiagnostic[] = [];
@@ -341,7 +343,20 @@
   }
 </script>
 
+{#snippet titleTools()}
+  {#if flatOrderedProblems.length > 0 && navProblemIdx >= 0}
+    <span class="prob-step-counter dim">{navProblemIdx + 1} / {flatOrderedProblems.length}</span>
+  {/if}
+  <button type="button" class="icon-btn prob-title-btn" aria-label="Filter problems" title="Filter problems" aria-pressed={barShown} onclick={toggleFilterRow} data-testid="ide-problems-filter-btn">
+    <Icon name="filter" size={12} />
+  </button>
+  <button type="button" class="icon-btn prob-title-btn" aria-label="Problems actions" title="Problems actions" aria-haspopup="menu" onclick={openPanelMenu} data-testid="ide-problems-more">
+    <Icon name="more" size={12} />
+  </button>
+{/snippet}
+
 <div class="prob-root" data-testid="ide-problems-panel">
+  {#if barShown}
   <header class="prob-bar">
     <div class="segmented" role="group" aria-label="Filter diagnostics by severity">
       <button
@@ -399,6 +414,7 @@
       />
     </div>
 
+    {#if ideLayout.stack}
     {#if flatOrderedProblems.length > 0 && navProblemIdx >= 0}
       <span class="prob-step-counter mono dim">{navProblemIdx + 1} / {flatOrderedProblems.length}</span>
     {/if}
@@ -442,7 +458,9 @@
     >
       <Icon name="trash" size={13} />
     </button>
+    {/if}
   </header>
+  {/if}
 
   <div class="prob-body" bind:this={bodyEl}>
     {#if allProblems.length === 0}
@@ -464,8 +482,9 @@
       />
     {:else}
       {#each fileGroups as group (group.path)}
-        {@const collapsed = !!collapsedFiles[group.path]}
+        {@const collapsed = grouped && !!collapsedFiles[group.path]}
         <section class="prob-group" aria-label={`Diagnostics in ${group.relPath}`}>
+          {#if grouped}
           <button
             type="button"
             class="prob-file-head"
@@ -483,6 +502,7 @@
               label={String(group.items.length)}
             />
           </button>
+          {/if}
 
           {#if !collapsed}
             {@const groupItems = !showAllGroups[group.path] && group.items.length > GROUP_ITEM_CAP ? group.items.slice(0, GROUP_ITEM_CAP) : group.items}
@@ -501,19 +521,16 @@
                     <span class="sr-only">Info:</span>
                   {/if}
                   <span class="prob-msg" dir="auto">{d.message}</span>
+                  <span class="prob-loc dim" dir="ltr" title={grouped ? undefined : group.relPath}>{grouped ? '' : ideBasename(d.path)}:{d.line}{grouped ? `:${d.column ?? 1}` : ''}</span>
                   {#if d.source || d.code}
-                    <span class="prob-meta mono dim" dir="ltr">
-                      {d.source && d.code ? `${d.source} · ${d.code}` : (d.source || d.code)}
-                    </span>
+                    <span class="prob-meta dim" dir="ltr">{d.source && d.code ? `${d.source} · ${d.code}` : (d.source || d.code)}</span>
                   {/if}
-                  <span class="prob-loc mono dim" dir="ltr">
-                    :{d.line}:{d.column ?? 1}
-                  </span>
                 </button>
 
+                <div class="prob-acts reveal-on-hover">
                 <button
                   type="button"
-                  class="icon-btn reveal-on-hover"
+                  class="icon-btn"
                   aria-label="Copy diagnostic message"
                   title="Copy diagnostic message"
                   onclick={() => void copyWithToast(d.message, 'diagnostic')}
@@ -554,6 +571,7 @@
                   <Icon name="assistant" size={12} />
                   <span>Ask Agent</span>
                 </button>
+                </div>
               </div>
             {/each}
             {#if !showAllGroups[group.path] && group.items.length > GROUP_ITEM_CAP}
@@ -599,10 +617,8 @@
   .prob-body {
     flex: 1;
     min-block-size: 0;
+    padding-block-start: var(--sp-1); /* the first row's focus ring */
     overflow-y: auto;
-  }
-  .prob-group {
-    border-block-end: 1px solid var(--separator);
   }
   .prob-file-head {
     display: flex;
@@ -627,18 +643,47 @@
     font-size: var(--fs-xs);
   }
   .prob-row {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 6px;
     padding-inline-end: 8px;
-    border-block-start: 1px solid var(--separator);
+  }
+  /* Over the row's end, so a hidden button takes no room from the message; a touch screen,
+     where they always show, gives them a place of their own. */
+  .prob-acts {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-inline: 8px;
+    background: var(--surface-2);
+  }
+  .prob-title-btn {
+    block-size: 22px;
+    inline-size: 22px;
+  }
+  @media (hover: none) {
+    .prob-acts {
+      position: static;
+      padding-inline: 0;
+      background: none;
+    }
+  }
+  @media (pointer: coarse) {
+    .prob-title-btn {
+      block-size: var(--hit-min);
+      inline-size: var(--hit-min);
+    }
   }
   .prob-row:hover {
     background: var(--hover);
   }
   .prob-row.is-active {
-    background: var(--accent-soft);
-    box-shadow: inset 2px 0 0 var(--accent-solid);
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
   }
   .prob-step-counter {
     font-size: var(--fs-xs);
@@ -652,11 +697,11 @@
     align-items: center;
     gap: 8px;
     padding-block: 6px;
-    padding-inline: 22px 8px;
+    padding-inline: 14px 8px;
     border: 0;
     background: transparent;
     color: var(--text);
-    font-size: var(--fs-xs);
+    font-size: var(--fs-m);
     text-align: start;
     cursor: pointer;
   }
@@ -675,7 +720,7 @@
     color: var(--info);
   }
   .prob-msg {
-    flex: 1;
+    flex: 0 1 auto;
     min-inline-size: 0;
     overflow-wrap: anywhere;
   }

@@ -1,10 +1,10 @@
 <script lang="ts">
   import Modal from '../../../lib/components/Modal.svelte';
   import { git } from '../../../lib/stores/git.svelte';
-  import { ide } from '../ideStore.svelte';
-  import { ideLayout } from '../shell/ideLayout.svelte';
-  import { ideGit } from './ideGitController.svelte';
+  import { placesUnder } from './ideTreeChangeMarks';
+  import { goToFolderChanges, showDeletedChange } from './ideTreeChangeNav';
   import { changesInFolder, needsGitView, type TreeChange } from './ideTreeChanges';
+  import { ideTreeChangeState } from './ideTreeChangeState.svelte';
 
   const { folder, onopen, onclose }: {
     folder: string;
@@ -15,8 +15,10 @@
   const pageSize = 60;
   let query = $state('');
   let limit = $state(pageSize);
-  const scope = $derived(changesInFolder(folder, ideGit.treeGitRepos));
-  const truncated = $derived(scope.repoIds.some((id) => git.statusById[id]?.untracked_truncated));
+  const scope = $derived(changesInFolder(folder, ideTreeChangeState.repos));
+  /** Folders Git names as a whole: no file list to filter, one click opens the first file. */
+  const newFolders = $derived(placesUnder(ideTreeChangeState.index, folder).filter((p) => p.folder));
+  const truncated = $derived(ideTreeChangeState.repos.some((r) => r.truncated && scope.repoIds.includes(r.id)));
   const stale = $derived(scope.repoIds.some((id) => git.statusErrorById[id]));
   const matches = $derived.by(() => {
     const text = query.trim().toLowerCase();
@@ -28,11 +30,7 @@
   function choose(row: TreeChange): void {
     onclose();
     if (!needsGitView(row.change)) return onopen(row.absolute);
-    ideGit.selectRepo(row.repoId);
-    ideGit.focusedChangePath = row.change.path;
-    ideGit.activeSubTab = 'changes';
-    ide.openBottomTab('git');
-    if (ideLayout.stack) ideLayout.pane = 'tools';
+    void showDeletedChange(row.repoId, row.change.path, row.absolute);
   }
 </script>
 
@@ -51,8 +49,16 @@
       {/if}
     </button>
   {:else}
-    <p dir="auto">{scope.rows.length ? 'No matching paths. Try a different name.' : 'No changes in this folder.'}</p>
+    {#if scope.rows.length || !newFolders.length}<p dir="auto">{scope.rows.length ? 'No matching paths. Try a different name.' : 'No changes in this folder.'}</p>{/if}
   {/each}
+  {#if !query.trim()}
+    {#each newFolders as place (place.repoId + ':' + place.path)}
+      <button type="button" class="change" onclick={() => { onclose(); void goToFolderChanges(place.key); }}>
+        <span class="path mono" dir="ltr">{place.path}/</span>
+        <span class="action" dir="auto">Untracked folder · Open first file</span>
+      </button>
+    {/each}
+  {/if}
   {#if matches.length > limit}
     <button type="button" class="btn" onclick={() => (limit += pageSize)}>Show more files</button>
   {/if}

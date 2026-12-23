@@ -154,8 +154,7 @@
   }
 
   function badgeLetter(c: FileChange): string {
-    if (c.kind === 'untracked') return '?';
-    if (c.kind === 'added') return 'A';
+    if (c.kind === 'added' || c.kind === 'untracked') return 'A';
     if (c.kind === 'deleted') return 'D';
     if (c.kind === 'renamed') return 'R';
     if (c.kind === 'conflicted') return '!';
@@ -163,9 +162,8 @@
   }
 
   function badgeClass(c: FileChange): string {
-    if (c.kind === 'added') return 'is-add';
+    if (c.kind === 'added' || c.kind === 'untracked') return 'is-add';
     if (c.kind === 'deleted' || c.kind === 'conflicted') return 'is-del';
-    if (c.kind === 'untracked') return 'is-untracked';
     return 'is-mod';
   }
 
@@ -409,10 +407,9 @@
   .gc-empty { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; font-size: var(--fs-xs); }
   .gc-mini-btn { block-size: 22px; padding-block: 0; }
   .gc-status { inline-size: 14px; text-align: center; font-size: var(--fs-xs); font-weight: 600; flex-shrink: 0; }
-  .is-mod { color: var(--info); }
+  .is-mod { color: var(--warning); }
   .is-add { color: var(--success); }
   .is-del { color: var(--danger); }
-  .is-untracked { color: var(--warning); }
   .gc-dir { margin-inline-start: 6px; font-size: var(--fs-xs); color: var(--text-dim); font-weight: 400; }
   .gc-composer { flex: 1; display: flex; flex-direction: column; gap: 6px; padding-block: 8px; }
   .gc-msg { font-size: var(--fs-xs); padding: 6px 8px; }

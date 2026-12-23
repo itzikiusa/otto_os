@@ -529,6 +529,11 @@ export async function revealPathInTree(host: ProjectHelperHost, rawPath: string,
   const chain: Record<string, boolean> = { [base]: true };
   const rel = fullPath.startsWith(`${base}/`) ? fullPath.slice(base.length + 1) : '';
   const parts = rel.split('/').filter(Boolean);
+  // An added folder that was never opened has no listing yet.
+  if (!root.isPrimary && !host.childrenByDir[base]) {
+    await host.loadTree(base);
+    if (host.target !== target) return;
+  }
   let cursor = base;
   for (let i = 0; i < parts.length - 1; i++) {
     cursor = `${cursor}/${parts[i]}`;

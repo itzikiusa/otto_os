@@ -5,12 +5,15 @@
 //   still shows the row.
 // - CodeMirror's compact mode (soft wrap, a narrow breakpoint lane) follows the layout.
 
+import type { Snippet } from 'svelte';
 import { setIdeCompactLayout } from '../../../lib/components/cm-ide-compact';
 import { ideLayout } from '../shell/ideLayout.svelte';
 
 class IdeEditorChrome {
   /** The person asked for the sub-bar in the stacked layout. */
   subbarShown = $state(false);
+  /** On the workbench: the open file's path crumbs, drawn by the bottom row (IdeStatusStrip). */
+  crumbs = $state.raw<Snippet | null>(null);
 }
 
 export const ideEditorChrome = new IdeEditorChrome();
