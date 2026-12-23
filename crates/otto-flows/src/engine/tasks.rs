@@ -925,9 +925,9 @@ impl Stage<'_> {
             .any(|(s, row)| {
                 s.enabled && s.kind == StepKind::TaskReview && row.status != StepStatus::Skipped
             });
-        // Without a per-task review step, the blueprint can ask for one here.
-        let review_here = !reviews_later
-            && self
+        // Without a per-task review step, the blueprint can ask for one.
+        let reviewed = reviews_later
+            || self
                 .service
                 .store
                 .checkpoint(&self.run.id, "task-review")
@@ -941,23 +941,17 @@ impl Stage<'_> {
                 matches!(
                     t.status,
                     TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
-                )
+                ) || (reviewed && under_review(t))
             })
             .partition(|t| t.bet.is_some() && self.measures_bets());
         // Planned together, tasks share no file and all may run at once; one a
         // plan change added after another in the same files waits for it.
         for wave in super::plan_change::waves(tasks) {
-            if !self
-                .task_batch(wave, false, reviews_later || review_here)
-                .await?
-            {
+            if !self.task_batch(wave, false, reviewed).await? {
                 return Ok(None);
             }
         }
         if !bets.is_empty() && !Box::pin(self.run_bets(bets)).await? {
-            return Ok(None);
-        }
-        if review_here && Box::pin(self.review_tasks()).await?.is_none() {
             return Ok(None);
         }
         Ok(Some("Implementation tasks settled.".into()))
@@ -979,11 +973,15 @@ impl Stage<'_> {
         Ok(settled.then(|| "Per-task reviews settled.".into()))
     }
 
+    /// Work `tasks` off, as many at once as the limits let. `review`: they are
+    /// built already. `reviewed`: each one is reviewed, and fixed, as soon as
+    /// it is integrated, in the slot that built it: the others build on, and
+    /// share no file with it.
     pub(super) async fn task_batch(
         &self,
         tasks: Vec<ThreadFlowTask>,
         review: bool,
-        reviews_later: bool,
+        reviewed: bool,
     ) -> Result<bool> {
         let worktrees = if !self.repo.repos.is_empty() {
             self.run.config.max_worktrees
@@ -998,11 +996,21 @@ impl Stage<'_> {
         }
         let concurrent = self.linked_parallel_agents().await.min(worktrees.max(1));
         let pending = tasks.into_iter().map(|task| async move {
-            if review {
-                Box::pin(self.review_task(&task.id)).await
-            } else {
-                Box::pin(self.run_task(&task.id, false, reviews_later)).await
+            if review || (reviewed && under_review(&task)) {
+                return Box::pin(self.review_task(&task.id)).await;
             }
+            if !Box::pin(self.run_task(&task.id, false, reviewed)).await? {
+                return Ok(false);
+            }
+            if !reviewed {
+                return Ok(true);
+            }
+            let snap = self.service.store.snapshot(&self.run.id).await?;
+            let row = snap.tasks.iter().find(|t| t.id == task.id);
+            if row.is_none_or(|t| t.status != TaskStatus::ReadyForReview) {
+                return Ok(true);
+            }
+            Box::pin(self.review_task(&task.id)).await
         });
         super::scheduling::run(pending, concurrent).await
     }
@@ -1756,6 +1764,19 @@ impl Stage<'_> {
             })
             .await
     }
+}
+
+/// A task whose work is in the branch: its review, or a fix it asked for, is
+/// what is left. A fix is counted before it starts.
+pub(crate) fn under_review(task: &ThreadFlowTask) -> bool {
+    matches!(
+        task.status,
+        TaskStatus::ReadyForReview | TaskStatus::InReview
+    ) || (task.fix_attempts > 0
+        && matches!(
+            task.status,
+            TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
+        ))
 }
 
 /// What happens to the files a task changed outside its list.

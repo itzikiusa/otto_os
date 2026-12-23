@@ -2404,13 +2404,19 @@ pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option
             step.finished_at = Some(now);
         }
     }
-    let retry_task_fix = snap
+    let kind = snap
         .steps
         .iter()
         .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
         .and_then(|step| snap.run.config.steps.get(step.step_order))
-        .is_some_and(|step| step.kind == StepKind::TaskReview);
+        .map(|step| step.kind);
     for task in &mut snap.tasks {
+        // A fix a review asked for, in its own step or beside the build.
+        let retry_task_fix = match kind {
+            Some(StepKind::TaskReview) => true,
+            Some(StepKind::Implement) => task.fix_attempts > 0,
+            _ => false,
+        };
         if status == RunStatus::Cancelled
             && !matches!(task.status, TaskStatus::Done | TaskStatus::Skipped)
         {

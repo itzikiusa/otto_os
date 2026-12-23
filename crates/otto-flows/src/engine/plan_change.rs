@@ -268,10 +268,7 @@ fn persons(check: &ThreadFlowCheck) -> bool {
 
 /// The task's work is on the run's branch.
 fn built(task: &ThreadFlowTask) -> bool {
-    matches!(
-        task.status,
-        TaskStatus::Done | TaskStatus::ReadyForReview | TaskStatus::InReview
-    )
+    task.status == TaskStatus::Done || super::tasks::under_review(task)
 }
 
 /// Nobody has worked on the task yet, so it can still be rewritten.

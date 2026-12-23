@@ -177,6 +177,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
 }
 
 mod branch;
+mod build_review;
 mod capacity;
 mod check_runner;
 mod factory;
