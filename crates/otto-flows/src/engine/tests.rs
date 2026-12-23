@@ -6881,6 +6881,69 @@ async fn a_moonshot_resumed_after_a_plan_with_no_metric_check_plans_again() {
 }
 
 #[tokio::test]
+async fn a_repair_returns_only_the_wrong_parts_in_the_planners_thread() {
+    let executor = MockFlowExecutor::new(|turn, n| match turn.role {
+        AgentRole::Planner if n == 1 => json!({"summary":"The plan","goal":"Faster",
+            "tasks":[
+                {"title":"A","description":"do a","owned_files":["src"],"checks":[0]},
+                {"title":"B","description":"do b","owned_files":["src/b.rs"],"checks":[1]},
+                {"title":"C","description":"do c","owned_files":["/etc/c"],"checks":[1]}],
+            "checklist":[
+                {"title":"Lint passes","kind":"command","command":"lint"},
+                {"title":"Tests pass","kind":"command","command":"tests | tail"}]}),
+        AgentRole::Planner => json!({
+            "tasks":[{"replaces":0,"owned_files":["src/a.rs"]},{"replaces":2,"owned_files":["c.rs"]}],
+            "checklist":[{"replaces":1,"command":"tests"}]}),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![step("tasks", StepKind::TaskList)],
+        json!({}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let tasks: Vec<_> = (done.tasks.iter())
+        .map(|t| {
+            (
+                t.title.as_str(),
+                t.description.as_str(),
+                t.owned_files[0].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tasks,
+        [
+            ("A", "do a", "src/a.rs"),
+            ("B", "do b", "src/b.rs"),
+            ("C", "do c", "c.rs")
+        ]
+    );
+    assert_eq!(done.checks[1].command.as_deref(), Some("tests"));
+    assert_eq!(
+        done.checks[1].task_ids,
+        [done.tasks[1].id.clone(), done.tasks[2].id.clone()]
+    );
+    assert_eq!(done.run.goal.as_deref(), Some("Faster"));
+    let calls = executor.calls.lock().unwrap();
+    let planner: Vec<_> = (calls.iter())
+        .filter(|t| t.role == AgentRole::Planner)
+        .collect();
+    let [whole, repair] = planner.as_slice() else {
+        panic!("one repair");
+    };
+    // Every problem at once, in the thread that knows the plan.
+    for problem in ["overlaps at 'src/b.rs'", "'/etc/c'", "'Tests pass'"] {
+        assert!(repair.prompt.contains(problem), "{}", repair.prompt);
+    }
+    assert!(repair.thread.is_some());
+    assert!(!repair.prompt.contains("Write the blueprint for this run"));
+    assert!(whole.prompt.contains("Write the blueprint for this run"));
+}
+
+#[tokio::test]
 async fn a_repair_with_invalid_tasks_keeps_the_first_blueprint() {
     let executor = MockFlowExecutor::new(|turn, n| match turn.role {
         // The first blueprint has valid tasks and no checks; its repair

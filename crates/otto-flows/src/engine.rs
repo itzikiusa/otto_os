@@ -12,6 +12,7 @@ use crate::token_opt::{blobs, build_context_digest, clip, git_root, is_owned, tr
 use crate::types::*;
 
 mod agents;
+mod blueprint;
 mod check_runner;
 mod depth;
 mod directions;
@@ -121,6 +122,14 @@ pub(crate) struct PlannedTask {
     /// The repository's folder, when the flow folder holds several.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) repo: String,
+    /// A repair turn: the index of the task this one changes, or removes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) replaces: Option<Value>,
+    #[serde(
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub(crate) drop: bool,
 }
 
 /// A blueprint's word on one preset check: the tasks it concerns, or why it
@@ -164,7 +173,8 @@ pub(crate) struct CheckDraft {
     /// Why no tool can decide a `judgment` check.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) why_judgment: String,
-    /// The coverage turn: 0-based task indexes, and the existing check this one replaces.
+    /// The coverage turn: 0-based task indexes, and the existing check this
+    /// one replaces (a repair turn: changes).
     #[serde(deserialize_with = "crate::types::lenient_strings")]
     pub(crate) tasks: Vec<String>,
     pub(crate) replaces: Option<Value>,

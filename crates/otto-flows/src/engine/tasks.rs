@@ -5,9 +5,10 @@ use otto_core::{Error, Id, Result, new_id};
 use serde_json::{Value, json};
 
 use super::agents::{Call, wait_for_human};
+use super::blueprint::Blueprint;
 use super::depth::{LinkedCheck, ONE_STEP, count, plain_title};
 use super::{
-    CheckDraft, PlannedTask, QuestionDraft, Report, Stage, StageChoice, StageChoices, TaskDraft, at,
+    CheckDraft, PlannedTask, QuestionDraft, Stage, StageChoice, StageChoices, TaskDraft, at,
 };
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
@@ -188,88 +189,71 @@ impl Stage<'_> {
             self.run.config.review_lenses.join(", "),
             clip(&json!(findings).to_string(), 10000),
         );
-        let mut blueprint = None;
+        let mut accepted = None;
         let mut planned = String::new();
-        // The first reply, when only its checklist was wrong: the fallback
-        // if the repair returns invalid tasks.
-        let mut first = None;
-        let mut repair_error: Option<String> = None;
-        for attempt in 0..2 {
-            let call_key = if attempt == 0 {
-                "task-list"
-            } else {
-                "task-list-repair"
+        // What was rejected, with why; its tasks, when only the checklist was
+        // wrong: the fallback if the repair returns invalid ones.
+        let mut rejected: Option<(Blueprint, String, bool)> = None;
+        let mut session = None;
+        for call_key in ["task-list", "task-list-repair"] {
+            let prompt = match &rejected {
+                None => base_prompt.clone(),
+                Some((draft, problems, _)) => self.repair_prompt(draft, problems).await?,
             };
-            let prompt = if let Some(err) = repair_error.as_deref() {
-                let extra = if allow_external_paths {
-                    "paths have no trailing '/' or '..' or '.git'"
-                } else {
-                    "every path is relative to this folder (no '~/' or absolute paths, no trailing '/' or '..' or '.git'; if external-repo findings have no in-repo edits, omit them or set tasks to [])"
-                };
-                format!(
-                    "{base_prompt}\n\nVALIDATION CORRECTION: Your previous blueprint was rejected ({err}). Fix it so task titles are non-empty, {extra}, no two tasks own overlapping files or subtrees, and the checklist has at least one check with a title. Return ONLY the corrected JSON object."
-                )
-            } else {
-                base_prompt.clone()
-            };
-            let Some(receipt) = self
-                .call(Call::new(AgentRole::Planner, call_key, &prompt))
-                .await?
-            else {
+            let call = Call::new(AgentRole::Planner, call_key, &prompt).continue_thread(session);
+            let Some(receipt) = self.call(call).await? else {
                 return Ok(None);
             };
-            let Report {
-                summary,
-                mut tasks,
-                checklist,
-                goal,
-                stages,
-                preset_checks,
-                ..
-            } = receipt.report;
-            if attempt == 0 || planned.trim().is_empty() {
-                planned = summary;
+            session = receipt.session;
+            if planned.trim().is_empty() {
+                planned.clone_from(&receipt.report.summary);
             }
-            for task in &mut tasks {
+            let last = rejected.is_some();
+            let mut draft = Blueprint::of(receipt.report);
+            if let Some((old, ..)) = &rejected {
+                draft = old.clone().repaired(draft)?;
+            }
+            for task in &mut draft.tasks {
                 self.homed(task);
             }
-            let problem = self.checklist_problem(&checklist);
+            let problem = self.checklist_problem(&draft.checklist);
+            let tasks = draft.tasks.clone();
             match valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos) {
-                Ok(tasks) if problem.is_none() || attempt == 1 => {
-                    blueprint = Some((
-                        tasks,
-                        checklist,
-                        goal,
-                        stages.unwrap_or_default(),
-                        preset_checks,
-                    ));
+                Ok(tasks) if problem.is_none() || last => {
+                    accepted = Some(Blueprint { tasks, ..draft });
                     break;
                 }
                 outcome => {
                     // Never leave a rejected blueprint cached in checkpoints so
                     // a retry or Continue runs fresh instead of replaying it.
                     self.mark(call_key, serde_json::Value::Null).await?;
-                    match outcome {
-                        Err(err) if attempt == 1 => match first.take() {
-                            Some(kept) => blueprint = Some(kept),
-                            None => return Err(err),
-                        },
-                        Err(err) => repair_error = Some(err.public_message()),
-                        Ok(tasks) => {
-                            repair_error = problem;
-                            first = Some((
-                                tasks,
-                                checklist,
-                                goal,
-                                stages.unwrap_or_default(),
-                                preset_checks,
-                            ));
+                    if last {
+                        let kept = rejected.take().filter(|(_, _, bad_tasks)| !bad_tasks);
+                        match (kept, outcome) {
+                            (None, Err(error)) => return Err(error),
+                            (kept, _) => accepted = kept.map(|(first, ..)| first),
                         }
+                        break;
                     }
+                    let mut problems = Vec::new();
+                    match outcome {
+                        Ok(tasks) => draft.tasks = tasks,
+                        Err(error) => problems.push(error.public_message()),
+                    }
+                    let bad_tasks = !problems.is_empty();
+                    problems.extend(problem);
+                    rejected = Some((draft, problems.join("; "), bad_tasks));
                 }
             }
         }
-        let (tasks, checklist, goal, stages, preset_links) = blueprint.unwrap_or_default();
+        let Blueprint {
+            tasks,
+            checklist,
+            goal,
+            stages,
+            preset_checks: preset_links,
+        } = accepted.unwrap_or_default();
+        let stages = stages.unwrap_or_default();
         if self.run.config.explore_on_miss
             && !checklist.iter().any(|c| {
                 self.check(c.clone(), Vec::new(), 0)
@@ -485,7 +469,7 @@ impl Stage<'_> {
 
     /// The repositories the blueprint's tasks may work in, when the folder holds
     /// them side by side, and what it is told about a task's paths.
-    fn path_rule(&self) -> (Vec<String>, String) {
+    pub(super) fn path_rule(&self) -> (Vec<String>, String) {
         let path_rule = if self.run.config.read_only {
             "Every task needs precise, disjoint ownership (no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts'; for read-only multi-repo scope outside this checkout, use '~/repo-name')."
         } else {
@@ -1802,7 +1786,8 @@ fn merge_checks(task: &mut ThreadFlowTask, checks: Vec<SkillCheckResult>) {
 }
 
 /// `repos`: the repositories' folders when the flow folder holds several;
-/// each task then works in one of them, named or found from its files.
+/// each task then works in one of them, named or found from its files. An
+/// error names every problem, so one repair can settle them all.
 pub(super) fn valid_drafts(
     mut drafts: Vec<PlannedTask>,
     allow_empty_paths: bool,
@@ -1815,7 +1800,9 @@ pub(super) fn valid_drafts(
         ));
     }
     let mut prior: Vec<String> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
     for planned in &mut drafts {
+        let known = problems.len();
         let task = &mut planned.task;
         let mut normalized = Vec::with_capacity(task.owned_files.len());
         for raw in &task.owned_files {
@@ -1826,9 +1813,7 @@ pub(super) fn valid_drafts(
         }
         task.owned_files = normalized;
         if task.title.trim().is_empty() || (!allow_empty_paths && task.owned_files.is_empty()) {
-            return Err(Error::Invalid(
-                "each task needs a title and owned files".into(),
-            ));
+            problems.push("each task needs a title and owned files".into());
         }
         for path in &task.owned_files {
             let path_ok = if allow_external_paths {
@@ -1837,16 +1822,15 @@ pub(super) fn valid_drafts(
                 owned_path(path)
             };
             if !path_ok {
-                return Err(Error::Invalid(format!("invalid owned path '{path}'")));
+                problems.push(format!("invalid owned path '{path}'"));
+                continue;
             }
             if is_owned(path, &prior) || prior.iter().any(|p| is_owned(p, &task.owned_files)) {
-                return Err(Error::Invalid(format!(
-                    "task ownership overlaps at '{path}'"
-                )));
+                problems.push(format!("task ownership overlaps at '{path}'"));
             }
         }
         prior.extend(task.owned_files.iter().cloned());
-        if repos.is_empty() {
+        if repos.is_empty() || problems.len() > known {
             continue;
         }
         let inside = |repo: &String| {
@@ -1863,21 +1847,25 @@ pub(super) fn valid_drafts(
             named
         };
         if !repos.contains(&repo) {
-            return Err(Error::Invalid(format!(
+            problems.push(format!(
                 "task '{}' needs repo, one of: {}",
                 task.title.trim(),
                 repos.join(", ")
-            )));
-        }
-        if !inside(&repo) {
-            return Err(Error::Invalid(format!(
+            ));
+        } else if !inside(&repo) {
+            problems.push(format!(
                 "task '{}' owns files outside its repository '{repo}': a task works in one repository",
                 task.title.trim()
-            )));
+            ));
         }
         planned.repo = repo;
     }
-    Ok(drafts)
+    if problems.is_empty() {
+        Ok(drafts)
+    } else {
+        problems.truncate(20);
+        Err(Error::Invalid(problems.join("; ")))
+    }
 }
 
 /// What a worker should know beyond its task: the files to read first and
