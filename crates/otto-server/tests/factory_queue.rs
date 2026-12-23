@@ -2078,10 +2078,11 @@ async fn a_stopped_item_starts_over_from_its_request() {
 #[tokio::test]
 async fn a_pull_request_that_cannot_be_opened_says_why_before_the_button() {
     let h = Host::new().await;
-    h.agent.permits.add_permits(9);
     let item = h.create("ship it", json!({"config": writing()})).await;
     let id = item["id"].as_str().unwrap();
+    let item = h.until(id, "a run", |i| i["flow_run_id"].is_string()).await;
     assert_eq!(item["pull_request"]["reason"], "The run has not finished");
+    h.agent.permits.add_permits(9);
     let done = h.until_state(id, "needs_you").await;
     let offers = |item: &Value| -> Vec<String> {
         let gates = item["gates"].as_array().unwrap();
