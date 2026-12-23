@@ -21,6 +21,9 @@ use crate::command_words::{Flow, Join, Piece, Word, split};
 pub(crate) struct Scope {
     /// Its own task worktree, resolved; `None` when it has none.
     pub own: Option<PathBuf>,
+    /// The checkout a role that builds nothing works in, resolved: it reads
+    /// there, and that is all.
+    pub reads: Option<PathBuf>,
     /// The temporary folders it made in this run, resolved.
     pub made: Vec<PathBuf>,
     /// Folders whose content is private: Otto's data.
@@ -642,7 +645,18 @@ fn piece_ok(
     };
     match program {
         "cd" => match args {
-            [dir] => read_word(dir, None, scope),
+            // The shell stays there: a later `git` alone would work in it.
+            [dir] => {
+                read_word(dir, None, scope)?;
+                let real = std::fs::canonicalize(target(dir, None)?);
+                match real.is_ok_and(|real| checked_out(&real, scope)) {
+                    true => Ok(()),
+                    false => rewrite(format!(
+                        "“{}” is no folder of this run's checkouts. Name the files by their full paths instead of `cd`",
+                        dir.text
+                    )),
+                }
+            }
             _ => rewrite(LITERAL),
         },
         "rm" => destroy(&options("rRfvdi")?),
@@ -911,7 +925,9 @@ fn checked_out(folder: &Path, scope: &Scope) -> bool {
         if scope.checkouts.iter().any(|c| c == dir) {
             return true;
         }
-        if [".git", "HEAD"].iter().any(|own| dir.join(own).exists()) {
+        // A link that leads nowhere is a repository's too.
+        let own = |name: &&str| std::fs::symlink_metadata(dir.join(name)).is_ok();
+        if [".git", "HEAD"].iter().any(own) {
             return false;
         }
     }
@@ -981,8 +997,8 @@ fn read_path(text: &str, cwd: Option<&Path>, scope: &Scope) -> Checked {
         return person(format!("“{text}” reads your whole home folder"));
     }
     let mine = |p: &PathBuf| path.starts_with(p);
-    if scope.private.iter().any(mine) && !scope.own.iter().any(mine) && !scope.made.iter().any(mine)
-    {
+    let mut open = (scope.own.iter()).chain(&scope.reads).chain(&scope.made);
+    if scope.private.iter().any(mine) && !open.any(mine) {
         return person(format!("“{text}” is in Otto's own data"));
     }
     Ok(())

@@ -46,6 +46,7 @@ fn place_() -> Place {
     let own = data.join("worktrees/mine");
     let scope = Scope {
         own: Some(own.clone()),
+        reads: None,
         made: Vec::new(),
         private: vec![data],
         home: Some(root.join("home")),
@@ -306,6 +307,34 @@ fn a_reader_that_can_write_or_start_a_program_is_not_reading() {
     assert_eq!(passed, [""; 0]);
 }
 
+/// A role that builds nothing reads its own checkout, and that is all.
+#[test]
+fn a_checkout_of_a_reading_role_is_read_and_never_changed() {
+    let mut p = place_();
+    let theirs = p.root.join("data/worktrees/other");
+    for reads in [None, Some(theirs.clone())] {
+        p.scope.own = None;
+        p.scope.reads.clone_from(&reads);
+        p.scope.checkouts.extend(reads.clone());
+        for text in [
+            "git -C {root}/data/worktrees/other status",
+            "cd {root}/data/worktrees/other && git log -5",
+            "cat {root}/data/worktrees/other/a.txt",
+        ] {
+            match reads {
+                None => p.person(text),
+                Some(_) => format!("{:?}", p.judge(text)),
+            };
+        }
+        for text in [
+            "git diff HEAD -- {root}/data/otto.db",
+            "rm -rf {root}/data/worktrees/other/dist",
+        ] {
+            p.person(text);
+        }
+    }
+}
+
 /// The config of a repository starts programs, also for a command that reads.
 #[test]
 fn git_reads_only_in_a_checkout_of_the_run() {
@@ -313,6 +342,9 @@ fn git_reads_only_in_a_checkout_of_the_run() {
     let plain = p.root.join("plain");
     std::fs::create_dir_all(p.own.join("bare/sub")).unwrap();
     std::fs::write(p.own.join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+    // Git takes a HEAD that is a link to a branch without a commit.
+    std::fs::create_dir_all(p.own.join("linked")).unwrap();
+    std::os::unix::fs::symlink("refs/heads/none", p.own.join("linked/HEAD")).unwrap();
     for repo in [&plain, &p.own.join("nested")] {
         std::fs::create_dir_all(repo.join("sub")).unwrap();
         git(repo, &["init", "-q"]);
@@ -325,6 +357,7 @@ fn git_reads_only_in_a_checkout_of_the_run() {
         "cd {own} && git -C ../../../plain status",
         "git -C {own}/nested status",
         "git -C {own}/bare/sub log",
+        "git -C {own}/linked status",
         "git -C {root} status",
         // Read like the files of any other command.
         "git -C {root}/data/worktrees/other log",
@@ -335,6 +368,12 @@ fn git_reads_only_in_a_checkout_of_the_run() {
     }
     for text in [
         "cd plain && git status",
+        // The shell stays there, and the next request can be a plain `git`.
+        "cd {own}/bare",
+        "cd {own}/nested/sub",
+        "cd {own}/linked && ls",
+        "cd {root}/plain",
+        "cd plain",
         "cd {own}; git status",
         "cd {root}/missing && git status",
         "git -C plain status",

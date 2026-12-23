@@ -6,7 +6,7 @@
 //! worker reads, or leave it to the person. Everything unsure waits for the
 //! person, shown on the run with the whole command.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -271,12 +271,16 @@ impl Stage<'_> {
             tool => return person(format!("No AI decides on the tool “{tool}”")),
         };
         let own = self.own_folder(agent).await?;
+        let reads = self.read_folder(agent).filter(|_| own.is_none());
         let ran = self.service.executor.ran(&ask.thread).await;
         let data = self.service.worktrees.parent().map(PathBuf::from);
         let theirs = PathBuf::from(&self.run.cwd);
         let checkouts: Vec<PathBuf> = (self.repo.repos.iter())
             .flat_map(|(rel, repo)| {
-                let own = own.as_ref().map(|own| super::at(own, rel));
+                let own = own
+                    .as_ref()
+                    .or(reads.as_ref())
+                    .map(|own| super::at(own, rel));
                 let given = [Some(&repo.root), repo.checkout.as_ref()];
                 given.into_iter().flatten().map(PathBuf::from).chain(own)
             })
@@ -298,6 +302,7 @@ impl Stage<'_> {
                 .collect();
             check(&Scope {
                 own: own.and_then(real),
+                reads: reads.and_then(real),
                 made,
                 private,
                 checkouts: checkouts.into_iter().filter_map(real).collect(),
@@ -307,6 +312,17 @@ impl Stage<'_> {
         verdict
             .await
             .map_err(|e| Error::Internal(format!("checking a permission request: {e}")))
+    }
+
+    /// The checkout below the run's folder that this agent works in, whatever
+    /// its role.
+    fn read_folder(&self, agent: &ThreadFlowAgent) -> Option<PathBuf> {
+        let run = self.service.worktrees.join(&self.run.id);
+        let at = Path::new(agent.worktree_path.as_ref()?);
+        // The checkout, when it works in the flow's folder inside of it.
+        let top = at.ancestors().nth(self.rel().components().count());
+        let top = top.filter(|top| top.join(self.rel()) == at).unwrap_or(at);
+        (top.starts_with(&run) && top != run).then(|| top.to_path_buf())
     }
 
     /// The worktree of the task this agent builds, when it has one of its own.

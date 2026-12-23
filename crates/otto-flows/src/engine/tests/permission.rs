@@ -701,3 +701,25 @@ async fn an_event_never_carries_a_command() {
     }
     assert!(refetch, "clients read the request again");
 }
+
+/// A verifier, a build gate or the history collector reads its own checkout
+/// below Otto's data, without waiting for a person.
+#[tokio::test]
+async fn an_agent_that_builds_nothing_reads_its_own_checkout() {
+    let asks = |turn: &FlowTurn| match turn.role {
+        AgentRole::Skeptic => vec![bash(format!("git -C {} status", turn.cwd.display()))],
+        _ => Vec::new(),
+    };
+    let executor = Asking::new(asks, |_, _| says("allow", "It reads"));
+    let end = run(&executor, true).await.done().await;
+    assert!(!end.run.permissions.is_empty());
+    for row in &end.run.permissions {
+        assert_eq!(
+            row.status,
+            PermissionStatus::Allowed,
+            "{}: {}",
+            row.command,
+            row.why
+        );
+    }
+}
