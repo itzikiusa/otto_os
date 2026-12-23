@@ -130,9 +130,9 @@
       }
       // A squash merge reports status 'merged' but commit === null: the changes
       // are STAGED, not committed. Don't imply it's done — tell the user to
-      // review & commit from the WIP row.
+      // review & commit in the Changes view.
       if (result.status === 'merged' && result.commit === null) {
-        toasts.success('Squash merge staged', 'Review and commit it from the WIP row at the top of the graph');
+        toasts.success('Squash merge staged', 'Review and commit it in Changes');
       } else {
         const verb = result.status === 'up_to_date' ? 'Already up to date' : 'Merged';
         toasts.success(verb, `${source} → ${target}`);

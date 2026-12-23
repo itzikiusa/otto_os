@@ -1,0 +1,211 @@
+/* The rows of the Changes list, shared by the plain list (WipPlainList.svelte)
+   and the grouped sections (WipSection.svelte). Uniform height: the sections'
+   window measures one row's pitch. */
+.wp-rows {
+  --wp-row-h: var(--git-file-height, 28px);
+  padding-inline: 4px;
+  padding-block-start: 2px;
+}
+.wp-rows .wp-file,
+.wp-rows .wp-folder {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--wp-row-h);
+  padding-inline: calc(8px + var(--depth, 0) * 14px) 8px;
+  border-radius: var(--radius-m);
+}
+.wp-rows :is(.wp-file, .wp-folder):hover { background: var(--hover); }
+.wp-rows .wp-file.selected {
+  background: var(--sel-fill);
+  box-shadow: var(--sel-edge);
+}
+.wp-rows .selected .wp-fname { font-weight: 600; }
+.wp-rows .wp-check { flex-shrink: 0; margin: 0; }
+.wp-rows .wp-check-hit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 24px;
+  block-size: 100%;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.wp-rows :is(.wp-name, .wp-fold-name) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  text-align: start;
+}
+.wp-rows :is(.wp-name, .wp-fold-name):focus-visible {
+  outline: 2px solid var(--accent-line-strong);
+  outline-offset: -2px;
+  border-radius: var(--radius-s);
+}
+/* Filename first and never squeezed out by its directory: the directory
+   takes what is left and ellipsizes first. */
+.wp-rows .wp-fname {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-m);
+  unicode-bidi: isolate;
+}
+.wp-rows .wp-folder-label { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
+.wp-rows .wp-dir {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-s);
+  color: var(--text-dim);
+  unicode-bidi: isolate;
+}
+.wp-rows .wp-fill { flex: 1 1 0; }
+.wp-rows :is(.wp-wait, .wp-part) { flex-shrink: 0; font-size: var(--fs-xs); color: var(--text-dim); }
+.wp-rows .wp-stat {
+  flex-shrink: 0;
+  display: inline-flex;
+  gap: 4px;
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The status letter: coloured by kind; the word is in the tooltip and read out. */
+.wp-rows .wp-kind {
+  flex-shrink: 0;
+  inline-size: 14px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+.wp-rows .k-modified { color: var(--warning); }
+.wp-rows :is(.k-added, .k-untracked) { color: var(--success); }
+.wp-rows :is(.k-deleted, .k-conflicted) { color: var(--danger); }
+.wp-rows .k-renamed { color: var(--info); }
+
+/* Discard waits for the pointer or the keyboard, over the row's counts. */
+.wp-rows .wp-discard {
+  position: absolute;
+  inset-inline-end: 4px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--dur-fast) ease-out;
+}
+.wp-rows :is(.wp-file, .wp-folder):is(:hover, :has(:focus-visible)) .wp-discard { opacity: 1; }
+.wp-rows :is(.wp-file, .wp-folder):is(:hover, :has(:focus-visible)) :is(.wp-stat, .wp-fold-count) { opacity: 0; }
+.wp-rows .wp-discard:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.wp-rows .wp-fold-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-m);
+  font-weight: 500;
+}
+.wp-rows .wp-fold-name svg { flex-shrink: 0; color: var(--text-dim); }
+.wp-rows .wp-fold-count {
+  margin-inline-start: auto;
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ≤1024px (the graph stacks as an accordion): touch-height rows. */
+@media (max-width: 1024px) {
+  .wp-rows { --wp-row-h: 36px; }
+  .wp-rows .wp-check { width: 17px; height: 17px; }
+  .wp-rows .wp-discard { width: 32px; height: 32px; }
+}
+/* No hover on touch: a long press opens the row's menu, which has Discard. */
+@media (hover: none) {
+  .wp-rows .wp-discard { display: none; }
+  .wp-rows :is(.wp-file, .wp-folder):is(:hover, :has(:focus-visible)) :is(.wp-stat, .wp-fold-count) { opacity: 1; }
+}
+/* Each checkbox owns its whole target. Keep its trailing edge clear of Open. */
+@media (pointer: coarse) {
+  .wp-rows { --wp-row-h: 44px; }
+  /* A long common prefix can make adjacent files indistinguishable.
+     Use both lines of the existing touch row before truncating. */
+  .wp-rows .wp-fname {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+  }
+  .wp-rows :is(.wp-file, .wp-folder) { padding-inline-start: min(40px, calc(var(--depth, 0) * 12px)); }
+  .wp-rows .wp-check {
+    appearance: none;
+    display: grid;
+    place-items: center;
+    inline-size: 44px;
+    block-size: 44px;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    padding: 0;
+  }
+  .wp-rows .wp-check::before {
+    grid-area: 1 / 1;
+    content: '';
+    inline-size: 18px;
+    block-size: 18px;
+    border-radius: var(--radius-s);
+    border: 1px solid var(--text-dim);
+  }
+  .wp-rows .wp-check:is(:checked, :indeterminate)::before { background: var(--accent-solid); border-color: var(--accent-solid); }
+  .wp-rows .wp-check:is(:checked, :indeterminate)::after {
+    grid-area: 1 / 1;
+    content: '';
+    inline-size: 6px;
+    block-size: 11px;
+    border: solid var(--accent-contrast);
+    border-width: 0 2px 2px 0;
+    transform: translateY(-1px) rotate(45deg);
+  }
+  .wp-rows .wp-check:indeterminate::after {
+    inline-size: 10px;
+    block-size: 2px;
+    border-width: 0 0 2px;
+    transform: none;
+  }
+  .wp-rows .wp-check:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+}
+/* A narrow pane drops the directory (the tooltip keeps the full path) and
+   the line counts before the filename ever ellipsizes. */
+@container wip (max-width: 340px) {
+  .wp-rows :is(.wp-dir, .wp-stat) { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wp-rows .wp-discard { transition: none; }
+}

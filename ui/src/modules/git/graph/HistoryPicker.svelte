@@ -1,4 +1,6 @@
 <script lang="ts">
+  // History's jump: another branch's history, a worktree or another repository.
+  // It never checks out here (the branch button above the views does that).
   // Search the graph snapshot on demand. Never fetch status or
   // enumerate files across all the user's repositories to populate a picker.
   import { tick } from 'svelte';
@@ -109,11 +111,11 @@
 </script>
 
 <div class="history-toolbar">
-<button type="button" class="history-target" title="Quick switch" aria-haspopup="dialog"
+<button type="button" class="history-target" title="Go to a branch, worktree or repository" aria-haspopup="dialog"
     disabled={busy} onclick={() => (switching = true)}>
   <Icon name="branch" size={14} />
   <bdi>{branch || 'Detached HEAD'}</bdi>
-  <Icon name="chevronDown" size={12} />
+  <Icon name="search" size={12} />
 </button>
 {#if head}
   <button type="button" class="btn small ghost jump-head" title="Jump to the checked-out commit" aria-label="Jump to HEAD" onclick={() => head && onhead(head)}>
@@ -122,9 +124,9 @@
 {/if}
 </div>
 {#if switching}
-<Modal title="Quick switch" width={600} {onclose}>
+<Modal title="Go to a branch, worktree or repository" width={600} {onclose}>
   <div class="switcher">
-    <input dir="auto" type="search" data-autofocus bind:this={search} bind:value={query} oninput={reset} onkeydown={key}
+    <input dir="auto" class="input" type="search" data-autofocus bind:this={search} bind:value={query} oninput={reset} onkeydown={key}
       role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="git-jumps"
       aria-activedescendant={visible[active] ? `git-jump-${active}` : undefined}
       placeholder="Name, folder, branch or SHA" aria-label="Find a worktree, branch or repository" />
@@ -192,7 +194,6 @@
   @media (pointer: coarse) { .jump-head, .history-target { min-block-size: 44px; } }
 
   .switcher, .copy { display: flex; flex-direction: column; min-inline-size: 0; gap: 8px; }
-  .switcher input { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); color: var(--text); }
   .switcher { max-block-size: 68dvh; }
   .kinds { display: flex; gap: 4px; flex-wrap: wrap; }
   .matches { overflow-y: auto; min-block-size: 0; }
@@ -202,7 +203,7 @@
     font: inherit; color: var(--text); cursor: pointer;
   }
   .matches button:hover { background: var(--hover); }
-  .matches [aria-selected="true"], .kinds [aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); }
+  .matches [aria-selected="true"], .kinds [aria-pressed="true"] { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .copy { gap: 2px; overflow-wrap: anywhere; font-weight: 600; white-space: normal; }
   .detail, .verb { color: var(--text-dim); font-size: var(--fs-s); font-weight: 400; }
   .verb { color: var(--accent-text); font-size: var(--fs-xs); font-weight: 500; }

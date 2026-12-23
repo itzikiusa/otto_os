@@ -124,7 +124,7 @@
   {#if !all}
     {#if files.length > 1}
       <div class="cf-search">
-        <input type="search" dir="ltr" placeholder="Filter paths" aria-label="Filter changed files" bind:value={filter} />
+        <input class="input" type="search" dir="ltr" placeholder="Filter paths" aria-label="Filter changed files" bind:value={filter} />
         <span class="cf-count">{changes.length}</span>
         {#each [-1, 1] as direction}
           {@const label = direction < 0 ? 'Previous file' : 'Next file'}
@@ -236,9 +236,8 @@
     gap: 6px;
     font-size: var(--fs-s);
   }
-  .cf-search input::placeholder { color: var(--text-dim); opacity: 1; }
-  .cf-search input { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); color: var(--text); min-inline-size: 0; flex: 1; }
-  .cf-bar .cf-control[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); }
+  .cf-search input { min-inline-size: 0; flex: 1; }
+  .cf-bar .cf-control[aria-pressed="true"] { background: var(--sel-fill); box-shadow: var(--sel-edge); color: var(--text); }
   .cf-bar, .cf-tools { flex-wrap: wrap; }
   @media (pointer: coarse) {
     .cf-search .cf-control, .cf-bar .cf-control { min-inline-size: 44px; min-block-size: 44px; }
@@ -250,11 +249,6 @@
     gap: 4px;
     padding-block: 6px 4px;
     padding-inline: 12px 8px;
-  }
-  .cf-view > button {
-    height: 22px;
-    padding: 0 10px;
-    font-size: var(--fs-s);
   }
   /* Narrow: the list is capped so the opened file's diff below stays in
      reach; wide (the diff beside it): the list fills its column. */

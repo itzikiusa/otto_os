@@ -104,7 +104,7 @@
 {/snippet}
 
 <div class="gl list-col">
-  <div class="gl-search">
+  <div class="input-group gl-search">
     <Icon name="search" size={13} />
     <input dir="ltr" class="gl-input" type="search" bind:value={filter} placeholder="Filter repositories by name, path or remote…" aria-label="Filter repositories" spellcheck="false"
       onkeydown={(e) => { if (e.key === 'Escape' && filter !== '') { e.stopPropagation(); filter = ''; } }} />
@@ -134,29 +134,6 @@
   .gl-row {
     display: contents;
   }
-  .gl-search {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface-2);
-    color: var(--text-dim);
-  }
-  .gl-search:focus-within {
-    border-color: var(--accent-text);
-  }
-  .gl-input {
-    flex: 1;
-    min-width: 0;
-    height: 36px;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    font-size: var(--fs-m);
-    outline: none;
-  }
   .gl-count {
     font-size: var(--fs-s);
     white-space: nowrap;
@@ -171,6 +148,7 @@
     color: var(--warning);
   }
   @media (max-width: 1024px) {
+    .gl-search { height: auto; }
     .gl-input {
       min-height: 44px;
       font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */

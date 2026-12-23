@@ -1,8 +1,8 @@
 <script lang="ts">
   // The commit card (split out of WipPanel.svelte): the message — typed, or
-  // drafted by an agent only when the person presses "Draft with agent" — and ONE primary that
-  // commits and pushes when there is somewhere to push ("Commit only" is the
-  // secondary). Amend / Sign live in ⋯ and show as chips only when on.
+  // drafted by an agent only when the person presses "Draft with agent" — and ONE primary,
+  // "Commit 2 files" (CommitButton.svelte; "Commit and push" is in its arrow).
+  // Amend / Sign live in ⋯ and show as chips only when on.
   // Rendering only — the panel owns the message state, the draft lifecycle
   // (commitComposer.ts) and the commit itself.
   import { tick, type Snippet } from 'svelte';
@@ -21,6 +21,9 @@
   const isPageActive = usePageActive();
   import { copyText } from '../../../lib/clipboard';
   import { announce, announceShown } from '../../../lib/announce.svelte';
+  import CommitButton from './CommitButton.svelte';
+  import { INT_FMT } from '../../../lib/dateFmt';
+  import type { sumLines } from './wipTree';
 
   interface Props {
     reading: boolean;
@@ -46,8 +49,14 @@
     canCommit: boolean;
     commitHint: string;
     stagedCount: number;
+    /** Files with parts left out. */
+    partly?: number;
     /** Every change in the tree (the "N of M included" line). */
     totalCount: number;
+    /** The file list's own bulk actions (include, group, discard), below the commit's in ⋯. */
+    fileActions: () => MenuItem[];
+    /** The included files' +/−, when the list has no header that says it. */
+    lines?: ReturnType<typeof sumLines>;
     /** Where "Commit and push" pushes ("origin/feat/x"); null → no push. */
     pushTo: string | null;
     staleDestination?: boolean;
@@ -69,7 +78,7 @@
   let {
     reading, reviewFirst, ontogglereview, otherDraft, subject = $bindable(), body = $bindable(), amend = $bindable(), signOn = $bindable(),
     amendSubject, amendPublished, drafting, draftElapsed, draftable, draftedAt, draftPreview, draftError, committing, staging, canCommit,
-    commitHint, stagedCount, totalCount, pushTo, staleDestination = false, signCfg, signError, repoId, commitError = null, ondismisserror, onkey, ondraft, onstopdraft, oncommit, onoptions,
+    commitHint, stagedCount, partly = 0, totalCount, fileActions, lines = null, pushTo, staleDestination = false, signCfg, signError, repoId, commitError = null, ondismisserror, onkey, ondraft, onstopdraft, oncommit, onoptions,
   }: Props = $props();
   const hintId = $props.id();
   // Below this height the full editor plus the two file headers leaves
@@ -143,7 +152,7 @@
   const len = $derived(subject.trim().length);
   const included = $derived(
     stagedCount === totalCount
-      ? 'all files included'
+      ? partly ? `all files included, ${partly} partly` : 'all files included'
       : `${stagedCount} of ${totalCount} included`,
   );
   const verb = $derived(amend ? 'Amend' : 'Commit');
@@ -186,6 +195,8 @@
         action: () => void askIdentity(repoId, who).then((c) => { if (c) identity = c; }).catch(() => {}),
       },
       { label: 'Recent messages', disabled: recent.length === 0, title: recent.length ? undefined : 'No commits of yours here yet', children: recent },
+      { separator: true },
+      ...fileActions().map((i) => ({ ...i, disabled: i.disabled || committing || staging })),
     ], { align: 'end' });
   }
   const held = $derived(gitBusy[repoId]);
@@ -248,6 +259,13 @@
     {/if}
     <span class="wc-shortcut"><kbd>⌘ / Ctrl + Enter</kbd> {verb}{pushTo ? ' and push' : ''}</span>
     <span data-testid="commit-card-included">{included}</span>
+    {#if lines?.incomplete}
+      <span title="Some files are too large, unreadable or missing from the summary">Incomplete line count</span>
+    {:else if lines}
+      <span class="wc-lines" data-testid="wip-section-lines" title="{INT_FMT.format(lines.added)} lines added, {INT_FMT.format(lines.deleted)} deleted in the included files">
+        <span>+{INT_FMT.format(lines.added)}</span> <span>−{INT_FMT.format(lines.deleted)}</span>
+      </span>
+    {/if}
     {#if pushTo}<span class="wc-destination" title={staleDestination ? `Last known destination: ${pushTo}. Otto will check again before pushing.` : `Push to ${pushTo}`}>{staleDestination ? 'Last known destination' : 'Push to'} <bdi class="mono" dir="ltr">{pushTo}</bdi></span>{/if}
     {#if amend}<span class="chip wc-chip">Amend</span>{/if}
     {#if signOn}<span class="chip wc-chip">Signed</span>{/if}
@@ -263,28 +281,11 @@
         onclick={() => { if (!draftOff) ondraft(); }}><Icon name="sparkle" size={12} /><span>Draft<span class="wc-agent">&nbsp;with agent</span></span></button>
     {/if}
     <div class="wc-commit-group">
-      <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign, recent messages" onclick={(e) => void moreMenu(e)}>
+      <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign, recent messages, include or discard files" onclick={(e) => void moreMenu(e)}>
         <Icon name="more" size={16} />
       </button>
-      {#if pushTo}
-        <button class="btn wc-btn wc-commit-only" disabled={!canCommit || commitBusy} onclick={() => oncommit(false)} title={commitHint || `${verb} without pushing`}>
-          {committing ? `${verb === 'Amend' ? 'Amending' : 'Committing'}…` : `${verb} only`}
-        </button>
-      {/if}
-      <button
-        class="btn primary small wc-btn wc-commit" aria-keyshortcuts="Meta+Enter Control+Enter"
-        disabled={!canCommit || commitBusy || (!!pushTo && !!held?.remote)}
-        onclick={() => oncommit(!!pushTo)}
-        title={commitHint || (pushTo ? `${verb}, then push to ${pushTo} (⌘↵)` : `${verb} (⌘↵)`)}
-        aria-describedby={commitHint ? hintId : undefined}
-      >
-        <Icon name={pushTo ? 'arrowUp' : 'commit'} size={14} />
-        {committing
-          ? `${verb === 'Amend' ? 'Amending' : 'Committing'}…`
-          : pushTo
-            ? `${verb} and push`
-            : `${verb}${stagedCount > 0 ? ` (${stagedCount})` : ''}`}
-      </button>
+      <CommitButton {repoId} {amend} files={stagedCount} {pushTo} {committing} disabled={!canCommit || commitBusy} remoteBusy={!!held?.remote}
+        hint={commitHint} describedby={commitHint ? hintId : undefined} {oncommit} />
     </div>
   </div>
   {#if drafting && draftPreview}
@@ -332,9 +333,8 @@
     max-block-size: 52%;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 10px 12px;
-    border-block-start: 1px solid var(--separator);
-    background: var(--surface);
+    padding: 8px;
+    background: var(--bg);
     font-size: var(--fs-s);
   }
   .wp-composer > * + * { margin-block-start: 8px; }
@@ -372,7 +372,7 @@
   .wc-text:focus-within + .wc-sub .wc-shortcut { display: inline; color: var(--text); }
   .wc-text:focus-within + .wc-sub [data-testid="commit-card-included"] { display: none; }
   .wc-text {
-    background: var(--surface-2);
+    background: var(--surface);
     border: 1px solid var(--control-border);
     border-radius: var(--radius-m);
   }
@@ -388,7 +388,6 @@
     box-shadow: none;
   }
   .wc-text :is(.subject-input, .body-input):focus { background: var(--surface); }
-  .wc-text .body-input { border-block-start: 1px solid var(--separator); }
   .wc-subject {
     position: relative;
   }
@@ -424,6 +423,7 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
+  .wc-lines { font-variant-numeric: tabular-nums; }
   .wc-destination {
     min-width: 0;
     overflow-wrap: anywhere;
@@ -459,9 +459,6 @@
     flex-shrink: 0;
   }
   .wc-commit-group { margin-inline-start: auto; }
-  .wc-commit {
-    gap: 6px;
-  }
   .body-input {
     width: 100%;
     field-sizing: content;
@@ -532,11 +529,15 @@
     .wp-composer > * + * { margin-block-start: 4px; }
     .wc-agent { display: none; }
     .wc-actions, .wc-commit-group { gap: 4px; }
-    .wc-btn { padding-inline: 8px; }
   }
   @container wip (max-width: 380px) {
-    .draft-btn > span, .wc-commit :global(svg) { display: none; }
+    .draft-btn > span { display: none; }
     .draft-btn { justify-content: center; min-inline-size: 44px; }
+  }
+  /* A phone on its side: Commit stays whole below the message, over one file row. */
+  @media (max-width: 1024px) and (max-height: 500px) {
+    .wp-composer:not(.compact, .editor-only) { padding-block: 6px; max-block-size: max(52%, min(184px, 66%)); }
+    .wp-composer > * + * { margin-block-start: 4px; }
   }
   @media (max-width: 1024px), (pointer: coarse) {
     .subject-input {
@@ -547,13 +548,9 @@
       font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
       line-height: 1.45;
     }
-    .wc-btn,
     .wc-link,
     .wc-more {
       min-height: 44px;
-    }
-    .wc-btn {
-      font-size: var(--fs-l);
     }
     .wc-more {
       min-width: 44px;

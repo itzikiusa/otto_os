@@ -1,11 +1,15 @@
 <script lang="ts">
-  // A repo's Pull requests tab (ListDetail): the PR list is the list pane
+  // A repo's Pull requests tab. It opens on the TABLE: the PR list across the
+  // page (ListDetail `full`). An opened PR brings the split view, and "All pull
+  // requests" goes back; the list stays the same mounted component, so its
+  // search, filters and pages survive the trip, and so does a PR once shown.
+  // Split view (ListDetail): the PR list is the list pane
   // (wide preset; ⋯ › Hide Pull requests ⌘B), the open PRs the content — as
   // tabs once two or more are open (several can be open together). The open
   // PR's Files tree sits under the list while its Code view shows. The Detail
   // pane holds the PR's details card or its agent thread (views; ⓘ / ✦ in the
-  // PR header, ⌥⌘B). A phone pushes: the list is the page, an opened PR is
-  // pushed with "‹ Pull requests". Open tabs are persisted per repo
+  // PR header, ⌥⌘B). A phone pushes: the stacked table is the page, an opened
+  // PR is pushed with "‹ Pull requests". Open tabs are persisted per repo
   // (prWorkspace store). Only the PR in front is mounted: switching tabs
   // repaints from the SWR caches instantly, and nothing heavy (a big diff's
   // row model) stays alive for tabs nobody is looking at.
@@ -41,7 +45,7 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
   import { nextTabAfterClose } from './gitUiHelpers';
-  import { initialSelection, rememberSelection } from '../../lib/lastSelection';
+  import type { PrRowAction } from './prTable';
 
   interface Props {
     repoId: string;
@@ -50,7 +54,7 @@
 
   const tabs = $derived(prWorkspace.tabs(repoId));
   $effect(() => {
-    const n = tabs.active;
+    const n = prWorkspace.front(repoId);
     const repo = git.allRepos.find(r => r.id === repoId);
     if (n && repo) rememberWork({ kind: 'git', repo: repoId, tab: 'pr', ref: String(n),
       path: repo.path, label: repo.name + ' · PR #' + n }, repo.workspace_id);
@@ -85,7 +89,7 @@
   }
   $effect(() => prWorkspace.bindEditor(repoId, { dirty: (n) => !!draftOf(n), close: closeTab }));
   $effect(() => guardUnsaved(
-    () => tabs.open.some((n) => n !== tabs.active && !!draftOf(n)),
+    () => tabs.open.some((n) => (n !== tabs.active || !detailMounted) && !!draftOf(n)),
     { what: 'unsaved pull request drafts in background tabs' },
   ));
 
@@ -95,9 +99,20 @@
   function persist(k: string, v: string): void {
     try { localStorage.setItem(k, v); } catch { /* not persisted */ }
   }
+  /** The repository has no pull request at all: no list pane, the EmptyState owns the page. */
+  let listEmpty = $state(false);
+  /** The table is the page (a phone keeps its own push, `phoneOpen`). */
+  const atTable = $derived(!listEmpty && !tabs.shown && !viewport.navDrawer);
+  /** A PR mounts when it is first shown and stays behind the table after that,
+   *  with whatever was being written in it. */
+  let seen = $state('');
+  $effect(() => { if (tabs.shown && tabs.active !== null) seen = prKey(repoId, tabs.active); });
+  const detailMounted = $derived(tabs.active !== null && (!!tabs.shown || seen === prKey(repoId, tabs.active)));
+  /** What a row's button asked for besides opening the PR, until the PR took it. */
+  let ask = $state.raw<{ n: number; what: PrRowAction; view?: string } | null>(null);
   /** The open PR's view (PrDetail): the Files tree shows beside 'code' only. */
   let prView = $state('summary');
-  const tabletFiles = $derived(viewport.isTablet && !viewport.navDrawer && prView === 'code' && tabs.active !== null);
+  const tabletFiles = $derived(viewport.isTablet && !viewport.navDrawer && !atTable && prView === 'code' && tabs.active !== null);
   let queueShown = $state(false);
   $effect(() => { void tabs.active; void prView; queueShown = false; });
   /** The tab strip earns its row with two or more open PRs. */
@@ -111,8 +126,6 @@
       prWorkspace.revealed = null;
     });
   });
-  /** The repository has no pull request at all: no list pane, the EmptyState owns the page. */
-  let listEmpty = $state(false);
   let createOpen = $state(false);
   // The Files panel under the list (the open PR's files): its height and
   // whether it is folded to its header, both persisted.
@@ -157,7 +170,7 @@
   let sheet = $state(false);
   let asked = $state(false);
   let agentMax = $state(false);
-  const paneOpen = $derived(tabs.active !== null && paneView !== null && (!sheet || asked));
+  const paneOpen = $derived(tabs.active !== null && !atTable && paneView !== null && (!sheet || asked));
   const PANE_VIEWS = [{ id: 'details', label: 'Details' }, { id: 'agent', label: 'Agent' }];
   function showPane(v: PaneView): void {
     paneView = v;
@@ -170,6 +183,16 @@
       paneView = null;
       persist(VIEW_KEY, '');
     }
+  }
+  /** The open PR's view: another one puts a details sheet away, except the
+   *  sheet "See failure" opened together with the PR. */
+  function noteView(n: number, v: string): void {
+    const overlay = sheet;
+    untrack(() => {
+      prView = v;
+      if (ask?.what === 'failure' && ask.n === n && (ask.view ??= v) === v) return;
+      if (overlay) asked = false;
+    });
   }
   const togglePane = (v: PaneView): void => (paneOpen && paneView === v ? closePane() : showPane(v));
   /** The open PR's details card (PrDetail hands it over). */
@@ -196,30 +219,39 @@
     if (titles[pr.number] !== pr.title) titles = { ...titles, [pr.number]: pr.title };
   }
 
-  function openPr(pr: PrSummary, opts: { background: boolean }): void {
+  function openPr(pr: PrSummary, opts: { background: boolean; ask?: PrRowAction }): void {
     remember(pr);
     prWorkspace.open(repoId, pr.number, opts.background);
-    if (!opts.background) { phoneOpen = true; queueShown = false; }
-  }
-  const selectionKey = $derived(`git.prs.${repoId}`);
-  $effect(() => {
-    if (tabs.active !== null) rememberSelection(selectionKey, String(tabs.active));
-  });
-
-  /** Restore a visible PR, otherwise open the first row on initial load. */
-  function openFirst(prs: PrSummary[]): void {
-    listEmpty = false;
-    if (tabs.active !== null) return;
-    const id = initialSelection(selectionKey, prs, (pr) => String(pr.number));
-    const pr = prs.find((row) => String(row.number) === id);
-    if (!pr) return;
-    remember(pr);
-    prWorkspace.open(repoId, pr.number);
+    if (opts.background) return;
+    phoneOpen = true;
+    queueShown = false;
+    ask = opts.ask && opts.ask !== 'review' ? { n: pr.number, what: opts.ask } : null;
+    if (opts.ask === 'failure') showPane('details');
+    focusRow(pr.number);
   }
   function openMany(prs: PrSummary[]): void {
     for (const p of prs) remember(p);
     prWorkspace.openMany(repoId, prs.map((p) => p.number));
     phoneOpen = true;
+  }
+  /** Back to the table (a phone: to its list). */
+  function showTable(): void {
+    const n = tabs.active;
+    phoneOpen = false;
+    ask = null;
+    prWorkspace.showTable(repoId);
+    if (n !== null && !viewport.navDrawer) focusRow(n);
+  }
+  /** The table and the pane draw the row differently: keep the keyboard on it. */
+  function focusRow(n: number): void {
+    afterFrame(() => {
+      // A control that was just hidden still counts as focused until the next paint.
+      const on = document.activeElement;
+      if (viewport.navDrawer || (on && on !== document.body && on.getClientRects().length > 0)) return;
+      const row = prwEl?.querySelector<HTMLElement>(`.pr-row[data-pr="${n}"] .tr-main`);
+      const target = row?.getClientRects().length ? row : prwEl?.querySelector<HTMLElement>(atTable ? '.pr-search' : '.prw-back');
+      target?.focus({ preventScroll: target !== row });
+    });
   }
 
   let prwEl = $state<HTMLDivElement | null>(null);
@@ -302,6 +334,19 @@
   }
 </script>
 
+{#snippet back()}
+  {#if !viewport.navDrawer}
+    <button class="btn small ghost prw-back" aria-label="All pull requests" title="Back to all pull requests" data-testid="pr-all" onclick={showTable}>
+      <Icon name="chevronLeft" size={14} /><span>All pull requests</span>
+    </button>
+  {/if}
+{/snippet}
+
+{#snippet lead()}
+  {@render back()}
+  {@render paneToggles()}
+{/snippet}
+
 {#snippet paneToggles()}
   <button class="icon-btn prw-pane-toggle" aria-pressed={paneOpen && paneView === 'details'} aria-label="Details" title="Details: reviewers, checks, labels (⌥⌘B)"
     onclick={() => togglePane('details')} data-testid="pr-details-toggle">
@@ -323,9 +368,10 @@
     name="Pull requests"
     title={tabs.active !== null ? `#${tabs.active} ${titleOf(tabs.active)}`.trim() : undefined}
     wide
-    open={phoneOpen}
-    onback={() => (phoneOpen = false)}
+    open={phoneOpen && !atTable}
+    onback={showTable}
     empty={listEmpty}
+    full={atTable}
     legacy={{ w: 'otto_pr_list_w', hidden: () => { try { const v = localStorage.getItem('otto_pr_list_hidden'); return v === null ? null : v === '1'; } catch { return null; } } }}
   >
     {#snippet list()}
@@ -335,20 +381,21 @@
           {queueShown ? `Files in #${tabs.active}` : 'Back to pull requests'}
         </button>
       {/if}
-      <div class="prw-queue" hidden={tabletFiles && !queueShown}>
+      <div class="prw-queue" class:at-table={atTable} hidden={tabletFiles && !queueShown}>
       <PrList
         {repoId}
         activeNumber={tabs.active}
         openNumbers={tabs.open}
+        table={viewport.navDrawer ? 'stack' : atTable ? 'wide' : null}
         onopen={openPr}
         onopenmany={openMany}
         {patch}
-        onfirst={openFirst}
+        onfirst={() => (listEmpty = false)}
         onempty={() => (listEmpty = true)}
       />
       </div>
       <!-- The open PR's Files under the list (a phone: the diff's Files picker). -->
-      {#if tabs.active !== null && prView === 'code' && !viewport.navDrawer}
+      {#if tabs.active !== null && prView === 'code' && !viewport.navDrawer && !atTable}
         {#if !filesFolded && !tabletFiles}
           <div
             class="prw-files-resize"
@@ -371,7 +418,7 @@
         title={paneView === 'agent' ? `Agent · PR #${tabs.active}` : 'Pull request details'}
         open={paneOpen}
         onclose={closePane}
-        ontoggle={() => (paneOpen ? closePane() : showPane(paneView ?? 'details'))}
+        ontoggle={() => { if (paneOpen) closePane(); else if (!atTable) showPane(paneView ?? 'details'); }}
         bind:maximized={() => agentMax && paneView === 'agent', (wide) => { if (paneView === 'agent') agentMax = wide; }}
         bind:sheet
         menu={paneView === 'agent' ? () => [{ label: agentMax ? 'Narrow' : 'Widen', icon: agentMax ? 'minimize' : 'maximize', action: () => (agentMax = !agentMax) }] : undefined}
@@ -398,6 +445,7 @@
     <section class="prw-detail" aria-label="Open pull requests">
       {#if strip}
       <div class="prw-tabs">
+        {@render back()}
         <nav class="prw-tablist" aria-label="Open pull requests" bind:this={tablistEl}>
           {#each tabs.open as n (n)}
             {@const title = titleOf(n)}
@@ -429,7 +477,7 @@
       {/if}
 
       <div class="prw-pane">
-        {#if tabs.active !== null}
+        {#if tabs.active !== null && detailMounted}
           {@const activeNum = tabs.active}
           {#key `${repoId}:${activeNum}`}
             <PrDetail
@@ -438,13 +486,13 @@
               initialDraft={draftOf(activeNum)}
               ondraft={(d) => setDraft(activeNum, d)}
               onloaded={(p) => { patch = p; remember(p); }}
-              onview={(v) => { prView = v; if (sheet) asked = false; }}
+              onview={(v) => noteView(activeNum, v)}
+              askMerge={ask?.what === 'merge' && ask.n === activeNum}
+              onaskedmerge={() => (ask = null)}
               ondetails={(card) => (detailsCard = card)}
-              lead={strip ? undefined : paneToggles}
+              lead={strip ? undefined : lead}
             />
           {/key}
-        {:else}
-          <EmptyState variant="panel" icon="pr" title="Find a pull request" actionLabel="Search pull requests" onaction={focusSearch} />
         {/if}
       </div>
     </section>
@@ -452,7 +500,7 @@
   </ListDetail>
 </div>
 
-{#if tabs.active !== null}
+{#if tabs.active !== null && detailMounted}
   {#if PrAgentLinePickLazy.component}
     {@const PrAgentLinePick = PrAgentLinePickLazy.component}
     <PrAgentLinePick onexplain={(n, pick) => prAgentBridge.ask(repoId, n, { kind: 'lines', pick })} />
@@ -489,6 +537,15 @@
 <style>
   .prw-switch { min-block-size: 44px; flex: none; align-self: stretch; justify-content: flex-start; }
   .prw-queue { display: contents; }
+  /* The table is the page: the page's own margins, no pane edge. */
+  .at-table :global(.side-list) { border-inline-end: 0; }
+  .at-table :global(.side-pane-search) { padding: 12px 24px 8px; }
+  .at-table :global(.side-pane-body) { padding-inline: 12px; }
+  .prw-back { flex: none; gap: 4px; }
+  .prw-back:dir(rtl) :global(svg) { transform: scaleX(-1); }
+  @media (max-width: 1024px) {
+    .prw-back span { display: none; }
+  }
   .prw-files.tablet { flex: 1; max-block-size: none; }
   .prw-queue[hidden], .prw-files[hidden] { display: none; }
   .prw-files { flex: none; min-height: 0; max-block-size: 70%; display: flex; flex-direction: column; background: var(--bg-sidebar); }
@@ -522,7 +579,7 @@
     color: var(--text-dim);
   }
   .prw-tab:hover { background: var(--hover); }
-  .prw-tab.active { background: var(--sel-fill); border-color: var(--sel-edge); color: var(--text); }
+  .prw-tab.active { background: var(--sel-fill); box-shadow: var(--sel-edge); color: var(--text); font-weight: 600; }
   .prw-tab-btn {
     display: inline-flex;
     align-items: center;
@@ -570,6 +627,6 @@
   .prw-card { padding: 12px; }
   /* Touch: the strip's controls take a finger. */
   @media (pointer: coarse) {
-    .prw-tab-x, .prw-pane-toggle { min-width: 44px; min-height: 44px; }
+    .prw-tab-x, .prw-pane-toggle, .prw-back { min-width: 44px; min-height: 44px; }
   }
 </style>

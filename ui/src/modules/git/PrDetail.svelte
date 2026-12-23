@@ -56,10 +56,10 @@
   type PrTabDraft = { editMode: boolean; editTitle: string; editDesc: string; newComment: string; showRequestChanges: boolean; requestChangesBody: string };
   interface Props {
     repoId: string; number: number; onloaded?: (pr: PrSummary) => void; onview?: (tab: PrTabId) => void;
-    lead?: Snippet; ondetails?: (card: Snippet | null) => void;
+    lead?: Snippet; ondetails?: (card: Snippet | null) => void; /** Opened with "Merge…": show the merge dialog once it is loaded. */ askMerge?: boolean; onaskedmerge?: () => void;
     initialDraft?: PrTabDraft | null; ondraft?: (draft: PrTabDraft | null) => void;
   }
-  let { repoId, number, onloaded, onview, lead, ondetails, initialDraft = null, ondraft }: Props = $props();
+  let { repoId, number, onloaded, onview, lead, ondetails, initialDraft = null, ondraft, askMerge = false, onaskedmerge }: Props = $props();
   $effect(() => (ondetails?.(sideCard), () => ondetails?.(null)));
   let disposed = false;
   const TABS: { id: PrTabId; label: string }[] = [
@@ -538,7 +538,7 @@
     }
   }
 
-  function openMerge(strategy?: MergeStrategy): void { mergeStrategy = strategy; mergeOpen = true; }
+  function openMerge(strategy?: MergeStrategy): void { mergeStrategy = strategy; mergeOpen = true; } $effect(() => { if (askMerge && !loading && pr?.number === number) untrack(() => { onaskedmerge?.(); if (pr?.state === 'open') openMerge(); }); });
 
   // ── Local: check out the branch (fetch, switch with edits stashed, verify) ─
   async function checkoutBranch(): Promise<void> {

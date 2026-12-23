@@ -17,7 +17,9 @@
     inline-size: auto;
   }
   .graph-row:has(.ref-expander) { padding-inline-end: 56px; }
-  .wip-row .branch-cell { pointer-events: none; }
+  .wip-row .branch-cell { pointer-events: none; max-inline-size: 45%; }
+  /* The branch sits over the row's end: its words stop before it. */
+  .wip-row .commit-info { padding-inline-end: 45%; }
   .ci-subject {
     display: -webkit-box;
     -webkit-line-clamp: 2;

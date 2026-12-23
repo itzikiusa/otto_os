@@ -242,6 +242,28 @@ export function mergeRefreshed(
   return [...merged, ...prev.slice(page1Count).filter((p) => !seen.has(p.number))];
 }
 
+/** A row with the fresher summary fields a detail read of the same PR brought. */
+export function patchedRow(row: PrSummary, p: PrSummary): PrSummary {
+  return {
+    ...row,
+    title: p.title,
+    author: p.author || row.author,
+    state: p.state,
+    source_branch: p.source_branch,
+    target_branch: p.target_branch,
+    updated_at: p.updated_at,
+    created_at: p.created_at ?? row.created_at,
+    url: p.url || row.url,
+    draft: p.draft ?? row.draft,
+    ci_status: p.ci_status ?? (p.head_sha && p.head_sha !== row.head_sha ? null : row.ci_status),
+    labels: p.labels ?? row.labels,
+    head_sha: p.head_sha ?? row.head_sha,
+    is_mine: p.is_mine ?? row.is_mine,
+    asks_me: p.asks_me ?? row.asks_me,
+    review: p.review !== undefined ? p.review : row.review,
+  };
+}
+
 /** A PR list failure that is about the repo's git account, not the network:
  *  what is wrong and how to fix it (null for anything else). `label` names
  *  an account by id once the accounts are known. */

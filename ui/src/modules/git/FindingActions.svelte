@@ -1,10 +1,10 @@
 <script lang="ts">
   import { isImeComposing } from '../../lib/safeNum';
-  // The per-finding action bar for the Findings workflow board: the two headline
-  // actions (ask an agent to fix / verify resolved) inline, and everything else
-  // (jira / false-positive / require-approval / repo-rule / regression-test,
-  // then accept / waive) in one ⋯ menu — seven equal buttons
-  // on every card was a wall nobody could scan. A finding gated on human
+  // The per-finding action bar for the Findings workflow board, on every row:
+  // Dismiss (a false positive, with its reason) and Fix with agent — or Verify
+  // resolved once there is a fix to check — inline, and everything else (jira /
+  // require-approval / repo-rule / regression-test, then accept / waive) in one
+  // ⋯ menu: seven equal buttons on every row was a wall nobody could scan. A finding gated on human
   // approval gets its own visible Approve / Deny… row (the shared
   // ApprovalActions) instead of two buried menu items.
   // Each button is disabled per the legal status transitions (mirrors
@@ -34,13 +34,16 @@
   import ApprovalActions from '../../lib/components/ApprovalActions.svelte';
   import ApprovalOutcome from '../../lib/components/ApprovalOutcome.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import type { Snippet } from 'svelte';
 
   interface Props {
     finding: Finding;
+    /** Where the finding is and who found it: the start of the same line. */
+    lead?: Snippet;
     /** Patch the board's copy with the server's updated finding. */
     onupdated: (f: Finding) => void;
   }
-  let { finding, onupdated }: Props = $props();
+  let { finding, lead, onupdated }: Props = $props();
 
   // Which action is in flight (disables the whole bar). Empty = idle.
   let busy = $state('');
@@ -77,6 +80,7 @@
     'convert to Jira': 'Creating the issue…',
     accept: 'Accepting…',
     waive: 'Waiving…',
+    verify: 'Verifying…',
     approve: 'Approving…',
     deny: 'Denying…',
   };
@@ -317,12 +321,8 @@
         disabled: !canRequireApproval || !!busy,
         action: doRequireApproval,
       },
-      {
-        label: 'Mark false positive…',
-        icon: 'eyeOff',
-        disabled: !canFalsePositive || !!busy,
-        action: doFalsePositive,
-      },
+      // Inline once there is nothing left to fix.
+      ...(canFix && canVerify ? [{ label: 'Verify resolved', icon: 'check' as const, disabled: !!busy, action: doVerify }] : []),
       { separator: true },
     ];
     items.push({
@@ -362,25 +362,23 @@
 {/if}
 
 <div class="fa">
-  <button
-    class="btn small"
-    disabled={!canFix || !!busy}
-    onclick={doFix}
-    title={canFix ? 'Start an agent session that fixes this finding' : 'Only open or accepted findings can be sent for a fix'}
-  >
-    <Icon name="zap" size={12} />
-    {busy === 'ask agent to fix' ? 'Starting…' : 'Ask agent to fix'}
-  </button>
-  <button
-    class="btn small"
-    disabled={!canVerify || !!busy}
-    onclick={doVerify}
-    title={canVerify ? 'Check the evidence that this finding is resolved' : 'Accept or fix the finding first'}
-  >
-    <Icon name="check" size={12} />
-    {busy === 'verify' ? 'Verifying…' : 'Verify resolved'}
-  </button>
-  {#if busy && busy !== 'ask agent to fix' && busy !== 'verify'}
+  {#if lead}<div class="fa-lead">{@render lead()}</div>{/if}
+  {#if canFalsePositive}
+    <button class="btn small ghost" disabled={!!busy} onclick={doFalsePositive}
+      title="Not a problem: mark it a false positive, with the reason">Dismiss</button>
+  {/if}
+  {#if canFix}
+    <button class="btn small" disabled={!!busy} onclick={doFix} title="Start an agent session that fixes this finding">
+      <Icon name="zap" size={12} />
+      {busy === 'ask agent to fix' ? 'Starting…' : 'Fix with agent'}
+    </button>
+  {:else if canVerify}
+    <button class="btn small" disabled={!!busy} onclick={doVerify} title="Check the evidence that this finding is resolved">
+      <Icon name="check" size={12} />
+      {busy === 'verify' ? 'Verifying…' : 'Verify resolved'}
+    </button>
+  {/if}
+  {#if busy && busy !== 'ask agent to fix' && (busy !== 'verify' || canFix)}
     <span class="fa-busy dim">{BUSY_TEXT[busy] ?? 'Saving…'}</span>
   {/if}
   <button
@@ -415,9 +413,11 @@
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
-    margin-top: 8px;
+    margin-top: 4px;
     align-items: center;
+    justify-content: flex-end;
   }
+  .fa-lead { flex: 1 1 220px; min-width: 0; }
   .fa-gate {
     display: flex;
     flex-wrap: wrap;
