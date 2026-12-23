@@ -7,6 +7,14 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.14
+
+- **Code scans follow your data further.** IDE → Security follows a value through more functions, files and web frameworks, mainly in Go and JavaScript/TypeScript, and also in Java, C#, Python and C/C++. New checks find raw error text sent to visitors, stored secrets encrypted without a tamper check, certificate checks that are off by default, archives whose links can write outside their folder, and login cookies without their safety flags.
+- **Fewer wrong alerts.** When something may already check the value, when the file is only a test, or when a rule is mostly wrong on real Go and JavaScript projects, the alert moves to **Low confidence** and says why. The report opens on **Actionable**; **All** shows everything. Expect some wrong alerts still, so read a finding before you act on it.
+- **GitHub Actions advice once, not on every line.** An action from another owner that is used by tag is shown once per project.
+- **More known vulnerabilities in dependencies.** Otto also matches lockfiles against its own offline list of CVE records, which is as old as your Otto version, and marks Go packages that your build does not contain as unreachable.
+- **Faster scans.** Otto's own code checks are several times faster on large Java projects, and Opengrep uses more than one worker when your Mac has room.
+
 #### 0.8.6-rc.13
 
 - **Retrying a checkout step works.** In a workflow, **Check out PR / branch** now tries again when a repository could not be fetched or checked out, for example after a short network failure. Before, every retry skipped that repository and the run failed with "no repository to check out".
