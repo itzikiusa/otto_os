@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
@@ -446,12 +447,22 @@ impl Stage<'_> {
         Ok(true)
     }
 
+    /// Independently review what is open. What a verdict reopened is judged
+    /// right after, once.
     pub(super) async fn verify(&self, round: u32, key: &str) -> Result<bool> {
+        Ok(match self.verify_open(round, key).await? {
+            Some(true) => self.verify_open(round, key).await?.is_some(),
+            done => done.is_some(),
+        })
+    }
+
+    /// Whether a verdict reopened a finding; `None` = the run stopped.
+    async fn verify_open(&self, round: u32, key: &str) -> Result<Option<bool>> {
         let hardening_review = self.spec.key == "verify_audit";
         let baseline = self.spec.kind == StepKind::Scan && self.spec.key == "perf_scan";
         // Fixes of a round that a plan change cut short were built since.
         if !baseline && !self.record_fixed(round).await? {
-            return Ok(false);
+            return Ok(None);
         }
         let snap = self.service.store.snapshot(&self.run.id).await?;
         let integrated = !baseline
@@ -489,13 +500,17 @@ impl Stage<'_> {
             // it now updates the live count and removes it from the retry
             // set even if a later reviewer is interrupted. Review of the
             // integrated tree still commits a whole round together.
+            let reopened = &AtomicBool::new(false);
             let pending = jobs.map(|job| async move {
                 let Some(batch) = job.await? else {
                     return Ok(false);
                 };
-                self.publish_verifications(vec![batch], false).await
+                let done = self.publish_verifications(vec![batch], false).await?;
+                reopened.fetch_or(done == Some(true), Ordering::Relaxed);
+                Ok(done.is_some())
             });
-            return super::scheduling::run(pending, width).await;
+            let done = super::scheduling::run(pending, width).await?;
+            return Ok(done.then(|| reopened.load(Ordering::Relaxed)));
         }
         let results = stream::iter(jobs)
             .buffer_unordered(width)
@@ -504,7 +519,7 @@ impl Stage<'_> {
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
         let Some(results) = results.into_iter().collect::<Option<Vec<_>>>() else {
-            return Ok(false);
+            return Ok(None);
         };
         self.publish_verifications(results, integrated).await
     }
@@ -526,7 +541,8 @@ impl Stage<'_> {
             let Some(batch) = self.review_batch(1, &job, findings.to_vec(), true).await? else {
                 return Ok(false);
             };
-            if !self.publish_verifications(vec![batch], false).await? {
+            let done = self.publish_verifications(vec![batch], false).await?;
+            if done.is_none() {
                 return Ok(false);
             }
         }
@@ -628,17 +644,20 @@ impl Stage<'_> {
         Ok(text(kept))
     }
 
+    /// Record the verdicts; whether one reopened a finding, `None` = the run
+    /// stopped.
     async fn publish_verifications(
         &self,
         results: Vec<ReviewedBatch>,
         integrated: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         self.service
             .store
             .change(&self.run.id, |snap, _| {
                 if !self.live(snap) {
-                    return Ok(false);
+                    return Ok(None);
                 }
+                let mut reopened = false;
                 for (findings, mut verified) in results {
                     for original in findings {
                         let Some(v) = verified.remove(&original.id) else {
@@ -648,9 +667,10 @@ impl Stage<'_> {
                             && original.lens == super::discovery::CANDIDATE
                             && v.status == FindingStatus::Refuted
                         {
-                            merge(snap, &original.id, first, v.note);
+                            merge(&mut snap.findings, &original.id, first, v.note);
                             continue;
                         }
+                        let mut refuted = false;
                         if let Some(f) = snap
                             .findings
                             .iter_mut()
@@ -677,10 +697,12 @@ impl Stage<'_> {
                                 f.status = status;
                                 f.verdict = Some(verdict);
                             }
+                            refuted = f.status == FindingStatus::Refuted;
                         }
+                        reopened |= refuted && reopen(&mut snap.findings, &original.id);
                     }
                 }
-                Ok(true)
+                Ok(Some(reopened))
             })
             .await
     }
@@ -809,7 +831,7 @@ impl Stage<'_> {
     /// A confirmed blocker or major finding still standing after `round`:
     /// verified by the skeptic, or reported when there is no skeptic step.
     async fn serious(&self, round: u32, unverified: bool) -> Result<bool> {
-        let known = self.known_issues().await?;
+        let known = self.settled().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
         Ok((snap.findings.iter()).any(|f| f.round <= round && standing(f, unverified, &known)))
     }
@@ -905,7 +927,7 @@ impl Stage<'_> {
         let asked: Vec<(Id, Id)> = match self.prior(&key).await? {
             Some(value) => serde_json::from_value(value)?,
             None => {
-                let known = self.known_issues().await?;
+                let known = self.settled().await?;
                 let asked: Vec<(Id, Id)> = self
                     .service
                     .store
@@ -1036,7 +1058,7 @@ impl Stage<'_> {
         if let Some(prior) = self.prior(&key).await? {
             return Ok(serde_json::from_value(prior)?);
         }
-        let known = self.known_issues().await?;
+        let known = self.settled().await?;
         self.service
             .store
             .change(&self.run.id, |snap, out| {
@@ -1187,33 +1209,74 @@ pub(super) fn fix_title(what: &str, area: &str) -> String {
 /// Record that candidate `id` has the root cause of `first`. Only an earlier
 /// finding that still counts takes it, so two never dismiss each other; else
 /// it stays unverified, for the review that ends the pass.
-fn merge(snap: &mut FlowRunSnapshot, id: &Id, first: &Id, note: String) {
-    let at = |id: &Id| snap.findings.iter().position(|f| f.id == *id);
+pub(super) fn merge(findings: &mut [ThreadFlowFinding], id: &Id, first: &Id, note: String) {
+    let at = |id: &Id| findings.iter().position(|f| f.id == *id);
     let (Some(own), Some(into)) = (at(id), at(first)) else {
         return;
     };
-    let kept = &snap.findings[into];
+    let kept = &findings[into];
     if into >= own || kept.duplicate_of.is_some() || kept.status == FindingStatus::Refuted {
         return;
     }
-    let (severity, now) = (snap.findings[own].severity, Utc::now());
-    let place = &snap.findings[own];
-    let seen = format!(
-        "\nAlso at {}:{}.",
-        place.file_path,
-        place.line_start.unwrap_or_default()
-    );
-    let f = &mut snap.findings[own];
+    let (severity, now) = (findings[own].severity, Utc::now());
+    let seen = also_at(&findings[own]);
+    let f = &mut findings[own];
     f.status = FindingStatus::Deduped;
     f.duplicate_of = Some(first.clone());
     f.verifier_note = Some(note);
     f.updated_at = now;
-    let kept = &mut snap.findings[into];
+    let kept = &mut findings[into];
     if (severity as u8) < (kept.severity as u8) {
+        let own = json!(kept.severity);
+        kept.meta.entry(OWN_SEVERITY).or_insert(own);
         kept.severity = severity;
     }
     kept.evidence.push_str(&seen);
     kept.updated_at = now;
+}
+
+/// A finding's severity before another one merged into it raised it.
+const OWN_SEVERITY: &str = "own_severity";
+
+/// What a finding's evidence says of `f`, which was merged into it.
+fn also_at(f: &ThreadFlowFinding) -> String {
+    let line = f.line_start.unwrap_or_default();
+    format!("\nAlso at {}:{line}.", f.file_path)
+}
+
+/// `refuted` was wrong, which says nothing about what was merged into it:
+/// each of those, and what was merged into them, is open again on its own.
+pub(super) fn reopen(findings: &mut [ThreadFlowFinding], refuted: &Id) -> bool {
+    let now = Utc::now();
+    let mut from = vec![refuted.clone()];
+    let mut reopened = false;
+    while let Some(id) = from.pop() {
+        let mut lines = Vec::new();
+        for f in (findings.iter_mut()).filter(|f| {
+            f.lens == super::discovery::CANDIDATE && f.duplicate_of.as_ref() == Some(&id)
+        }) {
+            f.status = FindingStatus::Unverified;
+            (f.duplicate_of, f.verifier_note) = (None, None);
+            f.updated_at = now;
+            lines.push(also_at(f));
+            from.push(f.id.clone());
+        }
+        let Some(kept) = findings.iter_mut().find(|f| f.id == id) else {
+            continue;
+        };
+        for line in &lines {
+            if let Some(at) = kept.evidence.rfind(line.as_str()) {
+                kept.evidence.replace_range(at..at + line.len(), "");
+            }
+        }
+        if let Some(own) = kept.meta.remove(OWN_SEVERITY)
+            && let Ok(own) = serde_json::from_value(own)
+        {
+            kept.severity = own;
+        }
+        reopened |= !lines.is_empty();
+    }
+    reopened
 }
 
 fn validate_verifications(
