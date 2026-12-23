@@ -157,7 +157,7 @@ test('an agent’s own work folder is never registered or handed over: /feat get
     roles: Object.fromEntries(Object.keys(feat.config.roles).map((k) => [k, claude])),
     instructions: `Local test only.\nOTTO_FAKE: sleep 25000\nOTTO_FAKE: reply ${JSON.stringify({ goal: 'Hello', summary: 'One task.', tasks: [task], checklist: [] })}`,
   } } }));
-  const item = await json(await p.ctx.post(`${p.api}/workspaces/${p.ws}/factory/items`, { data: { request: 'Say hello', path: p.app, flow_id: mine.id, autonomy: 'hands_off' } }));
+  const item = await json(await p.ctx.post(`${p.api}/workspaces/${p.ws}/factory/items`, { data: { request: 'Say hello', path: p.app, flow_id: mine.id, autonomy: 'hands_off', config: { planner_picks_repos: false } } }));
   const sessions = async (): Promise<{ id: string; cwd: string }[]> => json(await p.ctx.get(`${p.api}/workspaces/${p.ws}/runtime-sessions`));
   let agent: { id: string; cwd: string } | undefined;
   await expect.poll(async () => (agent = (await sessions()).find((s) => s.cwd.includes('/thread-flow-worktrees/')))?.cwd ?? null, { timeout: 90_000 }).not.toBeNull();
