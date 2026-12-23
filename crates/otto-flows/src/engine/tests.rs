@@ -184,6 +184,7 @@ mod factory;
 mod governed;
 mod live;
 mod multirepo;
+mod old_errors;
 mod permission;
 mod plan_change;
 mod planner_repos;

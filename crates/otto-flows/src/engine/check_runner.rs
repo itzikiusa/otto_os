@@ -103,6 +103,10 @@ pub(crate) struct Ran {
     /// Otto's earlier pass on the same tree, not run again.
     #[serde(default)]
     pub(crate) reused: bool,
+    /// What a failure said, line by line (see `old_errors`); `None` when it
+    /// said more than was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lines: Option<Vec<String>>,
 }
 
 impl Ran {
@@ -269,11 +273,16 @@ impl Runner<'_> {
         drop(lease);
         ran.at = Utc::now();
         ran.duration_secs = done.duration_ms as f64 / 1000.0;
-        ran.output_tail = head_and_tail(&otto_core::redact::redact_text(&done.output).value);
+        let output = otto_core::redact::redact_text(&done.output).value;
+        ran.output_tail = head_and_tail(&output);
+        if done.output.len() < CAPTURE_BYTES {
+            ran.lines = Some(super::old_errors::lines(&output, &cwd));
+        }
         match done.end {
             End::Exited(code) => {
                 ran.exit_code = Some(code);
                 ran.passed = code == 0;
+                ran.lines = ran.lines.filter(|_| code != 0);
                 if !ran.passed {
                     ran.needs_setup = needs_setup(code, &done.output);
                     ran.blocked = blocked(code, &done.output, self.sandbox.is_some());
@@ -563,28 +572,33 @@ impl Stage<'_> {
         }
         let path = (self.service.worktrees.join(&self.run.id))
             .join(format!("otto-baseline-{}", self.step.step_order));
-        self.ready_checkout(&path, self.workspace(&path, &base))
-            .await?;
-        let cwd = self.subdir(&path);
-        let Pass::Ran(mut ran) = self
-            .run_commands(
-                &cwd,
-                Some(&base),
-                vec![Job {
-                    command: command.to_string(),
-                    heavy,
-                    since: None,
-                }],
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let ran = ran.remove(command.trim()).filter(Ran::settled);
+        let ran = self.on_tree(&base, &path, command, heavy).await?;
         if let Some(ran) = &ran {
             self.mark(&key, serde_json::json!(ran)).await?;
         }
         Ok(ran)
+    }
+
+    /// How `command` ends on the tree `stamp`, checked out at `path`.
+    pub(super) async fn on_tree(
+        &self,
+        stamp: &str,
+        path: &Path,
+        command: &str,
+        heavy: bool,
+    ) -> Result<Option<Ran>> {
+        self.ready_checkout(path, self.workspace(path, stamp))
+            .await?;
+        let job = Job {
+            command: command.to_string(),
+            heavy,
+            since: None,
+        };
+        let cwd = self.subdir(path);
+        let Pass::Ran(mut ran) = self.run_commands(&cwd, Some(stamp), vec![job]).await? else {
+            return Ok(None);
+        };
+        Ok(ran.remove(command.trim()).filter(Ran::settled))
     }
 
     /// Passed command checks Otto ran whose linked tasks' files the fixes

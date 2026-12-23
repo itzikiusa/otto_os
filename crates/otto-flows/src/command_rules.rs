@@ -241,6 +241,24 @@ pub(crate) fn command(command: &str, scope: &Scope) -> Verdict {
     settle(pieces_ok(&pieces, scope, &mut held), held)
 }
 
+/// Whether `command`, which an agent already ran, may run once more in a copy
+/// of the tree that is thrown away: nothing in it reaches another system,
+/// a credential, the repository's history or a file through a shell.
+pub(crate) fn repeatable(command: &str) -> bool {
+    let Ok(pieces) = split(command) else {
+        return false;
+    };
+    let outside = |piece: &Piece| {
+        let words: Vec<&str> = piece.words.iter().map(|w| w.text.as_str()).collect();
+        let program = words
+            .first()
+            .map_or("", |w| w.rsplit('/').next().unwrap_or(w));
+        PERSONS.contains(&program)
+            || (program == "git" && !words.get(1).is_some_and(|sub| GIT_READERS.contains(sub)))
+    };
+    persons_word(command).is_none() && !pieces.iter().any(outside)
+}
+
 /// Judge writing the file `path` with the agent's own file tool.
 pub(crate) fn writes(path: &str, scope: &Scope) -> Verdict {
     let mut held = Vec::new();

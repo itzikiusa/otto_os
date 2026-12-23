@@ -140,6 +140,12 @@ impl<'a> Call<'a> {
         self
     }
 
+    /// Bring back the commands the turn ran.
+    pub(super) fn collect(mut self) -> Self {
+        self.collect_commands = true;
+        self
+    }
+
     pub(super) fn budget(mut self, secs: u64) -> Self {
         self.budget_secs = Some(secs);
         self

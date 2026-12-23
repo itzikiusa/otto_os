@@ -652,6 +652,9 @@ pub struct SkillCheckResult {
     pub kind: Option<String>,
     pub passed: Option<bool>,
     pub detail: Option<String>,
+    /// The command that shows a failure: Otto compares it with the task's base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -463,6 +463,8 @@ export interface SkillCheckResult {
   kind?: 'skill' | 'eval' | string;
   passed: boolean | null;
   detail?: string | null;
+  /** The command that shows a failure; Otto compares it with the task's base commit. */
+  command?: string | null;
 }
 
 export interface ThreadFlowTask {

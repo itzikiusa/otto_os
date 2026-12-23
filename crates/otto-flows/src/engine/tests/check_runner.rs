@@ -7,7 +7,7 @@ use super::*;
 use crate::engine::tasks::MAX_TASK_FIXES;
 
 /// Unconfined, as sessions are with the process sandbox off.
-struct TestHost;
+pub(super) struct TestHost;
 
 #[async_trait]
 impl crate::engine::CheckHost for TestHost {

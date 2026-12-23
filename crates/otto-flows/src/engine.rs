@@ -19,6 +19,7 @@ mod directions;
 mod discovery;
 mod governor;
 mod moonshot;
+mod old_errors;
 pub(crate) mod outcome;
 mod pentest;
 mod permission;

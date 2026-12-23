@@ -18,6 +18,8 @@ use crate::token_opt::{
 use crate::types::*;
 
 pub(crate) const MAX_TASK_FIXES: u32 = 2;
+/// How a worker reports a skill check that fails for errors it did not make.
+const OLD_ERRORS_RULE: &str = " When a check fails, run the one command that shows its errors on its own from your folder, and return it as command, exactly as you ran it, with passed false: Otto compares it with the commit your task started from, and only errors you added count. Never fix or hide errors that were there before in files that are not yours.";
 /// The coverage turn's mark on a check whose test must fail with the change reverted.
 pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).
@@ -839,6 +841,7 @@ impl Stage<'_> {
                     kind: Some(kind.into()),
                     passed: None,
                     detail: None,
+                    command: None,
                 };
                 [
                     Some(record("skill")),
@@ -1050,6 +1053,9 @@ impl Stage<'_> {
             prompt.push_str(&must_keep(id, &flow_checks));
         }
         prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
+        if !task.required_skills.is_empty() {
+            prompt.push_str(OLD_ERRORS_RULE);
+        }
         let role = if fix {
             AgentRole::Fixer
         } else {
@@ -1059,7 +1065,8 @@ impl Stage<'_> {
             .call(
                 Call::new(role, &key, &prompt)
                     .task(id, cwd.as_deref())
-                    .write(),
+                    .write()
+                    .collect(),
             )
             .await?
         else {
@@ -1079,10 +1086,25 @@ impl Stage<'_> {
         merge_checks(&mut checks, receipt.report.skill_checks.clone());
         let enforce = self.run.config.enforce_skill_evals;
         let repair_key = format!("{key}-skills");
+        // Errors from before the task are Verify's, not this worker's.
+        let on_base = (worktree.as_deref().zip(cwd.as_deref())).zip(baseline.as_deref());
+        let mut old = Vec::new();
+        let mut added = String::new();
+        if let Some((folders, base)) = on_base
+            && !skills_passed(&checks, enforce)
+        {
+            let seen = &receipt.commands;
+            let compared = self.old_skill_errors(&mut checks, seen, &key, folders, base);
+            let Some(errors) = Box::pin(compared).await? else {
+                return Ok(false);
+            };
+            old.extend(errors.old);
+            added = errors.added;
+        }
         if !skills_passed(&checks, enforce) {
             // One repair turn in the same thread, which still holds the work.
             let repair = format!(
-                "{}\nSKILL CHECK CORRECTION: required skill evidence is missing or failed. Run the checks now and return skill_checks with one entry per skill (kind \"skill\"{}) for: {}. Each needs passed and a concrete detail.",
+                "{}\nSKILL CHECK CORRECTION: required skill evidence is missing or failed. Run the checks now and return skill_checks with one entry per skill (kind \"skill\"{}) for: {}. Each needs passed and a concrete detail.{OLD_ERRORS_RULE}{added}",
                 slice_brief(self.run, &task, &flow_checks),
                 if enforce { " and kind \"eval\"" } else { "" },
                 json!(task.required_skills),
@@ -1092,6 +1114,7 @@ impl Stage<'_> {
                     Call::new(role, &repair_key, &repair)
                         .task(id, cwd.as_deref())
                         .write()
+                        .collect()
                         .continue_thread(receipt.session.clone()),
                 )
                 .await?
@@ -1099,6 +1122,17 @@ impl Stage<'_> {
                 return Ok(false);
             };
             merge_checks(&mut checks, fixed.report.skill_checks);
+            if let Some((folders, base)) = on_base
+                && !skills_passed(&checks, enforce)
+            {
+                // Its first turn may have run the command, too.
+                let seen = [receipt.commands.as_slice(), &fixed.commands].concat();
+                let compared = self.old_skill_errors(&mut checks, &seen, &key, folders, base);
+                let Some(errors) = Box::pin(compared).await? else {
+                    return Ok(false);
+                };
+                old.extend(errors.old);
+            }
         }
         if !skills_passed(&checks, enforce) {
             // Invalidate the failed attempt's cached receipts so a subsequent
@@ -1117,6 +1151,16 @@ impl Stage<'_> {
                 "task {} did not pass its required skill checks",
                 task.seq
             )));
+        }
+        if !old.is_empty() {
+            (self.service.store)
+                .change(&self.run.id, |snap, _| {
+                    if self.live(snap) {
+                        self.check_old_errors(snap, &old);
+                    }
+                    Ok(())
+                })
+                .await?;
         }
         // A bet is measured now and integrated later, only if it wins.
         if task.bet.is_some()
