@@ -6,7 +6,7 @@ use otto_core::{Error, Id, Result, cancel_signal::CancelSignal, new_id};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::{QuestionDraft, Receipt, Report, Stage, parse_report};
+use super::{QuestionDraft, Receipt, Report, Stage, parse_report, permission};
 use crate::executor::{AgentOutput, AgentProgress, FlowTurn};
 use crate::heavy_lock::AcquireHeavyLockReq;
 use crate::service::{answer_question, checkpoint, park};
@@ -28,6 +28,8 @@ pub(super) struct Call<'a> {
     collect_commands: bool,
     delta_only: bool,
     thread: Option<Id>,
+    /// Its own active-time budget instead of the step's.
+    budget_secs: Option<u64>,
 }
 
 /// A same-call follow-up turn after a reply that could not be used as is.
@@ -78,6 +80,7 @@ impl<'a> Call<'a> {
             collect_commands: false,
             delta_only: false,
             thread: None,
+            budget_secs: None,
         }
     }
 
@@ -132,6 +135,11 @@ impl<'a> Call<'a> {
 
     pub(super) fn delta(mut self, delta_only: bool) -> Self {
         self.delta_only = delta_only;
+        self
+    }
+
+    pub(super) fn budget(mut self, secs: u64) -> Self {
+        self.budget_secs = Some(secs);
         self
     }
 
@@ -739,7 +747,7 @@ impl Stage<'_> {
         Ok(true)
     }
 
-    async fn execute(
+    pub(super) async fn execute(
         &self,
         job: &Call<'_>,
         prompt: String,
@@ -800,7 +808,7 @@ impl Stage<'_> {
             worktree_path: job.cwd.map(|p| p.to_string_lossy().into_owned()),
             status: AgentStatus::Queued,
             activity: "Queued".into(),
-            budget_secs: self.step.budget_secs,
+            budget_secs: job.budget_secs.unwrap_or(self.step.budget_secs),
             active_secs: 0,
             lock_wait_secs: 0,
             tokens_in: 0,
@@ -930,12 +938,16 @@ impl Stage<'_> {
             .executor
             .execute(turn, tx, child_cancel.clone());
         tokio::pin!(running);
-        let started = Instant::now();
-        let elapsed = || {
-            started
-                .elapsed()
-                .saturating_add(Duration::from_secs(initial_wait))
-        };
+        // Waiting on a decision is not work.
+        let mut work = WorkClock::new(Duration::from_secs(initial_wait));
+        let judges = agent.label.ends_with(&format!(" · {}", permission::JOB));
+        let mut asked: Vec<Id> = Vec::new();
+        let decider_cancel = CancelSignal::new();
+        let (to_decide, requests) = mpsc::unbounded_channel();
+        let mut decider = tokio::task::JoinSet::new();
+        if !judges {
+            decider.spawn(self.permissions(requests, agent.clone(), decider_cancel.clone()));
+        }
         let mut session = agent.session_id.clone();
         // What the agent is doing (`AgentProgress::Live`) and how long it has
         // been silent: see `watchdog` for the quiet / nudge / stall policy.
@@ -963,7 +975,7 @@ impl Stage<'_> {
             Some("Starting agent".into()),
             AgentStatus::Running,
             true,
-            elapsed(),
+            work.elapsed(),
             None,
         )
         .await?;
@@ -981,6 +993,7 @@ impl Stage<'_> {
             }
             () = self.cancel.cancelled(), if !child_cancel.is_cancelled() => {
                 child_cancel.cancel();
+                decider_cancel.cancel();
                 stop_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
             },
             event = rx.recv(), if stream_open => {
@@ -1002,17 +1015,41 @@ impl Stage<'_> {
                         line = next.activity;
                         live = LiveState { last_message: next.last_message, last_activity_at: next.last_activity_at, quiet_secs: 0 };
                         if throttle.offer(&live.key(&line), now) {
-                            self.beat(&agent.id, &session, Some(line.clone()), AgentStatus::Running, true, elapsed(), Some(&live)).await;
+                            self.beat(&agent.id, &session, Some(line.clone()), AgentStatus::Running, true, work.elapsed(), Some(&live)).await;
                         }
                         continue;
                     }
                     Some(AgentProgress::Activity(text)) => (AgentStatus::Running, text),
                     Some(AgentProgress::Waiting(text)) => {
                         waiting_input = true;
+                        work.hold();
                         (AgentStatus::WaitingInput, text)
+                    }
+                    Some(AgentProgress::Asks(ask)) if judges => {
+                        self.refuse_decider(&ask).await;
+                        continue;
+                    }
+                    Some(AgentProgress::Asks(ask)) => {
+                        waiting_input = true;
+                        work.hold();
+                        asked.push(ask.request.clone());
+                        let text = format!("Waits for permission: {}", ask.asked.shown);
+                        let _ = to_decide.send(*ask);
+                        (AgentStatus::WaitingInput, text)
+                    }
+                    Some(AgentProgress::Answered { request, allowed, by }) => {
+                        self.permission_answered(agent, &request, allowed, by.as_deref()).await;
+                        asked.retain(|r| *r != request);
+                        if !asked.is_empty() || judges {
+                            continue;
+                        }
+                        waiting_input = false;
+                        work.resume();
+                        (AgentStatus::Running, "Working".into())
                     }
                     Some(AgentProgress::Resumed) => {
                         waiting_input = false;
+                        work.resume();
                         (AgentStatus::Running, "Working".into())
                     }
                     None => { stream_open = false; continue; }
@@ -1020,7 +1057,7 @@ impl Stage<'_> {
                 quiet.progress(Instant::now());
                 live.quiet_secs = 0;
                 if state_change || last_progress.elapsed() >= Duration::from_millis(250) {
-                    self.beat(&agent.id, &session, Some(text), status, true, elapsed(), Some(&live)).await;
+                    self.beat(&agent.id, &session, Some(text), status, true, work.elapsed(), Some(&live)).await;
                     last_progress = Instant::now();
                 }
             }
@@ -1040,7 +1077,7 @@ impl Stage<'_> {
                 }
                 let current = state.agents.iter().find(|a| a.id == agent.id).unwrap_or(agent);
                 let status = current.status;
-                let elapsed = elapsed();
+                let elapsed = work.elapsed();
                 let active = watchdog::active_secs(elapsed, current.lock_wait_secs);
                 let now = Instant::now();
                 let mut stalled = false;
@@ -1090,6 +1127,10 @@ impl Stage<'_> {
             }
             }
         };
+        // A decision nobody waits for any more ends with its turn.
+        decider_cancel.cancel();
+        drop(to_decide);
+        let _ = decider.join_next().await;
         let mut output = result.unwrap_or_else(|error| AgentOutput {
             error: Some(error.public_message()),
             ..AgentOutput::default()
@@ -1099,7 +1140,7 @@ impl Stage<'_> {
             output.error = exit_error;
             output.error_class = None;
         }
-        let accepted = self.settle(agent, &output, elapsed()).await?;
+        let accepted = self.settle(agent, &output, work.elapsed()).await?;
         if !accepted {
             return Ok(None);
         }
@@ -1215,6 +1256,10 @@ impl Stage<'_> {
                     a.model.clone_from(&output.model);
                 }
                 a.quiet_secs = 0;
+                let asked = snap.run.permissions.iter_mut();
+                for p in asked.filter(|p| p.agent_id == a.id && p.open()) {
+                    p.settle(PermissionStatus::Withdrawn, None, "The agent stopped first");
+                }
                 if accepted {
                     // Stalled is never a kill: a stalled turn that still
                     // finished cleanly reads Done.
@@ -1270,6 +1315,38 @@ impl Stage<'_> {
                 Ok(accepted)
             })
             .await
+    }
+}
+
+/// The time a turn worked: its waits on a decision are left out.
+struct WorkClock {
+    started: Instant,
+    before: Duration,
+    held: Duration,
+    since: Option<Instant>,
+}
+
+impl WorkClock {
+    fn new(before: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            before,
+            held: Duration::ZERO,
+            since: None,
+        }
+    }
+
+    fn hold(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    fn resume(&mut self) {
+        self.held += self.since.take().map_or(Duration::ZERO, |s| s.elapsed());
+    }
+
+    fn elapsed(&self) -> Duration {
+        let held = self.held + self.since.map_or(Duration::ZERO, |s| s.elapsed());
+        (self.started.elapsed() + self.before).saturating_sub(held)
     }
 }
 

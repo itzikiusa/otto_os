@@ -3,15 +3,16 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use otto_agent_protocol::{
     AgentRuntime,
+    runtime::Asked,
     step_runner::{DaemonStepHost, ThreadStepRunner},
 };
 use otto_agent_run::step::{StepEvent, StepRunner, StepTurn};
 use otto_core::{
     Error, Id, Result,
     agent_runtime::{
-        AttentionKind, CreateRuntimeSessionReq, OpenPeerReq, PROVIDER_SLUG_META_KEY, PromptFile,
-        PromptImage, RuntimeEventBody, RuntimeReplay, RuntimeSessionStatus, TurnItem, TurnItemKind,
-        TurnItemStatus, TurnTokenUsage,
+        ApprovalDecision, AttentionKind, AttentionVia, CreateRuntimeSessionReq, OpenPeerReq,
+        PROVIDER_SLUG_META_KEY, PromptFile, PromptImage, RuntimeEventBody, RuntimeReplay,
+        RuntimeSessionStatus, TurnItem, TurnItemKind, TurnItemStatus, TurnTokenUsage,
     },
     cancel_signal::CancelSignal,
     event::Event,
@@ -56,9 +57,37 @@ pub enum AgentProgress {
     Waiting(String),
     /// The wait was answered and the turn goes on.
     Resumed,
+    /// The turn waits for a permission until `Answered` names its request.
+    Asks(Box<PermissionAsk>),
+    /// Somebody answered the request, or it is gone (`allowed` unset).
+    Answered {
+        request: Id,
+        allowed: Option<bool>,
+        by: Option<Id>,
+    },
     /// What the agent is doing right now, from its timeline items
     /// (`otto_agent_protocol::live_line`; structured runtime only).
     Live(otto_core::agent_runtime::LiveLine),
+}
+
+/// A permission request of a worker.
+#[derive(Debug, Clone)]
+pub struct PermissionAsk {
+    /// The thread that asks: the worker's, or one below it.
+    pub thread: Id,
+    pub request: Id,
+    pub asked: Asked,
+    /// A governed Otto tool asks: it is answered in Otto's approvals.
+    pub elsewhere: bool,
+}
+
+/// A command a thread ran, with the time it ran in.
+#[derive(Debug, Clone)]
+pub struct RanCommand {
+    pub command: String,
+    pub output: Option<String>,
+    pub from: std::time::SystemTime,
+    pub to: std::time::SystemTime,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -132,6 +161,25 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
 
     async fn command_running(&self, _id: &Id) -> bool {
         false
+    }
+
+    /// Answer permission request `request` of thread `id` for `by`: allow it
+    /// once, or deny it with `denied`, which the agent reads.
+    async fn answer_permission(
+        &self,
+        _id: &Id,
+        _request: &str,
+        _by: &str,
+        _denied: Option<&str>,
+    ) -> Result<()> {
+        Err(Error::Invalid(
+            "permission requests are not supported".into(),
+        ))
+    }
+
+    /// The commands thread `id` ran that succeeded.
+    async fn ran(&self, _id: &Id) -> Vec<RanCommand> {
+        Vec::new()
     }
 
     async fn nudge(&self, _id: &Id) -> Result<()> {
@@ -521,7 +569,20 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                             native_question = Some(att.text);
                             turn_cancel.cancel();
                         }
-                        Some(StepEvent::NeedsYou(att)) => { let _ = progress.send(AgentProgress::Waiting(att.text)); }
+                        Some(StepEvent::NeedsYou(att)) => {
+                            let _ = progress.send(match (att.kind, att.thread_id, att.request_id) {
+                                (AttentionKind::Approval, Some(thread), Some(request)) => {
+                                    let elsewhere = att.via == Some(AttentionVia::Mcp);
+                                    let asked = match elsewhere {
+                                        true => None,
+                                        false => self.runtime.asked(&thread, &request).await,
+                                    };
+                                    let asked = asked.unwrap_or_else(|| Asked { shown: att.text, ..Asked::default() });
+                                    AgentProgress::Asks(Box::new(PermissionAsk { thread, request, asked, elsewhere }))
+                                }
+                                _ => AgentProgress::Waiting(att.text),
+                            });
+                        }
                         Some(StepEvent::Waiting(reason)) => { let _ = progress.send(AgentProgress::Activity(reason.text)); }
                         Some(StepEvent::Activity(activity)) => {
                             // The live line when the runtime has one, else the bare phase.
@@ -532,6 +593,10 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                         }
                         Some(StepEvent::Working) => {
                             let _ = progress.send(AgentProgress::Activity("Working".into()));
+                        }
+                        Some(StepEvent::Resumed { request_id: Some(request), answer, by }) => {
+                            let allowed = answer.map(|a| a.starts_with("approved"));
+                            let _ = progress.send(AgentProgress::Answered { request, allowed, by });
                         }
                         Some(StepEvent::Resumed { .. }) => { let _ = progress.send(AgentProgress::Resumed); }
                         Some(StepEvent::Finishing) => { let _ = progress.send(AgentProgress::Activity("Finishing".into())); }
@@ -599,6 +664,62 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         )
         .await
         .is_ok_and(|result| result.unwrap_or(false))
+    }
+
+    async fn answer_permission(
+        &self,
+        id: &Id,
+        request: &str,
+        by: &str,
+        denied: Option<&str>,
+    ) -> Result<()> {
+        self.runtime.note_resolver(id, request, by).await;
+        match denied {
+            Some(why) => self.runtime.decline(id, request, why).await,
+            // This request only: never "for the session".
+            None => {
+                (self.runtime)
+                    .respond(id, request, ApprovalDecision::Accept)
+                    .await
+            }
+        }
+    }
+
+    async fn ran(&self, id: &Id) -> Vec<RanCommand> {
+        let items = match self.runtime.replay(id, 0).await {
+            Ok(RuntimeReplay::Snapshot { snapshot, .. }) => snapshot.turn_items,
+            Ok(RuntimeReplay::Events { events, .. }) => {
+                let mut items = std::collections::BTreeMap::new();
+                for event in events {
+                    if let RuntimeEventBody::TurnItemUpdated { turn_item } = event.body {
+                        items.insert(turn_item.id.clone(), turn_item);
+                    }
+                }
+                items.into_values().collect()
+            }
+            Err(error) => {
+                tracing::warn!(%id, %error, "reading a Thread Flow worker's commands");
+                return Vec::new();
+            }
+        };
+        let ran = |item: TurnItem| {
+            let (from, to) = (item.started_at?, item.completed_at?);
+            let ok = item.status == TurnItemStatus::Completed && item.error.is_none();
+            match item.kind {
+                TurnItemKind::CommandExecution {
+                    input,
+                    output,
+                    exit_code,
+                } if ok && succeeded(exit_code, output.as_deref()) => Some(RanCommand {
+                    command: input,
+                    output,
+                    from: from.into(),
+                    to: to.into(),
+                }),
+                _ => None,
+            }
+        };
+        items.into_iter().filter_map(ran).collect()
     }
 
     async fn nudge(&self, id: &Id) -> Result<()> {

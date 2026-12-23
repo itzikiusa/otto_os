@@ -275,6 +275,7 @@ fn a_run_from_before_own_branches_still_renders() {
         branches: vec![],
         branch_notice: None,
         plan_changes: vec![],
+        permissions: Vec::new(),
     })
     .unwrap();
     for key in [

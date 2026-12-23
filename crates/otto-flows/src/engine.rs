@@ -20,6 +20,7 @@ mod governor;
 mod moonshot;
 pub(crate) mod outcome;
 mod pentest;
+mod permission;
 mod plan_change;
 mod record;
 pub(crate) mod repos;

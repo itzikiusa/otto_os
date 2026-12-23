@@ -511,6 +511,7 @@ impl FlowsService {
             branches: Vec::new(),
             branch_notice: None,
             plan_changes: Vec::new(),
+            permissions: Vec::new(),
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
@@ -1701,6 +1702,50 @@ impl FlowsService {
             .await
     }
 
+    /// A person allows (once) or denies permission request `pid` of run `id`.
+    /// The caller checks that they may act in the thread that asks.
+    pub async fn answer_permission(
+        &self,
+        id: &str,
+        pid: &str,
+        by: &str,
+        allow: bool,
+        note: Option<&str>,
+    ) -> Result<()> {
+        let run = self.store.run(id).await?;
+        let asked = (run.permissions.iter())
+            .find(|p| p.id == pid)
+            .ok_or_else(|| Error::NotFound("permission request".into()))?;
+        if asked.status != PermissionStatus::Waiting {
+            return Err(Error::Conflict("the request is already decided".into()));
+        }
+        if asked.elsewhere {
+            return Err(Error::Conflict(
+                "this request is answered in Otto's approvals".into(),
+            ));
+        }
+        let why = match (allow, note) {
+            (true, _) => None,
+            (false, None) => Some("A person denied it. Go on without it.".to_string()),
+            (false, Some(note)) => Some(format!("A person denied it: {note}")),
+        };
+        (self.executor)
+            .answer_permission(&asked.thread_id, &asked.request_id, by, why.as_deref())
+            .await?;
+        let status = match allow {
+            true => PermissionStatus::Allowed,
+            false => PermissionStatus::Denied,
+        };
+        self.store
+            .change(id, |snap, _| {
+                if let Some(p) = snap.run.permissions.iter_mut().find(|p| p.id == pid) {
+                    p.settle(status, Some(by), note.unwrap_or_default());
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// `by` accepts finding `fid` of run `id`, settled or not, as a known
     /// issue.
     pub async fn accept_finding(&self, id: &str, fid: &str, by: &str) -> Result<()> {
@@ -2378,6 +2423,10 @@ pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option
                 question.answered_at = Some(now);
             }
         }
+    }
+    // The agents that asked are stopped: they ask again when they go on.
+    for p in snap.run.permissions.iter_mut().filter(|p| p.open()) {
+        p.settle(PermissionStatus::Withdrawn, None, "The run stopped first");
     }
     for agent in &mut snap.agents {
         if agent.finished_at.is_none()

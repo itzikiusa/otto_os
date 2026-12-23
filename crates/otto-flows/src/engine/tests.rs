@@ -183,6 +183,7 @@ mod factory;
 mod governed;
 mod live;
 mod multirepo;
+mod permission;
 mod plan_change;
 mod planner_repos;
 mod record;
@@ -210,6 +211,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0317_thread_flow_outcome.sql"),
         include_str!("../../../otto-state/migrations/0319_thread_flow_agent_usage.sql"),
         include_str!("../../../otto-state/migrations/0324_thread_flow_plan_changes.sql"),
+        include_str!("../../../otto-state/migrations/0325_thread_flow_permissions.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }

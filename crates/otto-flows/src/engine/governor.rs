@@ -133,6 +133,18 @@ pub(crate) fn needs_person(q: &ThreadFlowQuestion) -> bool {
         || MUST_WAIT_WORDS.iter().any(|w| has_word(&text, w))
 }
 
+/// Whether every agent still at work waits for a person's permission.
+fn only_permissions(s: &FlowRunSnapshot) -> bool {
+    let mut live = (s.agents.iter())
+        .filter(|a| a.finished_at.is_none())
+        .peekable();
+    live.peek().is_some()
+        && live.all(|a| {
+            (s.run.permissions.iter())
+                .any(|p| p.agent_id == a.id && p.status == PermissionStatus::Waiting)
+        })
+}
+
 /// The wall seconds and fresh tokens at which the run budget parks the run:
 /// one budget past the usage recorded at the last budget hit. A run parked
 /// before that usage was recorded keeps the old "one more budget per hit"
@@ -241,7 +253,8 @@ impl<'a> Governor<'a> {
                 let waiting = s.run.status != RunStatus::Running
                     || s.questions
                         .iter()
-                        .any(|q| q.blocking && q.status == QuestionStatus::Open);
+                        .any(|q| q.blocking && q.status == QuestionStatus::Open)
+                    || only_permissions(s);
                 let m = &mut s.run.metrics;
                 if !waiting {
                     m.wall_secs = m.wall_secs.saturating_add(secs);
@@ -345,7 +358,9 @@ impl<'a> Governor<'a> {
                         continue;
                     }
                     let spent = (now - a.started_at).num_milliseconds().max(0) as u64;
-                    let spent = spent.saturating_sub(a.lock_wait_secs * 1000);
+                    let asked = s.run.permissions.iter().filter(|p| p.agent_id == a.id);
+                    let waited: u64 = asked.map(|p| p.waited_ms(now)).sum();
+                    let spent = spent.saturating_sub(a.lock_wait_secs * 1000 + waited);
                     if spent * 10 >= budget * 8 && seen.nudged.insert(a.id.clone()) {
                         acts.push(Act::Notify(session.clone(), WRAP_UP));
                     }

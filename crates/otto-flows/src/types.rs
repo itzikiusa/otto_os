@@ -3,6 +3,8 @@ use otto_core::{Id, new_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::command_rules::FlowPermissionTarget;
+
 macro_rules! words {
     ($name:ident { $($variant:ident),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,6 +741,83 @@ pub struct ThreadFlowRun {
     /// first is the planner's choice of repositories (`planner_picks_repos`).
     #[serde(default, deserialize_with = "null_or_default")]
     pub plan_changes: Vec<FlowPlanChange>,
+    /// What the run's agents asked permission for, oldest first, and who
+    /// decided it.
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub permissions: Vec<FlowPermission>,
+}
+
+// `Deciding`: by the fixed check and an AI. `Waiting`: for a person.
+// `Withdrawn`: nobody decided (the agent stopped, or Otto restarted).
+words!(PermissionStatus {
+    Deciding,
+    Waiting,
+    Allowed,
+    Denied,
+    Withdrawn
+});
+
+/// Who decided a [`FlowPermission`] that no person decided.
+pub const BY_RULE: &str = "otto";
+pub const BY_AI: &str = "ai";
+
+/// One permission request of a run's agent. Allowed means once: this request
+/// only, never the next one like it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowPermission {
+    pub id: Id,
+    /// The provider's request, in the thread that asked.
+    pub request_id: Id,
+    pub thread_id: Id,
+    pub agent_id: Id,
+    #[serde(default)]
+    pub task_id: Option<Id>,
+    /// Who asked, for a person to read (`Build · Add the endpoint`).
+    pub asked_by: String,
+    /// The whole command, or the tool and what it was given; known secrets
+    /// are masked.
+    pub command: String,
+    /// Why the agent's CLI asked, in its own words.
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub status: PermissionStatus,
+    /// Why it was decided so or, while it waits, why a person decides.
+    #[serde(default)]
+    pub why: String,
+    /// A person's id, [`BY_AI`] or [`BY_RULE`].
+    #[serde(default)]
+    pub decided_by: Option<Id>,
+    /// What it would delete or overwrite, counted before it was decided.
+    #[serde(default)]
+    pub holds: Vec<FlowPermissionTarget>,
+    /// It is answered in Otto's approvals, not here.
+    #[serde(default)]
+    pub elsewhere: bool,
+    pub asked_at: DateTime<Utc>,
+    #[serde(default)]
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+impl FlowPermission {
+    pub fn open(&self) -> bool {
+        matches!(
+            self.status,
+            PermissionStatus::Deciding | PermissionStatus::Waiting
+        )
+    }
+
+    /// How long the agent waited for the decision so far.
+    pub fn waited_ms(&self, now: DateTime<Utc>) -> u64 {
+        let end = self.decided_at.unwrap_or(now);
+        (end - self.asked_at).num_milliseconds().max(0) as u64
+    }
+
+    pub(crate) fn settle(&mut self, status: PermissionStatus, by: Option<&str>, why: &str) {
+        self.status = status;
+        self.decided_by = by.map(str::to_string);
+        self.why = why.to_string();
+        self.decided_at = Some(Utc::now());
+    }
 }
 
 // `Requested`: decided at the run's next safe point. `Waiting`: decided, and
