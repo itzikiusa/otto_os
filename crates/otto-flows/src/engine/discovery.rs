@@ -73,7 +73,7 @@ fn focus_for_pass(pass: u32) -> &'static str {
 // Open each component relative to its parent. An agent-supplied path must
 // never lead the daemon through a link or block it on a FIFO.
 #[cfg(unix)]
-fn source_file(root: &Path, path: &str) -> Option<File> {
+pub(super) fn source_file(root: &Path, path: &str) -> Option<File> {
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
     let mut file = File::open(root).ok()?;
@@ -89,7 +89,7 @@ fn source_file(root: &Path, path: &str) -> Option<File> {
 }
 
 #[cfg(not(unix))]
-fn source_file(root: &Path, path: &str) -> Option<File> {
+pub(super) fn source_file(root: &Path, path: &str) -> Option<File> {
     let mut full = root.to_path_buf();
     for name in path.split('/') {
         full.push(name);

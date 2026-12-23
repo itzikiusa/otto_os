@@ -181,6 +181,7 @@ mod build_review;
 mod capacity;
 mod check_runner;
 mod factory;
+mod facts;
 mod governed;
 mod limits;
 mod live;
@@ -5841,12 +5842,15 @@ fn builtin_presets_share_the_goal_loop_pipeline() {
         assert!(preset.config.review_fix_iterations > 0, "{}", preset.id);
         let head = &keys[..keys.len() - 5];
         match preset.id.as_str() {
-            "feature-implementation" => assert_eq!(head, ["plan", "plan_review"]),
+            "feature-implementation" => assert_eq!(head, [FACTS_STEP, "plan", "plan_review"]),
             "refactor-migration" | "port-language" => {
-                assert_eq!(head, ["plan", "plan_review", RECORD_STEP])
+                assert_eq!(head, [FACTS_STEP, "plan", "plan_review", RECORD_STEP])
             }
-            "performance-optimization" => assert_eq!(head, ["perf_scan", RECORD_STEP]),
-            "bug-hunt-fix" => assert_eq!(head, ["repro_scan", "plan_review"]),
+            "performance-optimization" => {
+                assert_eq!(head, [FACTS_STEP, "perf_scan", RECORD_STEP])
+            }
+            "bug-hunt-fix" => assert_eq!(head, [FACTS_STEP, "repro_scan", "plan_review"]),
+            "moonshot" => assert_eq!(head, [FACTS_STEP, "moonshot_scan"]),
             // Findings are verified before they become tasks.
             "security-audit" => assert_eq!(head, ["security_scan", "verify_findings"]),
             id => assert_eq!(head.len(), 1, "{id}"),
@@ -8953,7 +8957,7 @@ fn the_moonshot_preset_explores_and_keeps_only_measured_wins() {
     let c = &preset.config;
     assert!(c.explore_on_miss && c.keep_only_measured_wins && !c.read_only);
     assert_eq!((c.min_gain_pct, c.explore_rounds), (5.0, 4));
-    assert_eq!(c.steps[0].key, "moonshot_scan");
+    assert_eq!(c.steps[1].key, "moonshot_scan");
 }
 
 #[tokio::test]

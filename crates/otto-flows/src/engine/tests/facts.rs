@@ -1,0 +1,257 @@
+//! The Collect facts step: questions, read-only collectors, proof checked in
+//! code, and who gets the fact sheet.
+
+use super::*;
+use crate::engine::facts::{FACTS_STEP, SHEET};
+
+fn asks(rows: &[(&str, &[&str])]) -> Value {
+    let rows: Vec<_> = (rows.iter())
+        .map(|(who, questions)| json!({"collector": who, "input": "the save action", "questions": questions}))
+        .collect();
+    json!({"summary": "asked", "collect": rows})
+}
+
+fn answer(fact: &str, proof: &str, quote: &str) -> Value {
+    json!({"answers": [{"q": 1, "facts": [{"fact": fact, "proof": proof, "quote": quote}], "not_found": []}], "conflicts": []})
+}
+
+/// Which collector a turn is, by its heading.
+fn collector(turn: &FlowTurn) -> Option<&'static str> {
+    [
+        ("# Collector: files", "files"),
+        ("# Collector: git history", "git"),
+        ("# Collector: production settings", "settings"),
+        ("# Collector: database facts", "database"),
+        ("# Collector: logs and traces", "logs"),
+        ("# Collector: tickets", "tickets"),
+    ]
+    .into_iter()
+    .find_map(|(heading, key)| turn.prompt.contains(heading).then_some(key))
+}
+
+fn facts_step() -> FlowStepSpec {
+    step(FACTS_STEP, StepKind::Scan)
+}
+
+async fn finished(
+    executor: &Arc<MockFlowExecutor>,
+    steps: Vec<FlowStepSpec>,
+    patch: Value,
+) -> (FlowRunSnapshot, Value) {
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let run = svc
+        .start("w".into(), "u".into(), request(&repo, steps, patch))
+        .await
+        .unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let sheet = svc.store.checkpoint(&run.run.id, SHEET).await.unwrap();
+    (done, sheet.unwrap_or_default())
+}
+
+#[tokio::test]
+async fn collectors_answer_and_only_proven_facts_reach_the_other_roles() {
+    let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
+        Some("files") => json!({"answers": [{"q": 1, "facts": [
+            {"fact": "GOOD the file holds base", "proof": "a.txt:1", "quote": "base"},
+            {"fact": "WRONGLINE", "proof": "a.txt:7", "quote": "base"},
+            {"fact": "WRONGQUOTE", "proof": "b.txt:1", "quote": "something else"},
+            {"fact": "NOPROOF", "proof": "I read it", "quote": "base"},
+            {"fact": "OUTSIDE", "proof": "../../etc/hosts:1", "quote": "localhost"}
+        ], "not_found": ["MISSING the retry count, looked in a.txt"]}], "conflicts": []}),
+        Some("settings") => {
+            assert!(turn.prompt.contains("GOOD the file holds base"));
+            assert!(
+                !turn.prompt.contains("WRONGLINE"),
+                "an unproven fact went on"
+            );
+            answer(
+                "PRODVALUE save.limit is 50",
+                "SELECT v FROM config WHERE k='save.limit' -> 50",
+                "50",
+            )
+        }
+        Some(other) => panic!("nobody asked {other}"),
+        None if turn.prompt.contains("FACT QUESTIONS") => asks(&[
+            ("files", &["Where is it saved?"]),
+            ("settings", &["Value of save.limit?"]),
+        ]),
+        None => json!({"summary": "planned", "approved": true}),
+    });
+    let (done, sheet) = finished(
+        &executor,
+        vec![
+            facts_step(),
+            step("scan", StepKind::Scan),
+            step("plan", StepKind::Plan),
+            step("plan_review", StepKind::PlanReview),
+        ],
+        json!({}),
+    )
+    .await;
+    let calls = executor.calls.lock().unwrap();
+    // One lead turn, two collectors, then the three steps.
+    assert_eq!(calls.len(), 6);
+    for turn in &calls[1..3] {
+        assert!(turn.read_only, "{}", turn.label);
+        assert!(turn.prompt.contains("# Rules for every fact collector"));
+        assert!(turn.prompt.contains("1. "));
+    }
+    assert!(!calls[1].otto_tools && calls[2].otto_tools);
+    for turn in &calls[3..] {
+        assert!(!turn.otto_tools, "{}", turn.label);
+        for held in ["GOOD", "PRODVALUE", "MISSING", "a.txt:1"] {
+            assert!(turn.prompt.contains(held), "{} has no {held}", turn.label);
+        }
+        for dropped in ["WRONGLINE", "WRONGQUOTE", "NOPROOF", "OUTSIDE"] {
+            assert!(
+                !turn.prompt.contains(dropped),
+                "{} has {dropped}",
+                turn.label
+            );
+        }
+    }
+    assert_eq!(sheet["sections"][0]["dropped"], 4);
+    let summary = done.steps[0].output_summary.as_deref().unwrap();
+    assert!(
+        summary.contains("2 facts") && summary.contains("4 dropped"),
+        "{summary}"
+    );
+}
+
+#[tokio::test]
+async fn a_collector_without_access_or_that_fails_does_not_stop_the_run() {
+    let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
+        Some("logs") => {
+            json!({"answers": [{"q": 1, "facts": [], "not_found": ["not available: 401 from the log service"]}]})
+        }
+        Some("tickets") => json!({"summary": "no answers in it"}),
+        Some("files") => answer("GOOD", "a.txt:1", "base"),
+        Some(other) => panic!("nobody asked {other}"),
+        None if turn.prompt.contains("FACT QUESTIONS") => asks(&[
+            ("files", &["a?"]),
+            ("logs", &["p95?"]),
+            ("tickets", &["why?"]),
+            ("nonsense", &["x?"]),
+            ("git", &[]),
+        ]),
+        None => json!({"summary": "planned"}),
+    });
+    let (_, sheet) = finished(
+        &executor,
+        vec![facts_step(), step("plan", StepKind::Plan)],
+        json!({}),
+    )
+    .await;
+    let calls = executor.calls.lock().unwrap();
+    let plan = &calls.last().unwrap().prompt;
+    assert!(
+        plan.contains("not available: 401 from the log service"),
+        "{plan}"
+    );
+    assert!(plan.contains("GOOD"));
+    let tickets = (sheet["sections"].as_array().unwrap().iter())
+        .find(|s| s["collector"] == "tickets")
+        .unwrap();
+    assert!(
+        tickets["missing"].as_str().unwrap().contains("no answers"),
+        "{tickets}"
+    );
+}
+
+#[tokio::test]
+async fn the_git_collector_works_in_a_checkout_of_its_own_and_its_commits_are_checked() {
+    let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
+        Some("git") => {
+            let head = turn.prompt.split("Base commit: ").nth(1).unwrap();
+            let head = head.split_whitespace().next().unwrap();
+            json!({"answers": [{"q": "1", "facts": [
+                {"fact": "REALCOMMIT", "proof": format!("commit {head}"), "quote": "Fixture"},
+                {"fact": "WRONGREASON", "proof": format!("commit {head}"), "quote": "because of a lock"},
+                {"fact": "MADEUP", "proof": "commit deadbeefdeadbeef", "quote": "Fixture"}
+            ]}]})
+        }
+        Some(other) => panic!("nobody asked {other}"),
+        None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("git", &["Who added a.txt?"])]),
+        None => json!({"summary": "planned"}),
+    });
+    let (done, _) = finished(
+        &executor,
+        vec![facts_step(), step("plan", StepKind::Plan)],
+        json!({}),
+    )
+    .await;
+    let calls = executor.calls.lock().unwrap();
+    assert_ne!(
+        calls[1].cwd.to_string_lossy(),
+        done.run.cwd,
+        "never the person's checkout"
+    );
+    assert!(!calls[1].cwd.exists(), "its checkout is removed");
+    let plan = &calls.last().unwrap().prompt;
+    assert!(plan.contains("REALCOMMIT"), "{plan}");
+    assert!(
+        !plan.contains("MADEUP") && !plan.contains("WRONGREASON"),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn no_questions_means_no_collectors_and_no_sheet() {
+    let executor = MockFlowExecutor::new(|_, _| json!({"summary": "ok"}));
+    let (done, _) = finished(
+        &executor,
+        vec![facts_step(), step("plan", StepKind::Plan)],
+        json!({}),
+    )
+    .await;
+    let calls = executor.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(!calls[1].prompt.contains("FACT SHEET"));
+    assert!(
+        done.steps[0]
+            .output_summary
+            .as_deref()
+            .unwrap()
+            .contains("No facts")
+    );
+}
+
+#[tokio::test]
+async fn a_secret_never_reaches_the_sheet_or_a_prompt() {
+    const KEY: &str = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+    let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
+        Some("settings") => answer(&format!("the token is {KEY}"), "SELECT 1", KEY),
+        Some(_) => json!({}),
+        None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("settings", &["Which token?"])]),
+        None => json!({"summary": "planned"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(
+                fs.path(),
+                vec![facts_step(), step("plan", StepKind::Plan)],
+                json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    until(&svc, &run.run.id, RunStatus::Completed).await;
+    assert!(
+        !executor
+            .calls
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .prompt
+            .contains(KEY)
+    );
+    for saved in svc.store.checkpoints(&run.run.id, "").await.unwrap() {
+        assert!(!saved.to_string().contains(KEY), "{saved}");
+    }
+}

@@ -17,6 +17,7 @@ mod check_runner;
 mod depth;
 mod directions;
 mod discovery;
+mod facts;
 mod governor;
 mod moonshot;
 mod old_errors;
@@ -35,6 +36,7 @@ mod verify;
 pub use check_runner::CheckHost;
 pub(crate) use check_runner::asked_again_key;
 
+pub(crate) use facts::FACTS_STEP;
 pub(crate) use plan_change::left_behind;
 pub(crate) use record::RECORD_STEP;
 pub(crate) use repos::READING;
@@ -104,6 +106,13 @@ pub(crate) struct Report {
     pub(crate) outside: Option<Value>,
     /// The lead's answer to such requests.
     pub(crate) change: Option<plan_change::Decision>,
+    /// The Collect facts step: the lead's questions, then a collector's answers.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) collect: Vec<facts::Ask>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) answers: Vec<facts::Answered>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) conflicts: Vec<Value>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -1200,6 +1209,7 @@ impl Stage<'_> {
     async fn run(&self) -> Result<Option<String>> {
         use StepKind::*;
         match self.spec.kind {
+            Scan if self.spec.key == FACTS_STEP => Box::pin(self.collect_facts()).await,
             Scan if self.spec.key == RECORD_STEP => Box::pin(self.record()).await,
             Scan if self.spec.key == "perf_scan"
                 && (self.run.config.finding_target > 0 || self.run.config.discovery_passes > 1) =>
@@ -1484,6 +1494,8 @@ impl Stage<'_> {
         let items: Vec<(&str, &str)> = snap
             .steps
             .iter()
+            // The fact sheet goes to the roles that read it by itself.
+            .filter(|s| s.step_key != FACTS_STEP)
             .filter_map(|s| {
                 s.output_summary
                     .as_deref()
@@ -2123,6 +2135,8 @@ fn has_report_keys(v: &Value) -> bool {
             "plan_change",
             "needs_repos",
             "change",
+            "collect",
+            "answers",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))

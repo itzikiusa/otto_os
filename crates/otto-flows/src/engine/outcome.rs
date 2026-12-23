@@ -506,6 +506,7 @@ async fn agent_rewrite(service: &FlowsService, snap: &FlowRunSnapshot, md: &str)
         read_only: true,
         detached: false,
         collect_commands: false,
+        otto_tools: false,
         git_dirs: Vec::new(),
     };
     let (tx, _rx) = mpsc::unbounded_channel();

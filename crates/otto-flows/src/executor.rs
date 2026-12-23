@@ -11,9 +11,9 @@ use otto_core::{
     Error, Id, Result,
     agent_runtime::{
         ApprovalDecision, Attention, AttentionKind, AttentionVia, CreateRuntimeSessionReq,
-        OpenPeerReq, PROVIDER_SLUG_META_KEY, PromptFile, PromptImage, RuntimeEventBody,
-        RuntimeReplay, RuntimeSessionStatus, TurnItem, TurnItemKind, TurnItemStatus,
-        TurnTokenUsage,
+        OTTO_READS_META_KEY, OpenPeerReq, PROVIDER_SLUG_META_KEY, PromptFile, PromptImage,
+        RuntimeEventBody, RuntimeReplay, RuntimeSessionStatus, TurnItem, TurnItemKind,
+        TurnItemStatus, TurnTokenUsage,
     },
     cancel_signal::CancelSignal,
     event::Event,
@@ -44,6 +44,9 @@ pub struct FlowTurn {
     pub read_only: bool,
     pub detached: bool,
     pub collect_commands: bool,
+    /// A read-only turn that gets Otto's governed tools, for reads only; the
+    /// other read-only turns get none.
+    pub otto_tools: bool,
     /// The git dirs of the repositories checked out in folders of `cwd`,
     /// which the agent sandbox lets the turn commit to. Empty when `cwd` is
     /// inside a repository itself.
@@ -262,6 +265,14 @@ impl RuntimeFlowExecutor {
         })
     }
 
+    fn turn_meta(&self, t: &FlowTurn, slug: &str) -> Value {
+        let mut meta = self.meta(&t.run, slug, t.read_only);
+        if t.otto_tools {
+            meta[OTTO_READS_META_KEY] = Value::Bool(true);
+        }
+        meta
+    }
+
     async fn worker(&self, t: &FlowTurn, slug: &str) -> Result<Option<Id>> {
         if let Some(id) = &t.thread {
             return Ok(Some(id.clone()));
@@ -286,7 +297,7 @@ impl RuntimeFlowExecutor {
                     model: t.assignment.model.clone(),
                     effort: t.assignment.effort.clone(),
                     cwd: Some(t.cwd.to_string_lossy().into_owned()),
-                    meta: Some(self.meta(&t.run, slug, t.read_only)),
+                    meta: Some(self.turn_meta(t, slug)),
                 },
             )
             .await;
@@ -481,6 +492,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                     && session.created_by == t.run.created_by
                     && session.cwd == t.cwd.to_string_lossy()
                     && session.meta_flag("read_only") == t.read_only
+                    && session.meta_flag(OTTO_READS_META_KEY) == t.otto_tools
                     && session
                         .meta
                         .as_ref()
@@ -547,8 +559,8 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             model: t.assignment.model.clone(),
             effort: t.assignment.effort.clone(),
             cwd: t.cwd.clone(),
+            meta: self.turn_meta(&t, &slug),
             title: t.label,
-            meta: self.meta(&t.run, &slug, t.read_only),
             prompt: t.prompt,
             images,
             files,

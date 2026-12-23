@@ -294,11 +294,15 @@ async fn quick_runs_a_plan_step_the_person_changed() {
         .unwrap()
         .config
         .steps;
-    steps[0].description = "Read our design rules first.".into();
+    let plan_step = steps.iter().position(|s| s.kind == StepKind::Plan).unwrap();
+    steps[plan_step].description = "Read our design rules first.".into();
     let patch = json!({"depth":"quick","checks_run_by_daemon":true});
     let (svc, id, _fs) = start_with(executor.clone(), Some(steps), patch).await;
     let done = until(&svc, &id, RunStatus::Completed).await;
-    assert_eq!(done.steps[0].output_summary.as_deref(), Some("blueprint"));
+    assert_eq!(
+        done.steps[plan_step].output_summary.as_deref(),
+        Some("blueprint")
+    );
     let calls = executor.calls.lock().unwrap();
     let planners = calls.iter().filter(|t| t.role == AgentRole::Planner);
     assert_eq!(planners.count(), 2);

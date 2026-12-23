@@ -18,6 +18,12 @@ const PLAN: Step = (
     Plan,
     "Analyze requirements, inspect the repository, and produce a detailed plan.",
 );
+const FACTS: Step = (
+    crate::engine::FACTS_STEP,
+    "Collect Facts",
+    Scan,
+    "Look up what the code, its history, the production settings, database, logs and tickets say, with proof for each fact.",
+);
 const PLAN_REVIEW: Step = (
     "plan_review",
     "Plan Review",
@@ -154,7 +160,7 @@ const BUILTINS: &[Builtin] = &[
         description: "End-to-end feature delivery: plan and plan review, a blueprint with a verification checklist, parallel worktree implementation, verification with evidence, lens review and a verified fix loop.",
         icon: "sparkle",
         shortcut: "/feat",
-        steps: &[PLAN, PLAN_REVIEW],
+        steps: &[FACTS, PLAN, PLAN_REVIEW],
         instructions: "",
     },
     Builtin {
@@ -164,7 +170,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Measure a baseline, optimize in parallel, and verify measured before-and-after results.",
         icon: "zap",
         shortcut: "/perf",
-        steps: &[PERF_SCAN, RECORD],
+        steps: &[FACTS, PERF_SCAN, RECORD],
         instructions: "",
     },
     Builtin {
@@ -194,7 +200,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Reproduce a bug, verify its root cause, implement a fix and regression test, and review both.",
         icon: "bug",
         shortcut: "/bugfix",
-        steps: &[REPRO, PLAN_REVIEW],
+        steps: &[FACTS, REPRO, PLAN_REVIEW],
         instructions: "",
     },
     Builtin {
@@ -204,7 +210,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Review the blast radius, record what the code does, partition independent changes, and verify every recorded case still matches.",
         icon: "split",
         shortcut: "/refactor",
-        steps: &[PLAN, PLAN_REVIEW, RECORD],
+        steps: &[FACTS, PLAN, PLAN_REVIEW, RECORD],
         instructions: "",
     },
     Builtin {
@@ -214,7 +220,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Record what the original does, port it one unit at a time behind the same interface, and finish only when every recorded case matches the port.",
         icon: "swap",
         shortcut: "/port",
-        steps: &[PLAN, PLAN_REVIEW, RECORD],
+        steps: &[FACTS, PLAN, PLAN_REVIEW, RECORD],
         instructions: PORT,
     },
     Builtin {
@@ -264,7 +270,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Chase a measured target ordinary tuning will not reach: attribute the cost, build ranked bets in parallel, keep only measured wins, and replan on a miss.",
         icon: "target",
         shortcut: "/moonshot",
-        steps: &[MOONSHOT_SCAN],
+        steps: &[FACTS, MOONSHOT_SCAN],
         instructions: "",
     },
 ];
@@ -645,7 +651,7 @@ pub(crate) fn shape_for_depth(config: &mut FlowPresetConfig) {
     config.extra_planners.clear();
     for step in &mut config.steps {
         step.multi_model = false;
-        if step.kind == PlanReview {
+        if step.kind == PlanReview || step.key == crate::engine::FACTS_STEP {
             step.enabled = false;
         }
     }
@@ -922,6 +928,13 @@ mod tests {
             (quick.verify_fix_rounds, quick.review_fix_iterations),
             (1, 1)
         );
+        let facts = |c: &FlowPresetConfig| {
+            c.steps[0].key == crate::engine::FACTS_STEP && c.steps[0].enabled
+        };
+        assert!(
+            facts(&base) && !facts(&quick),
+            "a small change looks up nothing"
+        );
         let own = serde_json::json!({"depth":"quick","verify_fix_rounds":7});
         let own = apply_layer(&base, &own).unwrap();
         assert_eq!((own.verify_fix_rounds, own.review_fix_iterations), (7, 1));
@@ -931,15 +944,15 @@ mod tests {
 
     #[test]
     fn refactor_perf_and_port_record_behaviour_before_the_blueprint() {
-        let record = crate::engine::RECORD_STEP;
+        let (record, facts) = (crate::engine::RECORD_STEP, crate::engine::FACTS_STEP);
         let (refactor, steps) = head("refactor-migration");
-        assert_eq!(steps, ["plan", "plan_review", record]);
+        assert_eq!(steps, [facts, "plan", "plan_review", record]);
         assert!(refactor.config.instructions.is_empty());
         let (perf, steps) = head("performance-optimization");
-        assert_eq!(steps, ["perf_scan", record]);
+        assert_eq!(steps, [facts, "perf_scan", record]);
         assert!(perf.config.capture_before_after);
         let (port, steps) = head("port-language");
-        assert_eq!(steps, ["plan", "plan_review", record]);
+        assert_eq!(steps, [facts, "plan", "plan_review", record]);
         assert_eq!(
             (
                 port.name.as_str(),
@@ -974,8 +987,11 @@ mod tests {
             ("Record Behaviour", Scan, false)
         );
         // Moonshot and the rest keep their steps.
-        assert_eq!(head("moonshot").1, ["moonshot_scan"]);
-        assert_eq!(head("feature-implementation").1, ["plan", "plan_review"]);
+        assert_eq!(head("moonshot").1, [facts, "moonshot_scan"]);
+        assert_eq!(
+            head("feature-implementation").1,
+            [facts, "plan", "plan_review"]
+        );
         validate(&port.config).unwrap();
     }
 }

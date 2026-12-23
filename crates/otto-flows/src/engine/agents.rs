@@ -30,6 +30,8 @@ pub(super) struct Call<'a> {
     thread: Option<Id>,
     /// Its own active-time budget instead of the step's.
     budget_secs: Option<u64>,
+    /// A read-only turn that may read through Otto's governed tools.
+    otto_tools: bool,
 }
 
 /// A same-call follow-up turn after a reply that could not be used as is.
@@ -83,6 +85,7 @@ impl<'a> Call<'a> {
             delta_only: false,
             thread: None,
             budget_secs: None,
+            otto_tools: false,
         }
     }
 
@@ -155,6 +158,12 @@ impl<'a> Call<'a> {
         self
     }
 
+    /// Give a read-only turn Otto's governed tools, for reads only.
+    pub(super) fn otto_tools(mut self, given: bool) -> Self {
+        self.otto_tools = given;
+        self
+    }
+
     pub(super) fn write(mut self) -> Self {
         self.write = true;
         self
@@ -182,6 +191,7 @@ impl Stage<'_> {
         // Follow-ups continue the thread that produced the reply, so they
         // only carry what changed; separate counters bound each kind.
         let mut thread = job.thread.clone();
+        let facts = self.fact_sheet(job.role).await?;
         let mut follow_up: Option<FollowUp> = None;
         let mut prior_commands = Vec::new();
         let (mut format_retries, mut clarifications, mut transient) = (0, 0, 0);
@@ -205,6 +215,9 @@ impl Stage<'_> {
                 continue;
             }
             let mut prompt = self.turn_prompt(&job, &snap, follow_up.as_ref(), thread.is_some());
+            if thread.is_none() {
+                prompt.insert_str(0, &facts);
+            }
             prompt.insert_str(0, &super::directions::instructions(&snap.run));
             let Some(mut output) = self.execute(&job, prompt, snap, thread.clone()).await? else {
                 return Ok(None);
@@ -312,6 +325,9 @@ impl Stage<'_> {
                     .await?;
                 follow_up = Some(FollowUp::Answers { repeated });
                 continue;
+            }
+            if self.spec.key == super::FACTS_STEP {
+                super::facts::scrub(&mut report);
             }
             let receipt = Receipt {
                 report,
@@ -524,6 +540,8 @@ impl Stage<'_> {
                 "Report the verified measurements and remaining gaps using only the supplied evidence."
             } else if job.key.starts_with("rethink-") || job.key.starts_with("plan-change-") {
                 "Revise the approach without changing any files."
+            } else if self.spec.key == super::FACTS_STEP {
+                "Establish facts with proof. Judge, plan and change nothing."
             } else {
                 crate::playbooks::playbook(
                     crate::presets::category(&self.run.preset_id),
@@ -534,6 +552,7 @@ impl Stage<'_> {
             // The blueprint reads the inventory from this phase's summary.
             if matches!(self.spec.kind, StepKind::Plan | StepKind::Scan)
                 && self.spec.key != crate::engine::RECORD_STEP
+                && self.spec.key != super::FACTS_STEP
                 && !job.key.starts_with("discovery-")
             {
                 crate::playbooks::INVENTORY
@@ -962,6 +981,7 @@ impl Stage<'_> {
             read_only,
             detached: job.detached,
             collect_commands: job.collect_commands,
+            otto_tools: read_only && job.otto_tools,
             git_dirs,
         };
         let initial_wait = lease.as_ref().map_or(0, |l| l.wait_secs);
