@@ -294,9 +294,11 @@ impl Stage<'_> {
                 let (prior, now) = (split_stamp(prior), split_stamp(&current));
                 let mut scopes = Vec::new();
                 for (rel, repo) in &self.repo.repos {
-                    let (Some(prior), Some(now)) = (prior.get(rel), now.get(rel)) else {
+                    let Some(now) = now.get(rel) else {
                         continue;
                     };
+                    // One that joined since is new from its first commit on.
+                    let prior = prior.get(rel).unwrap_or(&repo.baseline);
                     let (part, part_saved) =
                         delta_review(&at(folder, rel), prior, now, &repo.baseline).await?;
                     saved += part_saved;
@@ -614,7 +616,7 @@ impl Stage<'_> {
     }
 
     pub(super) async fn fix_loop(&self) -> Result<Option<String>> {
-        let start = if let Some(value) = self.prior("fix-start-round").await? {
+        let start = if let Some(value) = self.kept("fix-start-round").await? {
             serde_json::from_value(value)?
         } else {
             let round = self
@@ -629,7 +631,7 @@ impl Stage<'_> {
         };
         // Resume after the last finished iteration instead of replaying
         // earlier rounds (and their verifications) from the start round.
-        let (mut round, mut finished): (u32, u32) = match self.prior("fix-progress").await? {
+        let (mut round, mut finished): (u32, u32) = match self.kept("fix-progress").await? {
             Some(value) => serde_json::from_value(value)?,
             None => (start, 0),
         };
@@ -672,6 +674,9 @@ impl Stage<'_> {
         let iterations = self.run.config.review_fix_iterations;
         let (mut more, mut minor_fixed) = (false, false);
         let why = loop {
+            if super::plan_change::open(&self.service.store.run(&self.run.id).await?) {
+                return Ok(None);
+            }
             // Kept per round: the fix marks the findings, so a resumed round
             // would read as minor-only and skip its delta review.
             let serious = match self.prior(&format!("fix-serious-{round}")).await? {
@@ -760,6 +765,10 @@ impl Stage<'_> {
         if !Box::pin(self.fix_batch(tasks, false)).await? || !self.record_fixed(round).await? {
             return Ok(None);
         }
+        // The lead decides what a fixer asked for before the next review.
+        if super::plan_change::open(&self.service.store.run(&self.run.id).await?) {
+            return Ok(None);
+        }
         // Minor fixes only: the closing checklist verification covers them.
         if !serious {
             return Ok(Some(Some(round)));
@@ -790,7 +799,7 @@ impl Stage<'_> {
         which: impl Fn(&ThreadFlowCheck) -> bool + Send + Sync,
         review: bool,
     ) -> Result<bool> {
-        if self.prior(key).await?.is_none() {
+        if self.kept(key).await?.is_none() {
             let fresh = self.run.config.verify_fix_rounds;
             self.service
                 .store

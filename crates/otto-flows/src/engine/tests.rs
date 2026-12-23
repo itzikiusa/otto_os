@@ -183,6 +183,7 @@ mod factory;
 mod governed;
 mod live;
 mod multirepo;
+mod plan_change;
 mod planner_repos;
 mod record;
 mod security;
@@ -290,7 +291,7 @@ fn request(path: &Path, steps: Vec<FlowStepSpec>, patch: Value) -> StartThreadFl
 
 async fn until(service: &FlowsService, id: &Id, expected: RunStatus) -> FlowRunSnapshot {
     // Long enough for a busy machine; a wrong end fails at once below.
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let snap = service.snapshot(id).await.unwrap();
             if snap.run.status == expected {

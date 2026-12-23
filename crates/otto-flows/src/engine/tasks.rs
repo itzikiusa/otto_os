@@ -20,7 +20,7 @@ pub(crate) const MAX_TASK_FIXES: u32 = 2;
 /// The coverage turn's mark on a check whose test must fail with the change reverted.
 pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).
-const MAX_CHECKS: usize = 200;
+pub(super) const MAX_CHECKS: usize = 200;
 /// The answers to a file a task changed outside its list.
 pub(crate) const ALLOW_FILES: &str = "Allow the change";
 pub(crate) const RETRY_WITHOUT: &str = "Retry the task without it";
@@ -48,7 +48,7 @@ const COVERAGE: &str = "Choose the checks that matter most: \
      Keep each check one statement and cheap to run: checks that share a command name the same command verbatim, and it runs once.";
 /// A standing check the plan links but cannot change: the preset's, or the
 /// Record step's replay checks.
-fn standing(check: &ThreadFlowCheck) -> bool {
+pub(super) fn standing(check: &ThreadFlowCheck) -> bool {
     matches!(check.source.as_str(), "preset" | "record")
 }
 
@@ -102,6 +102,7 @@ impl Stage<'_> {
         let mut previous = self.prior_summaries().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
         previous.push_str(&super::discovery::inventory(&snap).await?);
+        previous.push_str(&super::plan_change::before_blueprint(&snap.run));
         let findings = snap
             .findings
             .iter()
@@ -453,6 +454,12 @@ impl Stage<'_> {
                 }
                 let dropped = self.choose_stages(s, &stages, now);
                 if !dropped.is_empty() {
+                    // A change of the plan may bring these back.
+                    let ids: Vec<_> = (s.steps.iter())
+                        .filter(|row| row.status == StepStatus::Skipped && row.finished_at == Some(now))
+                        .map(|row| &row.id)
+                        .collect();
+                    checkpoint(out, super::plan_change::DROPPED, ids);
                     summary.push_str("\nNot needed: ");
                     for (i, d) in dropped.iter().enumerate() {
                         if i > 0 {
@@ -689,6 +696,16 @@ impl Stage<'_> {
         .filter(|c| crate::service::check_fields(c, true).is_ok())
     }
 
+    /// The plan reviewer's assignment, else the planner's.
+    pub(super) fn plan_reviewer(&self) -> FlowRoleAssignment {
+        let roles = &self.run.config.roles;
+        if roles.plan_reviewer == FlowRoleAssignment::default() {
+            roles.planner.clone()
+        } else {
+            roles.plan_reviewer.clone()
+        }
+    }
+
     /// One coverage turn on the accepted blueprint, by the plan reviewer's
     /// assignment (else the planner's): missing checks are added, unfalsifiable
     /// ones replaced, and checks a revert would not fail are flagged in `how`.
@@ -699,12 +716,7 @@ impl Stage<'_> {
         mut checklist: Vec<CheckDraft>,
         presets: &str,
     ) -> Result<Option<(Vec<CheckDraft>, Vec<Vec<usize>>)>> {
-        let roles = &self.run.config.roles;
-        let assignment = if roles.plan_reviewer == FlowRoleAssignment::default() {
-            roles.planner.clone()
-        } else {
-            roles.plan_reviewer.clone()
-        };
+        let assignment = self.plan_reviewer();
         let rows: Vec<_> = (tasks.iter().enumerate())
             .map(|(i, t)| json!({"index": i, "title": t.task.title, "description": t.task.description, "owned_files": t.task.owned_files, "checks": t.checks}))
             .collect();
@@ -925,11 +937,17 @@ impl Stage<'_> {
                 )
             })
             .partition(|t| t.bet.is_some() && self.measures_bets());
-        if !self
-            .task_batch(tasks, false, reviews_later || review_here)
-            .await?
-            || (!bets.is_empty() && !Box::pin(self.run_bets(bets)).await?)
-        {
+        // Planned together, tasks share no file and all may run at once; one a
+        // plan change added after another in the same files waits for it.
+        for wave in super::plan_change::waves(tasks) {
+            if !self
+                .task_batch(wave, false, reviews_later || review_here)
+                .await?
+            {
+                return Ok(None);
+            }
+        }
+        if !bets.is_empty() && !Box::pin(self.run_bets(bets)).await? {
             return Ok(None);
         }
         if review_here && Box::pin(self.review_tasks()).await?.is_none() {
@@ -990,6 +1008,10 @@ impl Stage<'_> {
             .store
             .change(&self.run.id, |snap, _| {
                 if !self.live(snap) || snap.run.status != RunStatus::Running {
+                    return Ok(None);
+                }
+                // The lead first decides what the plan becomes.
+                if !fix && super::plan_change::open(&snap.run) {
                     return Ok(None);
                 }
                 let task = snap

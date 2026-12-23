@@ -20,6 +20,7 @@ mod governor;
 mod moonshot;
 pub(crate) mod outcome;
 mod pentest;
+mod plan_change;
 mod record;
 pub(crate) mod repos;
 pub(crate) mod review;
@@ -88,6 +89,12 @@ pub(crate) struct Report {
     /// The repositories that have to change besides the picked one.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) repos: Vec<repos::RepoDraft>,
+    /// A worker's request to change the plan (`plan_change::wanted`), and the
+    /// short form that asks for repositories only.
+    pub(crate) plan_change: Option<Value>,
+    pub(crate) needs_repos: Option<Value>,
+    /// The lead's answer to such requests.
+    pub(crate) change: Option<plan_change::Decision>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -727,7 +734,7 @@ async fn drive_steps(
         if !pending.is_empty() && !stage.answer_delegated(pending).await? {
             return Ok(());
         }
-        if !stage.rethink().await? {
+        if !Box::pin(stage.plan_changes()).await? {
             return Ok(());
         }
         if stage.spec.kind == StepKind::TaskList {
@@ -760,6 +767,16 @@ async fn drive_steps(
             .store
             .change(id, |s, _| {
                 if stage.live(s) && s.run.status == RunStatus::Running {
+                    // The last step ends the run: what was asked for meanwhile
+                    // is decided first.
+                    let settled = |st: &ThreadFlowStep| {
+                        matches!(st.status, StepStatus::Completed | StepStatus::Skipped)
+                    };
+                    let last =
+                        (s.steps.iter().enumerate()).all(|(i, st)| i == index || settled(st));
+                    if last && plan_change::open(&s.run) {
+                        return Ok(false);
+                    }
                     let step = &mut s.steps[index];
                     step.status = StepStatus::Completed;
                     step.output_summary = Some(summary);
@@ -786,6 +803,9 @@ async fn drive_steps(
                 snap.run.status = RunStatus::Completed;
                 snap.run.current_step_id = None;
                 snap.run.finished_at = Some(Utc::now());
+            }
+            if snap.run.status == RunStatus::Completed {
+                plan_change::too_late(&mut snap.run);
             }
             Ok(())
         })
@@ -1150,7 +1170,7 @@ impl Stage<'_> {
             Summary => self.one(AgentRole::Summarizer, "summary",
                 "Summarize the implemented changes, validations, risks, and pending items.").await,
             FullReview => {
-                let round = if let Some(prior) = self.prior("full-review-round").await? {
+                let round = if let Some(prior) = self.kept("full-review-round").await? {
                     serde_json::from_value(prior)?
                 } else {
                     let latest = self.service.store.run(&self.run.id).await?.current_iteration;
@@ -1721,7 +1741,8 @@ impl Stage<'_> {
             json!(measured),
             clip(&json!(snap.run.review_scores).to_string(), 4000),
         ) + &bets
-            + &discovery;
+            + &discovery
+            + &plan_change::told(&snap.run);
         let mut final_call = agents::Call::new(AgentRole::Summarizer, "final", &prompt);
         if measure && (final_isolated.is_some() || self.repo.repos.is_empty()) {
             final_call = final_call
@@ -1889,6 +1910,11 @@ impl Stage<'_> {
             .await
     }
 
+    /// [`Self::prior`], but nothing for one a plan change took back.
+    async fn kept(&self, job: &str) -> Result<Option<Value>> {
+        Ok(self.prior(job).await?.filter(|v| !v.is_null()))
+    }
+
     fn question(&self, task_id: Option<&Id>, draft: QuestionDraft) -> ThreadFlowQuestion {
         ThreadFlowQuestion {
             id: new_id(),
@@ -2045,6 +2071,9 @@ fn has_report_keys(v: &Value) -> bool {
             "triage",
             "declined",
             "repos",
+            "plan_change",
+            "needs_repos",
+            "change",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))

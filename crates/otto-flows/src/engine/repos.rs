@@ -190,7 +190,10 @@ pub(crate) async fn vet(
 
 /// Whether `path` is a checkout of a repository in `have` (itself, or
 /// another worktree of it).
-async fn same_repository<'a>(path: &str, have: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub(crate) async fn same_repository<'a>(
+    path: &str,
+    have: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
     let common = |at: String| async move {
         let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
         git(Path::new(&at), &args).await.ok()

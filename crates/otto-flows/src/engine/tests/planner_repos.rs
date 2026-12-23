@@ -167,7 +167,7 @@ pub(super) async fn state_of(repo: &Path) -> String {
     )
 }
 
-fn pr_ctx(svc: &Arc<FlowsService>) -> Arc<PrCtx> {
+pub(super) fn pr_ctx(svc: &Arc<FlowsService>) -> Arc<PrCtx> {
     Arc::new(PrCtx(
         svc.clone(),
         Arc::new(AnyRole),

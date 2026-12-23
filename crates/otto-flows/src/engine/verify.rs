@@ -94,7 +94,7 @@ impl Stage<'_> {
             .await?;
         loop {
             let snap = self.service.store.snapshot(&self.run.id).await?;
-            if !self.live(&snap) {
+            if !self.live(&snap) || super::plan_change::open(&snap.run) {
                 return Ok(None);
             }
             let pending: Vec<_> = snap
