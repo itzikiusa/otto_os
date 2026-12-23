@@ -606,6 +606,7 @@ pub const SERVER_OWNED_META: &[&str] = &[
     "nested_pid",
     "read_only",
     "project_settings",
+    "otto_reads",
     "allow_subagents",
     "personal_agent",
     "account_id",

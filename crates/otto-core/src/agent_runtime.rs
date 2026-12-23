@@ -1450,6 +1450,12 @@ pub struct RuntimeSession {
 /// `ProviderRegistry` (e.g. `"claudework"` mapped onto `RuntimeProvider::Claude`).
 pub const PROVIDER_SLUG_META_KEY: &str = "provider_slug";
 
+/// Server-owned session meta: an untrusted read-only session (`read_only`
+/// with `project_settings: false`) that still gets the `otto` tool server,
+/// and no other. The governed pipeline refuses a read-only session every tool
+/// that changes something, so it can only read what its owner may.
+pub const OTTO_READS_META_KEY: &str = "otto_reads";
+
 impl RuntimeSession {
     /// A boolean flag in [`Self::meta`] (`read_only`, …); absent = false.
     pub fn meta_flag(&self, key: &str) -> bool {

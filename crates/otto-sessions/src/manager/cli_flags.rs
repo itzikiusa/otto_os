@@ -233,6 +233,15 @@ pub(super) fn lean_turn_args(provider: &str, meta: &serde_json::Value) -> Vec<St
     ]
 }
 
+/// An untrusted read-only session that still gets the `otto` tool server
+/// ([`otto_core::agent_runtime::OTTO_READS_META_KEY`]).
+pub(super) fn otto_reads(meta: &serde_json::Value) -> bool {
+    let flag = |key: &str| meta.get(key).and_then(|v| v.as_bool());
+    flag("read_only") == Some(true)
+        && flag("project_settings") == Some(false)
+        && flag(otto_core::agent_runtime::OTTO_READS_META_KEY) == Some(true)
+}
+
 /// Extra argv for a **read-only** session (`meta.read_only = true`).
 pub(super) fn read_only_args(provider: &str, meta: &serde_json::Value) -> Vec<String> {
     if meta.get("read_only").and_then(|v| v.as_bool()) != Some(true) {
