@@ -343,6 +343,40 @@ test('a Claude thread: background work, its own turn, a subagent card, reopen an
   await page.evaluate(() => localStorage.removeItem('otto_close_tab_pref'));
 });
 
+// Forty-five minutes cannot be waited for here: the replay is mocked.
+test('a tool that runs long without output is named once, with Stop next to it', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const made = await ctx.post(`${base}/api/v1/workspaces/${wsId}/runtime-sessions`, { data: { provider: 'codex', cwd: fixtureDir, title: 'Long build' } });
+  expect(made.ok(), await made.text()).toBeTruthy();
+  const id = (await made.json()).id as string;
+  const at = new Date(Date.now() - 46 * 60_000).toISOString();
+  const row = (o: Record<string, unknown>) => ({ turn_id: 't1', status: 'running', title: null, started_at: at, completed_at: null, updated_at: at, ...o });
+  const snapshot = {
+    provider_session: { status: 'running', cwd: fixtureDir, model: null, updated_at: at, last_error: null },
+    provider_thread: null,
+    turns: [{ id: 't1', ordinal: 1, status: 'running', started_at: at, completed_at: null }],
+    turn_items: [
+      row({ id: 'u1', ordinal: 1, status: 'completed', type: 'user_message', text: 'Build it' }),
+      row({ id: 'c1', ordinal: 2, type: 'command_execution', input: 'make all' }),
+      row({ id: 't1:quiet:c1', ordinal: 3, type: 'system_notice', message: 'make all has been running for 45 min, no output.' }),
+    ],
+    runtime_requests: [],
+    plans: [],
+  };
+  await page.route(`**/api/v1/runtime-sessions/${id}/events**`, (r) => r.fulfill({ json: { kind: 'snapshot', snapshot_sequence: 100_000, snapshot } }));
+  let stops = 0;
+  await page.route(`**/api/v1/runtime-sessions/${id}/interrupt`, (r) => (stops++, r.fulfill({ json: { interrupted: true } })));
+  await page.goto(`/#/threads/${id}`);
+  const notice = page.getByTestId('runtime-item-t1:quiet:c1');
+  await expect(notice).toContainText('has been running for 45 min, no output', { timeout: 30_000 });
+  const stop = notice.getByRole('button', { name: 'Stop' });
+  await expectFullyInViewport(page, stop, 'Stop');
+  await stop.click();
+  await expect.poll(() => stops).toBe(1);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await ctx.delete(`${base}/api/v1/runtime-sessions/${id}`);
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Runtime polish (mocked replay — the fake CLIs don't emit these fields yet):
 // a Hebrew conversation reads right-to-left with code / chips isolated, the

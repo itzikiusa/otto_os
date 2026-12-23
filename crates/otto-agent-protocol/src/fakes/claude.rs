@@ -451,6 +451,19 @@ fn stream_turn(mid: &str, count: usize, ms: u64) {
     result_ok();
 }
 
+/// A command that prints nothing until it ends after `secs`.
+fn quiet_tool(mid: &str, tu: String, secs: f64) {
+    out(
+        json!({"type":"assistant","message":{"id":mid,"content":[{"type":"tool_use","id":tu,"name":"Bash","input":{"command":"make all"}}]},"parent_tool_use_id":null}),
+    );
+    fake_io::spawn(move || {
+        std::thread::sleep(Duration::from_secs_f64(secs));
+        out(
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":tu,"content":"built"}]},"parent_tool_use_id":null}),
+        );
+    });
+}
+
 /// `gated <dir>`: a turn that streams in steps the test releases by files in `<dir>`.
 fn gated_turn(gate_dir: &str, mid: &str) {
     let gate = std::path::Path::new(gate_dir);
@@ -796,6 +809,13 @@ pub fn main() {
                     }
                     "silent" => {
                         waiting = Some((None, false));
+                    }
+                    // A command that prints nothing for the first number of
+                    // seconds; the turn ends the second number after it.
+                    "quiet-tool" => {
+                        quiet_tool(&mid, format!("tu{n}"), secs);
+                        let more: f64 = words.next().and_then(|w| w.parse().ok()).unwrap_or(1.0);
+                        waiting = Some((Some(later + Duration::from_secs_f64(more)), false));
                     }
                     "retrying" => {
                         fake_io::spawn(move || {

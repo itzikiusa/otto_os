@@ -51,7 +51,7 @@ pub struct TurnOpts {
     /// The step's hard budget (an unanswered wait included).
     pub deadline: Option<Duration>,
     /// No provider progress for this long ends the wait, except while a
-    /// request waits on a person or background work runs.
+    /// request waits on a person or a tool or background work runs.
     pub no_progress: Option<Duration>,
     /// Background-only budget. `Duration::MAX` leaves it to the caller.
     pub background_limit: Duration,
@@ -180,6 +180,8 @@ struct Look {
     turn: bool,
     dispatching: bool,
     background: bool,
+    /// A turn here or below runs a tool.
+    tool: bool,
     /// A queued message that will go out (not one held by the loop guard).
     ready_queue: bool,
     held_wake: bool,
@@ -528,7 +530,7 @@ impl AgentRuntime {
             if let (Some(d), Some(at), false) = (
                 opts.no_progress,
                 look.last_activity,
-                look.pending || background || waiting,
+                look.pending || background || waiting || look.tool,
             ) {
                 next.push((at + d, Ended::NoProgress));
             }
@@ -594,6 +596,7 @@ impl AgentRuntime {
                     .as_ref()
                     .is_some_and(|p| p.driver.pending_dispatch().is_some());
             look.background = !st.session.background_tasks.is_empty();
+            look.tool = silence::busy(&st);
             (look.ready_queue, look.held_wake) = queue_state(&st);
             look.pending = has_pending(&st);
             look.last_activity = Some(st.last_provider_activity());
@@ -659,6 +662,7 @@ impl AgentRuntime {
                     }
                     look.background_below |= background && !turn;
                     look.held_wake |= held;
+                    look.tool |= silence::busy(&st);
                     look.last_activity = look.last_activity.max(Some(st.last_provider_activity()));
                     look.background_ended = look.background_ended.max(st.background_ended_idle_at);
                     // A sub-thread's question goes to its opener's agent first:

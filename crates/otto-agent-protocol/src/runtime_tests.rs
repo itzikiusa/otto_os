@@ -618,6 +618,7 @@ async fn holder_checkpoint_throttles_streaming_deltas_and_flushes_immediately_on
             origin: otto_core::agent_runtime::TurnOrigin::User,
             interrupting: false,
             stalled_after: None,
+            silence: Default::default(),
         });
         st.proc = Some(super::Proc {
             epoch: 1,
@@ -1058,11 +1059,13 @@ async fn dormant_thread() -> (
     (dir, host, rt, s)
 }
 
-/// A two-hour turn can pause for six minutes. A working tool gets longer
-/// and only actual output restarts its inactivity allowance.
+/// Silence ends a turn only when nothing of it runs. A tool may be silent for
+/// as long as it needs: the thread says so once, and the 15 minutes count
+/// from its end.
 #[tokio::test]
-async fn long_turn_watchdog_distinguishes_output_from_terminal_polling() {
-    use super::{apply_step, stall_deadline};
+async fn silence_stops_a_turn_only_when_nothing_runs() {
+    use super::silence::{due, look, mark_stalled, stall_deadline, tell};
+    use super::apply_step;
     use crate::driver::ClientOp;
     use std::time::Instant;
 
@@ -1070,35 +1073,34 @@ async fn long_turn_watchdog_distinguishes_output_from_terminal_polling() {
     let live = rt.live(&session.id).await.unwrap();
     let mut st = live.lock();
     super::open_agent_turn(&rt.inner, &live, &mut st, "build".into());
-    st.proj.turns.get_mut("build").unwrap().started_at =
-        Some(Utc::now() - chrono::TimeDelta::hours(2));
     let cfg = &rt.inner.config;
-    let six_minutes = Duration::from_secs(6 * 60);
     let ordinary = Duration::from_secs(15 * 60);
     let tool = Duration::from_secs(45 * 60);
     let start = Instant::now();
     st.last_activity = start;
-    assert!(!super::mark_stalled(&mut st, cfg, start + six_minutes));
-    assert!(stall_deadline(&st, cfg).unwrap() > start + six_minutes);
     assert_eq!(stall_deadline(&st, cfg), Some(start + ordinary));
+    assert!(!mark_stalled(&mut st, cfg, start + ordinary / 2));
 
-    let mut step = DriverStep::default();
-    step.push(DriverEvent::TurnItem(item(
-        "command".into(),
-        TurnItemStatus::Running,
-        None,
-        TurnItemKind::CommandExecution {
-            input: "build".into(),
-            output: None,
-            exit_code: None,
-        },
-    )));
-    apply_step(&rt.inner, &live, &mut st, step);
-    // Exercise an unchanged terminal/output read without touching a real
-    // provider. No process is attached to this synthetic turn.
+    let command = |status, output: Option<&str>| {
+        let mut step = DriverStep::default();
+        step.push(DriverEvent::TurnItem(item(
+            "command".into(),
+            status,
+            None,
+            TurnItemKind::CommandExecution {
+                input: "make all".into(),
+                output: output.map(Into::into),
+                exit_code: None,
+            },
+        )));
+        step
+    };
+    let running = command(TurnItemStatus::Running, None);
+    apply_step(&rt.inner, &live, &mut st, running);
+    look(&rt.inner, &live, &mut st);
+    // Reading unchanged output is no progress, and no reason to stop either.
     let last_chunk = Instant::now() - Duration::from_secs(10);
     st.last_activity = last_chunk;
-    assert_eq!(stall_deadline(&st, cfg), Some(last_chunk + tool));
     let mut poll = DriverStep::default();
     poll.push(DriverEvent::ClientCall {
         id: "poll".into(),
@@ -1107,19 +1109,44 @@ async fn long_turn_watchdog_distinguishes_output_from_terminal_polling() {
         },
     });
     apply_step(&rt.inner, &live, &mut st, poll);
-    assert_eq!(stall_deadline(&st, cfg), Some(last_chunk + tool));
+    assert_eq!(stall_deadline(&st, cfg), None);
+    assert!(!mark_stalled(&mut st, cfg, last_chunk + 10 * tool));
+    assert_eq!(due(&st, cfg), Some(last_chunk + tool));
 
-    let mut output = DriverStep::default();
-    output.push(DriverEvent::CommandOutput {
-        item_id: "command".into(),
-        chunk: "compiled".into(),
-    });
-    apply_step(&rt.inner, &live, &mut st, output);
-    assert!(st.last_activity > last_chunk);
-    assert_eq!(stall_deadline(&st, cfg), Some(st.last_activity + tool));
-    let last = st.last_activity;
-    assert!(!super::mark_stalled(&mut st, cfg, last + ordinary));
-    assert!(super::mark_stalled(&mut st, cfg, last + tool));
+    use otto_core::agent_runtime::TurnItem;
+    let said = |st: &super::State| -> Vec<(TurnItemStatus, String)> {
+        let quiet = |i: &&TurnItem| i.id.contains(":quiet:");
+        let of = |i: &TurnItem| match &i.kind {
+            TurnItemKind::SystemNotice { message, .. } => (i.status, message.clone()),
+            _ => unreachable!(),
+        };
+        st.proj.items.values().filter(quiet).map(of).collect()
+    };
+    tell(&rt.inner, &live, &mut st, last_chunk + tool / 2);
+    assert_eq!(said(&st), [], "not yet");
+    for later in [tool, 2 * tool, 3 * tool] {
+        tell(&rt.inner, &live, &mut st, last_chunk + later);
+    }
+    let notices = said(&st);
+    assert_eq!(notices.len(), 1, "once: {notices:?}");
+    assert_eq!(notices[0].0, TurnItemStatus::Running, "Stop stands next to it");
+    assert!(notices[0].1.starts_with("make all has been running for"));
+    assert_eq!(due(&st, cfg), None);
+
+    // It ends without a word of the provider: the time counts from here.
+    st.last_activity = last_chunk;
+    let mut done = st.proj.items["command"].clone();
+    done.status = TurnItemStatus::Completed;
+    super::upsert_item(&rt.inner, &live, &mut st, done);
+    let ended = Instant::now();
+    look(&rt.inner, &live, &mut st);
+    assert_eq!(said(&st)[0].0, TurnItemStatus::Completed);
+    let stop = stall_deadline(&st, cfg).unwrap();
+    assert!(stop >= ended + ordinary, "from the end of the tool");
+    look(&rt.inner, &live, &mut st);
+    assert_eq!(stall_deadline(&st, cfg), Some(stop), "and only once");
+
+    assert!(mark_stalled(&mut st, cfg, stop));
     super::finish_turn(
         &rt.inner,
         &live,
@@ -1128,10 +1155,10 @@ async fn long_turn_watchdog_distinguishes_output_from_terminal_polling() {
         None,
         None,
     );
-    assert!(matches!(
-        &st.proj.items["build:stalled"].kind,
-        TurnItemKind::SystemNotice { message, .. } if message.contains("45 min")
-    ));
+    let TurnItemKind::SystemNotice { message, .. } = &st.proj.items["build:stalled"].kind else {
+        unreachable!()
+    };
+    assert!(message.contains("15 min") && message.contains("connection to its model"));
 }
 
 async fn wait_terminals(host: &LibTestHost, n: usize) {
@@ -1274,6 +1301,7 @@ async fn the_sweep_keeps_threads_still_in_use() {
                 origin: TurnOrigin::User,
                 interrupting: false,
                 stalled_after: None,
+                silence: Default::default(),
             });
         }),
         ("a starting turn", |st| st.starting = 1),

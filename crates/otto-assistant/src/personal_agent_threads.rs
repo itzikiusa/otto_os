@@ -15,8 +15,8 @@
 //! turn after that work, if it starts one) — take the report from the
 //! file the agent wrote, or else its last answer, and close the thread (it
 //! stays in History, openable from the run and reopenable). No progress for
-//! [`RUN_NO_PROGRESS`] = stuck, with a longer allowance while background
-//! work is pending.
+//! [`RUN_NO_PROGRESS`] = stuck, unless a tool runs, with a longer allowance
+//! while background work is pending.
 
 use std::path::PathBuf;
 

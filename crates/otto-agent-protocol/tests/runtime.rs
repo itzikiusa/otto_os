@@ -3318,6 +3318,8 @@ async fn delete_removes_the_thread_and_its_history() {
     assert!(rt.list(&"w1".into(), None).await.unwrap().is_empty());
 }
 
+const LOST: &str = "Stopped: the agent sent nothing";
+
 #[tokio::test]
 async fn a_silent_turn_is_stopped_as_stalled_but_background_work_is_no_stall() {
     let dir = tempfile::tempdir().unwrap();
@@ -3347,7 +3349,7 @@ async fn a_silent_turn_is_stopped_as_stalled_but_background_work_is_no_stall() {
     );
     assert!(notices(&host)
         .iter()
-        .any(|n| n.starts_with("Stopped: the agent showed no progress")));
+        .any(|n| n.starts_with(LOST) && n.contains("connection to its model")));
     // Two seconds of background work between turns: nothing is stopped.
     rt.prompt(&s.id, "bg 2").await.unwrap();
     let r = rt.latest_reply(&s.id, WAIT).await.unwrap();
@@ -3381,8 +3383,95 @@ async fn a_silent_turn_is_stopped_as_stalled_but_background_work_is_no_stall() {
     rt.prompt(&flow.id, "silent").await.unwrap();
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let stops = notices(&host);
-    let stops = (stops.iter()).filter(|n| n.starts_with("Stopped: the agent showed no progress"));
+    let stops = (stops.iter()).filter(|n| n.starts_with(LOST));
     assert_eq!(stops.count(), 1);
+}
+
+fn quiet_notices(host: &TestHost) -> std::collections::BTreeMap<Id, Vec<TurnItemStatus>> {
+    let mut seen = std::collections::BTreeMap::<Id, Vec<TurnItemStatus>>::new();
+    for e in host.all() {
+        if let RuntimeEventBody::TurnItemUpdated { turn_item: i } = e.body {
+            if i.id.contains(":quiet:") {
+                seen.entry(i.id).or_default().push(i.status);
+            }
+        }
+    }
+    seen
+}
+
+#[tokio::test]
+async fn a_silent_tool_is_never_stopped_and_the_thread_says_so_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let config = RuntimeConfig {
+        stall_after: Duration::from_millis(900),
+        stall_tool_after: Duration::from_millis(500),
+        ..RuntimeConfig::default()
+    };
+    let rt = runtime(&pool().await, &host, config);
+    let s = create_as(&rt, cwd, RuntimeProvider::Claude).await;
+    host.wait(is_ready).await;
+    // Silent for longer than both, then the turn goes on for a moment.
+    rt.prompt(&s.id, "quiet-tool 2 0.5").await.unwrap();
+    let end = host.wait(is_terminal).await;
+    assert_eq!(terminal(&end), Some(TurnTerminalStatus::Completed));
+    let seen: Vec<_> = quiet_notices(&host).into_values().collect();
+    let once = vec![TurnItemStatus::Running, TurnItemStatus::Completed];
+    assert_eq!(seen, [once], "one notice, closed when the tool ended");
+
+    // The person's Stop ends it.
+    rt.prompt(&s.id, "quiet-tool 60").await.unwrap();
+    let asked = |e: &RuntimeEvent| {
+        matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item }
+            if turn_item.id.contains(":quiet:") && turn_item.status.is_open())
+    };
+    host.wait_n(asked, 2).await;
+    rt.interrupt(&s.id).await.unwrap();
+    let end = host.wait_n(is_terminal, 2).await;
+    assert_eq!(terminal(&end), Some(TurnTerminalStatus::Interrupted));
+    assert!(
+        matches!(&end.body, RuntimeEventBody::TurnTerminal { reason, .. } if reason.as_deref() != Some("stalled"))
+    );
+    let last = quiet_notices(&host)
+        .into_values()
+        .map(|n| *n.last().unwrap());
+    assert!(last.into_iter().all(|status| !status.is_open()));
+
+    // The tool ended and nothing follows: that is a lost connection.
+    let began = std::time::Instant::now();
+    rt.prompt(&s.id, "quiet-tool 1.5 60").await.unwrap();
+    let end = host.wait_n(is_terminal, 3).await;
+    assert!(
+        matches!(&end.body, RuntimeEventBody::TurnTerminal { reason: Some(r), .. } if r == "stalled")
+    );
+    assert!(
+        began.elapsed() >= Duration::from_millis(2300),
+        "counted from its end"
+    );
+    rt.close(&s.id).await.unwrap();
+}
+
+/// A scheduled agent or a review waits the same way: its own "no progress"
+/// allowance does not run while a tool does.
+#[tokio::test]
+async fn an_unattended_turn_waits_for_its_silent_tool() {
+    use otto_agent_protocol::{Ended, TurnOpts};
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Claude).await;
+    let run = |text: &str| {
+        let mut opts = TurnOpts::new(otto_core::cancel_signal::CancelSignal::new());
+        opts.no_progress = Some(Duration::from_millis(900));
+        let req = RuntimePromptReq::of(text);
+        let (rt, id) = (&rt, &s.id);
+        async move { rt.run_turn(id, &req, opts, |_| {}).await.unwrap().ended }
+    };
+    assert_eq!(run("quiet-tool 2 0.1").await, Ended::Settled);
+    assert_eq!(run("quiet-tool 0.2 60").await, Ended::NoProgress);
+    rt.close(&s.id).await.unwrap();
 }
 
 // Explicit fresh context never creates a second Otto thread or rewrites its history.
