@@ -539,6 +539,14 @@ impl SessionBinding {
             otto_reads: session.meta[otto_core::agent_runtime::OTTO_READS_META_KEY] == true,
         }
     }
+
+    /// `gate`, or a denial of what a fact collector may not ask.
+    pub fn hold(&self, gate: AgentGate, bare: &str, args: &Value) -> AgentGate {
+        match self.otto_reads && gate == AgentGate::Pass {
+            true => collector_refuses(bare, args).map_or(gate, AgentGate::Deny),
+            false => gate,
+        }
+    }
 }
 
 /// Process cache of [`SessionBinding`]s keyed by (database handle, session
