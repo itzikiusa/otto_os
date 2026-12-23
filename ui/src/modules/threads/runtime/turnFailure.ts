@@ -25,7 +25,7 @@ export function failureCause(f: Pick<ProviderFailure, 'class' | 'message'> & { c
   if (/(?:could\s+not|failed\s+to|cannot)\s+resume|open in another .{0,30}client|no conversation found|no such session|session not found/i.test(msg)) return 'resume';
   if (/client is no longer supported/i.test(msg)) return 'cli_unsupported';
   // Codex states it (`codexErrorInfo: "usageLimitExceeded"` → `code`); the rest say it in words.
-  if (cls === 'usage_limit' || /usage.?limit/i.test(f?.code ?? '') || /usage.?limit|rate.?limit|quota|limit (?:reached|exceeded)|resource_exhausted|\b429\b|too many requests/i.test(msg)) {
+  if (cls === 'usage_limit' || /usage.?limit/i.test(f?.code ?? '') || /usage.?limit|rate.?limit|(?:weekly|session|5-hour) limit|quota|limit (?:reached|exceeded)|resource_exhausted|\b429\b|too many requests/i.test(msg)) {
     return 'usage_limit';
   }
   if (/not (?:logged|signed) in|log ?in required|please run \/login|\/login|unauthori[sz]ed|\b401\b|invalid api key|authentication|expired (?:token|credentials|session)|oauth/i.test(msg)) {

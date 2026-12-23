@@ -76,8 +76,12 @@ const PROVIDER_CODES: &[&str] = &[
 
 /// Lower-cased needles for a failure without a deciding code (Claude's
 /// result frames carry only a subtype; ACP agents a bare JSON-RPC number).
+/// Claude names the window: "You've hit your weekly limit · resets …".
 const USAGE_TEXT: &[&str] = &[
     "usage limit",
+    "weekly limit",
+    "session limit",
+    "5-hour limit",
     "rate limit",
     "rate_limit",
     "quota",
@@ -164,7 +168,8 @@ pub fn limit_kind(f: &ProviderFailure) -> Option<LimitKind> {
 /// view reads, ui/src/modules/threads/runtime/usageLimit.ts): Claude's
 /// "…usage limit reached|<unix seconds>" and "…limit reached ∙ resets 3pm"
 /// / "resets at 14:00", Codex's "try again in 2 hours 5 minutes". A clock
-/// time is local (the CLI's own); one already past today means tomorrow.
+/// time is local (the CLI's own); one already past today means tomorrow, and
+/// a day may come before it: "resets Dec 28, 10am", "resets Mon 10:00".
 pub fn reset_in_text(
     text: &str,
     now: chrono::DateTime<chrono::Local>,
@@ -177,7 +182,8 @@ pub fn reset_in_text(
     }
     let text = text.to_lowercase();
     let after = |lead: &str| text.find(lead).map(|i| &text[i + lead.len()..]);
-    if let Some(rest) = after("try again in ").or_else(|| after("retry in ")) {
+    let relative = ["try again in ", "retry in ", "resets in "];
+    if let Some(rest) = relative.into_iter().find_map(after) {
         let secs = relative_secs(rest)?;
         let ms = secs * 1000.0;
         if !ms.is_finite() || ms <= 0.0 || ms > i64::MAX as f64 {
@@ -187,6 +193,7 @@ pub fn reset_in_text(
         return now.to_utc().checked_add_signed(delta);
     }
     let rest = after("resets at ").or_else(|| after("resets "))?;
+    let (day, rest) = leading_day(rest, now.date_naive());
     let (h, rest) = leading_number(rest)?;
     let (m, rest) = match rest.strip_prefix(':') {
         Some(r) => leading_number(r).map_or((None, r), |(m, r)| (Some(m), r)),
@@ -202,17 +209,44 @@ pub fn reset_in_text(
         (h, true) if h < 12 => h + 12,
         (h, _) => h,
     };
-    let at = now
-        .date_naive()
+    let at = (day.map_or(now.date_naive(), |(day, _)| day))
         .and_hms_opt(h, m.unwrap_or(0.0) as u32, 0)?
         .and_local_timezone(chrono::Local)
         .earliest()?;
+    let again = day.map_or(1, |(_, again)| again);
     let at = if at <= now {
-        at + chrono::Duration::days(1)
+        at + chrono::Duration::days(again)
     } else {
         at
     };
     Some(at.to_utc())
+}
+
+/// The day at the start of `s` ("dec 28, ", "mon ", "dec 28 at ") with the days
+/// after which it comes again, and what follows it.
+fn leading_day(s: &str, today: chrono::NaiveDate) -> (Option<(chrono::NaiveDate, i64)>, &str) {
+    use chrono::Datelike;
+    let after = |s: &'_ str| -> usize {
+        let rest = s.trim_start_matches([' ', ',']);
+        let rest = rest.strip_prefix("at ").unwrap_or(rest);
+        s.len() - rest.len()
+    };
+    let word: String = s.chars().take_while(char::is_ascii_alphabetic).collect();
+    let rest = s[word.len()..].trim_start_matches(['.', ' ']);
+    if let Ok(weekday) = word.parse::<chrono::Weekday>() {
+        let ahead =
+            (7 + weekday.num_days_from_monday() - today.weekday().num_days_from_monday()) % 7;
+        let day = today + chrono::Duration::days(i64::from(ahead));
+        return (Some((day, 7)), &rest[after(rest)..]);
+    }
+    if let (Ok(month), Some((n, tail))) = (word.parse::<chrono::Month>(), leading_number(rest)) {
+        let on = |year| chrono::NaiveDate::from_ymd_opt(year, month.number_from_month(), n as u32);
+        let day = (on(today.year()).filter(|d| *d >= today)).or_else(|| on(today.year() + 1));
+        if let Some(day) = day {
+            return (Some((day, 0)), &tail[after(tail)..]);
+        }
+    }
+    (None, s)
 }
 
 /// "2 hours 5 minutes", "41.2s" → seconds.
@@ -394,6 +428,13 @@ mod tests {
             Some(LimitKind::Plan { resets_at: None }),
             "a plan code decides over words"
         );
+        assert!(matches!(
+            kind(
+                Some("success"),
+                "You've hit your weekly limit · resets Dec 28, 10am"
+            ),
+            Some(LimitKind::Plan { resets_at: Some(_) })
+        ));
         assert_eq!(
             kind(None, "Credit balance is too low"),
             Some(LimitKind::Billing)
@@ -431,7 +472,25 @@ mod tests {
             "past today: tomorrow"
         );
         assert_eq!(at("resets 12am"), local(24, 0, 0));
+        // 2026-11-23 is a Monday.
+        for (text, day, hour) in [
+            (
+                "You've hit your weekly limit · resets Nov 28, 10am (Asia/Jerusalem)",
+                28,
+                10,
+            ),
+            ("weekly limit reached ∙ resets Nov 28 at 10:00", 28, 10),
+            ("You've hit your weekly limit · resets Thu 9:00 AM", 26, 9),
+            ("resets monday 3pm", 23, 15),
+            ("resets Mon 9am", 30, 9),
+        ] {
+            assert_eq!(at(text), local(day, hour, 0), "{text}");
+        }
         let later = |s: i64| Some(now.to_utc() + chrono::Duration::seconds(s));
+        assert_eq!(
+            at("Individual quota reached. Resets in 110h49m43s."),
+            later(110 * 3600 + 49 * 60 + 43)
+        );
         assert_eq!(
             at("You've hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes."),
             later(2 * 3600 + 5 * 60)

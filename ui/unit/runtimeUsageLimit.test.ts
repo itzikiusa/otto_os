@@ -11,6 +11,7 @@ test('each provider’s limit error is recognised', () => {
     { class: 'provider_error', code: 'usageLimitExceeded', message: 'You have reached your usage limit.' }, // Codex, structured
     { class: 'provider_error', message: 'Claude AI usage limit reached|1763906400' },
     { class: 'provider_error', message: '5-hour limit reached ∙ resets 3pm' },
+    { class: 'provider_error', message: "You've hit your weekly limit · resets Dec 28, 10am (Asia/Jerusalem)" },
     { class: 'provider_error', message: "You've hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes." },
     { class: 'provider_error', message: 'Quota exceeded for quota metric \'Gemini 2.5 Pro Requests\' (RESOURCE_EXHAUSTED). Please retry in 41.2s.' },
     { class: 'provider_error', message: '429 Too Many Requests: rate limit exceeded' },
@@ -24,6 +25,15 @@ test('the reset time from the provider’s own words', () => {
   assert.equal(resetFromText('limit reached, resets at 09:30', NOW), new Date(2026, 10, 24, 9, 30).getTime(), 'past today: tomorrow');
   assert.equal(resetFromText('try again in 2 hours 5 minutes', NOW), NOW + 2 * 3_600_000 + 5 * 60_000);
   assert.equal(resetFromText('Please retry in 41.2s.', NOW), NOW + 41_200);
+  assert.equal(resetFromText('Individual quota reached. Resets in 110h49m43s.', NOW), NOW + ((110 * 60 + 49) * 60 + 43) * 1000);
+  // 2026-11-23 is a Monday.
+  for (const [text, day, hour] of [
+    ["You've hit your weekly limit · resets Nov 28, 10am (Asia/Jerusalem)", 28, 10],
+    ['weekly limit reached ∙ resets Nov 28 at 10:00', 28, 10],
+    ["You've hit your weekly limit · resets Thu 9:00 AM", 26, 9],
+    ['resets monday 3pm', 23, 15],
+    ['resets Mon 9am', 30, 9],
+  ] as const) assert.equal(resetFromText(text, NOW), new Date(2026, 10, day, hour).getTime(), text);
   assert.equal(resetFromText('limit resets at 2026-11-23T14:00:00Z', NOW), Date.parse('2026-11-23T14:00:00Z'));
   assert.equal(resetFromText('usage limit reached', NOW), null);
   assert.equal(resetFromText('resets 3', NOW), null);

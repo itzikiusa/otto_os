@@ -77,6 +77,14 @@ pub trait StepHost: Send + Sync {
     }
 }
 
+/// "14:00", or "Mon 28 Dec, 14:00" when it is not today.
+fn reset_clock(at: DateTime<Utc>, now: DateTime<chrono::Local>) -> String {
+    let at = at.with_timezone(&chrono::Local);
+    let today = at.date_naive() == now.date_naive();
+    let form = if today { "%H:%M" } else { "%a %-d %b, %H:%M" };
+    at.format(form).to_string()
+}
+
 /// A machine place: `key` goes with the spawn that takes it over (the
 /// create's `meta.admission_permit`, or `TurnOpts::permit`).
 pub struct Place {
@@ -609,7 +617,7 @@ impl ThreadStepRunner {
                         &format!(
                             "{}'s usage limit stopped the step — resets at {}",
                             t.provider,
-                            at.with_timezone(&chrono::Local).format("%H:%M")
+                            reset_clock(at, chrono::Local::now())
                         ),
                         Utc::now(),
                     );
