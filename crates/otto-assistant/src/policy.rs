@@ -375,13 +375,68 @@ pub fn decide(read_only: bool, rules: &[AgentRule], bare: &str, args: &Value) ->
     AgentGate::Pass
 }
 
+/// The tools of a flow's fact collector: reads of databases, tickets and logs.
+/// None of them sends what it read anywhere, and none needs an approval.
+pub const COLLECTOR_TOOLS: &[&str] = &[
+    "aws_list_accounts",
+    "aws_logs_filter",
+    "aws_logs_list_groups",
+    "db_schema_summary",
+    "get_issue",
+    "k8s_get_resources",
+    "k8s_list_clusters",
+    "k8s_logs",
+    "list_connections",
+    "list_issue_accounts",
+    "list_issue_projects",
+    "list_workspaces",
+    "query_db_readonly",
+    "search_issues",
+];
+
+/// The routes behind [`COLLECTOR_TOOLS`] and the bridge's own spellings of
+/// them, and what the tool bridge itself asks.
+const COLLECTOR_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/aws/accounts"),
+    ("GET", "/aws/accounts/{}/logs/events"),
+    ("GET", "/aws/accounts/{}/logs/groups"),
+    ("GET", "/connections/{}/db/schema"),
+    ("GET", "/connections/{}/db/schema-context"),
+    ("GET", "/issue/accounts"),
+    ("GET", "/issue/projects"),
+    ("GET", "/issue/search"),
+    ("GET", "/issue/{}/{}/full"),
+    ("GET", "/k8s/clusters"),
+    ("GET", "/k8s/clusters/{}/pods/{}/{}/logs"),
+    ("GET", "/k8s/clusters/{}/resources"),
+    ("GET", "/mcp/otto-server"),
+    ("GET", "/mcp/otto-server/enabled"),
+    ("GET", "/refs/directory"),
+    ("GET", "/workspaces"),
+    ("GET", "/workspaces/{}/connections"),
+    ("POST", "/connections/{}/db/mcp-query"),
+    ("POST", "/connections/{}/db/object"),
+    ("POST", "/connections/{}/db/schema/children"),
+    ("POST", "/mcp/otto-tools/invoke"),
+    ("POST", "/mcp/tool-calls"),
+];
+
+const COLLECTOR_ONLY: &str = "a fact collector only reads databases, tickets and logs";
+
 /// The most rows a fact collector may read from a table.
 const COLLECTOR_ROWS: u64 = 100;
 
-/// Why a fact collector may not run this query, which nobody watches and may
-/// reach production: it must not count, scan or lock a table, nor run a
-/// statement to explain it. The server's own schema views are free to read.
+/// Why a fact collector may not make this call: it is not one of its tools, or
+/// a query, which nobody watches and may reach production, that would count,
+/// scan or lock a table or run a statement to explain it. The server's own
+/// schema views are free to read.
 pub fn collector_refuses(bare: &str, args: &Value) -> Option<String> {
+    if !COLLECTOR_TOOLS.contains(&bare) {
+        return Some(format!(
+            "{COLLECTOR_ONLY}; its tools are: {}",
+            COLLECTOR_TOOLS.join(", ")
+        ));
+    }
     if bare != "query_db_readonly" {
         return None;
     }
@@ -511,6 +566,12 @@ pub fn read_only_route_allowed_method(method: &str, template: &str) -> bool {
     READ_ONLY_POST_ALLOW.iter().any(|p| template_matches(p, t))
 }
 
+/// Is this request behind one of a fact collector's tools?
+pub fn collector_route(method: &str, template: &str) -> bool {
+    let t = template.strip_prefix("/api/v1").unwrap_or(template);
+    (COLLECTOR_ROUTES.iter()).any(|(m, p)| *m == method && template_matches(p, t))
+}
+
 /// What the policy needs from a calling session's row — all of it fixed when
 /// the session is created (`read_only`, the `personal_agent` binding and the
 /// automation `source` are written into the creation meta and no route or
@@ -542,7 +603,7 @@ impl SessionBinding {
 
     /// `gate`, or a denial of what a fact collector may not ask.
     pub fn hold(&self, gate: AgentGate, bare: &str, args: &Value) -> AgentGate {
-        match self.otto_reads && gate == AgentGate::Pass {
+        match self.otto_reads && !matches!(gate, AgentGate::Deny(_)) {
             true => collector_refuses(bare, args).map_or(gate, AgentGate::Deny),
             false => gate,
         }
@@ -616,4 +677,34 @@ pub async fn session_binding(
 /// on every non-GET request an agent session's token makes.
 pub async fn session_read_only(pool: &otto_state::DbPool, session_id: &str) -> Option<bool> {
     session_binding(pool, session_id).await.map(|b| b.read_only)
+}
+
+/// Why this agent session's own token may not make this request. A session
+/// whose row cannot be read may not write.
+pub async fn session_refuses(
+    pool: &otto_state::DbPool,
+    session_id: &str,
+    method: &str,
+    template: &str,
+) -> Option<&'static str> {
+    let binding = session_binding(pool, session_id).await;
+    if binding.as_ref().is_some_and(|b| b.otto_reads) && !collector_route(method, template) {
+        return Some(COLLECTOR_ONLY);
+    }
+    (binding.is_none_or(|b| b.read_only) && !read_only_route_allowed_method(method, template))
+        .then_some("this agent session is read-only: it may read but not change anything")
+}
+
+/// Why the calling session may not run this read-only query: the bridge's own
+/// query tool goes to the route, past [`SessionBinding::hold`].
+pub async fn refuses_query(
+    pool: &otto_state::DbPool,
+    auth: Option<&AuthContext>,
+    statement: &str,
+) -> Option<String> {
+    let binding = session_binding(pool, &bound_session(auth?)?).await?;
+    let args = serde_json::json!({"statement": statement});
+    (binding.otto_reads)
+        .then(|| collector_refuses("query_db_readonly", &args))
+        .flatten()
 }

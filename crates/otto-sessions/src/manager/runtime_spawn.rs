@@ -589,12 +589,7 @@ impl SessionManager {
                 .get("project_settings")
                 .and_then(|v| v.as_bool())
                 == Some(false);
-        let reads = cli_flags::otto_reads(&session.meta);
-        // Codex takes the last `-c`: its "no servers" goes before `otto`.
-        if reads && cli_family == "codex" {
-            spec.args
-                .extend(cli_flags::read_only_args(&cli_family, &session.meta));
-        }
+        let reads = cli_flags::otto_reads(&cli_family, &session.meta);
         let protocol_mcp = match delivery {
             _ if untrusted && !reads => Vec::new(),
             RuntimeMcpDelivery::Launcher => {
@@ -617,10 +612,8 @@ impl SessionManager {
         }
         // A read-only session's tool list (claude: no shell, no subagents) and
         // the extra folders it may read — what its terminal spawn adds.
-        if !(reads && cli_family == "codex") {
-            spec.args
-                .extend(cli_flags::read_only_args(&cli_family, &session.meta));
-        }
+        spec.args
+            .extend(cli_flags::read_only_args(&cli_family, &session.meta));
         // Only Claude's stream-json mode takes `--add-dir` (an app-server or
         // an ACP agent has no such flag).
         if cli_family == "claude" {
@@ -699,9 +692,7 @@ impl SessionManager {
             });
         }
         // A thread opted into the browser tools gets them as a PTY session does.
-        if session.meta.get("browser").and_then(|v| v.as_bool()) == Some(true)
-            && !cli_flags::otto_reads(&session.meta)
-        {
+        if session.meta.get("browser").and_then(|v| v.as_bool()) == Some(true) {
             let (program, args) = crate::mcp::browser_command();
             if let Some(command) = absolute_command(&program) {
                 out.push(RuntimeMcpServer {

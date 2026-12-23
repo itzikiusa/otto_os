@@ -752,6 +752,13 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
             },
         );
     }
+    fn refuses_query<'a>(
+        &'a self,
+        auth: Option<&'a otto_core::auth::AuthContext>,
+        sql: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(otto_assistant::policy::refuses_query(&self.pool, auth, sql))
+    }
     fn on_mcp_activity<'a>(
         &'a self,
         auth: Option<&'a otto_core::auth::AuthContext>,

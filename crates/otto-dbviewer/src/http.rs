@@ -82,6 +82,15 @@ pub trait DbViewerCtx: Send + Sync + 'static {
     ) {
     }
 
+    /// Why the calling agent session may not run this read-only query.
+    fn refuses_query<'a>(
+        &'a self,
+        _auth: Option<&'a otto_core::auth::AuthContext>,
+        _statement: &'a str,
+    ) -> otto_core::auth::BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
     /// Live-activity hook fired when an agent session calls a DB tool
     /// (`otto_db_query`, `otto_query_db`, `otto_db_schema`, `otto_db_children`,
     /// `otto_db_object`). Async so `"started"` broadcasts strictly before
@@ -120,6 +129,13 @@ impl DbViewerCtx for Arc<dyn DbViewerCtx> {
     }
     fn on_tested(&self, user: &User, conn: &Id, revision: u64, result: &crate::types::TestResult) {
         (**self).on_tested(user, conn, revision, result)
+    }
+    fn refuses_query<'a>(
+        &'a self,
+        auth: Option<&'a otto_core::auth::AuthContext>,
+        statement: &'a str,
+    ) -> otto_core::auth::BoxFuture<'a, Option<String>> {
+        (**self).refuses_query(auth, statement)
     }
     fn on_mcp_activity<'a>(
         &'a self,
@@ -1364,9 +1380,12 @@ async fn mcp_query(
     Path(id): Path<Id>,
     Json(req): Json<McpQueryReq>,
 ) -> ApiResult<Response> {
+    let auth_ctx = auth.as_ref().map(|Extension(a)| a);
+    if let Some(why) = ctx.refuses_query(auth_ctx, &req.statement).await {
+        return Err(Error::Forbidden(why).into());
+    }
     let conn = ctx.db().get_connection(&id).await?;
     check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer).await?;
-    let auth_ctx = auth.as_ref().map(|Extension(a)| a);
     let sql_preview: Option<String> = Some(req.statement.chars().take(4096).collect());
     let node_path = req.node.clone();
     let aid = otto_core::new_id();

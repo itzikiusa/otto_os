@@ -104,9 +104,12 @@ impl MockFlowExecutor {
 impl FlowAgentExecutor for MockFlowExecutor {
     async fn resolve(
         &self,
-        _: &str,
+        workspace: &str,
         assignment: &FlowRoleAssignment,
     ) -> Result<FlowRoleAssignment> {
+        if workspace == "no-claude" && assignment.provider.as_deref() == Some("claude") {
+            return Err(Error::Invalid("claude is unavailable".into()));
+        }
         Ok(FlowRoleAssignment {
             provider: Some(assignment.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(
@@ -121,6 +124,10 @@ impl FlowAgentExecutor for MockFlowExecutor {
 
     async fn lighter(&self, provider: &str) -> Option<String> {
         (provider == "claude").then(|| "claude-light".into())
+    }
+
+    fn sealed(&self, provider: &str) -> bool {
+        provider != "codex"
     }
 
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {

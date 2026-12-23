@@ -363,3 +363,53 @@ async fn collected_text_stays_on_its_own_line() {
         "{plan}"
     );
 }
+
+/// Production data goes only to a CLI whose shell and web access are off.
+#[tokio::test]
+async fn a_codex_collector_never_gets_the_otto_tools() {
+    for (workspace, settings) in [("w", Some("claude")), ("no-claude", None)] {
+        let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
+            Some("files") => answer("GOOD", "a.txt:1", "base"),
+            Some(_) => answer("PRODVALUE", "SELECT 1 -> 50", "50"),
+            None if turn.prompt.contains("FACT QUESTIONS") => {
+                asks(&[("files", &["a?"]), ("settings", &["b?"])])
+            }
+            None => json!({"summary": "planned"}),
+        });
+        let (svc, _, fs) = setup(executor.clone()).await;
+        let repo = fs.path().join("repo");
+        fixture_repo(&repo).await;
+        let codex = json!({"provider": "codex", "model": "mini"});
+        let steps = vec![facts_step(), step("plan", StepKind::Plan)];
+        let patch = json!({"roles": {"planner": codex, "collector": codex}});
+        let run = svc
+            .start(workspace.into(), "u".into(), request(&repo, steps, patch))
+            .await
+            .unwrap();
+        until(&svc, &run.run.id, RunStatus::Completed).await;
+        let calls = executor.calls.lock().unwrap();
+        let provider = |t: &FlowTurn| t.assignment.provider.clone().unwrap();
+        for turn in calls.iter() {
+            assert!(
+                !turn.otto_tools || provider(turn) == "claude",
+                "{}",
+                turn.label
+            );
+        }
+        let of = |who: &str| {
+            calls
+                .iter()
+                .find(|t| collector(t) == Some(who))
+                .map(provider)
+        };
+        assert_eq!(of("files").as_deref(), Some("codex"));
+        assert_eq!(of("settings").as_deref(), settings);
+        let plan = &calls.last().unwrap().prompt;
+        assert_eq!(plan.contains("PRODVALUE"), settings.is_some());
+        assert_eq!(
+            plan.contains("not available: "),
+            settings.is_none(),
+            "{plan}"
+        );
+    }
+}

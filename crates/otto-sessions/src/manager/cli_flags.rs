@@ -234,10 +234,13 @@ pub(super) fn lean_turn_args(provider: &str, meta: &serde_json::Value) -> Vec<St
 }
 
 /// An untrusted read-only session that still gets the `otto` tool server
-/// ([`otto_core::agent_runtime::OTTO_READS_META_KEY`]).
-pub(super) fn otto_reads(meta: &serde_json::Value) -> bool {
+/// ([`otto_core::agent_runtime::OTTO_READS_META_KEY`]). What it reads may be
+/// production data, so it must be Claude: another CLI keeps a shell with the
+/// network open.
+pub(super) fn otto_reads(family: &str, meta: &serde_json::Value) -> bool {
     let flag = |key: &str| meta.get(key).and_then(|v| v.as_bool());
-    flag("read_only") == Some(true)
+    family == "claude"
+        && flag("read_only") == Some(true)
         && flag("project_settings") == Some(false)
         && flag(otto_core::agent_runtime::OTTO_READS_META_KEY) == Some(true)
 }
@@ -267,10 +270,15 @@ pub(super) fn read_only_args(provider: &str, meta: &serde_json::Value) -> Vec<St
             }
             args
         }
-        // No project docs, and none of the user's own MCP servers either.
-        "codex" if untrusted => ["-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}"]
-            .map(String::from)
-            .to_vec(),
+        "codex" => {
+            // Without `--search` Codex still searches its cached web index.
+            let mut args = vec!["-c", r#"web_search="disabled""#];
+            if untrusted {
+                // No project docs, and none of the user's own MCP servers either.
+                args.extend(["-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}"]);
+            }
+            args.into_iter().map(String::from).collect()
+        }
         _ => vec![],
     }
 }

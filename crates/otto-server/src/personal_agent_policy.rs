@@ -177,6 +177,28 @@ mod tests {
             assert!(refused(statement), "{statement}");
         }
         assert!(collector_refuses("search_issues", &json!({"query": "x"})).is_none());
+        // Every tool it has reads, and gets through the route guard.
+        for bare in otto_assistant::policy::COLLECTOR_TOOLS {
+            let spec = (crate::mcp_outward::otto_tool_specs().into_iter())
+                .find(|s| s["name"] == format!("otto.{bare}").as_str())
+                .unwrap_or_else(|| panic!("{bare}"));
+            assert!(!read_only_denies(bare), "{bare}");
+            let directory = otto_mcp::outward::refs::DIRECTORY_TOOLS;
+            if directory.iter().any(|(t, _)| t == bare) {
+                continue; // answered in the daemon, without a route
+            }
+            let mut args = sample_args(&spec["inputSchema"]);
+            args["account_id"] = json!(SAMPLE);
+            args["workspace_id"] = json!(SAMPLE);
+            let call = crate::mcp_outward::route_for(bare, &args).unwrap();
+            let get = call.method == crate::mcp_outward::Method::Get;
+            let method = if get { "GET" } else { "POST" };
+            assert!(
+                otto_assistant::policy::collector_route(method, &templated(&call.path)),
+                "{bare}: {}",
+                call.path
+            );
+        }
     }
 
     #[test]

@@ -637,13 +637,23 @@ impl Stage<'_> {
                 .map_or_else(|| ask.input.to_string(), str::to_string),
             numbered.join("\n"),
         );
+        let otto = who.reach == Reach::Otto;
+        let mut role = self.run.config.roles.collecting().clone();
+        if otto {
+            let Some(sealed) = self.sealed(role).await else {
+                return Ok(Some(missing(
+                    "not available: only Claude reads production data (its shell and web access can be switched off), and it is not enabled".into(),
+                )));
+            };
+            role = sealed;
+        }
         let key = format!("{COLLECTOR}{}", who.key);
         let folder = (self.service.worktrees.join(&self.run.id)).join("facts");
         let cwd = self.subdir(&folder);
         let mut call = Call::new(AgentRole::Scanner, &key, &prompt)
-            .assignment(self.run.config.roles.collecting().clone())
+            .assignment(role)
             .budget(COLLECTOR_SECS)
-            .otto_tools(who.reach == Reach::Otto);
+            .otto_tools(otto);
         if let Some(stamp) = &stamp {
             if let Err(error) = (self.ready_checkout(&folder, self.workspace(&folder, stamp))).await
             {
@@ -677,6 +687,26 @@ impl Stage<'_> {
             return Ok(Some(missing("its reply held no answers".into())));
         }
         self.proven(who, &questions, report, &cwd).await.map(Some)
+    }
+
+    /// Who reads production data: `role`, else the enabled Claude on its light
+    /// model. Another CLI keeps a shell, which could send the data out.
+    async fn sealed(&self, role: FlowRoleAssignment) -> Option<FlowRoleAssignment> {
+        let (executor, workspace) = (&self.service.executor, &self.run.workspace_id);
+        if executor.sealed(role.provider.as_deref().unwrap_or("claude")) {
+            return Some(role);
+        }
+        let claude = FlowRoleAssignment {
+            provider: Some("claude".into()),
+            ..FlowRoleAssignment::default()
+        };
+        if let Some(light) = crate::plan::collector(self.service, workspace, &claude).await {
+            return Some(light);
+        }
+        let claude = executor.resolve(workspace, &claude).await.ok()?;
+        executor
+            .sealed(claude.provider.as_deref()?)
+            .then_some(claude)
     }
 
     /// The answers of `report` whose proof holds.

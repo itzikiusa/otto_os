@@ -147,6 +147,11 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
         None
     }
 
+    /// Whether a read-only worker of `provider` has no shell and no web access.
+    fn sealed(&self, provider: &str) -> bool {
+        provider == "claude"
+    }
+
     /// Maximum open children in a group. Detached worktrees do not use a slot.
     async fn linked_capacity(&self) -> usize {
         usize::MAX
@@ -427,6 +432,10 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         (catalog.get(provider)?.iter())
             .find(|option| option.id == LIGHT_CLAUDE)
             .map(|option| option.id.clone())
+    }
+
+    fn sealed(&self, provider: &str) -> bool {
+        self.manager.providers().cli_family(provider) == "claude"
     }
 
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {

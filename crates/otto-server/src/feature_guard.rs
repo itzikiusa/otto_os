@@ -127,7 +127,7 @@ async fn guard_inner<S>(State(state): State<S>, req: Request, next: Next) -> Res
 where
     S: HasGrants + Clone + Send + Sync + 'static,
 {
-    let mut read_only_sid: Option<otto_core::Id> = None;
+    let mut asked = None;
     let is_plugin_proxy;
     let fast_decision = {
         let Some(matched) = req.extensions().get::<MatchedPath>() else {
@@ -171,9 +171,7 @@ where
                 }
             }
             if let Some(sid) = agent_session_of(ctx) {
-                if !crate::personal_agent_policy::read_only_route_allowed(method, template) {
-                    read_only_sid = Some(sid.clone());
-                }
+                asked = Some((sid.clone(), method.clone(), matched.clone()));
                 if is_host_files_route(template) {
                     return forbidden("an agent session credential cannot read host files")
                         .into_response();
@@ -195,7 +193,7 @@ where
                 template,
                 "/api/v1/plugins/{slug}/restart" | "/api/v1/plugins/{slug}/logs"
             );
-        if read_only_sid.is_none() {
+        if asked.is_none() {
             if let Some(AuthUser(user)) = req.extensions().get::<AuthUser>() {
                 if user.is_root {
                     if is_plugin_proxy || policy_for(method, template) != PolicyDecision::Deny {
@@ -212,17 +210,10 @@ where
         }
     };
 
-    if let Some(sid) = read_only_sid {
-        if let Some(pool) = state.resource_pool() {
-            let read_only = crate::personal_agent_policy::session_read_only(&pool, &sid)
-                .await
-                .unwrap_or(true);
-            if read_only {
-                return forbidden(
-                    "this agent session is read-only: it may read but not change anything",
-                )
-                .into_response();
-            }
+    if let Some(((sid, method, at), pool)) = asked.zip(state.resource_pool()) {
+        use otto_assistant::policy::session_refuses;
+        if let Some(why) = session_refuses(&pool, &sid, method.as_str(), at.as_str()).await {
+            return forbidden(why).into_response();
         }
     }
 

@@ -1452,8 +1452,8 @@ pub const PROVIDER_SLUG_META_KEY: &str = "provider_slug";
 
 /// Server-owned session meta: an untrusted read-only session (`read_only`
 /// with `project_settings: false`) that still gets the `otto` tool server,
-/// and no other. The governed pipeline refuses a read-only session every tool
-/// that changes something, so it can only read what its owner may.
+/// and no other. Only Claude gets it, and the daemon refuses it every tool and
+/// route outside a fact collector's fixed list.
 pub const OTTO_READS_META_KEY: &str = "otto_reads";
 
 impl RuntimeSession {

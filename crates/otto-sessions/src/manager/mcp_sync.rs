@@ -60,12 +60,13 @@ impl SessionManager {
             return Vec::new();
         }
         let (user_servers, lookup_error) = self.resolve_user_mcp_servers(session).await;
+        let reads = super::cli_flags::otto_reads(&cli_family, &session.meta);
         let session_browser = session
             .meta
             .get("browser")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-            && !super::cli_flags::otto_reads(&session.meta);
+            && !reads;
         // Union semantics for the browser entry: `browser` is per-SESSION meta
         // but the reconcile is per-CWD — without this, a non-browser spawn in a
         // shared cwd would strip `otto-browser` from `.mcp.json` while a
@@ -74,9 +75,7 @@ impl SessionManager {
         // entry as long as ANY live session in this cwd wants it. One query
         // returns the cwds of the live browser sessions (usually none); only
         // those are canonicalized, on the blocking pool below.
-        let browser_cwds: Vec<String> = if session_browser
-            || super::cli_flags::otto_reads(&session.meta)
-        {
+        let browser_cwds: Vec<String> = if session_browser || reads {
             Vec::new()
         } else {
             // Snapshot ids first — never hold a DashMap shard ref across await.
@@ -107,7 +106,7 @@ impl SessionManager {
             && ((flag("lean_turn") == Some(true) && !structured)
                 || (flag("read_only") == Some(true)
                     && flag("project_settings") == Some(false)
-                    && !super::cli_flags::otto_reads(&session.meta)));
+                    && !reads));
         let has_otto = otto_tools.is_some();
         let pi_otto = otto_tools.clone().filter(|_| cli_family == "pi");
         let cfg = crate::mcp::ManagedMcpConfig {
@@ -328,7 +327,8 @@ impl SessionManager {
         session: &Session,
     ) -> (Option<Vec<crate::mcp::UserMcpServer>>, Option<String>) {
         // It gets `otto` and nothing else.
-        if super::cli_flags::otto_reads(&session.meta) {
+        let family = self.cli_family(&session.provider);
+        if super::cli_flags::otto_reads(&family, &session.meta) {
             return (Some(Vec::new()), None);
         }
         match &self.mcp_servers {

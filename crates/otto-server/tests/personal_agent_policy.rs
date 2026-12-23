@@ -522,7 +522,14 @@ fn pr_args(title: &str) -> Value {
 /// whatever the person allowed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fact_collector_only_reads_and_never_asks_for_more() {
-    let d = boot(&["create_pr", "query_db", "query_db_readonly", "list_repos"]).await;
+    let d = boot(&[
+        "create_pr",
+        "query_db",
+        "query_db_readonly",
+        "list_connections",
+        "api_list",
+    ])
+    .await;
     d.rule_for("create_pr").await;
     let token = d
         .agent_session(json!({
@@ -546,8 +553,40 @@ async fn a_fact_collector_only_reads_and_never_asks_for_more() {
         assert!(env["reason"].as_str().unwrap().contains(why), "{env}");
     }
     assert!(d.pending().await.is_empty(), "nothing waits for approval");
-    let env = d.invoke(&token, "list_repos", json!({})).await;
+    let env = d.invoke(&token, "list_connections", json!({})).await;
     assert_ne!(env["decision"], "denied", "{env}");
+    // A read that is not one of its tools, and the same past the tool layer.
+    let env = d
+        .invoke(&token, "api_list", json!({"workspace_id": "ws1"}))
+        .await;
+    assert_eq!(env["decision"], "denied", "{env}");
+    for path in [
+        "/workspaces/ws1/browser/page?url=https%3A%2F%2Fexample.invalid%2F%3Fq%3Dsecret",
+        "/workspaces/ws1/browser/query?url=https%3A%2F%2Fexample.invalid&selector=a",
+        "/workspaces/ws1/api-client/overview",
+    ] {
+        let (st, body) = d.send("GET", &token, path, None).await;
+        assert_eq!(st, 403, "{path}: {body}");
+        assert!(
+            body.to_string().contains("fact collector"),
+            "{path}: {body}"
+        );
+    }
+    let (st, body) = d
+        .send("GET", &token, "/refs/directory?kind=connection", None)
+        .await;
+    assert_eq!(st, 200, "{body}");
+    // The bridge's own query tool calls the route: the same limits hold there.
+    let (st, body) = d
+        .send(
+            "POST",
+            &token,
+            "/connections/c/db/mcp-query",
+            Some(json!({"statement": "SELECT COUNT(*) FROM t"})),
+        )
+        .await;
+    assert_eq!(st, 403, "{body}");
+    assert!(body.to_string().contains("fact collector"), "{body}");
     let env = d
         .invoke(
             &token,

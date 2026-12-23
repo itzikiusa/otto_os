@@ -419,7 +419,8 @@ impl otto_sessions::mcp::McpServerSource for UserServer {
 }
 
 /// A fact collector (`otto_reads`) gets the `otto` server and no other, and
-/// keeps the rest of an untrusted read-only thread's limits.
+/// keeps the rest of an untrusted read-only thread's limits. Only Claude's shell
+/// and web access can be switched off, so no other CLI gets the server.
 #[tokio::test]
 async fn an_otto_reads_thread_gets_the_otto_server_only() {
     let (dir, mgr, ws, cwd) = rig().await;
@@ -485,8 +486,7 @@ async fn an_otto_reads_thread_gets_the_otto_server_only() {
         )
         .await
         .unwrap();
-    let names: Vec<_> = given.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["otto"]);
+    assert!(given.is_empty(), "{given:?}");
 
     let mut claude = spec("claude", &["--output-format", "stream-json"]);
     mgr.prepare_runtime_spawn(
@@ -524,16 +524,11 @@ async fn an_otto_reads_thread_gets_the_otto_server_only() {
         )
         .await
         .unwrap();
-        let at = |part: &str| codex.args.iter().position(|a| a.starts_with(part));
-        let none = at("mcp_servers={}").unwrap();
-        // The last `-c` wins, so "no servers" comes before `otto`.
-        assert_eq!(
-            at("mcp_servers.otto.command").is_some_and(|o| o > none),
-            reads
-        );
+        let has = |part: &str| codex.args.iter().any(|a| a.contains(part));
+        assert!(has("mcp_servers={}") && has(r#"web_search="disabled""#));
         assert!(
-            !codex.args.iter().any(|a| a.contains("theirs")),
-            "{:?}",
+            !has("mcp_servers.otto") && !has("theirs"),
+            "{reads}: {:?}",
             codex.args
         );
     }

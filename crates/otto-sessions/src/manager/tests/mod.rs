@@ -4017,7 +4017,10 @@ fn read_only_args_strip_the_shell_for_read_only_claude_sessions() {
     assert!(args[1].split(' ').any(|t| t == "Task"));
     assert!(read_only_args("claude", &serde_json::json!({})).is_empty());
     assert!(read_only_args("claude", &serde_json::json!({ "read_only": "yes" })).is_empty());
-    assert!(read_only_args("codex", &on).is_empty());
+    assert_eq!(
+        read_only_args("codex", &on),
+        ["-c", r#"web_search="disabled""#]
+    );
     // No project settings / MCP / web lockdown unless the caller marks the
     // checkout untrusted (a personal agent keeps its MCP + web tools).
     assert!(!args.iter().any(|a| a == "--setting-sources"));
@@ -4068,7 +4071,8 @@ fn review_argv_per_provider_is_locked_down() {
         .iter()
         .position(|a| a == "-c")
         .expect("project-doc override");
-    assert_eq!(codex[at + 1], "project_doc_max_bytes=0");
+    assert_eq!(codex[at + 1], r#"web_search="disabled""#);
+    assert!(codex.iter().any(|a| a == "project_doc_max_bytes=0"));
     assert!(
         codex.windows(2).any(|w| w == ["-c", "mcp_servers={}"]),
         "none of the user's own MCP servers: {codex:?}"
@@ -4093,7 +4097,9 @@ fn review_argv_per_provider_is_locked_down() {
     let mut spec = reg.build_spec("codex", "sid-2", "/tmp/co", false).unwrap();
     read_only_strip("codex", &personal, &mut spec.args);
     assert!(!spec.args.iter().any(|a| a == "--search"));
-    assert!(read_only_args("codex", &personal).is_empty());
+    assert!(!read_only_args("codex", &personal)
+        .iter()
+        .any(|a| a.starts_with("project_doc")));
     let mut spec = reg.build_spec("codex", "sid-3", "/tmp/co", false).unwrap();
     read_only_strip("codex", &serde_json::json!({}), &mut spec.args);
     assert!(spec.args.iter().any(|a| a == "--search"));
