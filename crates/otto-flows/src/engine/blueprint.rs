@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use super::gaps::Unknown;
 use super::{CheckDraft, PlannedTask, PresetLink, Report, Stage, StageChoices};
 use crate::token_opt::context_file;
 
@@ -19,6 +20,7 @@ pub(super) struct Blueprint {
     pub(super) goal: Option<String>,
     pub(super) stages: Option<StageChoices>,
     pub(super) preset_checks: Vec<PresetLink>,
+    pub(super) unknowns: Vec<Unknown>,
 }
 
 impl Blueprint {
@@ -29,6 +31,7 @@ impl Blueprint {
             goal: report.goal,
             stages: report.stages,
             preset_checks: report.preset_checks,
+            unknowns: report.unknowns,
         }
     }
 
@@ -63,6 +66,9 @@ impl Blueprint {
         )?;
         if !fix.preset_checks.is_empty() {
             self.preset_checks = fix.preset_checks;
+        }
+        if !fix.unknowns.is_empty() {
+            self.unknowns = fix.unknowns;
         }
         self.without(&dropped);
         self.goal = fix.goal.or(self.goal);
@@ -156,8 +162,8 @@ fn patch<T: Serialize + DeserializeOwned>(
 }
 
 impl Stage<'_> {
-    /// Ask for the parts of `draft` that `problems` names, and nothing else.
-    pub(super) async fn repair_prompt(&self, draft: &Blueprint, problems: &str) -> Result<String> {
+    /// Ask for the parts of `draft` that `why` names, and nothing else.
+    pub(super) async fn repair_prompt(&self, draft: &Blueprint, why: &str) -> Result<String> {
         let paths = if self.run.config.read_only {
             "paths have no trailing '/' or '..' or '.git'"
         } else {
@@ -179,7 +185,7 @@ impl Stage<'_> {
             context_file(cwd, &self.run.id, "rejected-checks.json", &checks, "index").await?;
         let (_, path_rule) = self.path_rule();
         Ok(format!(
-            "PLANNING ONLY — DO NOT edit, create, or delete any files. VALIDATION CORRECTION: your blueprint for this run was checked and parts of it were rejected: {problems}.\n\
+            "PLANNING ONLY — DO NOT edit, create, or delete any files. VALIDATION CORRECTION: {why}.\n\
              Repair only those parts. Everything you do not return stays as you wrote it, so do not plan again or repeat it. Return ONLY one JSON object: \
              {{tasks: [{{replaces: the 0-based index of the task, and only the fields that change}}], checklist: [{{replaces: the 0-based index of the check, and only the fields that change}}]}}. \
              An entry without replaces is added, with all its fields; {{replaces, drop: true}} removes a task, whose work then belongs in another. A task's checks are indexes into the checklist, which keep their places. A check whose kind changes gives its command, metric or requests again.\n\

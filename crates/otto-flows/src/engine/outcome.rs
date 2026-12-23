@@ -457,6 +457,7 @@ pub(crate) async fn record(service: &FlowsService, id: &str, stop: Option<Stop>)
     if snap.run.status == RunStatus::Cancelled {
         md += &left_behind(&super::plan_change::left_behind(service, id).await?);
     }
+    md += &super::gaps::told(service, &snap.run.id).await?;
     // The engine's tests script every turn; the rewrite is a real summarizer's.
     if snap.run.status == RunStatus::Failed
         && !cfg!(test)

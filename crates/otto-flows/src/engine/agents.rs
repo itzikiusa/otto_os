@@ -93,6 +93,11 @@ impl<'a> Call<'a> {
         self.key
     }
 
+    /// A fact collector's turn, in whatever step it runs.
+    fn collects(&self) -> bool {
+        self.key.starts_with(super::facts::COLLECTOR)
+    }
+
     pub(super) fn role(&self) -> AgentRole {
         self.role
     }
@@ -191,7 +196,11 @@ impl Stage<'_> {
         // Follow-ups continue the thread that produced the reply, so they
         // only carry what changed; separate counters bound each kind.
         let mut thread = job.thread.clone();
-        let facts = self.fact_sheet(job.role).await?;
+        let facts = if job.collects() {
+            String::new()
+        } else {
+            self.fact_sheet(job.role).await?
+        };
         let mut follow_up: Option<FollowUp> = None;
         let mut prior_commands = Vec::new();
         let (mut format_retries, mut clarifications, mut transient) = (0, 0, 0);
@@ -326,7 +335,7 @@ impl Stage<'_> {
                 follow_up = Some(FollowUp::Answers { repeated });
                 continue;
             }
-            if self.spec.key == super::FACTS_STEP {
+            if self.spec.key == super::FACTS_STEP || job.collects() {
                 super::facts::scrub(&mut report);
             }
             let receipt = Receipt {
@@ -540,7 +549,7 @@ impl Stage<'_> {
                 "Report the verified measurements and remaining gaps using only the supplied evidence."
             } else if job.key.starts_with("rethink-") || job.key.starts_with("plan-change-") {
                 "Revise the approach without changing any files."
-            } else if self.spec.key == super::FACTS_STEP {
+            } else if self.spec.key == super::FACTS_STEP || job.collects() {
                 "Establish facts with proof. Judge, plan and change nothing."
             } else {
                 crate::playbooks::playbook(

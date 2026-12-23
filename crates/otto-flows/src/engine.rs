@@ -18,6 +18,7 @@ mod depth;
 mod directions;
 mod discovery;
 mod facts;
+mod gaps;
 mod governor;
 mod moonshot;
 mod old_errors;
@@ -113,6 +114,9 @@ pub(crate) struct Report {
     pub(crate) answers: Vec<facts::Answered>,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) conflicts: Vec<Value>,
+    /// A blueprint: what it depends on without knowing it.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) unknowns: Vec<gaps::Unknown>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -1832,6 +1836,7 @@ impl Stage<'_> {
         } else {
             summary
         };
+        let summary = summary + &gaps::told(self.service, &self.run.id).await?;
         // The pull request carries this tree: the run's work as it ended.
         let end = match self.run.config.read_only {
             false => self.stamp().await?,

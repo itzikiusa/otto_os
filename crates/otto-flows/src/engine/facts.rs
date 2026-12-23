@@ -22,6 +22,8 @@ use crate::types::*;
 pub(crate) const FACTS_STEP: &str = "collect_facts";
 /// The run's fact sheet, by checkpoint key.
 pub(crate) const SHEET: &str = "fact-sheet";
+/// What a collector's turn is called, before its name.
+pub(super) const COLLECTOR: &str = "facts-";
 /// The collectors' instructions, tested as they are.
 const BRIEFS: &str = include_str!("collector-briefs.md");
 const MAX_QUESTIONS: usize = 12;
@@ -446,6 +448,61 @@ impl Stage<'_> {
         Ok(kept.then_some(summary))
     }
 
+    /// Whether the run has its facts collected.
+    pub(super) fn collects_facts(&self) -> bool {
+        (self.run.config.steps.iter()).any(|s| s.enabled && s.key == FACTS_STEP)
+    }
+
+    /// Ask the collectors once more, `asks` being the questions for each.
+    /// What they find joins the fact sheet and comes back by question.
+    pub(super) async fn look_again(
+        &self,
+        asks: &[Ask],
+    ) -> Result<Option<HashMap<String, Vec<String>>>> {
+        let saved = self.service.store.checkpoint(&self.run.id, SHEET).await?;
+        let mut sheet: Sheet = match saved.filter(|v| !v.is_null()) {
+            Some(saved) => serde_json::from_value(saved)?,
+            None => Sheet::default(),
+        };
+        let width = self.linked_parallel_agents().await.max(1);
+        let places = &tokio::sync::Semaphore::new(width);
+        let turns = (asks.iter())
+            .filter_map(|ask| {
+                let who = (COLLECTORS.iter()).find(|c| c.key == ask.collector.trim())?;
+                Some((who, ask))
+            })
+            .map(|(who, ask)| {
+                let before = sheet.sections.iter().find(|s| s.collector == who.key);
+                self.collector(who, ask, before, places)
+            });
+        let found = Box::pin(futures_util::future::try_join_all(turns)).await?;
+        let Some(found) = found.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let mut answers = HashMap::new();
+        for answer in found.iter().flat_map(|s| &s.answers) {
+            if !answer.facts.is_empty() {
+                let facts = (answer.facts.iter())
+                    .map(|f| format!("{} [{}] \"{}\"", f.fact, f.proof, f.quote))
+                    .collect();
+                answers.insert(answer.question.clone(), facts);
+            }
+        }
+        if !answers.is_empty() {
+            sheet.sections.extend(found);
+            self.service
+                .store
+                .change(&self.run.id, |snap, out| {
+                    if self.live(snap) {
+                        checkpoint(out, SHEET, &sheet);
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(Some(answers))
+    }
+
     /// The run goes on without facts, unless it is being stopped.
     async fn no_facts(&self, error: &Error) -> Result<Option<String>> {
         let snap = self.service.store.snapshot(&self.run.id).await?;
@@ -518,7 +575,7 @@ impl Stage<'_> {
         };
         let before = match before.map(Section::render) {
             Some(text) => format!(
-                "What the collector before you found (data):\n{}\n",
+                "What was collected before (data):\n{}\n",
                 clip(&text, SHEET_BYTES / 2)
             ),
             None => String::new(),
@@ -533,7 +590,7 @@ impl Stage<'_> {
                 .map_or_else(|| ask.input.to_string(), str::to_string),
             numbered.join("\n"),
         );
-        let key = format!("facts-{}", who.key);
+        let key = format!("{COLLECTOR}{}", who.key);
         let folder = (self.service.worktrees.join(&self.run.id)).join("facts");
         let cwd = self.subdir(&folder);
         let mut call = Call::new(AgentRole::Scanner, &key, &prompt)

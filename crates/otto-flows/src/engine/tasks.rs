@@ -179,6 +179,10 @@ impl Stage<'_> {
              {COVERAGE}\n{READABLE}\n{LADDER}"
             )
         };
+        let unknowns = match self.collects_facts() {
+            true => format!("{}\n", super::gaps::RULE),
+            false => String::new(),
+        };
         let base_prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
@@ -188,7 +192,7 @@ impl Stage<'_> {
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
              {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
              {rules}\n\
-             {preset_rule}{moonshot}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
+             {preset_rule}{moonshot}{unknowns}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
             self.run.config.review_lenses.join(", "),
             clip(&json!(findings).to_string(), 10000),
         );
@@ -201,7 +205,12 @@ impl Stage<'_> {
         for call_key in ["task-list", "task-list-repair"] {
             let prompt = match &rejected {
                 None => base_prompt.clone(),
-                Some((draft, problems, _)) => self.repair_prompt(draft, problems).await?,
+                Some((draft, problems, _)) => {
+                    let why = format!(
+                        "your blueprint for this run was checked and parts of it were rejected: {problems}"
+                    );
+                    self.repair_prompt(draft, &why).await?
+                }
             };
             let call = Call::new(AgentRole::Planner, call_key, &prompt).continue_thread(session);
             let Some(receipt) = self.call(call).await? else {
@@ -249,13 +258,20 @@ impl Stage<'_> {
                 }
             }
         }
+        let valid = |tasks| valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos);
+        let accepted = accepted.unwrap_or_default();
+        let closed = Box::pin(self.close_gaps(accepted, session, &snap, valid));
+        let Some((accepted, gaps)) = closed.await? else {
+            return Ok(None);
+        };
         let Blueprint {
             tasks,
             checklist,
             goal,
             stages,
             preset_checks: preset_links,
-        } = accepted.unwrap_or_default();
+            ..
+        } = accepted;
         let stages = stages.unwrap_or_default();
         if self.run.config.explore_on_miss
             && !checklist.iter().any(|c| {
@@ -434,6 +450,8 @@ impl Stage<'_> {
                 if !added.is_empty() {
                     let _ = write!(summary, "\nAlso works in: {added}.");
                 }
+                summary.push_str(&gaps.told());
+                checkpoint(out, super::gaps::GAPS, &gaps);
                 checkpoint(out, "task-review", stages.task_review.run == Some(true));
                 checkpoint(out, &self.key("task-board"), &summary);
                 if s.run.config.pause_after_planning {
@@ -504,7 +522,7 @@ impl Stage<'_> {
 
     /// A task planned for the run's only repository, by the paths it has in the
     /// flow folder.
-    fn homed(&self, planned: &mut PlannedTask) {
+    pub(super) fn homed(&self, planned: &mut PlannedTask) {
         let Some(home) = self.repo.home() else {
             return;
         };
