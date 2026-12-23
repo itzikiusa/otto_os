@@ -17,12 +17,14 @@
     method: string;
     /** Fixed-width column in lists so names line up. */
     fixed?: boolean;
+    /** The coloured word alone, no fill: dense one-line rows and tabs. */
+    plain?: boolean;
   }
-  let { method, fixed = false }: Props = $props();
+  let { method, fixed = false, plain = false }: Props = $props();
   const m = $derived((method || 'GET').toUpperCase());
 </script>
 
-<span class="mtag {methodTone(m)}" class:fixed>{methodWord(m)}</span>
+<span class="mtag {methodTone(m)}" class:fixed class:plain>{methodWord(m)}</span>
 
 <style>
   .mtag {
@@ -47,6 +49,8 @@
   .post { color: var(--info); background: var(--info-soft); }
   .put { color: var(--warning); background: var(--warning-soft); }
   .delete { color: var(--danger); background: var(--danger-soft); }
+  .plain { padding: 0; background: none; letter-spacing: 0; }
+  .plain.fixed { justify-content: flex-end; }
   /* On a selected row's accent tint the soft fill takes the word below 4.5:1. */
-  :global(.selected) .mtag { background: var(--surface); }
+  :global(.selected) .mtag:not(.plain) { background: var(--surface); }
 </style>

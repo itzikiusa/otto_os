@@ -42,7 +42,7 @@
   } from './requestActions';
 
   interface Props {
-    /** The pane's views (Collections | Automations | History), its header. */
+    /** The pane's views (Requests | Automations | History), its header; without them (a phone) the header names the page. */
     views?: Snippet;
     /** A request was opened / created (the page shows the editor). */
     onopen?: () => void;
@@ -63,12 +63,12 @@
     | { kind: 'req'; id: string; r: ApiRequest; depth: number }
     | { kind: 'empty'; id: string; col: ApiCollection; depth: number }
     | { kind: 'section'; id: string };
-  // Keep the windowed list in sync with the two-line request rows.
-  const ROW_H = $derived(viewport.isMobile ? 53 : 45);
+  // One line per row; keep the windowed list's estimate in sync (row + 1 px gap).
+  const ROW_H = $derived(viewport.isMobile ? 45 : 29);
   /** ⌘F text of a tree row — what it shows, in DOM order. */
   function rowFindText(row: Row): string {
     if (row.kind === 'col') return `${row.node.col.name}\n${row.node.count}`;
-    if (row.kind === 'req') return `${methodWord(row.r.method)}\n${row.r.name}\n${requestAddress(row.r.url)}`;
+    if (row.kind === 'req') return `${methodWord(row.r.method)}\n${row.r.name}`;
     if (row.kind === 'empty') return 'Empty — add a request';
     return 'Ungrouped';
   }
@@ -254,6 +254,13 @@
   let jumpIndex = $state(-1);
   let jumpVersion = $state(0);
   let searchEl: HTMLInputElement;
+  function openMethodFilter(e: MouseEvent): void {
+    ctxMenu.showAt(e.currentTarget as HTMLElement, ['ALL', ...HTTP_METHODS].map((m) => ({
+      label: m === 'ALL' ? 'All methods' : m,
+      checked: methodFilter === m,
+      action: () => { filters.collectionMethod = m; },
+    })), { align: 'end' });
+  }
   function resetFilters(): void {
     filters.collectionMethod = 'ALL';
     filters.collectionSearch = query = '';
@@ -511,29 +518,33 @@
 {#snippet searchField()}
   <div class="input-group">
     <Icon name="search" size={12} />
-    <input dir="auto" placeholder="Find a request or folder" bind:this={searchEl}
+    <input dir="auto" placeholder="Find" title="Find a request or folder ({plural(apiClient.requests.length, 'request')})" bind:this={searchEl}
       bind:value={filters.collectionSearch} aria-label="Search collections and requests" onkeydown={onSearchKey} />
     {#if filters.collectionSearch}
       <button class="icon-btn clear" onclick={() => { filters.collectionSearch = ''; searchEl.focus(); }} aria-label="Clear search" title="Clear search"><Icon name="x" size={12} /></button>
     {/if}
   </div>
+  <button type="button" class="icon-btn method-filter" class:filtered={methodFilter !== 'ALL'} aria-haspopup="menu"
+    aria-label={methodFilter === 'ALL' ? 'Filter by method' : `Filter by method: ${methodFilter}`} title="Filter by method" onclick={openMethodFilter}>
+    <Icon name="filter" size={14} />
+  </button>
 {/snippet}
 
-{#snippet methodPicker()}
+<!-- Only while a method filters the list: which one, how many are left, and a way out. -->
+{#snippet methodState()}
   <div class="filters">
-    <select class="input method-filter" class:filtered={methodFilter !== 'ALL'} aria-label="Filter by HTTP method" bind:value={filters.collectionMethod}>
-      <option value="ALL">All methods</option>
-      {#each HTTP_METHODS as m (m)}<option value={m}>{m}</option>{/each}
-    </select>
+    <button type="button" class="pill-toggle small on" aria-label="Show all methods" title="Show all methods" onclick={() => (filters.collectionMethod = 'ALL')}>{methodFilter} only<Icon name="x" size={12} /></button>
     <span class="count">{plural(reqCount, 'request')}</span>
   </div>
 {/snippet}
 
 <ListPane
   {views}
+  name={views ? undefined : 'API'}
   menu={canEdit || apiClient.collections.length > 0 || apiClient.requests.length > 0 ? paneMenu : undefined}
+  menuAt="search"
   searchRow={isEmpty ? undefined : searchField}
-  filterRow={isEmpty ? undefined : methodPicker}
+  filterRow={isEmpty || methodFilter === 'ALL' ? undefined : methodState}
   loading={isEmpty && apiClient.listsPending}
   error={isEmpty && !apiClient.home.needsWorkspace ? apiClient.requestsLoadError : null}
   issue={apiClient.requestsIssue}
@@ -614,7 +625,6 @@
       aria-labelledby={`${treeId}-col-${node.col.id}`} aria-expanded={isOpen} class:drop-target={dropTarget === node.col.id} style:--side-depth={depth}>
       <button use:rowMenu class="side-row-main col-toggle" id={`${treeId}-col-${node.col.id}`} data-side-row data-side-toggle aria-expanded={isOpen} onclick={() => toggle(node.col.id)} oncontextmenu={(e) => collectionMenu(e, node.col)}>
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
-        <Icon name="folder" size={14} />
         <span class="side-row-title col-name" title={node.col.name}>{node.col.name}</span>
         {#if origins.get(node.col.id)}<span class="origin ellipsis" title="From {origins.get(node.col.id)}">{origins.get(node.col.id)}</span>{/if}
         <span class="side-row-trailing count" title="{node.count} requests">{node.count}</span>
@@ -644,11 +654,8 @@
         oncontextmenu={(e) => requestMenu(e, r)}
         title="{r.method} {requestAddress(r.url)}"
       >
-        <MethodTag method={r.method} fixed />
-        <span class="endpoint">
-          <span class="side-row-title rname ellipsis" dir="auto">{r.name}</span>
-          <span class="route ellipsis" dir="ltr">{requestAddress(r.url)}</span>
-        </span>
+        <MethodTag method={r.method} fixed plain />
+        <span class="side-row-title rname ellipsis" dir="auto">{r.name}</span>
       </button>
       <button class="icon-btn side-row-more" tabindex="-1" title="Actions for {r.name}" aria-label="Actions for {r.name}" onclick={(e) => requestMenu(e, r)}>
         <Icon name="more" size={14} />
@@ -661,7 +668,9 @@
   .tree-wrap {
     display: flex;
     flex-direction: column;
-    block-size: 100%;
+    /* The list scrolls in here: over the pane's 8 px end padding, or a raised row is cut off above it. */
+    block-size: calc(100% + 8px);
+    margin-block-end: -8px;
     min-height: 0;
   }
   .clear {
@@ -693,16 +702,9 @@
   }
   .vrow {
     height: calc(var(--request-row-height) + 1px);
-    border-block-end: 1px solid var(--separator);
+    padding-block-end: 1px;
     box-sizing: border-box;
   }
-  .vrow .side-row { border-radius: 0; }
-  .req-row.selected {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .req-row.selected:not(:focus-within) { box-shadow: none; }
-  .req-row.selected .rname { color: var(--accent-text); }
   .vrow .side-row-main {
     block-size: var(--request-row-height);
     min-block-size: 0;
@@ -745,24 +747,10 @@
     border-radius: var(--radius-s);
   }
   .filters { display: flex; align-items: center; gap: var(--sp-2); color: var(--text-dim); font-size: var(--fs-s); }
-  .method-filter {
-    min-block-size: 28px;
-    max-inline-size: 60%;
-    border-radius: var(--radius-s);
-    background: transparent;
-    border: 1px solid var(--control-border);
-    color: var(--text);
-    font: inherit;
-    padding-inline: 6px;
-  }
   .method-filter.filtered { background: var(--accent-soft); color: var(--accent-text); }
-  .endpoint { display: grid; gap: 2px; min-inline-size: 0; }
-  .route { color: var(--text-dim); font-size: var(--fs-xs); text-align: start; }
-  .req-row .rname { font-weight: 500; }
-  .vrow .req-open { gap: var(--sp-3); }
-  .col-head { background: var(--surface-2); }
   @media (max-width: 640px), (pointer: coarse) {
     .method-filter, .clear { min-block-size: 44px; }
+    .method-filter { min-inline-size: 44px; }
     .vrow .side-row-more { min-inline-size: 44px; min-block-size: 44px; }
   }
   /* Origin workspace — only on rows whose names collide (originLabels). */

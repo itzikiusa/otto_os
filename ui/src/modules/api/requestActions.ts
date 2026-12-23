@@ -38,6 +38,21 @@ export async function renameSavedRequest(r: ApiRequestItem): Promise<boolean> {
   return true;
 }
 
+/** Rename an open request. The name is part of the draft, so a saved request
+ *  keeps its old name until Save. */
+export async function renameOpenRequest(tabId: string | undefined): Promise<void> {
+  const tab = apiClient.tabs.find((t) => t.tabId === tabId);
+  if (!tab) return;
+  const name = await confirmer.promptText('Name', {
+    title: 'Rename request',
+    confirmLabel: 'Rename',
+    initial: tab.name,
+  });
+  if (!name || name === tab.name) return;
+  apiClient.tabs = apiClient.tabs.map((t) => (t.tabId === tabId ? { ...t, name } : t));
+  apiClient.tabSet.persist();
+}
+
 /** Move a saved request into `targetCollectionId` (or `null` for Ungrouped). */
 export async function moveSavedRequest(id: Id, targetCollectionId: Id | null): Promise<boolean> {
   const full = await apiClient.ensureRequest(id);

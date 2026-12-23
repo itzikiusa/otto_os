@@ -11,7 +11,8 @@
 <script lang="ts">
   import { safeJsonParseObject } from '../../lib/safeJson';
   import ConnectionToolbar from './ConnectionToolbar.svelte';
-  import DirectoryHeading from './DirectoryHeading.svelte';
+  import ConnectionGroup from './ConnectionGroup.svelte';
+  import ConnectionsSwitch from '../../lib/database/ConnectionsSwitch.svelte';
   import { connectionLabels } from '../../lib/connectionLabels';
   import { tick, untrack } from 'svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
@@ -28,7 +29,7 @@
   import type { ConnectionPrompt } from './connectionPrompts';
   import { createListDensity } from '../../lib/stores/listDensity.svelte';
   import { createConnectionPins } from './connectionPins.svelte';
-  import InboxFold from '../../lib/components/InboxFold.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
@@ -53,14 +54,14 @@
   import { connectionUriWithoutPassword } from './connectionUriFormat';
   import { popoutItems } from '../../lib/popoutMenu';
   import { lsGet, lsSet } from '../../lib/storage';
-  import { plural } from '../../lib/plural';
   import { buildDbCliSnippet, cliLabelForKind } from '../../lib/database/cliSnippet';
   import { directorySessions } from './directorySessions.svelte';
-  import { rel } from '../../lib/stores/now.svelte';
+  import { directoryDrag, nestsInItself } from './directoryDrag.svelte';
+  import { testCluster } from './clusterTest';
   import type { ConnectionPrefill } from './ConnectionForm.svelte';
   import type { BrokerCluster, Connection, ConnectionKind, ConnectionSection, DbTestResult, TestConnectionResp } from '../../lib/api/types';
   import {
-    DATABASE_KINDS as DB_KINDS, KIND_LABEL, KIND_ORDER, buildSectionIndex, fromCluster, fromConnection, directoryGroups, recentIds, directoryColumns, type LibraryView, type DirectoryOrder, rankItems,
+    DATABASE_KINDS as DB_KINDS, KIND_LABEL, KIND_ORDER, buildSectionIndex, fromCluster, fromConnection, directoryGroups, recentIds, byLastUsed, directoryColumns, type DirectoryOrder, rankItems,
     resolveActiveSearchItem, stepSearchSelection, type ListItem,
   } from './connectionRows';
   const WorkspaceLazy = lazyComponent(() => import('../../lib/components/ConnectionWorkspace.svelte'));
@@ -131,13 +132,13 @@
   const sessions = directorySessions();
   const allItems = $derived([
     ...connectionList.rows.map(fromConnection),
-    ...brokers.clusters.map(fromCluster),
+    ...brokers.clusters.map(cl => fromCluster(cl, connectionList.openedAt[cl.id])),
   ]);
   const labels = $derived(connectionLabels(allItems, row => row.kind === 'kafka' ? row.environment : row.destination || row.environment, 'suffix'));
   const hasQuery = $derived(q.trim().length > 0);
-  let view = $state<LibraryView>('library');
   let order = $state.raw<DirectoryOrder | null>(null);
-  const recent = followRecent({ active: () => view === 'recent' && isPageActive(), items: () => allItems, list: () => listEl });
+  const byUse = $derived(order?.column === 'used');
+  const recent = followRecent({ active: () => byUse && isPageActive(), items: () => allItems, list: () => listEl });
   let sessionsOpen = $state(false);
   const openIds = $derived(sessions.open);
   const itemIndex = $derived.by(() => {
@@ -149,40 +150,27 @@
   const presentKinds = $derived(itemIndex.presentKinds);
   const sessionCount = $derived(itemIndex.sessionCount);
   $effect(() => { if (!sessionCount) sessionsOpen = false; });
-  const drafts = $derived(workbenchOpenState.draftIds());
+  const drafts = $derived(workbenchOpenState.draftCounts());
   const currentId = $derived(workbenchOpenState.focusedId());
   const narrowed = $derived(hasQuery || environment !== '' || kind !== 'all' || section !== null);
   const results = $derived.by(() => {
-    let rows = allItems;
-    if (view === 'pinned') rows = rows.filter(pins.isPinned);
-    if (environment) rows = rows.filter(i => i.environment === environment);
-    if (view === 'recent') {
-      const ids = new Set(recent.ids);
-      rows = rows.filter(i => ids.has(i.id));
-    }
+    const rows = environment ? allItems.filter(i => i.environment === environment) : allItems;
     const ranked = rankItems(rows, { q, kind, section }, connectionList.sections, sessions.connected);
-    if (view !== 'recent' || hasQuery) return ranked;
-    const byId = new Map(ranked.map(i => [i.id, i]));
-    return recent.ids.flatMap(id => byId.get(id) ?? []);
+    return byUse && !hasQuery ? byLastUsed(ranked, recent.ids) : ranked;
   });
-  const groups = $derived(directoryGroups(results, connectionList.sections, view, narrowed, hasQuery, order));
+  // One section picked in the filter is read as that folder: every row in it,
+  // open and pinned ones included.
+  const groups = $derived(directoryGroups(results, connectionList.sections, {
+    narrowed, flat: hasQuery || byUse, order,
+    isOpen: i => section === null && openIds.has(i.id), isPinned: i => section === null && pins.isPinned(i),
+  }));
   let collapsed = $state.raw<string[]>([]);
   const collapsedSet = $derived(new Set(collapsed));
   const parentSectionIds = $derived(new Set(connectionList.sections.map((s) => s.parent_id).filter((id): id is string => Boolean(id))));
   const shown = $derived(groups.flatMap(g => g.label && collapsedSet.has(g.key) ? [] : g.items));
-  const positions = new Map<LibraryView, { order: DirectoryOrder | null; selected: string | null; top: number }>();
-  function changeView(next: LibraryView): void {
-    const body = library?.closest('.page-body');
-    positions.set(view, { order, selected: activeSearchId, top: body?.scrollTop ?? 0 });
-    if (next === 'recent') recent.take(recentIds(allItems));
-    const saved = positions.get(next);
-    view = next;
-    order = saved?.order ?? null;
-    selectRow(saved?.selected ?? null);
-    void tick().then(() => { if (body && view === next) body.scrollTop = saved?.top ?? 0; });
-  }
   // Take a snapshot when sorting so a live state change never moves a row under the pointer.
   function sortDirectory(next: DirectoryOrder | null) {
+    if (next?.column === 'used') recent.take(recentIds(allItems));
     order = next?.column !== 'session' ? next : { ...next, sessions: new Map(allItems.map(i => [
       i.id, drafts.has(i.id) ? '0 Draft' : openIds.has(i.id) ? '1 ' + rowStatus(i)?.word : '2 ' + rowStatus(i)?.word,
     ])) };
@@ -296,7 +284,7 @@
     setKind('all');
     section = item.sectionId;
     collapsed = [];
-    changeView('library');
+    order = null;
     selectRow(item.id);
     await tick();
     const index = shown.findIndex(row => row.id === item.id);
@@ -354,9 +342,12 @@
       ...connectionView.views.map(({ id, label }) => ({ label, checked: kind === id, action: () => setKind(id) })),
       ...presentKinds.filter((k) => k !== 'ssh' && k !== 'kafka').map((k) => ({ label: KIND_LABEL[k], checked: kind === k, action: () => setKind(k) })),
     ];
-    if (viewport.isMobile || (library?.clientWidth ?? 0) < 780) items.push({ label: 'Sort by', children: [
-      { label: hasQuery ? 'Relevance' : view === 'recent' ? 'Last opened' : 'Default', checked: !order, action: () => order = null },
-      ...directoryColumns.map(([column, label]) => ({ label, checked: order?.column === column, action: () => sortDirectory({ column, descending: order?.column === column && !order.descending }) })),
+    items.push({ label: 'Sort by', children: [
+      { label: hasQuery ? 'Relevance' : 'Default', checked: !order || (hasQuery && byUse), action: () => order = null },
+      ...directoryColumns.filter(([column]) => column !== 'used' || !hasQuery).map(([column, label]) => {
+        const on = order?.column === column, descending = on && !order?.descending;
+        return { label: on && column !== 'used' ? `${label}, ${order?.descending ? 'descending' : 'ascending'}` : label, checked: on, action: () => sortDirectory({ column, descending }) };
+      }),
     ] });
     if (connectionList.sections.length > 0) {
       items.push(
@@ -396,13 +387,13 @@
       sftpFor = accessFor = null;
       importOpen = false;
       q = environment = '';
-      sessionsOpen = false; collapsed = []; positions.clear(); view = 'library'; order = null; recent.take([]);
+      sessionsOpen = false; collapsed = []; order = null; recent.take([]);
       section = detailsId = activeSearchId = null;
       libraryPosition = null;
     }),
   );
 
-  const ownerOnly = 'Only the owner can create connections';
+  const ownerOnly = 'Only the owner can add databases, SSH hosts and custom CLIs';
   function newConnection(kinds: ConnectionKind[] = ALL_KINDS, prefill: ConnectionPrefill | null = null): void {
     if (!auth.isRoot) return;
     form = { existing: null, prefill, kinds };
@@ -439,10 +430,12 @@
   });
 
   function newMenu(e: MouseEvent): void {
+    // Editors can add clusters and sections; the other kinds need the owner.
+    const own = auth.isRoot ? {} : { disabled: true, title: ownerOnly };
     ctxMenu.show(e, [
-      { label: 'Database…', icon: 'db', hint: 'MySQL, PostgreSQL, ClickHouse, MongoDB, Redis', action: () => newConnection(DB_KINDS) },
-      { label: 'SSH host…', icon: 'terminal', action: () => newConnection(['ssh']) },
-      { label: 'Custom CLI…', icon: 'terminal', action: () => newConnection(['custom']) },
+      { label: 'Database…', icon: 'db', hint: 'MySQL, PostgreSQL, ClickHouse, MongoDB, Redis', ...own, action: () => newConnection(DB_KINDS) },
+      { label: 'SSH host…', icon: 'terminal', ...own, action: () => newConnection(['ssh']) },
+      { label: 'Custom CLI…', icon: 'terminal', ...own, action: () => newConnection(['custom']) },
       { label: 'Kafka cluster…', icon: engineGlyph('kafka'), action: () => (clusterForm = { cluster: null }) },
       { separator: true },
       { label: 'New section…', icon: 'folder', action: () => void showPrompt({ action: 'create' }) },
@@ -453,6 +446,12 @@
     !isPageActive() ? undefined : registry.register('connections', [
       { id: 'conn.new', title: 'New connection…', group: 'Connections', keywords: 'database ssh mysql postgres mongo redis clickhouse kafka add', disabled: !auth.isRoot, run: () => newConnection() },
       { id: 'conn.import', title: 'Import connections…', group: 'Connections', keywords: 'workbench dbeaver datagrip nosqlbooster', disabled: !auth.isRoot, run: () => (importOpen = true) },
+      { id: 'brokers.add', title: 'Add a Kafka cluster…', group: 'Message Brokers', keywords: 'kafka broker new', run: () => (clusterForm = { cluster: null }) },
+      { id: 'brokers.refresh', title: 'Refresh Kafka clusters', group: 'Message Brokers', keywords: 'kafka reload', run: () => void refreshConnections() },
+      ...brokers.clusters.map(cl => ({
+        id: `brokers.open.${cl.id}`, title: `Open cluster ${labels.get(cl.id) ?? cl.name}`, group: 'Message Brokers', detail: cl.environment, keywords: 'kafka broker topics groups',
+        run: () => open(fromCluster(cl)),
+      })),
     ]),
   );
 
@@ -506,8 +505,14 @@
     }
   }
 
+  const moveCluster = (id: string, to: string | null): void => void brokers.moveCluster(id, to).catch((e: unknown) => toastError('Couldn’t move', e));
+  const dragging = directoryDrag({ cluster: moveCluster, section: (id, to) => {
+    const sec = connectionList.sections.find(s => s.id === id);
+    if (sec) void moveSection(sec, to);
+  } });
+
   function sectionItems(current: string | null, select: (id: string) => void, exclude?: string): MenuItem[] {
-    return connectionList.sections.filter(s => s.id !== exclude)
+    return connectionList.sections.filter(s => !exclude || !nestsInItself(connectionList.sections, exclude, s.id))
       .map(s => ({ label: pathOfSection(s.id), checked: current === s.id, action: () => select(s.id) }));
   }
   function moveItems(current: string | null, move: (id: string | null) => void, movingSection?: string): MenuItem[] {
@@ -542,15 +547,23 @@
     ]);
   }
 
+  async function testKafka(cl: BrokerCluster): Promise<void> {
+    if (testing[cl.id]) return;
+    testing = { ...testing, [cl.id]: true };
+    await testCluster(cl);
+    const { [cl.id]: _, ...rest } = testing;
+    testing = rest;
+  }
+
   function clusterMenu(e: MouseEvent, cl: BrokerCluster): void {
     ctxMenu.show(e, [
       { label: 'Open', icon: 'split', action: () => open(fromCluster(cl)) },
       previewAction(cl.id),
       pins.action(fromCluster(cl)),
-      { label: 'Open in Message Brokers page', icon: 'split', action: () => { brokers.select(cl.id); router.go('brokers'); } },
       { separator: true },
+      { label: 'Test', icon: 'refresh', disabled: !!testing[cl.id], action: () => void testKafka(cl) },
       { label: 'Edit…', icon: 'edit', action: () => (clusterForm = { cluster: cl }) },
-      ...(connectionList.sections.length > 0 ? [{ label: 'Move to section', icon: 'folder', children: moveItems(cl.section_id ?? null, (id) => void brokers.moveCluster(cl.id, id).catch((err: unknown) => toastError('Couldn’t move', err))) }] : []),
+      ...(connectionList.sections.length > 0 ? [{ label: 'Move to section', icon: 'folder', children: moveItems(cl.section_id ?? null, (id) => moveCluster(cl.id, id)) }] : []),
       { separator: true },
       { label: 'Remove…', icon: 'trash', danger: true, action: () => void showPrompt({ action: 'removeCluster', cluster: cl }) },
     ]);
@@ -590,6 +603,10 @@
   }
   async function moveSection(sec: ConnectionSection, parentId: string | null): Promise<void> {
     if ((sec.parent_id ?? null) === parentId) return;
+    if (nestsInItself(connectionList.sections, sec.id, parentId)) {
+      toasts.error('Invalid move', 'Cannot nest a section inside itself');
+      return;
+    }
     try {
       const updated = await api.post<ConnectionSection>(`/connection-sections/${encodeURIComponent(sec.id)}/move`, { parent_id: parentId });
       connectionList.sections = connectionList.sections.map(s => s.id === sec.id ? updated : s);
@@ -602,18 +619,24 @@
     const env = i.environment === 'prod' ? 'Production' : i.environment === 'staging' ? 'Staging' : i.environment === 'dev' ? 'Development' : '';
     return [env, i.readOnly ? 'read-only' : ''].filter(Boolean).join(' · ');
   }
-  const subtitle = $derived(ws.currentId && connectionList.loaded && allItems.length > 0 ? `${allItems.length} saved` : undefined);
 </script>
-<svelte:window onkeydown={focusSearch} />
+<svelte:window onkeydown={focusSearch} onpointerdown={dragging.end} />
 <div class="conn-root">
-<PageHeader title="Connections" {subtitle} more={moreItems}>
+{#snippet showing()}
+  <ConnectionsSwitch active="all" count={sessionCount} drafts={drafts.size} saved={connectionList.loaded ? allItems.length : 0} />
+  {#if sessionCount}
+    <button type="button" class="icon-btn" title="Search what is open" aria-haspopup="dialog" data-testid="conn-open-sessions"
+      aria-label="Open sessions ({sessionCount}){drafts.size ? `, ${drafts.size} with drafts` : ''}" onclick={() => sessionsOpen = true}><Icon name="search" size={14} /></button>
+  {/if}
+{/snippet}
+<PageHeader title="Connections" more={moreItems} tabs={ws.currentId && !isEmpty ? showing : undefined}>
   {#snippet actions()}
     {#each tools.filter(({ id }) => pinnedSet.has(id)) as tool (tool.id)}
       <button class="icon-btn" data-icon={tool.icon} disabled={tool.disabled} onclick={tool.action} aria-label={tool.label} title={tool.label}><Icon name={tool.icon} size={14} /></button>
     {/each}
     {#if ws.currentId && !isEmpty}
-      <button class="btn small primary" disabled={!auth.isRoot} aria-label="New connection" title={auth.isRoot ? 'New connection — database, SSH host, custom CLI or Kafka cluster' : ownerOnly} aria-haspopup="menu" onclick={newMenu}>
-        <Icon name="plus" size={12} /><span class="ph-action-label">New connection <Icon name="chevronDown" size={12} /></span>
+      <button class="btn small" data-keep aria-label="New connection" title="New connection — database, SSH host, custom CLI or Kafka cluster" aria-haspopup="menu" onclick={newMenu}>
+        <Icon name="plus" size={12} /><span class="ph-action-label">New connection</span>{#if !viewport.isPhone}<Icon name="chevronDown" size={12} />{/if}
       </button>
     {/if}
   {/snippet}
@@ -625,16 +648,17 @@
     {:else}
       {#if !isEmpty}
         <div class="directory-tools" bind:clientHeight={toolbarHeight}>
-        <ConnectionToolbar bind:query={q} bind:environment bind:input={searchInput} {view} {kind}
+        <ConnectionToolbar bind:query={q} bind:environment bind:input={searchInput} {kind}
           section={section === null ? null : section === '' ? 'Ungrouped' : pathOfSection(section)}
-          current={activeSearchItem} matches={shown.length} {sessionCount} draftCount={drafts.size}
+          current={activeSearchItem} matches={shown.length}
           env={activeSearchItem ? envWord(activeSearchItem) : ''} label={labels.get(activeSearchItem?.id ?? '') ?? ''}
-          oninput={value => { order = null; selectRow(null, !!value.trim()); }}
-          onkeydown={onSearchKeydown} onview={changeView} onfilter={filterMenu}
+          oninput={value => { if (!byUse) order = null; selectRow(null, !!value.trim()); }}
+          onkeydown={onSearchKeydown} onfilter={filterMenu}
           onclearKind={() => setKind('all')} onclearSection={() => section = null}
-          ondetails={handleRowDetails} onopen={open} onsessions={() => sessionsOpen = true} />
+          ondetails={handleRowDetails} onopen={open} />
         </div>
       {/if}
+      {#if brokers.goneNotice}<Notice title="Cluster deleted" ondismiss={() => (brokers.goneNotice = false)}>The Kafka cluster you had open was deleted on another device.</Notice>{/if}
       {#if sessionsOpen && sessionCount}
         <Modal title="Open sessions" width={620} onclose={() => sessionsOpen = false}>
           <LazyMount lazy={SessionsLazy} what="open sessions" quiet props={{ selectRow: opening, labels }} />
@@ -663,24 +687,16 @@
             actionIcon="plus"
             onaction={auth.isRoot ? () => newConnection() : undefined}
           >
-            {#if auth.isRoot}
-              <div class="empty-alt">
-                <button class="btn ghost small" onclick={() => (clusterForm = { cluster: null })}><Icon name={engineGlyph('kafka')} size={12} /> Add a Kafka cluster</button>
-                <button class="btn ghost small" onclick={() => (importOpen = true)}><Icon name="arrowDown" size={12} /> Import from another tool…</button>
-              </div>
-            {:else}
-              <p class="empty-note">Only the owner can add connections.</p>
-            {/if}
+            <div class="empty-alt">
+              <button class="btn ghost small" onclick={() => (clusterForm = { cluster: null })}><Icon name={engineGlyph('kafka')} size={12} /> Add a Kafka cluster</button>
+              {#if auth.isRoot}<button class="btn ghost small" onclick={() => (importOpen = true)}><Icon name="arrowDown" size={12} /> Import from another tool…</button>{/if}
+            </div>
+            {#if !auth.isRoot}<p class="empty-note">{ownerOnly}.</p>{/if}
           </EmptyState>
         {/snippet}
-        {#if !results.length && !narrowed && view !== 'library'}
-          <EmptyState icon={view === 'pinned' ? 'pin' : 'clock'} title={view === 'pinned' ? 'No pinned connections' : 'No recent connections'}
-            body={view === 'pinned' ? 'Choose Pin in the details of a connection to find it here.' : 'Open a saved profile to add it here.'}
-            actionLabel="Show library" onaction={() => changeView('library')} />
-        {:else if results.length === 0 && narrowed}
-          <EmptyState icon="search" title="No matches" body="No connection matches this search or filter." actionLabel="Clear" actionKind="secondary" onaction={() => { q = environment = ''; setKind('all'); section = null; changeView('library'); }} />
+        {#if results.length === 0 && narrowed}
+          <EmptyState icon="search" title="No matches" body="No connection matches this search or filter." actionLabel="Clear" actionKind="secondary" onaction={() => { q = environment = ''; setKind('all'); section = null; }} />
         {:else}
-          <DirectoryHeading {order} {hasQuery} {view} onsort={sortDirectory} />
           <div
             class="conn-list"
             bind:this={listEl}
@@ -689,29 +705,18 @@
             role={hasQuery ? 'grid' : undefined}
             aria-label={hasQuery ? 'Matching connections' : undefined}
           >
-            {#each groups as g (g.key)}
+            {#each dragging.groups(groups) as g (g.key)}
               {@const sec = g.section}
               {#if g.label === null}
-                {@render rows(g.items)}
+                {@render rows(g.items, g.key)}
               {:else}
-                <InboxFold label={g.label} count={g.items.length}>
-                  {#snippet leading()}
-                    {#if g.items.length}
-                      {@const folded = collapsedSet.has(g.key)}
-                      <button class="icon-btn fold-toggle" aria-expanded={!folded} title={folded ? 'Expand' : 'Collapse'} aria-label="{folded ? 'Expand' : 'Collapse'} {g.label}"
-                        onclick={() => collapsed = folded ? collapsed.filter(key => key !== g.key) : [...collapsed, g.key]}>
-                        <Icon name={folded ? 'chevronRight' : 'chevronDown'} size={14} />
-                      </button>
-                    {/if}
-                  {/snippet}
-                  {#snippet actions()}
-                    {#if sec}
-                      <button class="icon-btn" aria-label="Section actions for {sec.name}" title="Section actions" onclick={(e) => sectionMenu(e, sec)}><Icon name="more" size={14} /></button>
-                    {/if}
-                  {/snippet}
-                  {#if sec && g.items.length === 0 && !parentSectionIds.has(sec.id)}<p class="conn-empty-sec">No connections in this section.</p>{/if}
-                  {#if !collapsedSet.has(g.key)}{@render rows(g.items)}{/if}
-                </InboxFold>
+                {@const folded = collapsedSet.has(g.key)}
+                <ConnectionGroup label={g.label} count={g.items.length} {folded} drag={dragging.heading(g)} drop={dragging.takes(g)}
+                  onfold={() => collapsed = folded ? collapsed.filter(key => key !== g.key) : [...collapsed, g.key]}
+                  onmenu={sec ? (e) => sectionMenu(e, sec) : undefined} menuLabel={sec ? `Section actions for ${sec.name}` : undefined}>
+                  {#if sec && g.items.length === 0 && !parentSectionIds.has(sec.id)}<p class="conn-empty-sec">{g.listedAbove ? 'All listed above.' : 'No connections in this section.'}</p>{/if}
+                  {#if !folded}{@render rows(g.items, g.key)}{/if}
+                </ConnectionGroup>
               {/if}
             {/each}
           </div>
@@ -737,13 +742,13 @@
   </Modal>
 {/if}
 
-{#snippet rows(items: ListItem[])}
+{#snippet rows(items: ListItem[], group: string)}
   {#key density.compact}
-  <WindowedRows {items} keyOf={(i) => i.id} rowSel=".conn-row" min={viewport.isMobile || items.some(i => !!rowStatus(i)?.reason) ? items.length : 160} rowH={density.compact ? 34 : 44} overscan={8}>{#snippet render(item)}
+  <WindowedRows {items} keyOf={(i) => i.id} rowSel=".conn-row" min={viewport.isMobile ? items.length : 160} rowH={density.compact ? 34 : 44} overscan={8}>{#snippet render(item)}
     <ConnectionRow {item} label={labels.get(item.id) ?? item.name} status={rowStatus(item)} env={envWord(item)} compact={density.compact}
-      pinned={pins.isPinned(item)} section={hasQuery || view !== 'library' ? pathOfSection(item.sectionId) : ''}
-      current={currentId === item.id} draft={drafts.has(item.id)} opened={openIds.has(item.id)}
-      lastUsed={view === 'recent' && item.lastOpened ? rel(Date.parse(item.lastOpened)) : ''}
+      pinned={group !== 'pinned' && pins.isPinned(item)} section={pathOfSection(item.sectionId)} searching={hasQuery}
+      current={currentId === item.id} drafts={drafts.get(item.id) ?? 0} opened={openIds.has(item.id)} since={sessions.since(item)}
+      drag={item.cluster && group !== 'flat' ? dragging.row(item.id) : undefined}
       onselect={selectRow} onstep={stepRow} tabbable={tabStop === item.id}
       selected={(activeSearchItem?.id ?? activeSearchId) === item.id} optionId={hasQuery ? searchOptionId(item.id) : undefined}
       onactivate={handleRowActivate} ondetails={handleRowDetails} onwarm={handleRowWarm} onprewarm={handleRowPrewarm} onmenu={itemMenu} ontest={test} />
@@ -777,23 +782,18 @@
   .conn-root > :global(.page-body) { overflow-anchor: none; }
   .conn-page {
     container: directory / inline-size;
-    --directory-grid: minmax(0, 1.1fr) 112px minmax(0, 1.35fr) 158px 106px;
-    --directory-actions: 72px;
     min-inline-size: 0;
   }
+  .conn-list { display: flex; flex-direction: column; padding-block-start: var(--sp-4); }
   @media (min-width: 1025px) and (min-height: 540px) {
-    .directory-tools { position: sticky; inset-block-start: 0; background: var(--bg); z-index: 2; }
-    .conn-list :global(.conn-row) { scroll-margin-block-start: calc(var(--toolbar-height) + 34px); }
+    .directory-tools { position: sticky; inset-block-start: -18px; margin-block-start: -18px; padding-block: 18px var(--sp-4); background: var(--bg); z-index: 2; } /* Over the page's top padding, so no row shows above it. */
+    .conn-list { padding-block-start: 0; }
+    .conn-list :global(.conn-row) { scroll-margin-block-start: var(--toolbar-height); }
   }
-  .conn-list { display: flex; flex-direction: column; }
-  .conn-list :global(.if-head) { min-block-size: 34px; padding-inline: var(--sp-3); background: var(--surface-2); color: var(--text-dim); }
-  .conn-list :global(.if-label) { padding: 0; color: var(--text); font-size: var(--fs-s); font-weight: 600; }
   @media (max-width: 1024px), (pointer: coarse) {
-    .conn-page { --directory-actions: 88px; }
     .conn-root :global(.phone-top .hc-btn) { min-inline-size: 44px; }
-    .conn-list :global(.if-head .icon-btn) { min-block-size: 44px; min-inline-size: 44px; }
   }
-  .conn-empty-sec { margin: 0; padding: var(--sp-2) var(--sp-5); font-size: var(--fs-s); color: var(--text-dim); }
+  .conn-empty-sec { margin: 0; padding: var(--sp-1) 0 var(--sp-3); font-size: var(--fs-s); color: var(--text-dim); }
   .empty-alt { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--sp-2); margin-block-start: var(--sp-3); }
   .empty-note { margin: var(--sp-3) 0 0; color: var(--text-dim); font-size: var(--fs-s); }
 </style>

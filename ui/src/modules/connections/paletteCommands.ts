@@ -4,22 +4,18 @@
 
 import { api } from '../../lib/api/client';
 import type { Command } from '../../lib/commands.svelte';
-import type { Connection, Id, Session } from '../../lib/api/types';
-import { ws } from '../../lib/stores/workspace.svelte';
-import { toasts } from '../../lib/toast.svelte';
+import type { Connection, Id } from '../../lib/api/types';
+import { router } from '../../lib/router.svelte';
 
-/** One command per connection: open it as a session. */
+/** One command per connection: go to it. The workbench opens the database or
+ *  the terminal, or the tab that already shows it. */
 export function connectionCommands(conns: Connection[]): Command[] {
   return conns.map((c) => ({
     id: `connect.${c.id}`,
     title: `Connect to ${c.name}`,
     group: 'Connections',
     keywords: `${c.kind} open`,
-    run: async () => {
-      const session = await api.post<Session>(`/connections/${encodeURIComponent(c.id)}/open`, {});
-      ws.addSession(session);
-      toasts.success('Connection opened', c.name);
-    },
+    run: () => router.go(`database/${encodeURIComponent(c.id)}`),
   }));
 }
 

@@ -2076,39 +2076,8 @@
     container-type: inline-size;
   }
   /* ── Multi-result switcher ── */
-  .rg-switch {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    flex-wrap: wrap;
-    padding: 2px 2px 8px;
-    flex-shrink: 0;
-  }
-  .rg-seg {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 24px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .rg-seg:hover {
-    color: var(--text);
-  }
-  .rg-seg.on {
-    border-color: var(--accent-line-strong);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .rg-seg.err {
-    border-color: color-mix(in srgb, var(--status-exited) 45%, transparent);
-  }
+  .rg-switch { flex-wrap: wrap; inline-size: fit-content; max-inline-size: 100%; margin-block-end: 6px; flex-shrink: 0; }
+  .rg-seg { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
   .rg-seg-dot {
     width: 6px;
     height: 6px;

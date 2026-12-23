@@ -685,8 +685,8 @@
   .compare-banner .vv-tool {
     margin-inline-start: auto;
   }
-  .vrec.selected { border-color: var(--accent-line-strong); content-visibility: visible; }
-  .vrec.selected .vrec-head { color: var(--accent-text); background: var(--accent-soft); }
+  .vrec.selected { border-color: var(--border-strong); content-visibility: visible; }
+  .vrec.selected .vrec-head { color: var(--text); font-weight: 600; background: var(--sel-fill); }
   .record-choice { display: inline-flex; gap: var(--sp-1); align-items: center; cursor: pointer; }
   @media (max-width: 640px) {
     .record-choice, .jrec-copy, .vv-tool { min-height: 44px; min-width: 44px; }

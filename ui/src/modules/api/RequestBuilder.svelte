@@ -9,14 +9,17 @@
   const wsSavedBody = new Map<string, { method: string; body_mode: ModuleApiBodyMode; body: string; ssh_connection_id?: string | null }>();
   const authBackupByTab = new Map<string, Partial<Record<ModuleApiAuth['type'], ModuleApiAuth>>>();
   let grpcCacheWorkspace: string | null = null;
+  /** The Full URL fold under the parameters, the same for every request. */
+  let fullUrlOpen = $state(false);
 </script>
 
 <script lang="ts">
   // The request editor, shared by the full API page and the compact right
-  // panel. Top to bottom: name + where it's saved (Save ⌘S, ⋯ for everything
-  // else) · type + method + URL + Send · the {{variables}} this request uses
-  // and what they resolve to · Params / Headers / Body / Auth / Scripts / Docs
-  // / Settings, each with a one-line explanation.
+  // panel. Top to bottom: method + URL + Send, with each {{variable}} coloured
+  // where it stands · a missing variable's value, only while one is missing ·
+  // Params / Headers / Body / Auth / Scripts / Docs / Settings, each with a
+  // one-line explanation. The panel adds a name row; on the page the tab names
+  // the request and RequestActions (Save ⌘S, ⋯) ends the tab strip.
   import { AUTH_TYPES, AUTH_SHORT, REQUEST_KINDS } from './requestChoices';
   import { formCodec, type FieldType, type FormRow } from './formRows';
   import { untrack, type Snippet } from 'svelte';
@@ -30,16 +33,14 @@
   import Icon from '../../lib/components/Icon.svelte';
   import RequestFields from './RequestFields.svelte';
   import { environmentLabel } from './environmentLabels.svelte';
-  import Modal from '../../lib/components/Modal.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import CookieJarDialog from './CookieJarDialog.svelte';
-  import SaveRequestDialog from './SaveRequestDialog.svelte';
+  import RequestActions from './RequestActions.svelte';
   import NewerSavedNotice from './NewerSavedNotice.svelte';
-  import ImportDialog from './LazyImport.svelte';
-  import VarChipsBar from './VarChipsBar.svelte';
+  import MissingVariable from './MissingVariable.svelte';
+  import { variableHint } from './variableText';
+  import { ownsRequestKey } from './requestKeys';
   import { composeDisplayUrl, syncUrlToParams } from './urlParams';
-  import { buildMoveToMenuItems, moveSavedRequest } from './requestActions';
   import {
     beautifyXml, BODY_CHOICES, contentTypeFor, fileToBase64,
     QUICK_HEADERS, RAW_LANG, RAW_PATH, TEXT_TYPES, validateMultipartFile, withAutoContentType,
@@ -50,15 +51,12 @@
   import { api, baseUrl, isAbortError, newHostConfirmHost } from '../../lib/api/client';
   import { confirmProd } from '../../lib/confirmProd';
   import { classifyProdTarget } from './prodGuard';
-  import { generateCode, CODE_LANGS, type CodeLang } from '../../lib/api/codegen';
-  import { collectionPaths, fullRequestUrl, requestVarNames, resolveVarForSend, splitVars, varNames } from '../../lib/api/apiVars';
+  import { fullRequestUrl, requestVarNames, resolveVarForSend, splitVars, varNames } from '../../lib/api/apiVars';
   import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiSecretable, GrpcReflectReq } from '../../lib/api/types';
   import { isSecretRef } from '../../lib/api/types';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { ui } from '../../lib/stores/ui.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { copyApiText } from './copyApiText'; import { reindentJson } from '../../lib/jsonReindent';
 
   type Tab = 'params' | 'headers' | 'body' | 'auth' | 'settings' | 'scripts' | 'docs';
@@ -207,6 +205,18 @@
     requestVarNames(draft, bodyVars).map((n) => resolveVarForSend(n, apiClient.runtimeVars, envForVars)),
   );
   const usedVarsMap = $derived(new Map(usedVars.map((v) => [v.name, v])));
+  const missingVars = $derived(usedVars.filter((v) => v.kind === 'missing'));
+  /** The input covers the coloured text, so find the variable by its box and
+   *  say its value in the input's tooltip. */
+  let urlHint = $state('');
+  function onUrlHover(e: MouseEvent): void {
+    const at = [...(urlHighlightEl?.querySelectorAll<HTMLElement>('.var') ?? [])].find((el) => {
+      const box = el.getBoundingClientRect();
+      return e.clientX >= box.left && e.clientX <= box.right;
+    });
+    const v = usedVarsMap.get(at?.dataset.name ?? '');
+    urlHint = v ? variableHint(v, envForVars) : '';
+  }
   // Params tab: the URL as sent — enabled rows appended and encoded, known
   // variables filled in (secrets / built-ins / missing ones stay {{name}}).
   const sentUrl = $derived(fullRequestUrl(draft.url, draft.query, apiClient.runtimeVars, envForVars, draft.auth));
@@ -659,21 +669,15 @@
     if (e.key === 'Enter' && !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
   }
 
-  // ⌘↵ send · ⌘S save (⌘T / ⌘D are claimed by the page via keyContext).
-  // Only the focused builder handles shortcuts. The full page owns idle body focus.
+  // ⌘↵ send (⌘S is RequestActions'; ⌘T / ⌘D are claimed by the page via keyContext).
   let rootEl = $state<HTMLDivElement>();
+  let urlEl = $state<HTMLInputElement>();
   let sendButton: HTMLButtonElement;
   function onDocKeydown(e: KeyboardEvent): void {
-    if (!rootEl || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || ui.overlayOpen) return;
-    if (e.repeat || e.defaultPrevented || e.isComposing || e.keyCode === 229 || (e.key !== 'Enter' && e.key !== 's')) return;
-    const active = document.activeElement;
-    const scope = rootEl.closest(compact ? '.panel' : '.api-root') ?? rootEl;
-    if (!active || active === document.body ? compact : !scope.contains(active)) return;
-    if (active?.closest('.side-pane, .req-tabs, .page-header-bar')) return;
+    if (!ownsRequestKey(e, 'Enter', rootEl, compact)) return;
     e.preventDefault();
-    if (e.key === 's') { void save(); return; }
     // Disconnect disables the message input. Keep focus on the reconnect action.
-    if (canDisconnect && active?.matches('.ws-send input')) sendButton.focus();
+    if (canDisconnect && document.activeElement?.matches('.ws-send input')) sendButton.focus();
     void send();
   }
 
@@ -689,19 +693,6 @@
     }
   }
 
-  // Session variables (in-memory).
-  let varsOpen = $state(false);
-  const varEntries = $derived(Object.entries(apiClient.runtimeVars));
-  let newVarKey = $state('');
-  let newVarVal = $state('');
-  function addVar(): void {
-    if (!newVarKey.trim()) return;
-    if (Object.hasOwn(apiClient.runtimeVars, newVarKey.trim())) { toasts.error('Variable name already in use'); return; }
-    apiClient.setRuntimeVar(newVarKey.trim(), newVarVal);
-    newVarKey = newVarVal = '';
-  }
-
-  let cookiesOpen = $state(false);
   /** Turning this on relaxes the guard for every API request, so ask first. */
   async function setAllowLocal(on: boolean): Promise<void> {
     const workspaceId = apiClient.wsId();
@@ -715,69 +706,6 @@
     } catch (e) {
       toasts.error('Couldn’t change the setting', loadErrorText(e) || 'Only an admin can change it.');
     }
-  }
-
-  let codeOpen = $state(false);
-  let codeLang = $state<CodeLang>('curl');
-  const codeSnippet = $derived(codeOpen ? generateCode(draft, codeLang) : '');
-
-  let importOpen = $state(false);
-
-  // ── save ─────────────────────────────────────────────────────────────────
-  let saveOpen = $state(false);
-  const requestId = $derived(draft.requestId);
-  const saved = $derived(requestId ? apiClient.requests.find((r) => r.id === requestId) : undefined);
-  const paths = $derived(collectionPaths(apiClient.collections));
-  const location = $derived.by(() => {
-    if (!saved) return null;
-    return saved.collection_id ? (paths.find((p) => p.id === saved.collection_id)?.path ?? 'Collection') : 'Ungrouped';
-  });
-  const dirty = $derived(apiClient.isDirty(draft));
-
-  /** ⌘S: a saved request saves in place; a new one asks for a name and a place. */
-  async function save(): Promise<void> {
-    if (!canEdit) {
-      toasts.error('Read-only', 'You have viewer access, so you can’t save requests.');
-      return;
-    }
-    if (saved) {
-      await apiClient.saveDraft(draft.name?.trim() || saved.name, saved.collection_id ?? null);
-      return;
-    }
-    saveOpen = true;
-  }
-  function saveAsCopy(): void {
-    apiClient.duplicateDraft();
-    saveOpen = true;
-  }
-  async function deleteSaved(): Promise<void> {
-    const target = saved;
-    if (!target) return;
-    if (!(await confirmer.ask(`Delete the saved request “${target.name}”? Its stored credentials are removed from the Keychain. This tab stays open as an unsaved copy.`, { title: 'Delete request' }))) return;
-    if (saved?.id === target.id) await apiClient.deleteRequest(target.id);
-  }
-  function openMoveMenu(e: MouseEvent): void {
-    if (!saved || !canEdit) return;
-    ctxMenu.show(
-      e,
-      buildMoveToMenuItems(saved.collection_id ?? null, (colId) => void moveSavedRequest(saved.id, colId)),
-    );
-  }
-
-  function moreMenu(e: MouseEvent): void {
-    const items: MenuItem[] = [
-      { label: 'Duplicate  ⌘D', icon: 'copy', action: () => apiClient.duplicateDraft() },
-      ...(saved && canEdit ? [{ label: 'Save as a copy…', icon: 'plus', action: saveAsCopy }] : []),
-      { separator: true },
-      { label: 'Copy as curl', icon: 'terminal', action: () => void copyApiText(apiClient.toCurl(), 'as curl') },
-      { label: 'Generate code…', icon: 'function', action: () => (codeOpen = true) },
-      { label: 'Import from curl…', icon: 'download', action: () => (importOpen = true) },
-      { separator: true },
-      { label: 'Session variables…', icon: 'key', action: () => (varsOpen = true) },
-      { label: 'Cookie jar…', icon: 'archive', action: () => { cookiesOpen = true; } },
-    ];
-    if (saved && canEdit) items.push({ separator: true }, { label: 'Delete request…', icon: 'trash', danger: true, action: () => void deleteSaved() });
-    ctxMenu.show(e, items);
   }
 </script>
 
@@ -794,37 +722,19 @@
 
 {#snippet address()}
 <div class="builder request-head" class:compact bind:this={rootEl}>
-  <div class="name-row">
+  {#if compact}
+    <div class="name-row">
       <input
         class="name-input" dir="auto"
-        size={Math.min(48, Math.max(14, draft.name.length + 2))}
         value={draft.name}
         placeholder="Request name"
         aria-label="Request name"
         oninput={(e) => setField('name', (e.currentTarget as HTMLInputElement).value)}
         spellcheck="false"
       />
-      {#if saved && canEdit && location}
-        <button
-          type="button"
-          class="where where-btn"
-          aria-haspopup="menu"
-          title="{location} — click to move to another collection"
-          onclick={openMoveMenu}
-        >
-          <Icon name="folder" size={12} /><span class="trunc">{location}</span><Icon name="chevronDown" size={12} />
-        </button>
-        {#if dirty}<span class="edited">· Edited</span>{/if}
-      {:else}
-        <span class="where" title={location ?? 'Not saved yet'}>
-          {#if location}<Icon name="folder" size={12} /><span class="trunc">{location}</span>{:else}Not saved{/if}
-          {#if dirty && saved}<span class="edited">· Edited</span>{/if}
-        </span>
-      {/if}
-      <span class="grow"></span>
-      <button class="btn small ghost" onclick={() => void save()} title={canEdit ? 'Save request (⌘S)' : 'Viewers can’t save requests'} disabled={!canEdit}>Save</button>
-      <button class="icon-btn" onclick={moreMenu} aria-label="More request actions" title="More request actions"><Icon name="more" size={14} /></button>
-  </div>
+      <RequestActions compact />
+    </div>
+  {/if}
 
   {#if apiClient.replayIssue()}
     <div class="tab-help" data-testid="incomplete-history" use:announceShown={apiClient.replayIssue() ?? ''}>
@@ -851,22 +761,26 @@
   {/if}
 
   <div class="urlbar">
-    {#if draft.kind !== 'http'}<select class="kind" value={draft.kind} aria-label="Request type" title={REQUEST_KINDS.find((k) => k.id === draft.kind)?.title}
+    <div class="url-box">
+    {#if draft.kind !== 'http'}<span class="pick" style:--chars={REQUEST_KINDS.find((k) => k.id === draft.kind)?.label.length}><select class="kind" value={draft.kind} aria-label="Request type" title={REQUEST_KINDS.find((k) => k.id === draft.kind)?.title}
       onchange={(e) => setKind((e.currentTarget as HTMLSelectElement).value as ApiRequestKind)}>
       {#each REQUEST_KINDS as k (k.id)}<option value={k.id} title={k.title}>{k.label}</option>{/each}
-    </select>{/if}
+    </select><Icon name="chevronDown" size={12} /></span>{/if}
     {#if draft.kind === 'http' || draft.kind === 'sse'}
-      <select class="method" value={draft.method} aria-label="HTTP method" onchange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; if (REQUEST_KINDS.some((k) => k.id === v)) setKind(v as ApiRequestKind); else setField('method', v); }}>
+      <span class="pick" style:--chars={draft.method.length}><select class="method" value={draft.method} aria-label="HTTP method" onchange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; if (REQUEST_KINDS.some((k) => k.id === v)) setKind(v as ApiRequestKind); else setField('method', v); }}>
         {#each HTTP_METHODS as m (m)}<option value={m}>{m}</option>{/each}{#if draft.kind === 'http'}<optgroup label="Protocol">{#each REQUEST_KINDS.slice(1) as k (k.id)}<option value={k.id} title={k.title}>{k.label}</option>{/each}</optgroup>{/if}
-      </select>
+      </select><Icon name="chevronDown" size={12} /></span>
     {/if}
     <div class="url-wrap">
       <!-- Highlight layer mirrors the input value exactly (same font + padding + scrollLeft). -->
       <div class="url-layer url-highlight" bind:this={urlHighlightEl} aria-hidden="true">
-        {#each urlSegments as seg, i (i)}<span class:var={seg.isVar} class:missing={seg.isVar && !!seg.name && usedVarsMap.get(seg.name)?.kind === 'missing'}>{seg.text}</span>{/each}
+        {#each urlSegments as seg, i (i)}<span class:var={seg.isVar} class:missing={seg.isVar && !!seg.name && usedVarsMap.get(seg.name)?.kind === 'missing'} data-name={seg.name}>{seg.text}</span>{/each}
       </div>
       <input
         class="url-layer url-input"
+        bind:this={urlEl}
+        title={urlHint || undefined}
+        onmousemove={onUrlHover}
         placeholder={draft.kind === 'websocket' ? 'wss://echo.example.com/socket' : draft.kind === 'grpc' ? 'https://grpc.example.com:443' : '{{base_url}}/users or https://…'}
         value={shownUrl}
         oninput={(e) => onUrlInput((e.currentTarget as HTMLInputElement).value)}
@@ -880,23 +794,23 @@
         dir="ltr"
       />
     </div>
+    </div>
     <button class="btn primary send" bind:this={sendButton} onclick={send} disabled={sendBusy} title="{sendLabel} (⌘↵)">
-      <Icon name={canDisconnect ? 'stop' : 'send'} size={13} />{sendBusy ? 'Sending…' : sendLabel}
+      {sendBusy ? 'Sending…' : sendLabel}
     </button>
     {#if canStop}
       <button class="btn stop" onclick={() => apiClient.cancelExecute()} title="Stop the in-flight request"><Icon name="stop" size={12} />Stop</button>
     {/if}
   </div>
 
+  {#key draft.tabId}<MissingVariable missing={missingVars} env={envForVars} {canEdit} ondone={() => urlEl?.focus()} />{/key}
+
 </div>
 {/snippet}
 
 {#snippet editor()}
 <div class="builder parts" class:compact>
-  <!-- what the {{variables}} resolve to -->
-  {#if usedVars.length > 0}
-    <VarChipsBar {usedVars} env={envForVars} {canEdit} />
-  {:else if !compact && !draft.url.trim()}
+  {#if usedVars.length === 0 && !compact && !draft.url.trim()}
     <p class="tip">Paste a URL or <code>curl</code> command above. Use <code>{'{{name}}'}</code> to insert a value from the active environment.</p>
   {/if}
 
@@ -936,22 +850,22 @@
   {#if draft.kind === 'websocket'}<p class="tab-help">WebSocket connections support query parameters, headers, auth and a connection timeout. They can’t send a body, use an SSH tunnel, follow redirects or skip TLS verification.</p>{/if}
   {#if isStreaming && scriptCount}<p class="tab-help">Scripts only run for HTTP requests; this streaming connection ignores them.</p>{/if}
 
-  <Tabs label="Request parts" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="api-req" />
+  <Tabs variant="pill" label="Request parts" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="api-req" />
 
   <div class="tabbody" role="tabpanel" id="api-req-panel-{tab}" aria-labelledby="api-req-tab-{tab}">
     {#if tab === 'params'}
       <RequestFields which="query" rows={draft.query} onchange={rows => { editingUrl = null; setField('query', rows); }} />
-      {#if draft.query.length > 0}<p class="tab-help">Only checked parameters with a name are included in the URL.</p>{/if}
       {#if draft.url.trim() && sentUrl !== draft.url.trim()}
-        <div class="full-url">
+        <details class="full-url" bind:open={fullUrlOpen}>
+          <summary class="full-url-label" id="api-full-url-label">Full URL</summary>
           <div class="full-url-head">
-            <span class="full-url-label" id="api-full-url-label">Full URL</span>
+            <span class="tab-help">Only checked parameters with a name are included.</span>
             <button class="icon-btn" title="Copy the full URL" aria-label="Copy the full URL" onclick={() => void copyApiText(sentUrl, 'URL')}><Icon name="copy" size={12} /></button>
           </div>
           <!-- Not an <output>: that is an implicit live region and would
                re-announce the whole URL on every keystroke. -->
           <div class="full-url-text mono" dir="ltr" role="group" aria-labelledby="api-full-url-label" data-testid="api-full-url">{#each sentUrlSegments as seg, i (i)}{#if seg.isVar}<span class="full-url-var" title="Filled in when sent">{seg.text}</span>{:else}{seg.text}{/if}{/each}</div>
-        </div>
+        </details>
       {/if}
     {:else if tab === 'headers'}
       <p class="tab-help">{draft.kind === 'grpc' ? 'gRPC metadata sent with the call.' : 'Sent with the request. Content-Type follows the Body type unless you set it yourself.'}</p>
@@ -980,7 +894,7 @@
       {#if compact}
         <textarea dir="ltr" class="input body-area mono" aria-label="Request message" value={draft.body} oninput={(e) => setField('body', (e.currentTarget as HTMLTextAreaElement).value)} placeholder={'{ }'} spellcheck="false"></textarea>
       {:else}
-        <div class="body-editor"><LazyCodeEditor lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path="message.json" content={draft.body} root={ws.current?.root_path ?? ''} language="json" readOnly={false} onchange={(v) => setField('body', v)} /></div>
+        <div class="body-editor"><LazyCodeEditor tokens lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path="message.json" content={draft.body} root={ws.current?.root_path ?? ''} language="json" readOnly={false} onchange={(v) => setField('body', v)} /></div>
       {/if}
     {:else if tab === 'body'}
       <div class="bodybar">
@@ -1046,9 +960,9 @@
             {apiClient.graphqlIntrospecting ? 'Loading schema…' : 'Load schema from server'}
           </button>
         </div>
-        <div class="body-editor gql-query"><LazyCodeEditor lsp={false} path="query.graphql" content={draft.body} root={ws.current?.root_path ?? ''} language="" readOnly={false} onchange={(v) => setField('body', v)} /></div>
+        <div class="body-editor gql-query"><LazyCodeEditor tokens lsp={false} path="query.graphql" content={draft.body} root={ws.current?.root_path ?? ''} language="" readOnly={false} onchange={(v) => setField('body', v)} /></div>
         <div class="gql-bar"><span class="sub-label">Variables (JSON)</span></div>
-        <div class="body-editor gql-vars"><LazyCodeEditor lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path="variables.json" content={draft.graphql_variables ?? ''} root={ws.current?.root_path ?? ''} language="json" readOnly={false} onchange={(v) => setField('graphql_variables', v)} /></div>
+        <div class="body-editor gql-vars"><LazyCodeEditor tokens lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path="variables.json" content={draft.graphql_variables ?? ''} root={ws.current?.root_path ?? ''} language="json" readOnly={false} onchange={(v) => setField('graphql_variables', v)} /></div>
         {#if apiClient.graphqlSchema}
           <div class="gql-schema">
             <div class="sub-label">Schema: {apiClient.graphqlSchema.length} types</div>
@@ -1062,7 +976,7 @@
         {/if}
       {:else}
         <div class="body-editor">
-          <LazyCodeEditor lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path={editorPath} content={draft.body} root={ws.current?.root_path ?? ''} language={editorLang} readOnly={false} onchange={(v) => setField('body', v)} />
+          <LazyCodeEditor tokens lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path={editorPath} content={draft.body} root={ws.current?.root_path ?? ''} language={editorLang} readOnly={false} onchange={(v) => setField('body', v)} />
         </div>
       {/if}
     {:else if tab === 'auth'}
@@ -1187,7 +1101,7 @@
             <span class="script-hint mono">pm.environment.set('id', '42') · pm.request.headers.upsert(…)</span>
           </div>
           <div class="script-editor">
-            <LazyCodeEditor lsp={false} path="pre.js" content={draft.pre_request_script ?? ''} root={ws.current?.root_path ?? ''} language="js" readOnly={false} onchange={(v) => setField('pre_request_script', v)} />
+            <LazyCodeEditor tokens lsp={false} path="pre.js" content={draft.pre_request_script ?? ''} root={ws.current?.root_path ?? ''} language="js" readOnly={false} onchange={(v) => setField('pre_request_script', v)} />
           </div>
         </div>
         <div class="script-block">
@@ -1196,7 +1110,7 @@
             <span class="script-hint mono">pm.test('is 200', () =&gt; pm.expect(pm.response.code).toBe(200))</span>
           </div>
           <div class="script-editor">
-            <LazyCodeEditor lsp={false} path="post.js" content={draft.post_response_script ?? ''} root={ws.current?.root_path ?? ''} language="js" readOnly={false} onchange={(v) => setField('post_response_script', v)} />
+            <LazyCodeEditor tokens lsp={false} path="post.js" content={draft.post_response_script ?? ''} root={ws.current?.root_path ?? ''} language="js" readOnly={false} onchange={(v) => setField('post_response_script', v)} />
           </div>
         </div>
       </div>
@@ -1257,100 +1171,53 @@
   </div>
 {/snippet}
 
-
-
-{#if saveOpen}
-  <SaveRequestDialog
-    initialName={draft.name?.trim() || apiClient.tabLabel({ ...draft, name: '' })}
-    initialCollection={saved?.collection_id ?? draft.collectionHint ?? null}
-    onclose={() => (saveOpen = false)}
-    onsave={async (name, collectionId) => !!(await apiClient.saveDraft(name, collectionId))}
-  />
-{/if}
-
-{#if importOpen}
-  <ImportDialog initial="curl" onclose={() => (importOpen = false)} />
-{/if}
-
-{#if codeOpen}
-  <Modal title="Generate code" width={640} onclose={() => (codeOpen = false)}>
-    <div class="code-head">
-      <p class="tab-help">This request as code you can paste into a script. Stored secrets appear as <code>***</code>.</p>
-      <select class="input" value={codeLang} onchange={(e) => (codeLang = (e.currentTarget as HTMLSelectElement).value as CodeLang)} aria-label="Language">
-        {#each CODE_LANGS as l (l.id)}<option value={l.id}>{l.label}</option>{/each}
-      </select>
-    </div>
-    <pre class="code-snippet mono" dir="ltr">{codeSnippet}</pre>
-    {#snippet footer()}
-      <button class="btn" onclick={() => (codeOpen = false)}>Close</button>
-      <button class="btn primary" onclick={() => void copyApiText(codeSnippet, 'code')}><Icon name="copy" size={13} />Copy code</button>
-    {/snippet}
-  </Modal>
-{/if}
-
-{#if cookiesOpen}<CookieJarDialog onclose={() => (cookiesOpen = false)} />{/if}
-
-{#if varsOpen}
-  <Modal title="Session variables" width={560} onclose={() => (varsOpen = false)}>
-    <p class="tab-help">Temporary values for this session only. They override the environment’s values of the same name and are cleared when Otto restarts. Scripts set them with <code>pm.environment.set()</code>.</p>
-    <div class="kv-list">
-      {#each varEntries as [k, v] (k)}
-        <div class="kv-row">
-          <input dir="ltr" class="input kv-key mono" aria-label="Variable name" value={k} onchange={(e) => { e.currentTarget.value = apiClient.renameRuntimeVar(k, e.currentTarget.value); }} />
-          <input dir="ltr" class="input kv-val mono" aria-label="Value of {k}" value={v} oninput={(e) => apiClient.setRuntimeVar(k, (e.currentTarget as HTMLInputElement).value)} />
-          <button class="icon-btn" title="Remove variable" aria-label="Remove variable" onclick={() => apiClient.removeRuntimeVar(k)}><Icon name="x" size={12} /></button>
-        </div>
-      {/each}
-      <div class="kv-row">
-        <input dir="ltr" class="input kv-key mono" placeholder="base_url" aria-label="New variable name" bind:value={newVarKey} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) addVar(); }} />
-        <input dir="ltr" class="input kv-val mono" placeholder="https://api.example.com" aria-label="New variable value" bind:value={newVarVal} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) addVar(); }} />
-        <button class="icon-btn" title="Add variable" aria-label="Add variable" onclick={addVar}><Icon name="plus" size={12} /></button>
-      </div>
-    </div>
-    {#snippet footer()}
-      <button class="btn primary" onclick={() => (varsOpen = false)}>Done</button>
-    {/snippet}
-  </Modal>
-{/if}
-
 <style>
   .builder { display: flex; flex-direction: column; min-height: 0; gap: 10px; container-type: inline-size; }
   .request-head:not(.compact) { padding: 10px 16px 14px; background: var(--surface); border-block-end: 1px solid var(--separator); }
-  .request-head:not(.compact) .url-layer { block-size: 38px; line-height: 36px; font-size: var(--fs-m); }
-  .request-head:not(.compact) :is(.kind, .method, .send, .stop) { block-size: 38px; font-size: var(--fs-m); }
-  .request-head:not(.compact) .method { inline-size: 102px; color: var(--accent-text); font-weight: 600; background: var(--accent-soft); }
+  .request-head:not(.compact) .url-layer { block-size: 34px; line-height: 32px; font-size: var(--fs-m); }
+  .request-head:not(.compact) :is(.kind, .method) { block-size: 34px; font-size: var(--fs-m); }
+  .request-head:not(.compact) :is(.send, .stop) { block-size: 36px; font-size: var(--fs-m); }
   .parts.compact { margin-block-start: 10px; }
-  .name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .name-input { text-overflow: ellipsis; flex: 0 1 auto; min-width: 80px; max-width: 60%; height: 32px; padding: 0 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xl); font-weight: 600; }
-  .compact .name-input { width: auto; flex: 1; }
+  .name-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .name-input { text-overflow: ellipsis; flex: 1; min-width: 80px; height: 32px; padding: 0 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xl); font-weight: 600; }
   .name-input:hover { border-color: var(--border); }
   .name-input:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); background: var(--surface-2); }
   .name-input::placeholder { color: var(--text-dim); }
-  .where { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .where-btn { border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; padding: 2px 6px; cursor: pointer; font-family: inherit; }
-  .where-btn:hover { color: var(--text); background: var(--hover); border-color: var(--border); }
-  .where-btn:focus-visible { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 2px var(--accent-soft-strong); }
-  .trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .edited { flex: none; color: var(--warning); }
-  .urlbar { display: flex; gap: 6px; align-items: stretch; }
-  .kind, .method { height: 32px; border-radius: var(--radius-s); border: 1px solid var(--control-border); background: var(--surface-2); color: var(--text); font-size: var(--fs-s); font-weight: 600; padding: 0 6px; cursor: pointer; flex-shrink: 0; }
+  .urlbar { display: flex; gap: 8px; align-items: stretch; }
+  /* Method and URL are one field: one border, one focus ring. */
+  .url-box { display: flex; flex: 1; min-width: 0; border: 1px solid var(--control-border); border-radius: var(--radius-m); background: var(--surface); }
+  .url-box:has(.url-input:focus) { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
+  /* A native menu as wide as its word, not as its longest option. */
+  .pick { position: relative; display: flex; flex-shrink: 0; }
+  .pick > :global(svg) { position: absolute; inset-block-start: calc(50% - 6px); inset-inline-end: 8px; pointer-events: none; }
+  .kind, .method { appearance: none; inline-size: calc(var(--chars) * 1ch + 36px); max-inline-size: 100%; height: 30px; border: 0; border-inline-end: 1px solid var(--separator); border-start-start-radius: var(--radius-m); border-end-start-radius: var(--radius-m); background: transparent; color: var(--text); font-size: var(--fs-s); font-weight: 600; padding: 0; padding-inline: 10px 24px; cursor: pointer; }
   .kind { font-weight: 500; }
+  .pick + .pick .method { border-radius: 0; }
+  :is(.kind, .method):focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .method { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .url-wrap { position: relative; flex: 1; min-width: 0; }
-  .url-layer { height: 32px; line-height: 30px; padding: 0 10px; font-family: var(--font-mono); font-size: var(--fs-s); letter-spacing: 0; white-space: pre; overflow: hidden; border: 1px solid transparent; border-radius: var(--radius-s); box-sizing: border-box; }
-  .url-input { width: 100%; border-color: var(--control-border); background: transparent; color: var(--text); position: relative; z-index: 1; }
-  .url-input:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
+  .url-layer { height: 30px; line-height: 28px; padding: 0 10px; font-family: var(--font-mono); font-size: var(--fs-s); letter-spacing: 0; white-space: pre; overflow: hidden; border: 1px solid transparent; box-sizing: border-box; }
+  /* The layer below draws the text (a variable needs its own colour, which an
+     input can't give part of its value); the input adds the caret, the
+     selection and the placeholder. */
+  .url-input { width: 100%; background: transparent; color: transparent; caret-color: var(--text); position: relative; z-index: 1; }
+  .url-input:focus { outline: none; }
+  .url-input::selection { color: transparent; background: var(--accent-soft-strong); }
   .url-input::placeholder { color: var(--text-dim); }
-  .url-highlight { position: absolute; inset: 0; z-index: 0; color: transparent; background: var(--surface-2); pointer-events: none; }
-  .url-highlight .var { background: var(--accent-soft); border-radius: var(--radius-s); }
-  .url-highlight .var.missing { background: var(--warning-soft); }
-  .send { height: 32px; padding: 0 16px; flex-shrink: 0; }
+  .url-highlight { position: absolute; inset: 0; z-index: 0; color: var(--text); pointer-events: none; }
+  .url-highlight .var { color: var(--success); background: var(--success-soft); border-radius: var(--radius-s); }
+  .url-highlight .var.missing { color: var(--warning); background: var(--warning-soft); }
+  .send { height: 32px; padding: 0 18px; flex-shrink: 0; }
   .stop { height: 32px; flex-shrink: 0; }
+  /* All seven tabs show at an ordinary pane width: tight, evenly spaced, and
+     the words after Body, Auth and Settings shrink to a dot when it is narrow. */
+  .parts:not(.compact) :global(.otabs) { margin-inline: -8px; }
+  .parts :global(.otab) { padding-inline: 8px; }
   .tip, .tab-help { margin: 0; font-size: var(--fs-s); line-height: 1.45; color: var(--text-dim); }
   .tab-help.inline { display: inline; }
-  .full-url { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 6px 0; border-block-end: 1px solid var(--separator); }
+  .full-url { min-width: 0; }
   .full-url-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .full-url-label { font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
+  .full-url-label { inline-size: fit-content; padding: 4px 8px; font-size: var(--fs-s); color: var(--text-dim); cursor: pointer; }
   .full-url-text { display: block; max-height: 120px; overflow-y: auto; font-size: var(--fs-s); line-height: 1.45; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
   .full-url-var { color: var(--accent-text); }
   code { font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text); }
@@ -1409,29 +1276,28 @@
   .set-select { min-width: 0; max-width: min(300px, 100%); }
   .set-unit { font-size: var(--fs-xs); color: var(--text-dim); }
   .ws-setting .section-title { margin: 6px 0 8px; }
-  .code-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 8px; }
-  .code-head .tab-help { flex: 1; }
-  .code-snippet { margin: 0; max-height: 360px; overflow: auto; white-space: pre; line-height: 1.5; padding: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); user-select: text; }
   @container (max-width: 560px) {
     .kv-key, .kv-val { flex: 1 1 0; min-width: 0; }
     .kv-head > span:not(.kv-type-h):not(.kv-x-h) { flex: 1 1 0; min-width: 0; }
     .field-row { flex-wrap: wrap; }
     .field-row > label, .field-spacer { width: 100%; }
-    .name-row { flex-wrap: wrap; row-gap: 2px; }
-    .name-row .grow { display: none; }
-    .name-input { flex: 1 1 0; max-width: none; }
-    .where { order: 3; flex: 1 1 100%; }
+  }
+  @container (max-width: 480px) {
+    .parts :global(:is(#api-req-tab-body, #api-req-tab-auth, #api-req-tab-settings) .otab-count) { inline-size: 6px; block-size: 6px; overflow: hidden; border-radius: 50%; background: var(--text-dim); text-indent: 12px; }
+  }
+  @container (max-width: 400px) {
+    .parts :global(.otab) { padding-inline: 4px; gap: 4px; }
   }
   @container (max-width: 510px) {
     .urlbar { flex-wrap: wrap; }
-    .url-wrap { flex: 1 1 100%; order: 3; }
-    .send { margin-inline-start: auto; padding: 0 12px; }
-    .kind { max-inline-size: 42%; }
-    .request-head:not(.compact) .method { inline-size: 90px; }
+    .url-box { flex: 1 1 100%; }
+    .send { flex: 1; }
+    .pick:has(.kind) { max-inline-size: 42%; }
   }
   @media (max-width: 640px), (pointer: coarse) {
-    .request-head:not(.compact) :is(.name-input, button, .url-layer, select) { min-block-size: 44px; }
+    .request-head:not(.compact) :is(button, .url-layer, select) { min-block-size: 44px; }
     .request-head:not(.compact) :global(.icon-btn) { min-inline-size: 44px; }
+    .full-url-label { padding-block: 14px; }
     .request-head:not(.compact) .url-layer { line-height: 42px; }
     .request-head:not(.compact) { padding: 6px 12px 12px; gap: 6px; }
   }

@@ -18,7 +18,7 @@
 <p class="tab-help">Notes for whoever uses this request next, in Markdown. Saved with the request and exported to OpenAPI and Postman.</p>
 <div class="docs-pane" class:compact>
   <div class="docs-edit">
-    <LazyCodeEditor lsp={false} wrap path="docs.md" content={docs} {root} language="md" readOnly={false} {onchange} />
+    <LazyCodeEditor tokens lsp={false} wrap path="docs.md" content={docs} {root} language="md" readOnly={false} {onchange} />
   </div>
   {#if !compact}
     <div class="docs-preview md-body" aria-label="Docs preview">

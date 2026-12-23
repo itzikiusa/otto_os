@@ -118,7 +118,7 @@ export interface LagAlert {
   current_lag?: number;
 }
 
-/** The per-cluster views, in tab order (BrokersPage + the embedded ClusterViewer).
+/** The per-cluster views, in tab order (ClusterViewer).
  *  `ClusterView` is defined beside the brokers store (lib/), which the agent
  *  UI commands share. */
 export type { ClusterView };
