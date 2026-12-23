@@ -151,7 +151,10 @@ test('real linked worktree opens and registers its own tab without switching the
   const before = execFileSync('git', ['-C', repoDir, 'branch', '--show-current'], {encoding: 'utf8'}).trim();
   execFileSync('git', ['-C', repoDir, 'worktree', 'add', '-b', 'review/linked-checkout', worktreePath]);
   await openRepo(page);
-  await page.getByRole('button', {name: /^Worktrees/}).click();
+  // The section opens by itself once a second worktree is listed.
+  const section = page.getByRole('button', {name: /^Worktrees/});
+  await expect(section).toContainText('2');
+  if (await section.getAttribute('aria-expanded') !== 'true') await section.click();
   const row = page.locator('.ref-row.is-worktree').filter({hasText: 'review/linked-checkout'});
   await expect(row).toBeVisible();
   await row.click();
@@ -230,7 +233,8 @@ test('creating a branch from a selected commit keeps that SHA while HEAD moves b
   execFileSync('git', ['-C', repoDir, 'commit', '--allow-empty', '-qm', 'Head moved while branch dialog stayed open']);
   await dialog.getByRole('button', {name: 'Create', exact: true}).click();
   await expect(dialog).toHaveCount(0);
-  await expect.poll(() => execFileSync('git', ['-C', repoDir, 'rev-parse', 'review/pinned-selection'], {encoding: 'utf8'}).trim()).toBe(secondSha);
+  // The dialog closes before git has made the branch; an error would end the poll.
+  await expect.poll(() => execFileSync('git', ['-C', repoDir, 'for-each-ref', '--format=%(objectname)', 'refs/heads/review/pinned-selection'], {encoding: 'utf8'}).trim()).toBe(secondSha);
 });
 
 test('local review disambiguates equal local and remote branch names', async ({page}) => {
