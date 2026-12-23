@@ -4,7 +4,7 @@ use crate::verifier::eval::{cwe_to_mask, AbstractValue};
 use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
 /// Splits a callee into `(receiver, name)` at the last top-level `.`, `->` or `::`.
-pub(super) fn split_callee(func_txt: &str) -> (&str, &str) {
+pub(crate) fn split_callee(func_txt: &str) -> (&str, &str) {
     let f = strip_template(func_txt.trim());
     let bytes = f.as_bytes();
     let mut depth = 0i32;
@@ -58,7 +58,7 @@ pub(super) fn strip_template(s: &str) -> &str {
 }
 
 /// Name of a free (non-member) function call: `system`, `::system`, `std::system`.
-pub(super) fn free_name(func_txt: &str) -> Option<&str> {
+pub(crate) fn free_name(func_txt: &str) -> Option<&str> {
     let f = func_txt.trim();
     let f = f.strip_prefix("::").unwrap_or(f);
     let f = f.strip_prefix("std::").unwrap_or(f);
@@ -199,7 +199,7 @@ pub(super) fn extract_template_arg(s: &str) -> Option<&str> {
 }
 
 /// True when `ty` is an explicitly numeric or boolean C/C++ scalar type (never `string`).
-pub(super) fn is_numeric_cpp_type(ty: &str) -> bool {
+pub(crate) fn is_numeric_cpp_type(ty: &str) -> bool {
     let norm: String = ty
         .split_whitespace()
         .filter(|tok| !matches!(*tok, "const" | "volatile"))

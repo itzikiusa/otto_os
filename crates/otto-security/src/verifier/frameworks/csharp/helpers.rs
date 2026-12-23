@@ -208,6 +208,14 @@ pub(super) fn is_interpolated_literal(raw: Option<&&str>) -> bool {
     })
 }
 
+/// `api/items/{id}`, `/v1/find?q=`: the client puts its own server in front. The first folder is
+/// fixed, so nothing behind it can name another server.
+fn is_relative_address(text: &str) -> bool {
+    let fixed = text.split(['{', '"']).next().unwrap_or("");
+    let fixed = fixed.strip_prefix('/').unwrap_or(fixed);
+    fixed.find('/').is_some_and(|at| at > 0) && !fixed.contains([':', '\\'])
+}
+
 /// True when the raw URL expression starts with a fixed `http://host/` or `https://host/`
 /// prefix (or `string.Format("https://host/...", ...)`) — dynamic path/query segments on a
 /// compile-time-constant host are not SSRF.
@@ -232,7 +240,7 @@ pub(super) fn is_fixed_host_url(raw: Option<&&str>) -> bool {
         .strip_prefix("https://")
         .or_else(|| after_quote.strip_prefix("http://"));
     let Some(rest) = rest else {
-        return false;
+        return is_relative_address(after_quote);
     };
     let Some(slash) = rest.find('/') else {
         return false;

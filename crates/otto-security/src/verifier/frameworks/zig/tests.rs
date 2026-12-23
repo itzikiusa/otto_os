@@ -21,7 +21,7 @@ fn cwes(src: &str) -> Vec<&'static str> {
     detected(src).into_iter().map(|(_, c)| c).collect()
 }
 
-fn line_args(src: &str, line: u64, mask: u16) -> Vec<AbstractValue> {
+fn line_args(src: &str, line: u64, mask: u32) -> Vec<AbstractValue> {
     analyze_zig_framework_source(src)
         .into_iter()
         .filter(|((s, e), _)| line >= *s && line <= *e)

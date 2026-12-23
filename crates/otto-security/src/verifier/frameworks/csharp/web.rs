@@ -14,6 +14,23 @@ const RULE_REDIRECT: &str = "otto.verifier.csharp.open-redirect";
 const RULE_PATH: &str = "otto.verifier.csharp.path-traversal";
 const RULE_CODE: &str = "otto.verifier.csharp.code-injection";
 
+/// Web Forms controls whose `Text` / `Caption` goes into the page as it is. `name` is lower case.
+pub(crate) fn is_unencoded_control(ty: &str, name: &str) -> bool {
+    matches!(
+        ty,
+        "Label"
+            | "Literal"
+            | "HyperLink"
+            | "LinkButton"
+            | "Table"
+            | "Calendar"
+            | "TableCell"
+            | "CheckBox"
+            | "RadioButton"
+            | "LiteralControl"
+    ) || (ty.is_empty() && (name.starts_with("lbl") || name.starts_with("lit")))
+}
+
 /// Matches ASP.NET Core, WebForms, Razor/Blazor, Nancy, Carter, FastEndpoints, ServiceStack,
 /// OpenRasta, Giraffe/Suave, Playwright/PuppeteerSharp, template engines, and script eval sinks.
 pub(super) fn match_cs_web(
@@ -123,7 +140,48 @@ fn match_cs_web_response(
                 SinkArgScope::Index(1),
             );
         }
-        "Raw" if seg == "Html" || recv.ends_with("HtmlHelper") => {
+        // `Response.AddHeader("Location", url)`, `Response.Headers.Append("Location", url)`.
+        "AddHeader"
+        | "AppendHeader"
+        | "Add"
+        | "Append"
+        | "Set"
+        | "SetCommaSeparatedValues"
+        | "AppendCommaSeparatedValues"
+            if (is_response_receiver(recv) || seg == "Headers")
+                && raw_args.first().is_some_and(|k| {
+                    k.trim().trim_matches('"').eq_ignore_ascii_case("location")
+                }) =>
+        {
+            return hit(
+                "CWE-601",
+                RULE_REDIRECT,
+                "Tainted URL is sent in a Location header.",
+                SinkArgScope::Index(1),
+            );
+        }
+        // Runs any page of the site without the checks of its URL.
+        "Transfer" | "TransferRequest" if seg == "Server" => {
+            return hit(
+                "CWE-601",
+                RULE_REDIRECT,
+                "Tainted URL reaches Server.Transfer.",
+                SinkArgScope::Index(0),
+            );
+        }
+        "CompileAssemblyFromSource" => {
+            return hit(
+                "CWE-94",
+                RULE_CODE,
+                "Tainted source code is compiled.",
+                SinkArgScope::All,
+            );
+        }
+        "Raw"
+            if seg.eq_ignore_ascii_case("html")
+                || recv.ends_with("HtmlHelper")
+                || recv_type.is_some_and(|t| t.ends_with("HtmlHelper")) =>
+        {
             return hit(
                 "CWE-79",
                 RULE_XSS,
@@ -205,7 +263,11 @@ fn match_cs_web_response(
         }
         _ => {}
     }
-    if is_ctor_of(func_txt, m, &["HtmlString", "MarkupString"]) {
+    if is_ctor_of(
+        func_txt,
+        m,
+        &["HtmlString", "MvcHtmlString", "MarkupString"],
+    ) {
         return hit(
             "CWE-79",
             RULE_XSS,

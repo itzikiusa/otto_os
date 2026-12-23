@@ -152,28 +152,35 @@ pub(crate) fn is_rust_source_param(param_type: &str) -> bool {
     RAW_EXTRACTORS.contains(&name)
 }
 
+const WARP_FILTERS: &[&str] = &[
+    "warp::query",
+    "warp::path::param",
+    "warp::path::tail",
+    "warp::path::full",
+    "warp::header",
+    "warp::body::json",
+    "warp::body::form",
+    "warp::body::bytes",
+    "warp::body::stream",
+    "warp::cookie",
+    "warp::filters::query",
+    "warp::filters::header",
+    "warp::filters::body",
+    "warp::filters::cookie",
+];
+
+/// A warp filter chain that extracts part of the request.
+pub(crate) fn is_warp_input_filter(chain: &str) -> bool {
+    let chain = normalize(chain);
+    WARP_FILTERS.iter().any(|filter| chain.contains(filter))
+}
+
 /// Call-expression sources: request accessors (Actix, Ntex, Poem, Salvo, Tide, Hyper, Rouille,
 /// Tonic, Volo, Viz, Dropshot, Trillium, Thruster, Iron, Nickel), Warp filters, Gotham
 /// extractors, Rocket cookie jars, multipart. Never `std::env::var` / `env::args`.
 pub(crate) fn is_rust_source_call(func_txt: &str, mname: &str) -> bool {
     let f = normalize(func_txt);
     let mname = resolve(&f, mname);
-    const WARP_FILTERS: &[&str] = &[
-        "warp::query",
-        "warp::path::param",
-        "warp::path::tail",
-        "warp::path::full",
-        "warp::header",
-        "warp::body::json",
-        "warp::body::form",
-        "warp::body::bytes",
-        "warp::body::stream",
-        "warp::cookie",
-        "warp::filters::query",
-        "warp::filters::header",
-        "warp::filters::body",
-        "warp::filters::cookie",
-    ];
     if WARP_FILTERS.iter().any(|p| f.starts_with(p))
         || f.starts_with("rouille::input::")
         || f == "post_input"

@@ -24,7 +24,7 @@ pub(crate) fn svelte_sanitizer_mask(
     func_txt: &str,
     mname: &str,
     imports: &HashSet<String>,
-) -> Option<u16> {
+) -> Option<u32> {
     let c = SvelteCallee::parse(func_txt);
     let m = if mname.is_empty() { c.method() } else { mname };
     let recv_lower = c.recv().to_ascii_lowercase();

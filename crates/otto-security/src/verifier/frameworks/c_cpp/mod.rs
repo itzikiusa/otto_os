@@ -47,6 +47,7 @@ pub(crate) use self::catalog::{
     CATALOG_CPP_FRAMEWORKS, CATALOG_CPP_LIBS, CATALOG_C_FRAMEWORKS, CATALOG_C_LIBS,
     CATALOG_FRAMEWORKS,
 };
+pub(crate) use self::helpers::{free_name, is_numeric_cpp_type, split_callee};
 pub(crate) use self::sanitizers::{
     c_sanitizer_input_index, c_sanitizer_mask, is_c_path_normalizer,
 };

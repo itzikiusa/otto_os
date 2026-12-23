@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use tree_sitter::Node;
 
-use super::{AbstractValue, Env, CWE_MASK_CRLF, CWE_MASK_XSS, MAX_PREPASS_NODES};
+use super::{is_numeric_type, AbstractValue, Env, CWE_MASK_CRLF, CWE_MASK_XSS, MAX_PREPASS_NODES};
 
 /// Tracks per-method OWASP-sound XXE hardening state on JDK XML factories
 /// (`DocumentBuilderFactory`, `SAXParserFactory`, `XMLInputFactory`) and derived parsers.
@@ -26,6 +26,12 @@ pub(super) struct JavaXxeFactoryState {
     no_ext_general: HashSet<String>,
     no_ext_param: HashSet<String>,
     safe_yaml_instances: HashSet<String>,
+    no_external_dtd: HashSet<String>,
+    /// Transformer factories (and their transformers) that fetch no DTDs, and no stylesheets.
+    no_transform_dtd: HashSet<String>,
+    no_stylesheets: HashSet<String>,
+    /// Factories with secure processing, which also stops extension functions.
+    secure_processing: HashSet<String>,
 }
 
 impl JavaXxeFactoryState {
@@ -50,6 +56,95 @@ impl JavaXxeFactoryState {
         self.no_ext_general.remove(var);
         self.no_ext_param.remove(var);
         self.safe_yaml_instances.remove(var);
+        self.no_external_dtd.remove(var);
+        self.no_transform_dtd.remove(var);
+        self.no_stylesheets.remove(var);
+        self.secure_processing.remove(var);
+    }
+
+    /// Readers without `disallow-doctype-decl` need all three: no general entities, no parameter
+    /// entities and no external DTD.
+    pub(super) fn apply_reader_feature(&mut self, var: &str, key: &str, off: bool) {
+        let set = if key.contains("external-general-entities") {
+            &mut self.no_ext_general
+        } else if key.contains("external-parameter-entities") {
+            &mut self.no_ext_param
+        } else if key.contains("load-external-dtd") {
+            &mut self.no_external_dtd
+        } else {
+            return;
+        };
+        if off {
+            set.insert(var.to_owned());
+            if self.no_ext_general.contains(var)
+                && self.no_ext_param.contains(var)
+                && self.no_external_dtd.contains(var)
+            {
+                self.safe_factories.insert(var.to_owned());
+            }
+        } else {
+            set.remove(var);
+            self.safe_factories.remove(var);
+        }
+    }
+
+    /// `setAttribute(ACCESS_EXTERNAL_DTD, "")` and friends. Secure processing sets both.
+    pub(super) fn apply_transformer_config(
+        &mut self,
+        var: &str,
+        key: &str,
+        value: Option<&AbstractValue>,
+        always: bool,
+    ) {
+        let key = key.to_ascii_lowercase().replace('_', "");
+        let empty = matches!(value, Some(AbstractValue::ConstStr(v)) if v.is_empty());
+        let secure = key.contains("secure-processing") || key.contains("featuresecureprocessing");
+        let on = always && (empty || (secure && value == Some(&AbstractValue::ConstBool(true))));
+        for (set, name) in [
+            (&mut self.no_transform_dtd, "accessexternaldtd"),
+            // `…stylesheet` for transformers, `…schema` for schema factories.
+            (&mut self.no_stylesheets, "accessexternals"),
+        ] {
+            if secure || key.contains(name) {
+                if on {
+                    set.insert(var.to_owned());
+                } else {
+                    set.remove(var);
+                }
+            }
+        }
+        if secure {
+            if on {
+                self.secure_processing.insert(var.to_owned());
+            } else {
+                self.secure_processing.remove(var);
+            }
+        }
+    }
+
+    pub(super) fn is_secure_processing(&self, var: &str) -> bool {
+        self.secure_processing.contains(var)
+    }
+
+    /// A factory class that hardens what it creates.
+    pub(super) fn harden_transformer(&mut self, var: &str) {
+        self.no_transform_dtd.insert(var.to_owned());
+        self.no_stylesheets.insert(var.to_owned());
+    }
+
+    /// `tf` reads no external DTDs and, when it reads a stylesheet, no other stylesheets.
+    pub(super) fn is_safe_transformer(&self, var: &str, reads_stylesheet: bool) -> bool {
+        self.no_transform_dtd.contains(var)
+            && (!reads_stylesheet || self.no_stylesheets.contains(var))
+    }
+
+    /// `Transformer t = tf.newTransformer()`.
+    pub(super) fn inherit_transformer(&mut self, from: &str, to: &str) {
+        for set in [&mut self.no_transform_dtd, &mut self.no_stylesheets] {
+            if set.contains(from) {
+                set.insert(to.to_owned());
+            }
+        }
     }
 
     pub(super) fn apply_config(
@@ -196,7 +291,13 @@ pub(crate) fn is_nontrivial_base_prefix(val: &AbstractValue, raw_text: &str) -> 
             {
                 return false;
             }
-            compact.ends_with("+path.sep")
+            // `"/home/" + user + "/public/"`
+            let last = compact.rsplit('+').next().unwrap_or("");
+            (compact.contains('+')
+                && last.len() > 3
+                && (last.ends_with("/\"") || last.ends_with("/'"))
+                && last.starts_with(['"', '\'']))
+                || compact.ends_with("+path.sep")
                 || compact.ends_with("+os.sep")
                 || compact.ends_with("+os.path.sep")
                 || compact.ends_with("+File.separator")
@@ -210,7 +311,7 @@ pub(crate) fn is_nontrivial_base_prefix(val: &AbstractValue, raw_text: &str) -> 
 
 /// Returns the CWE bitmask sanitized by standard JDK (`URLEncoder`) or framework/library
 /// security encoders (strictly exact known receivers, never bare names or loose suffixes).
-pub(super) fn standard_sanitizer_mask(obj_txt: &str, mname: &str) -> Option<u16> {
+pub(super) fn standard_sanitizer_mask(obj_txt: &str, mname: &str) -> Option<u32> {
     let obj = obj_txt.trim();
     if mname == "encode"
         && super::super::frameworks::java::is_exact_class_receiver(obj, "URLEncoder")
@@ -368,78 +469,77 @@ pub(super) fn imports_conflict_with_class(
     extract_java_package(caller_src) != target_pkg
 }
 
+/// Declarations of `kind` called `name` below `root`, last one first. Goes from the places where the
+/// text has the name: walking the whole tree for every call took most of the time on large files.
+fn declarations_named<'a, 'n>(
+    root: Node<'a>,
+    source: &'a str,
+    kind: &'n str,
+    name: &'n str,
+) -> impl Iterator<Item = Node<'a>> + use<'a, 'n> {
+    let start = root.start_byte();
+    let text = source.get(root.byte_range()).unwrap_or("");
+    // The words around the name rule out nearly every place. Finding the node of a place takes long
+    // in a large file, so that is only done for what can be a declaration.
+    let is_class = kind == "class_declaration";
+    let declares = |at: &usize| {
+        let before = text[..*at].trim_end();
+        let after = &text[*at + name.len()..];
+        if is_class {
+            (before.len() < *at && before.ends_with("class"))
+                || before.ends_with("*/")
+                || before
+                    .rsplit('\n')
+                    .next()
+                    .is_some_and(|line| line.contains("//"))
+        } else {
+            let after = after.trim_start();
+            after.starts_with('(') || after.starts_with('/')
+        }
+    };
+    let places: Vec<usize> = if name.is_empty() {
+        Vec::new()
+    } else {
+        memchr::memmem::find_iter(text.as_bytes(), name.as_bytes())
+            .filter(declares)
+            .collect()
+    };
+    places.into_iter().rev().filter_map(move |at| {
+        let at = start + at;
+        let id = root.named_descendant_for_byte_range(at, at + name.len())?;
+        let owner = id.parent()?;
+        (id.byte_range() == (at..at + name.len())
+            && owner.kind() == kind
+            && owner.child_by_field_name("name") == Some(id))
+        .then_some(owner)
+    })
+}
+
 pub(super) fn find_class_in_tree<'a>(
     root: Node<'a>,
     source: &'a str,
     class_name: &str,
 ) -> Option<Node<'a>> {
-    let mut stack = vec![root];
-    let mut visited = 0usize;
-    while let Some(cur) = stack.pop() {
-        visited += 1;
-        if visited > MAX_PREPASS_NODES {
-            return None;
-        }
-        if cur.kind() == "class_declaration" {
-            let cname = cur
-                .child_by_field_name("name")
-                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-                .unwrap_or("");
-            if cname == class_name {
-                return Some(cur);
-            }
-        }
-        let mut cursor = cur.walk();
-        for ch in cur.named_children(&mut cursor) {
-            stack.push(ch);
-        }
-    }
-    None
+    declarations_named(root, source, "class_declaration", class_name).next()
 }
 
+/// The only method of that name and number of parameters. None when there are two.
 pub(super) fn find_method_in_tree<'a>(
     root: Node<'a>,
     source: &'a str,
     name: &str,
     arity: usize,
 ) -> Option<Node<'a>> {
-    let mut stack = vec![root];
-    let mut matched: Option<Node<'a>> = None;
-    let mut visited = 0usize;
-    while let Some(cur) = stack.pop() {
-        visited += 1;
-        if visited > MAX_PREPASS_NODES {
-            return None;
-        }
-        if cur.kind() == "method_declaration" {
-            let mname = cur
-                .child_by_field_name("name")
-                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-                .unwrap_or("");
-            if mname == name {
-                let param_count = cur
-                    .child_by_field_name("parameters")
-                    .map(|p| {
-                        let mut pc = p.walk();
-                        p.named_children(&mut pc)
-                            .filter(|c| matches!(c.kind(), "formal_parameter" | "spread_parameter"))
-                            .count()
-                    })
-                    .unwrap_or(0);
-                if param_count == arity {
-                    if matched.is_some() {
-                        return None;
-                    }
-                    matched = Some(cur);
-                }
-            }
-        }
-        let mut cursor = cur.walk();
-        for ch in cur.named_children(&mut cursor) {
-            stack.push(ch);
-        }
-    }
-    matched
+    let mut found = declarations_named(root, source, "method_declaration", name).filter(|m| {
+        let count = m.child_by_field_name("parameters").map_or(0, |p| {
+            p.named_children(&mut p.walk())
+                .filter(|c| matches!(c.kind(), "formal_parameter" | "spread_parameter"))
+                .count()
+        });
+        count == arity
+    });
+    let method = found.next()?;
+    found.next().is_none().then_some(method)
 }
 
 pub(super) fn has_class_body(node: Node<'_>) -> Option<Node<'_>> {
@@ -456,6 +556,7 @@ pub(super) fn clear_var_to_unknown(name: &str, env: &mut Env) {
     }
     env.vars.insert(name.to_owned(), AbstractValue::Unknown);
     env.normalized_vars.remove(name);
+    env.url_facts.remove(name);
     env.obj_concrete.remove(name);
     env.lists.remove(name);
     env.maps.remove(name);
@@ -525,6 +626,32 @@ pub(super) fn bind_class_fields(
     }
 }
 
+/// What the parameter `param` holds when it is given `value`. A number or a date holds no text.
+fn given_to(param: Node<'_>, source: &str, value: &AbstractValue) -> AbstractValue {
+    let ty = param
+        .child_by_field_name("type")
+        .and_then(|t| t.utf8_text(source.as_bytes()).ok())
+        .unwrap_or("");
+    let is_date = matches!(
+        ty,
+        "Date"
+            | "Calendar"
+            | "Duration"
+            | "Instant"
+            | "LocalDate"
+            | "LocalDateTime"
+            | "LocalTime"
+            | "OffsetDateTime"
+            | "ZonedDateTime"
+    );
+    let is_one =
+        param.kind() == "formal_parameter" && param.child_by_field_name("dimensions").is_none();
+    if value.is_any_tainted() && is_one && (is_date || is_numeric_type(ty)) {
+        return AbstractValue::Clean;
+    }
+    value.clone()
+}
+
 pub(super) fn bind_callee_params(
     target: Node<'_>,
     callee_src: &str,
@@ -564,7 +691,8 @@ pub(super) fn bind_callee_params(
                 callee_env.var_types.insert(name.clone(), ty);
             }
             if let Some(arg_val) = args.get(idx) {
-                callee_env.vars.insert(name.clone(), arg_val.clone());
+                let given = given_to(ch, callee_src, arg_val);
+                callee_env.vars.insert(name.clone(), given);
             }
             if let Some(arg_node) = caller_arg_nodes.get(idx) {
                 if arg_node.kind() == "identifier" {
@@ -620,7 +748,9 @@ pub(super) fn bind_callee_params_simple(
                 callee_env.var_types.insert(name.clone(), ty);
             }
             if let Some(arg_val) = args.get(idx) {
-                callee_env.vars.insert(name, arg_val.clone());
+                callee_env
+                    .vars
+                    .insert(name, given_to(ch, callee_src, arg_val));
             }
         }
         idx += 1;
