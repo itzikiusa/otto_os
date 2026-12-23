@@ -1602,6 +1602,62 @@ async fn a_spoofed_workspace_never_selects_an_auto_approve_rule() {
     }
 }
 
+/// An API request that goes through a Kubernetes cluster needs the tool that
+/// reaches pods: `api_execute` alone is no way around it for an outside
+/// client. (An Otto session may always ask for that tool; a person approves.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_api_call_through_a_cluster_needs_the_pod_tool() {
+    let d = boot().await;
+    let mut ids = Vec::new();
+    for route in [
+        Value::Null,
+        json!({"cluster_id": "c1", "namespace": "shop", "kind": "service", "name": "orders", "port": 8080}),
+    ] {
+        let (st, saved) = d
+            .send(
+                "POST",
+                &d.human,
+                "/workspaces/ws1/api-client/requests",
+                Some(
+                    json!({"name": "Orders", "method": "GET", "k8s_route": route,
+                            "url": "http://orders.shop.svc.cluster.local:8080/"}),
+                ),
+            )
+            .await;
+        assert!((200..300).contains(&st), "{st}: {saved}");
+        ids.push(saved["id"].as_str().unwrap().to_string());
+    }
+    let call = |id: &str| json!({"workspace_id": "ws1", "request_id": id});
+    let dry = json!({"dry_run": true});
+
+    let (st, minted) = d
+        .send(
+            "POST",
+            &d.human,
+            "/mcp/tokens",
+            Some(json!({"label": "outside", "scope": {"allow_writes": true}})),
+        )
+        .await;
+    assert_eq!(st, 200, "{minted}");
+    let outside = minted["token"].as_str().unwrap().to_string();
+
+    enable_tools(&d, &["api_execute"]).await;
+    let direct = invoke_as(&d, &outside, "api_execute", call(&ids[0]), dry.clone()).await;
+    assert_ne!(direct["decision"], "denied", "{direct}");
+    let routed = invoke_as(&d, &outside, "api_execute", call(&ids[1]), dry.clone()).await;
+    assert_eq!(routed["decision"], "denied", "{routed}");
+    assert!(routed.to_string().contains("k8s_pod_http"), "{routed}");
+    // The session's own call is not refused, and it waits for a person.
+    let ask = json!({"wait_seconds": 0});
+    let own = invoke_as(&d, &d.agent, "api_execute", call(&ids[1]), ask).await;
+    assert_eq!(own["decision"], "pending_approval", "{own}");
+    assert_ne!(own["executed"], true, "{own}");
+
+    enable_tools(&d, &["api_execute", "k8s_pod_http"]).await;
+    let routed = invoke_as(&d, &outside, "api_execute", call(&ids[1]), dry).await;
+    assert_ne!(routed["decision"], "denied", "{routed}");
+}
+
 /// S5-301: a session in ws1 naming a ws2 workflow / scheduled task by bare
 /// id (no `workspace_id`) is never covered by a ws1 rule — the object is
 /// looked up and its OWN workspace keys the decision and the approval card.

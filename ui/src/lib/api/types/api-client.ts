@@ -1,6 +1,7 @@
 // Contract mirror: api-client. Part of lib/api/types (see ../types.ts, the barrel).
 // Mirrors docs/contracts/api.md + ws.md — change them together.
 
+import type { MessageSettings } from './api-message';
 import type {
   Id,
 } from './core';
@@ -58,13 +59,29 @@ export interface ApiRequestExtras {
   grpc?: {proto: string; method: string};
   v: number;
   /** Transport kind; absent = http. */
-  transport?: 'http' | 'sse' | 'websocket' | 'grpc';
+  transport?: 'http' | 'sse' | 'websocket' | 'grpc' | 'message';
+  /** A message to a broker (`transport: "message"`); its body is the request's. */
+  message?: MessageSettings;
   /** GraphQL variables, raw JSON text as authored. */
   graphql_variables?: string;
   /** Request docs, markdown. */
   docs_md?: string;
   scripts?: { pre?: string; post?: string };
-  settings?: { timeout_ms?: number | null; follow_redirects?: boolean; tls_verify?: boolean };
+  /** `send_direct`: not through the environment's Kubernetes route. */
+  settings?: { timeout_ms?: number | null; follow_redirects?: boolean; tls_verify?: boolean; send_direct?: boolean };
+}
+
+export type K8sRouteKind = 'service' | 'pod' | 'deployment' | 'statefulset';
+
+/** One port of one object of a registered Kubernetes cluster. A request with
+ *  this route reaches it by port-forward; its URL stays as typed. */
+export interface K8sRoute {
+  cluster_id: Id;
+  namespace: string;
+  kind: K8sRouteKind;
+  name: string;
+  /** A service's own port, or a pod's container port. */
+  port: number;
 }
 
 export type ApiBodyMode = 'none' | 'json' | 'raw' | 'form' | 'multipart' | 'graphql';
@@ -94,6 +111,8 @@ export interface ApiRequest {
   auth: ApiAuth;
   /** Optional `ssh`-kind connection id to tunnel executions through (null = direct). */
   ssh_connection_id?: Id | null;
+  /** The request's own way into a cluster; never beside `ssh_connection_id`. */
+  k8s_route?: K8sRoute | null;
   /** Persisted scripts / docs / settings / GraphQL variables / transport. */
   extras?: ApiRequestExtras | null;
   position: number;
@@ -111,6 +130,8 @@ export interface ApiEnvironment {
    * execute time; never returned over REST). */
   secret_keys: string[];
   is_active: boolean;
+  /** Where requests go that chose no way of their own. */
+  k8s_route?: K8sRoute | null;
   created_at: string;
 }
 
@@ -155,6 +176,8 @@ export interface ApiOverviewRequest {
   /** `auth.type`; never an auth value. */
   auth_type: string;
   has_ssh: boolean;
+  /** The request has its own Kubernetes route. */
+  has_k8s?: boolean;
   /** True when the request was created or edited through an agent session. */
   agent_authored: boolean;
   updated_at: string;
@@ -262,6 +285,8 @@ export interface UpsertApiRequestReq {
   auth?: ApiAuth;
   /** Optional `ssh`-kind connection id to tunnel executions through. */
   ssh_connection_id?: Id | null;
+  /** 400 beside `ssh_connection_id`. */
+  k8s_route?: K8sRoute | null;
   /** Persisted scripts / docs / settings / GraphQL variables / transport. */
   extras?: ApiRequestExtras | null;
   /** PATCH only: the `updated_at` of the version the edit started from. When
@@ -282,6 +307,8 @@ export interface UpsertApiEnvironmentReq {
   /** Update only: `{old_name: new_name}` — a renamed secret keeps its stored
    *  Keychain value (a value in secret_values for the new name still wins). */
   secret_renames?: Record<string, string>;
+  /** Update: omitted keeps the stored route, null removes it. */
+  k8s_route?: K8sRoute | null;
 }
 
 /** gRPC workspace resolution options; omitted environment selects the active one. */
@@ -291,6 +318,10 @@ export interface GrpcReflectReq {
   environment_id?: Id | null;
   vars?: Record<string, string> | null;
   confirm_new_host?: boolean;
+  /** As on `ExecuteApiReq`. */
+  k8s_route?: K8sRoute | null;
+  send_direct?: boolean;
+  confirm_target?: string;
 }
 export interface GrpcInvokeReq extends GrpcReflectReq {
   proto?: string;
@@ -313,6 +344,13 @@ export interface ExecuteApiReq {
   vars?: Record<string, string> | null;
   /** Route the request through this `ssh`-kind connection (SOCKS5 over SSH). */
   ssh_connection_id?: Id | null;
+  /** Reach the URL by port-forward into a cluster. Omitted without an SSH
+   *  connection: the environment's route, unless `send_direct`. */
+  k8s_route?: K8sRoute | null;
+  send_direct?: boolean;
+  /** The target's name, typed by a person: the answer to
+   *  `409 needs_confirm=k8s_prod` (a change on a production cluster). */
+  confirm_target?: string;
   /**
    * Confirms sending a stored secret (a `$secret` marker or Keychain env
    * variable) to a host it isn't bound to. Without it the daemon answers

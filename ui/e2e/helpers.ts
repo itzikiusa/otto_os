@@ -130,7 +130,8 @@ export async function openApiEditor(page: Page): Promise<void> {
   const list = page.getByRole('tablist', { name: 'Show' });
   await expect(url.or(onboarding).or(list).filter({ visible: true }).first()).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.api-page[aria-busy="true"]')).toHaveCount(0, { timeout: 15_000 });
-  if (await onboarding.isVisible()) {
+  // The page opens on the newest saved request; a message has no URL.
+  if (await onboarding.isVisible() || await page.getByTestId('message-address').getByLabel('Broker', { exact: true }).isVisible()) {
     await page.getByRole('button', { name: 'New request', exact: true }).first().click();
   } else if ((page.viewportSize()?.width ?? 1280) <= 640 && !(await url.isVisible())) {
     await page.getByRole('button', { name: 'More actions' }).click();

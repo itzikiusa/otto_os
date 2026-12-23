@@ -3,6 +3,8 @@ DELETE /issue/accounts/{id}	credentials
 DELETE /jenkins/controllers/{id}/env-link	person
 DELETE /jenkins/controllers/{id}/env-presets	person
 DELETE /thread-flows/presets/{id}	person
+DELETE /workspaces/{wid}/api-client/collections/{id}/repo/gaps	person
+DELETE /workspaces/{wid}/api-client/message-connections/{id}	person
 GET /design/artifacts/{id}/content	non-json
 GET /design/artifacts/{id}/preview	non-json
 GET /design/artifacts/{id}/preview/{page}	non-json
@@ -16,6 +18,7 @@ GET /product/tts/clips/{id}/audio	non-json
 GET /workspaces/{ws}/vault/vaults/{id}/asset	non-json
 PATCH /git/accounts/{id}	credentials
 PATCH /issue/accounts/{id}	credentials
+PATCH /workspaces/{wid}/api-client/message-connections/{id}	credentials
 POST /argocd/connections/{id}/apps/{app}/refresh	person
 POST /argocd/connections/{id}/apps/{app}/resource-action	person
 POST /argocd/connections/{id}/apps/{app}/stop	person
@@ -57,6 +60,12 @@ POST /workflow-runs/{id}/nodes/{node_id}/criteria/{criterion_id}/verify	person
 POST /workflow-runs/{id}/steer	person
 POST /workflows/{id}/optimize/apply	person
 POST /workflows/{id}/versions/{v}/restore	person
+POST /workspaces/{wid}/api-client/collections/{id}/repo/gaps	person
+POST /workspaces/{wid}/api-client/collections/{id}/repo/gaps/accept	person
+POST /workspaces/{wid}/api-client/collections/{id}/repo/try	person
+POST /workspaces/{wid}/api-client/message-connections	credentials
+POST /workspaces/{wid}/api-client/message-connections/{id}/duplicate	person
+POST /workspaces/{wid}/api-client/repo/jobs/{id}/apply	person
 PUT /aws/accounts/{id}/s3/buckets/{bucket}/object	non-json
 PUT /jenkins/controllers/{id}/env-link	person
 PUT /jenkins/controllers/{id}/env-presets	person

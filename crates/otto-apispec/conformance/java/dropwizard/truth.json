@@ -1,0 +1,792 @@
+{
+ "framework": "Dropwizard",
+ "version": "5.0.2",
+ "how_obtained": "the Jersey resource model of the running application; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/line/api/crossings",
+   "raw_path": "/line/api/crossings",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "parameters": [
+     {
+      "name": "ship",
+      "in": "query"
+     },
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "ship": {
+          "type": "string"
+         },
+         "stops": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "harbour": {
+             "type": "string"
+            },
+            "hours": {
+             "type": "number"
+            }
+           }
+          }
+         },
+         "car_places": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/line/api/crossings",
+   "raw_path": "/line/api/crossings",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Basic realm=\"bridge\""
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "ship": {
+        "type": "string"
+       },
+       "car_places": {
+        "type": "integer"
+       },
+       "stops": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "harbour": {
+           "type": "string"
+          },
+          "hours": {
+           "type": "number"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "ship": {
+         "type": "string"
+        },
+        "stops": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "harbour": {
+            "type": "string"
+           },
+           "hours": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "car_places": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/line/api/crossings/{id}",
+   "raw_path": "/line/api/crossings/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": true,
+    "challenge": "Basic realm=\"bridge\""
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/line/api/crossings/{id}",
+   "raw_path": "/line/api/crossings/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "ship": {
+         "type": "string"
+        },
+        "stops": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "harbour": {
+            "type": "string"
+           },
+           "hours": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "car_places": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "404": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PUT",
+   "path": "/line/api/crossings/{id}",
+   "raw_path": "/line/api/crossings/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "ship": {
+        "type": "string"
+       },
+       "car_places": {
+        "type": "integer"
+       },
+       "stops": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "harbour": {
+           "type": "string"
+          },
+          "hours": {
+           "type": "number"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "ship": {
+         "type": "string"
+        },
+        "stops": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "harbour": {
+            "type": "string"
+           },
+           "hours": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "car_places": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/line/api/crossings/{id}/manifest",
+   "raw_path": "/line/api/crossings/{id}/manifest",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "request": {
+     "multipart/form-data": {
+      "type": "object",
+      "properties": {
+       "manifest": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "415": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PATCH",
+   "path": "/line/api/crossings/{id}/ship",
+   "raw_path": "/line/api/crossings/{id}/ship",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "ship": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "ship": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/line/api/harbours/{harbour}/bookings",
+   "raw_path": "/line/api/harbours/{harbour}/bookings",
+   "parameters": [
+    {
+     "name": "harbour",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 303,
+   "status_with_login": 303,
+   "content_type": "",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "request": {
+     "application/x-www-form-urlencoded": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "303": {},
+     "415": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "303": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/line/api/harbours/{harbour}/weather/{day}",
+   "raw_path": "/line/api/harbours/{harbour}/weather/{day: [0-9]{4}-[0-9]{2}}",
+   "parameters": [
+    {
+     "name": "harbour",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "day",
+     "in": "path",
+     "required": true,
+     "pattern": " [0-9]{4}-[0-9]{2}",
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/line/static/{path}",
+   "raw_path": "/line/static/**",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "static",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [],
+ "implicit": [
+  {
+   "method": "OPTIONS",
+   "path": "/line/api/crossings",
+   "raw_path": "/line/api/crossings",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/line/api/crossings/{id}",
+   "raw_path": "/line/api/crossings/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/line/api/crossings/{id}/manifest",
+   "raw_path": "/line/api/crossings/{id}/manifest",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/line/api/crossings/{id}/ship",
+   "raw_path": "/line/api/crossings/{id}/ship",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/line/api/harbours/{harbour}/bookings",
+   "raw_path": "/line/api/harbours/{harbour}/bookings",
+   "parameters": [
+    {
+     "name": "harbour",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/line/api/harbours/{harbour}/weather/{day}",
+   "raw_path": "/line/api/harbours/{harbour}/weather/{day: [0-9]{4}-[0-9]{2}}",
+   "parameters": [
+    {
+     "name": "harbour",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "day",
+     "in": "path",
+     "required": true,
+     "pattern": " [0-9]{4}-[0-9]{2}",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "application/json",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  }
+ ]
+}

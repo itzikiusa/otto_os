@@ -1,0 +1,54 @@
+{
+ "GET /coop/api/foods": {
+  "query": {
+   "limit": 1,
+   "tag": "green"
+  }
+ },
+ "POST /coop/api/foods": {
+  "json": {
+   "name": "Kale",
+   "price": 3.5,
+   "unit": "piece"
+  }
+ },
+ "PATCH /coop/api/foods/{id}": {
+  "json": {
+   "name": "Kale"
+  }
+ },
+ "PUT /coop/api/foods/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "GET /coop/api/admin/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "POST /coop/api/orders": {
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "GET /coop/lebensmittel": {
+  "query": {
+   "limit": 1,
+   "tag": "green"
+  }
+ },
+ "POST /coop/lebensmittel": {
+  "json": {
+   "name": "Kale",
+   "price": 3.5,
+   "unit": "piece"
+  }
+ }
+}

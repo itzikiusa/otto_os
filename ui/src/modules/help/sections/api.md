@@ -3,7 +3,7 @@ id: api
 title: API client
 group: Infrastructure
 route: api
-summary: Build, send and save HTTP, SSE, WebSocket and gRPC requests from Otto's daemon, with collections, environments, scripts and automated checks.
+summary: Build, send and save HTTP, SSE, WebSocket and gRPC requests and broker messages from Otto's daemon, with collections, environments, scripts and automated checks.
 ---
 ## What it's for
 
@@ -19,6 +19,8 @@ Everything is scoped to the current workspace: collections, requests, environmen
 2. A workspace with nothing in it opens on **Create your first request**. Choose one of:
    - **New request** — a blank request tab with the URL field focused.
    - **Import from curl, Postman or OpenAPI…** — see Import below.
+   - **Add a repository…** — see API from a repository below.
+   - **Send a message to Kafka, SQS, RabbitMQ or ActiveMQ** — see Messages below.
    - **Try an example request** — opens `GET https://httpbin.org/json`.
 3. Type a URL, or paste a whole `curl …` command into the URL field (it is imported automatically).
 4. Press **Send** or ⌘↵. The response appears in the pane below.
@@ -39,8 +41,16 @@ Everything is scoped to the current workspace: collections, requests, environmen
 **Request types**
 - **HTTP** — `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`. REST and GraphQL.
 - **SSE** — keeps the connection open and streams server-sent events.
-- **WebSocket** — a two-way connection with a message box. Supports query parameters, headers, auth and a timeout; no body, SSH tunnel, redirects or TLS skipping.
-- **gRPC** — unary or server-streaming calls. Upload a `.proto` file, or choose **Load from server** to use server reflection. Pick the method from the list; **Message** holds the JSON request and **Metadata** holds headers. The button reads **Invoke**.
+- **WebSocket** — a two-way connection with a message box. Supports query parameters, headers, auth and a timeout; no body, SSH tunnel, redirects or TLS skipping. It can go through a Kubernetes cluster.
+- **gRPC** — unary or server-streaming calls. Upload a `.proto` file, or choose **Load from server** to use server reflection. Pick the method from the list; **Message** holds the JSON request, **Metadata** holds headers and **Settings** says how the call is sent. The button reads **Invoke**.
+- **Message** — delivers to a message broker. See Messages below.
+
+**Messages**
+- Choose **Message** in the method menu, or **New message** in ⌘K. Pick the broker, a connection and the topic, queue or exchange, then write the body as JSON, text or base64. Save it like any request.
+- Kafka uses the clusters of the Message Brokers page and SQS the accounts of the AWS page. RabbitMQ and ActiveMQ connections are added under **Message connections…**, with a **Test** button. ActiveMQ is reached over STOMP (port 61613, with TLS 61614).
+- **Copies** sends up to 100, one after the other. `{{$index}}` is the number of the copy.
+- The result shows what the broker confirmed for each copy. *Unknown* means the connection broke before the answer: check the consumer before you send again, because Otto never does it for you.
+- A production connection asks before every send. Agents can't answer that question.
 
 **Request editor tabs** (HTTP and SSE)
 - **Params** and **Headers** — key/value rows with a tick box to skip a row. Headers autocomplete common names and values.
@@ -48,11 +58,11 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - **Auth** — No auth, Bearer token, Basic auth, API key (as a header or a query parameter) and OAuth 2.0. OAuth supports the browser flow (authorization code + PKCE), client credentials, username and password, and refresh token. **Get token** fetches the token from the daemon.
 - **Scripts** — Postman-style JavaScript with a `pm` object. **Before sending** can change the request and set variables; **After the response (tests)** can read `pm.response` and declare `pm.test(…)` checks. Scripts run for HTTP only.
 - **Docs** — Markdown notes with a live preview, saved with the request and exported to OpenAPI and Postman.
-- **Settings** — timeout (empty means 60 seconds), follow redirects (up to 10), verify TLS certificates, and **Send through** an SSH tunnel from your Connections for IP-restricted APIs. The **Allow private addresses** workspace switch lives here too.
+- **Settings** — timeout (empty means 60 seconds), follow redirects (up to 10), verify TLS certificates, and **Send through**: directly, an SSH tunnel from your Connections for IP-restricted APIs, or a Kubernetes cluster by port-forward (pick cluster, namespace, target and port; the URL stays as you typed it). The **Allow private addresses** workspace switch lives here too.
 
 **Variables**
 - A `{{variable}}` in the URL is green when it has a value and amber when it doesn't. Hover it to see the value and where it comes from.
-- When a variable has no value, a line under the URL lets you type one and choose **Set**. It goes into the active environment, or into this session if there is none. Unset variables are sent as typed.
+- When a variable has no value, a line under the URL lets you type one and choose **Set**. It goes into the active environment, or into this session if there is none. A request with an unset variable is sent as typed; a message with one isn't sent.
 - ⋯ next to Save → **Variables used** lists all of them (a value, *secret*, *generated* or *not set*), with copy, override and edit for each.
 - Built-in generated values: `{{$guid}}` / `{{$randomUUID}}`, `{{$timestamp}}`, `{{$isoTimestamp}}` and `{{$randomInt}}` (0–999).
 - **Session variables…** (⋯ menu) are temporary values that override the environment and are cleared when Otto restarts. Scripts set them with `pm.environment.set()`.
@@ -60,6 +70,7 @@ Everything is scoped to the current workspace: collections, requests, environmen
 **Environments**
 - Switch the active one from the environment button beside the title, choose **Look inside** to see its values without leaving the request, or open **Manage environments…** to edit them in the main area.
 - A variables table with a **Secret** toggle per row. Secret values move to the macOS Keychain on save and show masked afterwards.
+- **Send requests through** gives an environment a Kubernetes route. Requests without their own choice take it.
 - ⋯ on an environment: **Rename…**, **Secure plaintext secrets…** (moves every plaintext credential in the workspace into the Keychain) and **Delete…**.
 
 **Response viewer**
@@ -77,14 +88,22 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - Up to four streams can be connecting or connected at once. Starting a fifth disconnects the oldest. Closing a tab ends its stream. Switching workspaces closes all streams. The console displays the latest 500 messages.
 
 **Request menu (⋯ next to Save)**
-- Rename…, Duplicate, Save as a copy…, Move to…, Copy as curl, Generate code… (cURL, JavaScript fetch, TypeScript fetch, Python requests, Go net/http), Import from curl…, Variables used, Session variables…, Cookie jar… and Delete request….
+- Rename…, Duplicate, Save as a copy…, Move to…, Copy as curl, Generate code… (cURL, JavaScript fetch, TypeScript fetch, Python requests, Go net/http), Import from curl…, Variables used, Session variables…, Cookie jar… and Delete request…. A message has **Message connections…** instead of curl, code and the cookie jar.
 
 **Collections**
-- Each request takes one line; hover it for the full address. The filter button beside **Find** shows one method only.
+- Each request takes one line; hover it for the full address. The filter button beside **Find** shows one method, or one broker's messages, only.
 - Search requests, create collections and nested folders, and right-click (or ⋯) for **New request here**, **New folder…**, **Export as OpenAPI**, **Rename…** and **Delete…**. Deleting a collection keeps its requests as **Ungrouped**.
 
+**API from a repository**
+- **Import… → Repository**, or **Collections ⋯ → Add a repository…**: pick a repository or a folder. Otto reads its code and shows what it found, each route linked to its file and line. **Create collection** saves it with folders, parameters, logins, example bodies, an environment and a full OpenAPI document. No request is sent.
+- You can close the dialog while it reads. A message says when it is done. **Stop reading** cancels it.
+- **Compare with the code** in the collection's menu shows what is checked and what needs a look. **OpenAPI file** views or saves the document.
+- **Update from repo** lists what changed before it applies it. Your own edits stay, removed routes are flagged, and no request is deleted.
+- **Fill gaps…** asks an agent to look for what Otto could not read. Its proposals are a draft until you accept them.
+- **Try…** sends only GET requests to the environment you pick, after asking, and follows no redirect. Production is refused. If Otto can't tell whether it is production, you have to tick that it is not.
+
 **Import and Git sync**
-- **Import…** has three tabs: a pasted **curl command**, a **File** (Postman v2.1 collections and environments, OpenAPI 3 / Swagger in JSON or YAML, and HAR recordings), and a whole **Postman account** via a Postman API key (optionally remembered in the Keychain).
+- **Import…** has four tabs: a pasted **curl command**, a **File** (Postman v2.1 collections and environments, OpenAPI 3 / Swagger in JSON or YAML, and HAR recordings), a whole **Postman account** via a Postman API key (optionally remembered in the Keychain), and a **Repository**.
 - **Sync with Git…** pulls collection files from a repository connected to the workspace, or commits and pushes every top-level collection as Postman files under `collections/`, optionally to a named branch. Secrets are exported as `***`.
 
 **History**
@@ -114,20 +133,20 @@ Everything is scoped to the current workspace: collections, requests, environmen
 | ← / → | Move between the sidebar views, editor tabs, response tabs or import tabs while one is focused |
 | ← / → or ↑ / ↓ | Resize the focused divider (hold ⇧ for bigger steps) |
 
-⌘K also offers **New API request**, **Duplicate API request**, **Import into API…**, **Manage API environments** and **Show API history**. See [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts) for the global ones.
+⌘K also offers **New API request**, **New message**, **Message connections…**, **Duplicate API request**, **Import into API…**, **Manage API environments** and **Show API history**. See [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts) for the global ones.
 
 ## Tips and limits
 
 - **Access:** the page needs the API client feature. Workspace viewers can look around but not send or change anything; sending, saving, importing files, Git sync, environments and automations need editor access. **Allow private addresses** is admin-only and applies to everyone in the workspace.
 - **Secrets:** auth tokens and passwords move to the macOS Keychain when you save. They are never shown again or exported. To share one secret across requests, put it in an environment as a secret variable.
 - **Secrets are bound to hosts.** Sending a stored secret to a host it hasn't gone to before asks **Send a secret to a new host?** first.
-- Localhost and private networks (10.x, 192.168.x…) are blocked by default. An SSH tunnel (**Send through**) sends from the bastion instead, for public APIs that only accept whitelisted IPs.
+- Localhost and private networks (10.x, 192.168.x…) are blocked by default. An SSH tunnel (**Send through**) sends from the bastion instead, for public APIs that only accept whitelisted IPs. To reach a service inside a cluster, send through Kubernetes: it needs edit access on the Kubernetes page, and changes on a production cluster ask for the target's name.
 - Requests time out after 60 seconds unless you set a timeout.
 - Response bodies over 256 KB are shown raw; text over 512 KB is truncated (download it from ⋯); bodies over 25 MB aren't loaded at all.
 - Interactive scripts run in a sandboxed worker for up to 5 seconds. They are not a security sandbox; only run scripts you trust.
 - Automation datasets are limited to 1 MiB and 1,000 requests per run.
 - History keeps response bodies. Set a retention limit if you call APIs that return sensitive data.
-- Unset `{{variables}}` are sent literally. Check for amber in the URL and the line under it before you send.
+- In a request, unset `{{variables}}` are sent literally; a message with one isn't sent. Check for amber in the URL and the line that names the missing one before you send.
 
 ## Related
 

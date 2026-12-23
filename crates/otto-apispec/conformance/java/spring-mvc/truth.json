@@ -1,0 +1,1833 @@
+{
+ "framework": "Spring MVC",
+ "version": "Spring Boot 4.2.1",
+ "how_obtained": "RequestMappingHandlerMapping and RouterFunctionMapping of the running application, plus its springdoc OpenAPI document; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/admin/keepers",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Keeper"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "challenge": "Basic realm=\"Realm\", charset=\"UTF-8\"",
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "all",
+   "tags": [
+    "keeper-controller"
+   ],
+   "raw_path": "/admin/keepers",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/admin/keepers",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Keeper"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "*/*": {
+      "$ref": "#/components/schemas/Keeper"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "challenge": "Basic realm=\"Realm\", charset=\"UTF-8\"",
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "add",
+   "tags": [
+    "keeper-controller"
+   ],
+   "raw_path": "/admin/keepers",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/admin/keepers/{key}",
+   "parameters": [
+    {
+     "name": "key",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "$ref": "#/components/schemas/Keeper"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "challenge": "Basic realm=\"Realm\", charset=\"UTF-8\"",
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "byKey",
+   "tags": [
+    "keeper-controller"
+   ],
+   "raw_path": "/admin/keepers/{key}",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/bottles",
+   "parameters": [
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "format": "int32",
+      "default": 0
+     }
+    },
+    {
+     "name": "per-page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "format": "int32"
+     }
+    },
+    {
+     "name": "grape",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "enum": [
+        "MERLOT",
+        "SYRAH",
+        "RIESLING"
+       ]
+      }
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "theme",
+     "in": "cookie",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/PageOfBottle"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "list",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "items": {
+         "type": "array",
+         "items": {}
+        },
+        "total": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/bottles",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Bottle"
+     }
+    }
+   },
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "201": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "create",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "bottledOn": {
+         "type": "string"
+        },
+        "cellar_row": {
+         "type": "string"
+        },
+        "grape": {
+         "type": "string"
+        },
+        "id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "notes": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "price": {
+         "type": "number"
+        },
+        "scores": {
+         "type": "object",
+         "properties": {
+          "a": {
+           "type": "integer"
+          }
+         }
+        },
+        "year": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/bottles/files/{rest}",
+   "parameters": [
+    {
+     "name": "rest",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "200": {
+     "application/json": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "file",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles/files/{*rest}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/bottles/ratings",
+   "parameters": [
+    {
+     "name": "Api-Version",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string",
+      "enum": [
+       "1"
+      ]
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "type": "integer",
+       "format": "int32"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ratings",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles/ratings",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/bottles/search",
+   "parameters": [
+    {
+     "name": "text",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "minYear",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Bottle"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "search",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles/search",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/bottles/vintages/{year}",
+   "parameters": [
+    {
+     "name": "year",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Bottle"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "vintage",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles/vintages/{year:[0-9]{4}}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/bottles/{bottleId}",
+   "parameters": [
+    {
+     "name": "bottleId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "204": {}
+   },
+   "auth": {
+    "required": true,
+    "challenge": "Basic realm=\"Realm\", charset=\"UTF-8\"",
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "remove",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles/{bottleId}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {},
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/bottles/{bottleId}",
+   "parameters": [
+    {
+     "name": "bottleId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "one",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles/{bottleId}",
+   "status_without_login": 400,
+   "status_with_login": 400,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared",
+   "success_body": {
+    "application/json": {
+     "$ref": "#/components/schemas/Bottle"
+    }
+   }
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/bottles/{bottleId}",
+   "parameters": [
+    {
+     "name": "bottleId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/merge-patch+json": {
+      "$ref": "#/components/schemas/Bottle"
+     }
+    }
+   },
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Bottle"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "patch",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles/{bottleId}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "bottledOn": {
+         "type": "string"
+        },
+        "cellar_row": {
+         "type": "string"
+        },
+        "grape": {
+         "type": "string"
+        },
+        "id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "notes": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "price": {
+         "type": "number"
+        },
+        "scores": {
+         "type": "object",
+         "properties": {
+          "a": {
+           "type": "integer"
+          }
+         }
+        },
+        "year": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "415": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/bottles/{bottleId}",
+   "parameters": [
+    {
+     "name": "bottleId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Bottle"
+     }
+    }
+   },
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Bottle"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "replace",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles/{bottleId}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "bottledOn": {
+         "type": "string"
+        },
+        "cellar_row": {
+         "type": "string"
+        },
+        "grape": {
+         "type": "string"
+        },
+        "id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "notes": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "price": {
+         "type": "number"
+        },
+        "scores": {
+         "type": "object",
+         "properties": {
+          "a": {
+           "type": "integer"
+          }
+         }
+        },
+        "year": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/bottles/{bottleId}/label",
+   "parameters": [
+    {
+     "name": "bottleId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    },
+    {
+     "name": "caption",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "type": "object",
+      "properties": {
+       "file": {
+        "type": "string",
+        "format": "binary"
+       }
+      },
+      "required": [
+       "file"
+      ]
+     }
+    }
+   },
+   "responses": {
+    "409": {
+     "*/*": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Label"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "label",
+   "tags": [
+    "bottle-controller"
+   ],
+   "raw_path": "/api/v1/bottles/{bottleId}/label",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "caption",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "caption": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "415": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "ANY",
+   "path": "/echo",
+   "raw_path": "/echo",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/exports/daily",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "export",
+   "tags": [
+    "status-controller"
+   ],
+   "raw_path": "/exports/daily",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/health",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "status",
+   "tags": [
+    "status-controller"
+   ],
+   "raw_path": "/health",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "state": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/home",
+   "raw_path": "/home",
+   "parameters": [],
+   "status_without_login": 302,
+   "status_with_login": 302,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "302": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "302": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/labels/{path}",
+   "raw_path": "/labels/**",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "static",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "application/json",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/legacy",
+   "raw_path": "/legacy",
+   "parameters": [],
+   "status_without_login": 302,
+   "status_with_login": 302,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "302": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "302": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/partners/offers/{offerId}",
+   "parameters": [
+    {
+     "name": "offerId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "$ref": "#/components/schemas/Offer"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "offer",
+   "tags": [
+    "partner-controller"
+   ],
+   "raw_path": "/partners/offers/{offerId}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "discount": {
+         "type": "number"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/partners/offers/{offerId}/accept",
+   "parameters": [
+    {
+     "name": "offerId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "challenge": "Basic realm=\"Realm\", charset=\"UTF-8\"",
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "accept",
+   "tags": [
+    "partner-controller"
+   ],
+   "raw_path": "/partners/offers/{offerId}/accept",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/press",
+   "raw_path": "/press",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/press/{pressId}",
+   "raw_path": "/press/{pressId}",
+   "parameters": [
+    {
+     "name": "pressId",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/press/{pressId}",
+   "raw_path": "/press/{pressId}",
+   "parameters": [
+    {
+     "name": "pressId",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "press": {
+         "type": "string"
+        },
+        "litres": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/press/{pressId}/runs",
+   "raw_path": "/press/{pressId}/runs",
+   "parameters": [
+    {
+     "name": "pressId",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 202,
+   "status_with_login": 202,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "press": {
+        "type": "string"
+       },
+       "litres": {
+        "type": "integer"
+       }
+      }
+     }
+    },
+    "responses": {
+     "202": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "press": {
+         "type": "string"
+        },
+        "litres": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "202": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/status",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "status_1",
+   "tags": [
+    "status-controller"
+   ],
+   "raw_path": "/status",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "state": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "TRACE",
+   "path": "/trace",
+   "parameters": [],
+   "request_schema": null,
+   "responses": "unknown",
+   "auth": {
+    "required": false
+   },
+   "operationId": "trace",
+   "tags": [
+    "status-controller"
+   ],
+   "raw_path": "/trace",
+   "status_without_login": 405,
+   "status_with_login": 405,
+   "content_type": "application/json",
+   "other_parameters": "declared",
+   "success_body": {
+    "*/*": {
+     "type": "string"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   },
+   "file": "src/main/java/test/vineyard/status/StatusController.java",
+   "line": 49
+  }
+ ],
+ "implicit": [
+  {
+   "method": "ANY",
+   "path": "/error",
+   "raw_path": "/error",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 500,
+   "status_with_login": 500,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/v3/api-docs",
+   "raw_path": "/v3/api-docs",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/v3/api-docs.yaml",
+   "raw_path": "/v3/api-docs.yaml",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/vnd.oai.openapi",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/vnd.oai.openapi": "unknown"
+    }
+   }
+  }
+ ],
+ "components": {
+  "Problem": {
+   "type": "object",
+   "properties": {
+    "message": {
+     "type": "string"
+    }
+   }
+  },
+  "Bottle": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "format": "uuid"
+    },
+    "name": {
+     "type": "string",
+     "maxLength": 80,
+     "minLength": 0
+    },
+    "grape": {
+     "type": "string",
+     "enum": [
+      "MERLOT",
+      "SYRAH",
+      "RIESLING"
+     ]
+    },
+    "year": {
+     "type": "integer",
+     "format": "int32",
+     "maximum": 2100,
+     "minimum": 1900
+    },
+    "price": {
+     "type": "number"
+    },
+    "bottledOn": {
+     "type": "string",
+     "format": "date"
+    },
+    "notes": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "scores": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "integer",
+      "format": "int32"
+     }
+    },
+    "cellar_row": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "grape",
+    "name"
+   ]
+  },
+  "Label": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "caption": {
+     "type": "string"
+    }
+   }
+  },
+  "Keeper": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "format": "int64"
+    },
+    "name": {
+     "type": "string"
+    }
+   }
+  },
+  "Offer": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "format": "int64"
+    },
+    "discount": {
+     "type": "number",
+     "format": "double"
+    }
+   }
+  },
+  "PageOfBottle": {
+   "type": "object",
+   "properties": {
+    "items": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/Bottle"
+     }
+    },
+    "total": {
+     "type": "integer",
+     "format": "int64"
+    }
+   }
+  },
+  "Filter": {
+   "type": "object",
+   "properties": {
+    "text": {
+     "type": "string"
+    },
+    "minYear": {
+     "type": "integer",
+     "format": "int32"
+    }
+   }
+  }
+ }
+}

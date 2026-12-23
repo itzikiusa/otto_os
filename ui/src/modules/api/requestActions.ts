@@ -4,6 +4,7 @@
 import { apiClient, extrasToDraft, type ApiDraft } from '../../lib/stores/apiClient.svelte';
 import { collectionPaths } from '../../lib/api/apiVars';
 import { forDuplicate } from '../../lib/api/apiSecretShapes';
+import { routeInUse, routeLabel } from '../../lib/api/k8sRoute';
 import { confirmer } from '../../lib/confirm.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { copyTextOrThrow, COPY_FAILED_BODY } from '../../lib/clipboard';
@@ -83,6 +84,7 @@ export async function duplicateSavedRequest(r: ApiRequestItem, onopen?: () => vo
     body: full.body,
     auth: safe.auth,
     ssh_connection_id: full.ssh_connection_id ?? null,
+    k8s_route: full.k8s_route ?? null,
     extras: full.extras ?? undefined,
   });
   if (!created) return null;
@@ -112,14 +114,21 @@ export async function copySavedRequestCurl(r: ApiRequestItem): Promise<void> {
     body: full.body,
     auth: full.auth,
     ssh_connection_id: full.ssh_connection_id ?? null,
+    k8s_route: full.k8s_route ?? null,
   };
   await copyTabCurl(extrasToDraft(draft, full.extras));
+}
+
+/** A command can't open Otto's port-forward: what to know before running it. */
+export function outsideOttoNote(draft: ApiDraft): string | undefined {
+  const route = routeInUse(draft, apiClient.activeEnv);
+  return route ? `Otto sends this request through Kubernetes (${routeLabel(route)}). Outside Otto it calls the URL directly.` : undefined;
 }
 
 export async function copyTabCurl(draft: ApiDraft): Promise<void> {
   try {
     await copyTextOrThrow(apiClient.toCurl(draft));
-    toasts.success('Copied as cURL');
+    toasts.success('Copied as cURL', outsideOttoNote(draft));
   } catch {
     toasts.error('Couldn’t copy', COPY_FAILED_BODY);
   }

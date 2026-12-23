@@ -139,8 +139,11 @@ fn apply_extras_settings_maps_onto_exec() {
         verify_ssl: None,
         vars: None,
         ssh_connection_id: None,
+        k8s_route: None,
         confirm_new_host: false,
         debug_session_id: None,
+        send_direct: false,
+        confirm_target: None,
     };
     apply_extras_settings(
         &json!({"settings": {"timeout_ms": 1500, "follow_redirects": false, "tls_verify": false}}),
@@ -223,6 +226,7 @@ fn domain_request(id: &str, url: &str, extras: Option<Value>) -> ApiRequest {
         body: String::new(),
         auth: json!({"type":"none"}),
         ssh_connection_id: None,
+        k8s_route: None,
         extras,
         position: 0,
         created_at: chrono::Utc::now(),
@@ -389,8 +393,11 @@ fn exec_req(url: &str) -> ExecuteApiReq {
         verify_ssl: None,
         vars: None,
         ssh_connection_id: None,
+        k8s_route: None,
         confirm_new_host: false,
         debug_session_id: None,
+        send_direct: false,
+        confirm_target: None,
     }
 }
 

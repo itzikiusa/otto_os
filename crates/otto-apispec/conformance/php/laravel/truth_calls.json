@@ -1,0 +1,122 @@
+{
+ "GET /api/v1/albums": {
+  "query": {
+   "limit": 1,
+   "tag": "blue"
+  }
+ },
+ "POST /api/v1/albums": {
+  "json": {
+   "title": "Hill",
+   "price": 3.5,
+   "paper": "matte"
+  }
+ },
+ "PUT /api/v1/albums/{album}": {
+  "json": {
+   "title": "Hill"
+  }
+ },
+ "PATCH /api/v1/albums/{album}": {
+  "json": {
+   "title": "Hill"
+  }
+ },
+ "POST /api/v1/albums/{album}/cover": {
+  "files": {
+   "cover": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "POST /api/v1/albums/{album}/photos": {
+  "json": {
+   "name": "x"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "PUT /api/v1/photos/{photo}": {
+  "json": {
+   "name": "x"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "POST /api/v1/orders": {
+  "form": {
+   "guest": "Kim",
+   "prints": 2
+  },
+  "untyped": [
+   "guest"
+  ]
+ },
+ "POST /api/v1/profile": {
+  "json": {
+   "name": "Kim"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "PUT /api/v1/profile": {
+  "json": {
+   "name": "Kim"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "GET /api/v1/search": {
+  "query": {
+   "q": "lake"
+  }
+ },
+ "GET /staff/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "GET /years/{year}": {
+  "path": {
+   "year": "2026"
+  }
+ },
+ "GET /codes/{id}/{slug}": {
+  "path": {
+   "slug": "abc"
+  }
+ },
+ "GET /chips/{chip}": {
+  "path": {
+   "chip": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "GET /kinds/{kind}": {
+  "path": {
+   "kind": "grey"
+  }
+ },
+ "GET /categories/{category}": {
+  "path": {
+   "category": "nature"
+  }
+ },
+ "PUT /records/{album}/tracks/{track}": {
+  "json": {
+   "seconds": 90
+  }
+ },
+ "PATCH /records/{album}/tracks/{track}": {
+  "json": {
+   "seconds": 90
+  }
+ }
+}

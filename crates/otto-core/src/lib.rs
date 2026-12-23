@@ -22,6 +22,7 @@ pub mod finding;
 pub mod fs_atomic;
 pub mod hooks;
 pub mod id;
+pub mod k8s_route;
 pub mod keyed_lock;
 pub mod kubeconfig_policy;
 pub mod mcp_budgets;

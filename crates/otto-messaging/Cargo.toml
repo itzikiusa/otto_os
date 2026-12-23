@@ -1,0 +1,38 @@
+[package]
+name = "otto-messaging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Messages of the API client: deliver a message to Kafka, SQS, RabbitMQ or
+# ActiveMQ and say what the broker confirmed. Kafka and SQS go through the
+# existing produce / send paths of otto-brokers and otto-aws behind
+# `MessagingCtx`; RabbitMQ (AMQP 0-9-1) and ActiveMQ (STOMP) are spoken here.
+# The `/workspaces/{wid}/api-client/message*` router lives here too (host glue
+# in otto-server's `modules/ctx_impls.rs`).
+
+[dependencies]
+otto-core.workspace = true
+otto-state.workspace = true
+otto-apiclient.workspace = true
+otto-aws.workspace = true
+otto-brokers.workspace = true
+otto-netguard.workspace = true
+otto-ssh.workspace = true
+# AMQP 0-9-1 client; TLS through the rustls the workspace already uses.
+amqprs = { version = "2.1.5", default-features = false, features = ["tls"] }
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "tls12", "std"] }
+rustls-pki-types = "1.16.0"
+webpki-roots = "1.0.12"
+tracing.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true

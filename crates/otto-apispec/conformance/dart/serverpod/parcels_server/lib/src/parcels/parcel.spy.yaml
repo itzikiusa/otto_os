@@ -1,0 +1,7 @@
+class: Parcel
+fields:
+  id: int
+  name: String
+  kind: ParcelKind
+  boxes: List<Box>
+  sentOn: DateTime?

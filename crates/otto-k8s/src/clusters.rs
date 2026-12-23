@@ -1006,6 +1006,7 @@ impl<'a> Clusters<'a> {
         crate::list_gateway::forget(id.as_str());
         crate::eks_token::forget(id.as_str(), self.ctx.data_dir());
         crate::pod_http::forget(id.as_str()).await;
+        crate::forward::forget(id.as_str());
     }
 
     /// `DELETE /k8s/clusters/{id}` — removes the Otto-owned kubeconfig file for

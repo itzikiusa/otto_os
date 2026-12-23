@@ -1,0 +1,44 @@
+{
+ "GET /api/v1/beams": {
+  "query": {
+   "page": 2,
+   "per_page": 5
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/v1/beams": {
+  "json": {
+   "colour": "red",
+   "rangeKm": 2.5
+  }
+ },
+ "PUT /api/v1/beams/{beam_id}": {
+  "json": {
+   "id": 1,
+   "colour": "red",
+   "rangeKm": 2.5,
+   "note": "n",
+   "sectors": [
+    {
+     "from": 1,
+     "to": 2
+    }
+   ]
+  }
+ },
+ "PATCH /api/v1/beams/{beam_id}/note": {
+  "form": {
+   "note": "dim"
+  }
+ },
+ "POST /api/v1/beams/{beam_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

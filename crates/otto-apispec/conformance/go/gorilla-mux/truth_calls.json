@@ -1,0 +1,41 @@
+{
+ "GET /api/v1/orders": {
+  "query": {
+   "state": "open"
+  }
+ },
+ "POST /api/v1/orders": {
+  "json": {
+   "id": 1,
+   "buyer": "Ann",
+   "lines": [
+    {
+     "recipe": "rye",
+     "count": 2
+    }
+   ]
+  }
+ },
+ "POST /upload": {
+  "files": {
+   "recipe": "a.txt"
+  },
+  "form": {
+   "note": "n"
+  },
+  "headers": {
+   "X-Bakery": "yes"
+  }
+ },
+ "GET /search": {
+  "query": {
+   "q": "rye",
+   "page": 2
+  }
+ },
+ "GET /pictures/{path}": {
+  "path": {
+   "path": "rye.txt"
+  }
+ }
+}

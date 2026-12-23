@@ -1,0 +1,26 @@
+{
+ "POST /plantas": {
+  "json": {
+   "nombre": "Menta"
+  },
+  "untyped": [
+   "nombre"
+  ]
+ },
+ "PUT /plantas/{planta}": {
+  "json": {
+   "nombre": "Menta"
+  },
+  "untyped": [
+   "nombre"
+  ]
+ },
+ "PATCH /plantas/{planta}": {
+  "json": {
+   "nombre": "Menta"
+  },
+  "untyped": [
+   "nombre"
+  ]
+ }
+}

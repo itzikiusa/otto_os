@@ -1,0 +1,8 @@
+name: marina
+publish_to: none
+environment:
+  sdk: ^3.5.0
+dependencies:
+  dart_frog: ^1.2.8
+  dart_frog_auth: ^1.2.0
+  dart_frog_web_socket: ^1.0.0

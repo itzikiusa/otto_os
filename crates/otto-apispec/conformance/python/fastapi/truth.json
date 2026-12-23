@@ -1,0 +1,2243 @@
+{
+ "framework": "FastAPI",
+ "version": "0.168.4",
+ "how_obtained": "app.openapi() of the application and of every mounted application, plus the route table for routes left out of the schema; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/html": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "home__get",
+   "summary": "Home",
+   "raw_path": "/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/admin/cache/{region}",
+   "parameters": [
+    {
+     "name": "region",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "title": "Region"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "APIKeyHeader": {
+       "type": "apiKey",
+       "in": "header",
+       "name": "X-Garden-Key"
+      }
+     }
+    ]
+   },
+   "operationId": "drop_cache_admin_cache__region__delete",
+   "summary": "Drop Cache",
+   "raw_path": "/admin/cache/{region}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/admin/jobs/{job_id}/retry",
+   "parameters": [
+    {
+     "name": "job_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "title": "Job Id"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "202": {
+     "application/json": {}
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "APIKeyHeader": {
+       "type": "apiKey",
+       "in": "header",
+       "name": "X-Garden-Key"
+      }
+     }
+    ]
+   },
+   "operationId": "retry_admin_jobs__job_id__retry_post",
+   "summary": "Retry",
+   "raw_path": "/admin/jobs/{job_id}/retry",
+   "status_without_login": 401,
+   "status_with_login": 202,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/media/albums",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/Body_album_api_v1_media_albums_post"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {}
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "album_api_v1_media_albums_post",
+   "tags": [
+    "media"
+   ],
+   "summary": "Album",
+   "raw_path": "/api/v1/media/albums",
+   "status_without_login": 422,
+   "status_with_login": 422,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/media/feed",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/event-stream": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "feed_api_v1_media_feed_get",
+   "tags": [
+    "media"
+   ],
+   "summary": "Feed",
+   "raw_path": "/api/v1/media/feed",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/event-stream; charset=utf-8",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/media/photos",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/Body_upload_api_v1_media_photos_post"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {}
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "upload_api_v1_media_photos_post",
+   "tags": [
+    "media"
+   ],
+   "summary": "Upload",
+   "raw_path": "/api/v1/media/photos",
+   "status_without_login": 422,
+   "status_with_login": 422,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/media/photos/{name}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "title": "Name"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown",
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "photo_api_v1_media_photos__name__get",
+   "tags": [
+    "media"
+   ],
+   "summary": "Photo",
+   "raw_path": "/api/v1/media/photos/{name}",
+   "status_without_login": 500,
+   "status_with_login": 500,
+   "content_type": "text/plain; charset=utf-8",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/orders/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "items": {
+       "$ref": "#/components/schemas/Order"
+      },
+      "type": "array",
+      "title": "Response List Orders Api V1 Orders  Get"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "OAuth2PasswordBearer": {
+       "type": "oauth2",
+       "flows": {
+        "password": {
+         "scopes": {
+          "orders:write": "Change orders"
+         },
+         "tokenUrl": "/api/v1/orders/token"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "operationId": "list_orders_api_v1_orders__get",
+   "summary": "List Orders",
+   "raw_path": "/api/v1/orders/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/orders/",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "items": {
+       "$ref": "#/components/schemas/Line"
+      },
+      "type": "array",
+      "title": "Lines"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Order"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "OAuth2PasswordBearer": {
+       "type": "oauth2",
+       "flows": {
+        "password": {
+         "scopes": {
+          "orders:write": "Change orders"
+         },
+         "tokenUrl": "/api/v1/orders/token"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "operationId": "create_order_api_v1_orders__post",
+   "summary": "Create Order",
+   "raw_path": "/api/v1/orders/",
+   "status_without_login": 401,
+   "status_with_login": 422,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/orders/token",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/Body_token_api_v1_orders_token_post"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {}
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "OAuth2PasswordBearer": {
+       "type": "oauth2",
+       "flows": {
+        "password": {
+         "scopes": {
+          "orders:write": "Change orders"
+         },
+         "tokenUrl": "/api/v1/orders/token"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "operationId": "token_api_v1_orders_token_post",
+   "summary": "Token",
+   "raw_path": "/api/v1/orders/token",
+   "status_without_login": 401,
+   "status_with_login": 422,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/orders/{order_id}/lines/{line_no}",
+   "parameters": [
+    {
+     "name": "order_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "title": "Order Id"
+     }
+    },
+    {
+     "name": "line_no",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "title": "Line No"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/Line"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Response Order Line Api V1 Orders  Order Id  Lines  Line No  Get"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "OAuth2PasswordBearer": {
+       "type": "oauth2",
+       "flows": {
+        "password": {
+         "scopes": {
+          "orders:write": "Change orders"
+         },
+         "tokenUrl": "/api/v1/orders/token"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "operationId": "order_line_api_v1_orders__order_id__lines__line_no__get",
+   "summary": "Order Line",
+   "raw_path": "/api/v1/orders/{order_id}/lines/{line_no}",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/orders/{order_id}/pay",
+   "parameters": [
+    {
+     "name": "order_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "title": "Order Id"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/Body_pay_api_v1_orders__order_id__pay_post"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {}
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "OAuth2PasswordBearer": {
+       "type": "oauth2",
+       "flows": {
+        "password": {
+         "scopes": {
+          "orders:write": "Change orders"
+         },
+         "tokenUrl": "/api/v1/orders/token"
+        }
+       }
+      }
+     },
+     {
+      "HTTPBasic": {
+       "type": "http",
+       "scheme": "basic"
+      }
+     }
+    ]
+   },
+   "operationId": "pay_api_v1_orders__order_id__pay_post",
+   "summary": "Pay",
+   "raw_path": "/api/v1/orders/{order_id}/pay",
+   "status_without_login": 401,
+   "status_with_login": 401,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/plants",
+   "parameters": [
+    {
+     "name": "light",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/Light"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Light"
+     }
+    },
+    {
+     "name": "search",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 50
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Search"
+     }
+    },
+    {
+     "name": "tag",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "default": [],
+      "title": "Tag"
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "default": 1,
+      "title": "Page"
+     }
+    },
+    {
+     "name": "size",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "maximum": 100,
+      "minimum": 1,
+      "default": 20,
+      "title": "Size"
+     }
+    },
+    {
+     "name": "x-trace-id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "X-Trace-Id"
+     }
+    },
+    {
+     "name": "theme",
+     "in": "cookie",
+     "required": false,
+     "schema": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Theme"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Page_Plant_"
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "list_plants_api_v1_plants_get",
+   "tags": [
+    "plants"
+   ],
+   "summary": "List Plants",
+   "raw_path": "/api/v1/plants",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/plants",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/PlantIn"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Plant"
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "OAuth2PasswordBearer": {
+       "type": "oauth2",
+       "flows": {
+        "password": {
+         "scopes": {
+          "orders:write": "Change orders"
+         },
+         "tokenUrl": "/api/v1/orders/token"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "operationId": "create_plant_api_v1_plants_post",
+   "tags": [
+    "plants"
+   ],
+   "summary": "Create Plant",
+   "raw_path": "/api/v1/plants",
+   "status_without_login": 401,
+   "status_with_login": 422,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/plants/{plant_id}",
+   "parameters": [
+    {
+     "name": "plant_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "title": "Plant Id"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "OAuth2PasswordBearer": {
+       "type": "oauth2",
+       "flows": {
+        "password": {
+         "scopes": {
+          "orders:write": "Change orders"
+         },
+         "tokenUrl": "/api/v1/orders/token"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "operationId": "delete_plant_api_v1_plants__plant_id__delete",
+   "tags": [
+    "plants"
+   ],
+   "summary": "Delete Plant",
+   "raw_path": "/api/v1/plants/{plant_id}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/plants/{plant_id}",
+   "parameters": [
+    {
+     "name": "plant_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "minimum": 1,
+      "title": "Plant Id"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Plant"
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "getPlant",
+   "tags": [
+    "plants"
+   ],
+   "summary": "One plant",
+   "raw_path": "/api/v1/plants/{plant_id}",
+   "status_without_login": 500,
+   "status_with_login": 500,
+   "content_type": "text/plain; charset=utf-8",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/plants/{plant_id}",
+   "parameters": [
+    {
+     "name": "plant_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "title": "Plant Id"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "type": "object",
+      "additionalProperties": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "integer"
+        }
+       ]
+      },
+      "title": "Changes"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Plant"
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "patch_plant_api_v1_plants__plant_id__patch",
+   "tags": [
+    "plants"
+   ],
+   "summary": "Patch Plant",
+   "raw_path": "/api/v1/plants/{plant_id}",
+   "status_without_login": 500,
+   "status_with_login": 500,
+   "content_type": "text/plain; charset=utf-8",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/plants/{plant_id}",
+   "parameters": [
+    {
+     "name": "plant_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "title": "Plant Id"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Body_replace_plant_api_v1_plants__plant_id__put"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Plant"
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "409": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "replace_plant_api_v1_plants__plant_id__put",
+   "tags": [
+    "plants"
+   ],
+   "summary": "Replace Plant",
+   "raw_path": "/api/v1/plants/{plant_id}",
+   "status_without_login": 422,
+   "status_with_login": 422,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/plants/{plant_id}/light/{level}",
+   "parameters": [
+    {
+     "name": "plant_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "title": "Plant Id"
+     }
+    },
+    {
+     "name": "level",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "$ref": "#/components/schemas/Light"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "set_light_api_v1_plants__plant_id__light__level__get",
+   "tags": [
+    "plants"
+   ],
+   "summary": "Set Light",
+   "raw_path": "/api/v1/plants/{plant_id}/light/{level}",
+   "status_without_login": 422,
+   "status_with_login": 422,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/plants/{plant_id}/stock",
+   "parameters": [
+    {
+     "name": "plant_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "title": "Plant Id"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Pot"
+       },
+       {
+        "$ref": "#/components/schemas/Seed"
+       }
+      ],
+      "discriminator": {
+       "propertyName": "kind",
+       "mapping": {
+        "pot": "#/components/schemas/Pot",
+        "seed": "#/components/schemas/Seed"
+       }
+      },
+      "title": "Item"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/Pot"
+       },
+       {
+        "$ref": "#/components/schemas/Seed"
+       }
+      ],
+      "title": "Response Add Stock Api V1 Plants  Plant Id  Stock Post"
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "add_stock_api_v1_plants__plant_id__stock_post",
+   "tags": [
+    "plants"
+   ],
+   "summary": "Add Stock",
+   "raw_path": "/api/v1/plants/{plant_id}/stock",
+   "status_without_login": 422,
+   "status_with_login": 422,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/echo",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "summary": "Echo",
+   "raw_path": "/echo",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/echo",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "summary": "Echo",
+   "raw_path": "/echo",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/echo",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "summary": "Echo",
+   "raw_path": "/echo",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/feed.xml",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ping_feed_xml_get",
+   "summary": "Ping",
+   "raw_path": "/feed.xml",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/files/{file_path}",
+   "parameters": [
+    {
+     "name": "file_path",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "title": "File Path"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "read_file_files__file_path__get",
+   "summary": "Read File",
+   "raw_path": "/files/{file_path:path}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/healthz",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "health_healthz_get",
+   "tags": [
+    "ops"
+   ],
+   "summary": "Health",
+   "raw_path": "/healthz",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain; charset=utf-8",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "HEAD",
+   "path": "/healthz",
+   "raw_path": "/healthz",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/old-home",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "308": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "old_home_old_home_get",
+   "summary": "Old Home",
+   "deprecated": true,
+   "raw_path": "/old-home",
+   "status_without_login": 308,
+   "status_with_login": 308,
+   "content_type": null,
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/partner/stock",
+   "parameters": [
+    {
+     "name": "since",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "default": 0,
+      "title": "Since"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "integer"
+      },
+      "title": "Response Stock Stock Get"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "stock_stock_get",
+   "summary": "Stock",
+   "raw_path": "/partner/stock",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/partner/stock/{sku}/reserve",
+   "parameters": [
+    {
+     "name": "sku",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "title": "Sku"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/HTTPValidationError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "reserve_stock__sku__reserve_post",
+   "summary": "Reserve",
+   "raw_path": "/partner/stock/{sku}/reserve",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/ping",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "summary": "Ping",
+   "raw_path": "/ping",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/ping",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "summary": "Ping",
+   "raw_path": "/ping",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/preflight",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "preflight_preflight_options",
+   "summary": "Preflight",
+   "raw_path": "/preflight",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/static/{path}",
+   "kind": "static",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "application/json",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "TRACE",
+   "path": "/trace",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "trace_trace_trace",
+   "summary": "Trace",
+   "raw_path": "/trace",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {}
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ping_from_env_hook_post",
+   "summary": "Ping",
+   "raw_path": "/from-env/hook",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared",
+   "file": "shop/main.py",
+   "line": 71
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/openapi.json",
+   "raw_path": "/openapi.json",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/openapi.json",
+   "raw_path": "/openapi.json",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/docs",
+   "raw_path": "/docs",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/docs",
+   "raw_path": "/docs",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/docs/oauth2-redirect",
+   "raw_path": "/docs/oauth2-redirect",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/docs/oauth2-redirect",
+   "raw_path": "/docs/oauth2-redirect",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/redoc",
+   "raw_path": "/redoc",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/redoc",
+   "raw_path": "/redoc",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/partner/openapi.json",
+   "raw_path": "/partner/openapi.json",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/partner/openapi.json",
+   "raw_path": "/partner/openapi.json",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/partner/docs",
+   "raw_path": "/partner/docs",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/partner/docs",
+   "raw_path": "/partner/docs",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/partner/docs/oauth2-redirect",
+   "raw_path": "/partner/docs/oauth2-redirect",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/partner/docs/oauth2-redirect",
+   "raw_path": "/partner/docs/oauth2-redirect",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/partner/redoc",
+   "raw_path": "/partner/redoc",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/partner/redoc",
+   "raw_path": "/partner/redoc",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "parameters": [],
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  }
+ ],
+ "components": {
+  "Body_album_api_v1_media_albums_post": {
+   "properties": {
+    "files": {
+     "items": {
+      "type": "string",
+      "format": "binary",
+      "contentMediaType": "application/octet-stream"
+     },
+     "type": "array",
+     "title": "Files",
+     "description": "Several photos"
+    }
+   },
+   "type": "object",
+   "required": [
+    "files"
+   ],
+   "title": "Body_album_api_v1_media_albums_post"
+  },
+  "Body_pay_api_v1_orders__order_id__pay_post": {
+   "properties": {
+    "card": {
+     "type": "string",
+     "title": "Card"
+    },
+    "cvc": {
+     "type": "string",
+     "minLength": 3,
+     "title": "Cvc"
+    }
+   },
+   "type": "object",
+   "required": [
+    "card",
+    "cvc"
+   ],
+   "title": "Body_pay_api_v1_orders__order_id__pay_post"
+  },
+  "Body_replace_plant_api_v1_plants__plant_id__put": {
+   "properties": {
+    "plant": {
+     "$ref": "#/components/schemas/PlantIn"
+    },
+    "note": {
+     "type": "string",
+     "title": "Note",
+     "default": ""
+    }
+   },
+   "type": "object",
+   "required": [
+    "plant"
+   ],
+   "title": "Body_replace_plant_api_v1_plants__plant_id__put"
+  },
+  "Body_token_api_v1_orders_token_post": {
+   "properties": {
+    "grant_type": {
+     "anyOf": [
+      {
+       "type": "string",
+       "pattern": "^password$"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Grant Type"
+    },
+    "username": {
+     "type": "string",
+     "title": "Username"
+    },
+    "password": {
+     "type": "string",
+     "format": "password",
+     "title": "Password"
+    },
+    "scope": {
+     "type": "string",
+     "title": "Scope",
+     "default": ""
+    },
+    "client_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Client Id"
+    },
+    "client_secret": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "format": "password",
+     "title": "Client Secret"
+    }
+   },
+   "type": "object",
+   "required": [
+    "username",
+    "password"
+   ],
+   "title": "Body_token_api_v1_orders_token_post"
+  },
+  "Body_upload_api_v1_media_photos_post": {
+   "properties": {
+    "photo": {
+     "type": "string",
+     "format": "binary",
+     "contentMediaType": "application/octet-stream",
+     "title": "Photo"
+    },
+    "caption": {
+     "type": "string",
+     "title": "Caption",
+     "default": ""
+    }
+   },
+   "type": "object",
+   "required": [
+    "photo"
+   ],
+   "title": "Body_upload_api_v1_media_photos_post"
+  },
+  "HTTPValidationError": {
+   "properties": {
+    "detail": {
+     "items": {
+      "$ref": "#/components/schemas/ValidationError"
+     },
+     "type": "array",
+     "title": "Detail"
+    }
+   },
+   "type": "object",
+   "title": "HTTPValidationError"
+  },
+  "Light": {
+   "type": "string",
+   "enum": [
+    "shade",
+    "half",
+    "sun"
+   ],
+   "title": "Light"
+  },
+  "Line": {
+   "properties": {
+    "plant_id": {
+     "type": "integer",
+     "title": "Plant Id"
+    },
+    "quantity": {
+     "type": "integer",
+     "title": "Quantity",
+     "default": 1
+    }
+   },
+   "type": "object",
+   "required": [
+    "plant_id"
+   ],
+   "title": "Line"
+  },
+  "Order": {
+   "properties": {
+    "id": {
+     "type": "string",
+     "title": "Id"
+    },
+    "lines": {
+     "items": {
+      "$ref": "#/components/schemas/Line"
+     },
+     "type": "array",
+     "title": "Lines"
+    }
+   },
+   "type": "object",
+   "required": [
+    "id",
+    "lines"
+   ],
+   "title": "Order"
+  },
+  "Page_Plant_": {
+   "properties": {
+    "items": {
+     "items": {
+      "$ref": "#/components/schemas/Plant"
+     },
+     "type": "array",
+     "title": "Items"
+    },
+    "total": {
+     "type": "integer",
+     "title": "Total"
+    }
+   },
+   "type": "object",
+   "required": [
+    "items",
+    "total"
+   ],
+   "title": "Page[Plant]"
+  },
+  "Plant": {
+   "properties": {
+    "name": {
+     "type": "string",
+     "maxLength": 80,
+     "minLength": 1,
+     "title": "Name",
+     "description": "Common name"
+    },
+    "latin_name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Latin Name"
+    },
+    "light": {
+     "$ref": "#/components/schemas/Light",
+     "default": "half"
+    },
+    "price": {
+     "type": "string",
+     "title": "Price"
+    },
+    "tags": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array",
+     "title": "Tags",
+     "default": []
+    },
+    "id": {
+     "type": "integer",
+     "title": "Id"
+    },
+    "added_on": {
+     "type": "string",
+     "format": "date",
+     "title": "Added On"
+    },
+    "attributes": {
+     "additionalProperties": {
+      "type": "integer"
+     },
+     "type": "object",
+     "title": "Attributes"
+    },
+    "parent": {
+     "anyOf": [
+      {
+       "$ref": "#/components/schemas/Plant"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "label": {
+     "type": "string",
+     "title": "Label",
+     "readOnly": true
+    }
+   },
+   "type": "object",
+   "required": [
+    "name",
+    "price",
+    "id",
+    "added_on",
+    "label"
+   ],
+   "title": "Plant"
+  },
+  "PlantIn": {
+   "properties": {
+    "name": {
+     "type": "string",
+     "maxLength": 80,
+     "minLength": 1,
+     "title": "Name",
+     "description": "Common name"
+    },
+    "latin_name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Latin Name"
+    },
+    "light": {
+     "$ref": "#/components/schemas/Light",
+     "default": "half"
+    },
+    "price": {
+     "anyOf": [
+      {
+       "type": "number",
+       "exclusiveMinimum": 0.0
+      },
+      {
+       "type": "string"
+      }
+     ],
+     "title": "Price"
+    },
+    "tags": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array",
+     "title": "Tags",
+     "default": []
+    },
+    "supplier": {
+     "$ref": "#/components/schemas/Supplier"
+    }
+   },
+   "additionalProperties": false,
+   "type": "object",
+   "required": [
+    "name",
+    "price",
+    "supplier"
+   ],
+   "title": "PlantIn"
+  },
+  "Pot": {
+   "properties": {
+    "kind": {
+     "type": "string",
+     "const": "pot",
+     "title": "Kind"
+    },
+    "litres": {
+     "type": "number",
+     "title": "Litres"
+    }
+   },
+   "type": "object",
+   "required": [
+    "kind",
+    "litres"
+   ],
+   "title": "Pot"
+  },
+  "Problem": {
+   "properties": {
+    "detail": {
+     "type": "string",
+     "title": "Detail"
+    },
+    "at": {
+     "type": "string",
+     "format": "date-time",
+     "title": "At"
+    }
+   },
+   "type": "object",
+   "required": [
+    "detail",
+    "at"
+   ],
+   "title": "Problem"
+  },
+  "Seed": {
+   "properties": {
+    "kind": {
+     "type": "string",
+     "const": "seed",
+     "title": "Kind"
+    },
+    "grams": {
+     "type": "integer",
+     "title": "Grams"
+    }
+   },
+   "type": "object",
+   "required": [
+    "kind",
+    "grams"
+   ],
+   "title": "Seed"
+  },
+  "Supplier": {
+   "properties": {
+    "code": {
+     "type": "string",
+     "format": "uuid",
+     "title": "Code"
+    },
+    "contactName": {
+     "type": "string",
+     "title": "Contactname"
+    }
+   },
+   "type": "object",
+   "required": [
+    "code",
+    "contactName"
+   ],
+   "title": "Supplier"
+  },
+  "ValidationError": {
+   "properties": {
+    "loc": {
+     "items": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "integer"
+       }
+      ]
+     },
+     "type": "array",
+     "title": "Location"
+    },
+    "msg": {
+     "type": "string",
+     "title": "Message"
+    },
+    "type": {
+     "type": "string",
+     "title": "Error Type"
+    },
+    "input": {
+     "title": "Input"
+    },
+    "ctx": {
+     "type": "object",
+     "title": "Context"
+    }
+   },
+   "type": "object",
+   "required": [
+    "loc",
+    "msg",
+    "type"
+   ],
+   "title": "ValidationError"
+  }
+ }
+}

@@ -1,6 +1,7 @@
 <script lang="ts">
   // The one line under the URL, only while a {{variable}} the request uses has
-  // no value: say which one, and set it right here.
+  // no value: say which one, and set it right here. A message shows it too,
+  // above its parts: that one isn't sent before every variable has a value.
   import { tick } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -13,10 +14,12 @@
     missing: VarResolution[];
     env: ApiEnvironment | null;
     canEdit: boolean;
+    /** Without a value it isn't sent at all (a request goes out as typed). */
+    blocks?: boolean;
     /** The last missing variable was set: this line is gone, so move focus on. */
     ondone?: () => void;
   }
-  let { missing, env, canEdit, ondone }: Props = $props();
+  let { missing, env, canEdit, blocks = false, ondone }: Props = $props();
 
   let picked = $state<string | null>(null);
   const current = $derived(missing.find((v) => v.name === picked) ?? missing[0]);
@@ -50,7 +53,7 @@
 
 {#if current}
   <form class="missing-var" data-testid="missing-variable" onsubmit={(e) => { e.preventDefault(); void set(); }}>
-    <span class="what" use:announceShown={`${current.name} has no value.`} title="Until it has a value it is sent as typed."><span class="mono" dir="ltr">{current.name}</span> has no value.</span>
+    <span class="what" use:announceShown={`${current.name} has no value.`} title={blocks ? 'The message isn’t sent until it has a value.' : 'Until it has a value it is sent as typed.'}><span class="mono" dir="ltr">{current.name}</span> has no value{blocks ? ', so the message can’t be sent' : ''}.</span>
     <input
       class="input mono mv-value"
       dir="ltr"
@@ -73,7 +76,7 @@
   .what { color: var(--warning); font-weight: 600; overflow-wrap: anywhere; }
   .mv-value { inline-size: 180px; min-width: 0; block-size: 26px; font-size: var(--fs-s); }
   @media (max-width: 640px), (pointer: coarse) {
-    .mv-value { flex: 1; min-block-size: 44px; }
+    .mv-value { flex: 1 1 160px; min-block-size: 44px; }
     .mv-action { min-block-size: 44px; }
   }
 </style>

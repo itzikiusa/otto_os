@@ -1,0 +1,58 @@
+{
+ "GET /api/v1/shows": {
+  "query": {
+   "day": "monday",
+   "page": 2
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/v1/shows": {
+  "json": {
+   "title": "Moon",
+   "minutes": 40
+  },
+  "query": {
+   "lang": "en"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "PUT /api/v1/shows/{showID}": {
+  "json": {
+   "title": "Mars"
+  }
+ },
+ "PATCH /api/v1/shows/{showID}/title": {
+  "form": {
+   "title": "Sun"
+  }
+ },
+ "POST /api/v1/shows/{showID}/poster": {
+  "files": {
+   "poster": "p.png"
+  }
+ },
+ "GET /admin/reports/": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  }
+ },
+ "GET /admin/reports/{year}": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  }
+ },
+ "DELETE /admin/seats/{row}/{seat}": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  }
+ },
+ "GET /images/{filepath}": {
+  "path": {
+   "filepath": "moon.txt"
+  }
+ }
+}

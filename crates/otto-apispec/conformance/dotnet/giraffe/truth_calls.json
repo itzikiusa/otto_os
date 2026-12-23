@@ -1,0 +1,47 @@
+{
+ "GET /api/caves": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/caves": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "depth": 2.5,
+   "cells": [
+    {
+     "kind": "x",
+     "count": 2
+    }
+   ]
+  }
+ },
+ "PUT /api/caves/{path}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "depth": 2.5,
+   "cells": [
+    {
+     "kind": "x",
+     "count": 2
+    }
+   ]
+  }
+ },
+ "PATCH /api/caves/{path}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/caves/{path}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

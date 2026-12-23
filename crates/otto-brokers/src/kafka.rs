@@ -77,7 +77,7 @@ fn kerr(e: KafkaError) -> Error {
 /// what a toast shows instead of Rust `Debug` output such as
 /// `KafkaError(AdminOp(BrokerTransportFailure))`. `None` = no fixed headline;
 /// the caller keeps librdkafka's own description.
-fn kafka_headline(code: RDKafkaErrorCode) -> Option<&'static str> {
+pub(crate) fn kafka_headline(code: RDKafkaErrorCode) -> Option<&'static str> {
     use RDKafkaErrorCode as C;
     Some(match code {
         C::BrokerTransportFailure | C::AllBrokersDown | C::Resolve => {
@@ -209,6 +209,8 @@ pub struct KafkaClient {
     admin: std::sync::OnceLock<AdminClient<DefaultClientContext>>,
     consumer: BaseConsumer<QuietContext>,
     producer: std::sync::OnceLock<FutureProducer>,
+    /// The producer of single-attempt sends (see [`single_attempt_config`]).
+    single_producer: std::sync::OnceLock<FutureProducer>,
     /// Serializes the lazy creation above (so two first calls racing never
     /// build — and then drop — a second handle).
     lazy_init: std::sync::Mutex<()>,
@@ -734,6 +736,21 @@ fn build_config(spec: &KafkaConnSpec) -> ClientConfig {
     c
 }
 
+/// `base` for a producer that hands each record over at most once. librdkafka
+/// repeats a produce request after a transient error (a lost connection, a
+/// timeout), which may store the record twice; with no retries that error is the
+/// caller's to report. A record that was never sent, or that a broker refused
+/// for not being the leader, is stored nowhere and may still go out until
+/// `message.timeout.ms`: an answer within the time a person waits for one, not
+/// librdkafka's five minutes.
+fn single_attempt_config(base: &ClientConfig) -> ClientConfig {
+    let mut c = base.clone();
+    c.set("message.send.max.retries", "0");
+    c.set("enable.idempotence", "false");
+    c.set("message.timeout.ms", "30000");
+    c
+}
+
 /// Consumer context that downgrades two noisy-but-expected librdkafka global
 /// errors so they don't spam the daemon log at ERROR. `PartitionEOF` is the
 /// normal "reached end of partition" signal (emitted when
@@ -974,6 +991,7 @@ impl KafkaClient {
             admin: std::sync::OnceLock::new(),
             consumer,
             producer: std::sync::OnceLock::new(),
+            single_producer: std::sync::OnceLock::new(),
             lazy_init: std::sync::Mutex::new(()),
             base_config: base,
             peek_pool: std::sync::Mutex::new(Vec::new()),
@@ -991,6 +1009,15 @@ impl KafkaClient {
     /// The producer, created on the first produce.
     fn producer(&self) -> Result<&FutureProducer> {
         lazy_client(&self.producer, &self.lazy_init, &self.base_config)
+    }
+
+    /// The producer that never repeats a request, created on its first use.
+    fn single_producer(&self) -> Result<&FutureProducer> {
+        lazy_client(
+            &self.single_producer,
+            &self.lazy_init,
+            &single_attempt_config(&self.base_config),
+        )
     }
 
     /// Run `f` with a consumer whose `group.id` is `group`: the pooled one when
@@ -2386,8 +2413,20 @@ impl KafkaClient {
         } else {
             Some(value.as_slice())
         };
-        self.produce_raw(topic, req.partition, key.as_deref(), payload, &headers)
-            .await
+        let producer = if req.single_attempt {
+            self.single_producer()?
+        } else {
+            self.producer()?
+        };
+        produce_with(
+            producer,
+            topic,
+            req.partition,
+            key.as_deref(),
+            payload,
+            &headers,
+        )
+        .await
     }
 
     /// Internal replay adapter: no text decoding or nullable-payload coercion.
@@ -2399,33 +2438,44 @@ impl KafkaClient {
         value: Option<&[u8]>,
         headers: &[(String, Option<Vec<u8>>)],
     ) -> Result<ProduceResp> {
-        let mut record: FutureRecord<'_, [u8], [u8]> = FutureRecord::to(topic);
-        if let Some(value) = value {
-            record = record.payload(value);
+        produce_with(self.producer()?, topic, partition, key, value, headers).await
+    }
+}
+
+async fn produce_with(
+    producer: &FutureProducer,
+    topic: &str,
+    partition: Option<i32>,
+    key: Option<&[u8]>,
+    value: Option<&[u8]>,
+    headers: &[(String, Option<Vec<u8>>)],
+) -> Result<ProduceResp> {
+    let mut record: FutureRecord<'_, [u8], [u8]> = FutureRecord::to(topic);
+    if let Some(value) = value {
+        record = record.payload(value);
+    }
+    if let Some(key) = key {
+        record = record.key(key);
+    }
+    if let Some(partition) = partition {
+        record = record.partition(partition);
+    }
+    if !headers.is_empty() {
+        let mut owned = OwnedHeaders::new();
+        for (key, value) in headers {
+            owned = owned.insert(Header {
+                key,
+                value: value.as_deref(),
+            });
         }
-        if let Some(key) = key {
-            record = record.key(key);
-        }
-        if let Some(partition) = partition {
-            record = record.partition(partition);
-        }
-        if !headers.is_empty() {
-            let mut owned = OwnedHeaders::new();
-            for (key, value) in headers {
-                owned = owned.insert(Header {
-                    key,
-                    value: value.as_deref(),
-                });
-            }
-            record = record.headers(owned);
-        }
-        match self.producer()?.send(record, Duration::from_secs(15)).await {
-            Ok(d) => Ok(ProduceResp {
-                partition: d.partition,
-                offset: d.offset,
-            }),
-            Err((e, _)) => Err(kerr(e)),
-        }
+        record = record.headers(owned);
+    }
+    match producer.send(record, Duration::from_secs(15)).await {
+        Ok(d) => Ok(ProduceResp {
+            partition: d.partition,
+            offset: d.offset,
+        }),
+        Err((e, _)) => Err(kerr(e)),
     }
 }
 
@@ -3043,6 +3093,7 @@ mod tests {
     }
 
     /// Kafka protocol API keys.
+    const API_PRODUCE: i16 = 0;
     const API_LIST_OFFSETS: i16 = 2;
     const API_METADATA: i16 = 3;
 
@@ -3100,6 +3151,17 @@ mod tests {
                 }
             }
             self.clear();
+        }
+
+        /// The next request of `api_key` is answered with `error`
+        /// (`ERR__TRANSPORT`: with a closed connection).
+        fn fail_next(&self, api_key: i16, error: rdkafka::bindings::rd_kafka_resp_err_t) {
+            // SAFETY: valid mock handle; the one-element array is copied.
+            unsafe {
+                rdkafka::bindings::rd_kafka_mock_push_request_errors_array(
+                    self.mock, api_key, 1, &error,
+                )
+            };
         }
 
         /// Requests seen since the last `clear`, by API key.
@@ -3226,6 +3288,50 @@ mod tests {
         assert!(raw.messages.is_empty());
         assert_eq!(raw.scanned, 30);
         assert!(!raw.scan_capped);
+    }
+
+    /// A lost answer: the Brokers page lets librdkafka try again, a
+    /// single-attempt send reports it and leaves the topic alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_single_attempt_produce_is_never_repeated() {
+        use rdkafka::bindings::rd_kafka_resp_err_t as E;
+        let mock = TrackedMock::new(&[("once", 1)]);
+        let client = mock.client();
+        let send = async |single_attempt: bool| {
+            let req = ProduceReq {
+                partition: Some(0),
+                key: None,
+                value: "v".into(),
+                headers: vec![],
+                key_base64: false,
+                value_base64: false,
+                confirm: false,
+                single_attempt,
+            };
+            mock.clear();
+            let sent = client.produce("once", &req).await;
+            (sent, mock.requests(API_PRODUCE))
+        };
+        for single_attempt in [true, false] {
+            let (sent, requests) = send(single_attempt).await;
+            assert!(sent.is_ok(), "{sent:?}");
+            assert_eq!(requests, 1);
+        }
+        for error in [
+            E::RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT,
+            E::RD_KAFKA_RESP_ERR__TRANSPORT,
+        ] {
+            mock.fail_next(API_PRODUCE, error);
+            let (sent, requests) = send(true).await;
+            let failed = sent.expect_err("the lost answer is reported");
+            assert_eq!(requests, 1, "{failed}");
+            assert!(!crate::messages::certainly_not_stored(&failed), "{failed}");
+
+            mock.fail_next(API_PRODUCE, error);
+            let (sent, requests) = send(false).await;
+            assert!(sent.is_ok(), "{sent:?}");
+            assert_eq!(requests, 2);
+        }
     }
 
     #[test]

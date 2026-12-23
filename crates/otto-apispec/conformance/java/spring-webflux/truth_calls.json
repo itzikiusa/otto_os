@@ -1,0 +1,71 @@
+{
+ "GET /api/jumps": {
+  "query": {
+   "jumper": "Bo",
+   "page": 2
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/jumps": {
+  "json": {
+   "id": 1,
+   "jumper": "Bo",
+   "altitude": 4000,
+   "exit_order": [
+    "Bo"
+   ],
+   "kind": "SOLO"
+  }
+ },
+ "PUT /api/jumps/{id}": {
+  "json": {
+   "id": 1,
+   "jumper": "Bo",
+   "altitude": 4000,
+   "exit_order": [
+    "Bo"
+   ],
+   "kind": "SOLO"
+  }
+ },
+ "POST /api/jumps/{id}/video": {
+  "files": {
+   "video": "v.mp4"
+  },
+  "form": {
+   "note": "n"
+  }
+ },
+ "GET /gear": {
+  "query": {
+   "kilos": 3.5
+  }
+ },
+ "POST /gear": {
+  "json": {
+   "serial": "R9",
+   "kilos": 2.5,
+   "reserve": true
+  }
+ },
+ "PUT /lockers/{no}/key": {
+  "form": {
+   "key": "k1"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ },
+ "GET /seasons/{year}": {
+  "path": {
+   "year": "2026"
+  }
+ }
+}

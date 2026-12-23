@@ -752,6 +752,8 @@ export const LIVE_RESOURCE_KINDS = [
   'db_schema',
   'connection_check',
   'api_cookie',
+  'message_connection',
+  'api_repo',
   'snip',
   'network_profile',
   'name_theme',

@@ -1,0 +1,87 @@
+{
+ "POST /api/login": {
+  "json": {
+   "username": "kim",
+   "password": "letmein"
+  }
+ },
+ "GET /api/search": {
+  "query": {
+   "q": "a",
+   "limit": 5,
+   "genre": "folk",
+   "page": 2
+  }
+ },
+ "GET /api/agent": {
+  "headers": {
+   "X-Trace-Id": "t1"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "GET /internal/l1/add": {
+  "query": {
+   "a": 1,
+   "b": 2
+  }
+ },
+ "GET /internal/l1/l2/add": {
+  "query": {
+   "a": 1,
+   "b": 2
+  }
+ },
+ "GET /internal/l1/l2/l3/add": {
+  "query": {
+   "a": 1,
+   "b": 2
+  }
+ },
+ "GET /api/slots/{slot}/{guest}": {
+  "path": {
+   "guest": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "POST /api/bands/": {
+  "json": {
+   "name": "Larks"
+  }
+ },
+ "PATCH /api/bands/{band_id}": {
+  "json": {
+   "name": "Larks"
+  }
+ },
+ "POST /api/bands/{band_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "POST /api/bands/{band_id}/contact": {
+  "form": {
+   "title": "Dawn",
+   "count": 2
+  }
+ },
+ "PUT /api/bands/{band_id}/tracks": {
+  "json": [
+   {
+    "title": "Dawn"
+   }
+  ]
+ },
+ "POST /api/fees": {
+  "json": {
+   "name": "Owls",
+   "genre": "folk",
+   "fee": "80.00",
+   "founded": "2020-05-01",
+   "currency": "EUR"
+  }
+ }
+}

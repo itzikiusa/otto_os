@@ -24,6 +24,10 @@ mod admin_sessions;
 mod agent_run_recovery;
 #[path = "api_client_global.rs"]
 mod api_client_global;
+#[path = "api_messages.rs"]
+mod api_messages;
+#[path = "api_repo_collections.rs"]
+mod api_repo_collections;
 #[path = "argocd_governed.rs"]
 mod argocd_governed;
 #[path = "auth_security.rs"]

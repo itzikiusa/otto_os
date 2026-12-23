@@ -1,0 +1,58 @@
+{
+ "GET /api/v1/exhibits": {
+  "query": {
+   "limit": 1,
+   "tag": "clay"
+  }
+ },
+ "POST /api/v1/exhibits": {
+  "json": {
+   "title": "Coin",
+   "height": 2.5
+  },
+  "untyped": [
+   "title"
+  ]
+ },
+ "PUT /api/v1/exhibits/{exhibit_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "POST /api/v1/rooms/{room}": {
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "PATCH /shop/orders/{order_id}": {
+  "json": {
+   "status": "paid"
+  },
+  "untyped": [
+   "status"
+  ]
+ },
+ "GET /session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "GET /search": {
+  "query": {
+   "q": "vase",
+   "page": 2
+  }
+ },
+ "GET /years/{year}/{title}": {
+  "path": {
+   "year": "1999",
+   "title": "abc"
+  }
+ }
+}

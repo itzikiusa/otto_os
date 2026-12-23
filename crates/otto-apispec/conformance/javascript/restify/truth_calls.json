@@ -1,0 +1,51 @@
+{
+ "GET /api/v1/parcels": {
+  "query": {
+   "limit": 1,
+   "stop": "A"
+  }
+ },
+ "POST /api/v1/parcels": {
+  "json": {
+   "label": "Tea",
+   "weight": 3.5
+  },
+  "untyped": [
+   "label"
+  ]
+ },
+ "PATCH /api/v1/parcels/{id}": {
+  "json": {
+   "label": "Tea"
+  },
+  "untyped": [
+   "label"
+  ]
+ },
+ "PUT /api/v1/parcels/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "GET /admin/session": {
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "POST /admin/orders": {
+  "form": {
+   "guest": "Kim"
+  },
+  "untyped": [
+   "guest"
+  ]
+ },
+ "GET /codes/{code}": {
+  "path": {
+   "code": "abc"
+  }
+ }
+}

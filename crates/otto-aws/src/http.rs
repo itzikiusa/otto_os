@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use otto_core::api::Problem;
 use otto_core::auth::AuthUser;
-use otto_core::domain::{Capability, Feature, Session};
+use otto_core::domain::{Capability, Feature, Session, User};
 use otto_core::{Error, Id};
 use otto_state::{AuditRepo, GrantsRepo, NewAuditEntry};
 use serde::{Deserialize, Serialize};
@@ -255,7 +255,7 @@ async fn audit(
 /// console does: a refused (e.g. an agent's confirm) or failed mutation
 /// attempt is as interesting as a successful one. `detail` gains `ok` and,
 /// on failure, `error`.
-async fn audit_outcome<T>(
+pub(crate) async fn audit_outcome<T>(
     ctx: &dyn AwsCtx,
     user: &Id,
     action: &str,
@@ -496,18 +496,7 @@ async fn test_account(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AwsTestResp>> {
-    crate::access::check(&ctx.pool(), &user, &id, "discover", None).await?;
-    let mut result = AwsService::from_ctx(&ctx).test(&id).await?;
-    if !crate::access::can_configure(&ctx.pool(), &user, &id).await? {
-        result.identity = None;
-        result.message = if result.ok {
-            "Connection succeeded"
-        } else {
-            "Connection failed"
-        }
-        .into();
-    }
-    Ok(Json(result))
+    Ok(Json(crate::messages::test(&ctx, &user, &id).await?))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1004,10 +993,18 @@ async fn sqs_queues(
     Path(id): Path<Id>,
     Query(q): Query<sqs::QueuesQuery>,
 ) -> ApiResult<Json<sqs::QueuesResp>> {
-    crate::access::check(&ctx.pool(), &user, &id, "sqs_view", None).await?;
-    let svc = AwsService::from_ctx(&ctx);
-    let a = svc.get_row(&id).await?;
-    Ok(Json(sqs::list_queues(&svc, &a, &q).await?))
+    Ok(Json(crate::messages::queues(&ctx, &user, &id, &q).await?))
+}
+
+/// The accounts `user` sees, as `GET /aws/accounts` lists them.
+pub(crate) async fn accounts_for(
+    ctx: &Arc<dyn AwsCtx>,
+    user: &User,
+) -> std::result::Result<Vec<AwsAccount>, Error> {
+    match list_accounts(State(ctx.clone()), Extension(AuthUser(user.clone()))).await {
+        Ok(Json(accounts)) => Ok(accounts),
+        Err(ApiErr(e)) => Err(e),
+    }
 }
 
 /// GET /aws/accounts/{id}/sqs/queues/attributes?url= — AwsSqs:View
@@ -1054,21 +1051,9 @@ async fn sqs_send(
     Query(rq): Query<sqs::RegionQuery>,
     Json(req): Json<sqs::SendReq>,
 ) -> ApiResult<Json<sqs::SendResp>> {
-    crate::access::check(&ctx.pool(), &user, &id, "sqs_send", None).await?;
-    let svc = AwsService::from_ctx(&ctx);
-    let a = svc.get_row(&id).await?;
-    let result = sqs::send(&svc, &a, &req, rq.region.as_deref()).await;
-    let message_id = result.as_ref().ok().map(|r| r.message_id.clone());
-    audit_outcome(
-        &ctx,
-        &user.id,
-        "aws.sqs.send",
-        req.url.clone(),
-        serde_json::json!({ "account_id": id, "message_id": message_id, "bytes": req.body.len() }),
-        &result,
-    )
-    .await;
-    Ok(Json(result?))
+    Ok(Json(
+        crate::messages::send(&ctx, &user, &id, rq.region.as_deref(), &req).await?,
+    ))
 }
 
 /// POST /aws/accounts/{id}/sqs/queues/delete-message — AwsSqs:Edit → 204

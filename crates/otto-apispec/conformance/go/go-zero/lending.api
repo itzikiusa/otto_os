@@ -1,0 +1,71 @@
+syntax = "v1"
+
+type (
+	Shelf {
+		Room string `json:"room"`
+		Row  int    `json:"row,default=1"`
+	}
+	Book {
+		Id     int64  `json:"id"`
+		Title  string `json:"title"`
+		Isbn   string `json:"isbn,optional"`
+		Copies int    `json:"copies,range=[1:50]"`
+		Shelf  Shelf  `json:"shelf"`
+	}
+	AddBookReq {
+		Title  string `json:"title"`
+		Isbn   string `json:"isbn,optional"`
+		Copies int    `json:"copies,range=[1:50]"`
+		Shelf  Shelf  `json:"shelf"`
+	}
+	ListBooksReq {
+		Author  string `form:"author,optional"`
+		Page    int    `form:"page,default=1"`
+		TraceId string `header:"X-Trace-Id,optional"`
+	}
+	ListBooksResp {
+		Items []Book `json:"items"`
+		Page  int    `json:"page"`
+		Trace string `json:"trace"`
+	}
+	BookIdReq {
+		BookId int64 `path:"bookId"`
+	}
+	CoverReq {
+		BookId int64  `path:"bookId"`
+		Style  string `form:"style,options=hard|soft"`
+	}
+	CoverResp {
+		BookId int64  `json:"bookId"`
+		Style  string `json:"style"`
+	}
+)
+
+@server (
+	prefix: /api/v1
+	group:  book
+)
+service lending {
+	@handler ListBooks
+	get /books (ListBooksReq) returns (ListBooksResp)
+
+	@handler GetBook
+	get /books/:bookId (BookIdReq) returns (Book)
+}
+
+@server (
+	prefix:     /api/v1
+	group:      book
+	jwt:        Auth
+	middleware: AuditMiddleware
+)
+service lending {
+	@handler AddBook
+	post /books (AddBookReq) returns (Book)
+
+	@handler SetCover
+	put /books/:bookId/cover (CoverReq) returns (CoverResp)
+
+	@handler RemoveBook
+	delete /books/:bookId (BookIdReq)
+}

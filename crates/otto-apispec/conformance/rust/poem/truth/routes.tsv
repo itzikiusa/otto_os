@@ -1,0 +1,23 @@
+GET	/
+GET	/stations
+POST	/stations
+GET	/stations/:id
+PUT	/stations/:id
+DELETE	/stations/:id
+PATCH	/stations/:id/name
+POST	/stations/:id/photo
+GET	/staff/rota
+DELETE	/staff/:name
+HEAD	/probe
+OPTIONS	/probe
+GET	/files/*path
+GET	/years/:year
+GET	/winds/:from/to/:to
+ANY	/any
+PURGE	/cache
+GET	/secret
+GET	/assets/*	static
+GET	/storm-api.json	implicit
+POST	/from-env/hook
+GET	/sides/east
+GET	/sides/west

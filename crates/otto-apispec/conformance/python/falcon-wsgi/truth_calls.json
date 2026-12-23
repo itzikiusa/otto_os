@@ -1,0 +1,25 @@
+{
+ "GET /crossings": {
+  "query": {
+   "from": "Kiel"
+  }
+ },
+ "POST /crossings": {
+  "json": {
+   "from": "Kiel",
+   "cars": 12
+  },
+  "untyped": [
+   "from",
+   "cars"
+  ]
+ },
+ "PUT /crossings/{crossing_id}/tickets/{number}": {
+  "json": {
+   "name": "Kim"
+  },
+  "untyped": [
+   "name"
+  ]
+ }
+}

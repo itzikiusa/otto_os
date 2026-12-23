@@ -1,0 +1,115 @@
+config_vars: configs/config_vars.yaml
+
+components_manager:
+    task_processors:
+        main-task-processor:
+            worker_threads: 2
+        fs-task-processor:
+            worker_threads: 1
+
+    default_task_processor: main-task-processor
+
+    components:
+        server:
+            listener:
+                address: 127.0.0.1
+                port: $server-port
+                port#env: PORT
+                port#fallback: 8080
+                task_processor: main-task-processor
+
+        logging:
+            fs-task-processor: fs-task-processor
+            loggers:
+                default:
+                    file_path: '@stderr'
+                    level: error
+                    overflow_behavior: discard
+
+        dynamic-config:
+            defaults:
+                USERVER_FILES_CONTENT_TYPE_MAP:
+                    .txt: "text/plain"
+
+        fs-cache-main:
+            dir: www/assets
+
+        handler-static:  # the files of ./www/assets
+            fs-cache-component: fs-cache-main
+            path: /assets/*
+            method: GET
+
+        handler-kites:
+            path: /v1/kites
+            method: GET,POST
+
+        handler-kite:
+            path: /v1/kites/{kite_id}
+            method: GET,PUT,DELETE
+
+        handler-kite-name:
+            path: /v1/kites/{kite_id}/name
+            method: PATCH
+            parse_args_from_body: true
+
+        handler-kite-photo:
+            path: /v1/kites/{kite_id}/photo
+            method: POST
+
+        handler-winds:
+            path: /winds/{from}/to/{to}
+            method: GET
+
+        handler-files:
+            path: /files/*
+            method: GET
+
+        handler-ping:
+            path: /ping
+            method: GET
+            throttling_enabled: false
+            url_trailing_slash: strict-match
+
+        handler-rota:
+            path: /staff/rota
+            method: GET
+            auth:
+                types:
+                  - bearer
+
+        handler-dismiss:
+            path: /staff/people/{name}
+            method: DELETE
+            auth:
+                types:
+                  - bearer
+
+        handler-feed:
+            path: $feed-path
+            method: GET,POST,PUT
+
+        handler-side-east:
+            path: /sides/east
+            method: GET
+
+        handler-side-west:
+            path: /sides/west
+            method: GET
+
+        handler-hook:
+            path: $hook-path
+            path#env: APP_HOOK_PATH
+            method: POST
+
+        handler-old:
+            load-enabled: $old-enabled
+            path: /old
+            method: GET
+
+        handler-live:
+            path: /live
+            method: GET
+
+        handler-implicit-http-options:
+            as_fallback: implicit-http-options
+            method: OPTIONS

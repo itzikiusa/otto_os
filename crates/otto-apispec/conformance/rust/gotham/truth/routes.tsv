@@ -1,0 +1,26 @@
+GET	/
+GET	/api/v1/lamps
+POST	/api/v1/lamps
+GET	/api/v1/lamps/:id
+PUT	/api/v1/lamps/:id
+DELETE	/api/v1/lamps/:id
+PATCH	/api/v1/lamps/:id/name
+GET	/api/ping
+GET	/staff/rota
+DELETE	/staff/people/:name
+GET	/staff/notes/latest
+HEAD	/probe
+OPTIONS	/probe
+GET	/status
+HEAD	/status
+PUT	/both
+POST	/both
+PURGE	/cache
+GET	/files/*
+GET	/seas/:from/to/:to
+GET	/old
+GET	/assets/*	static
+GET	/logo.txt
+GET	/sides/east
+GET	/sides/west
+POST	/from-env/hook

@@ -1,0 +1,62 @@
+{
+ "GET /laundry/api/loads": {
+  "query": {
+   "owner": "Bo",
+   "page": 2
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /laundry/api/loads": {
+  "json": {
+   "id": 1,
+   "owner": "Bo",
+   "kilos": 2.5,
+   "delicate_wash": true,
+   "items": [
+    {
+     "kind": "sock",
+     "count": 2
+    }
+   ]
+  }
+ },
+ "PUT /laundry/api/loads/{load-id}": {
+  "json": {
+   "id": 1,
+   "owner": "Bo",
+   "kilos": 2.5,
+   "delicate_wash": true,
+   "items": [
+    {
+     "kind": "sock",
+     "count": 2
+    }
+   ]
+  }
+ },
+ "PATCH /laundry/api/loads/{load-id}/weight": {
+  "form": {
+   "kilos": 2.5
+  }
+ },
+ "POST /laundry/api/loads/{load-id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /laundry/assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ },
+ "GET /laundry/live": {
+  "headers": {
+   "Accept": "text/event-stream"
+  }
+ }
+}

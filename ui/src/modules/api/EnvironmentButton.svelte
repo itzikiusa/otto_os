@@ -13,8 +13,10 @@
     onlook: () => void;
     onmanage: () => void;
     onnew: () => void;
+    /** The person is on the button: download what its menu opens. */
+    onwarm?: () => void;
   }
-  let { onlook, onmanage, onnew }: Props = $props();
+  let { onlook, onmanage, onnew, onwarm }: Props = $props();
 
   const name = $derived(apiClient.activeEnv ? environmentLabel(apiClient.activeEnv) : null);
   const prod = $derived(isProdApiEnv(apiClient.activeEnv?.name ?? null));
@@ -37,7 +39,7 @@
   }
 </script>
 
-<button class="btn small env-btn" onclick={openMenu} aria-haspopup="menu"
+<button class="btn small env-btn" onclick={openMenu} onpointerenter={onwarm} onfocus={onwarm} aria-haspopup="menu"
   aria-label="Environment: {name ?? 'No environment'}{prod ? ' (production)' : ''}" title={name || 'Choose an environment for request variables'}>
   <Icon name="globe" size={12} />
   <span class="env-v" class:none={!name}>{name ?? 'No environment'}</span>

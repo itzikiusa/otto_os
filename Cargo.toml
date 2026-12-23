@@ -56,6 +56,9 @@ members = [
     "crates/otto-jenkins",
     "crates/otto-argocd",
     "crates/otto-gha",
+    "crates/otto-apirepo",
+    "crates/otto-apispec",
+    "crates/otto-messaging",
     "crates/otto-storage",
     "crates/otto-factory",
 ]
@@ -126,6 +129,9 @@ otto-media = { path = "crates/otto-media" }
 otto-jenkins = { path = "crates/otto-jenkins" }
 otto-argocd = { path = "crates/otto-argocd" }
 otto-gha = { path = "crates/otto-gha" }
+otto-apirepo = { path = "crates/otto-apirepo" }
+otto-apispec = { path = "crates/otto-apispec" }
+otto-messaging = { path = "crates/otto-messaging" }
 otto-storage = { path = "crates/otto-storage" }
 otto-factory = { path = "crates/otto-factory" }
 
@@ -139,6 +145,7 @@ tree-sitter-python = "0.25.0"
 tree-sitter-go = "0.25.0"
 tree-sitter-java = "0.23.5"
 tree-sitter-c-sharp = "0.25.0"
+tree-sitter-kotlin-ng = "1.1.0"
 tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"
 ignore = "0.4.35"
@@ -282,6 +289,8 @@ opt-level = 2
 # (BenchmarkJava-even: ~11 s at -O0, 0.52 s refute-only / 1.7 s augment at -O2).
 [profile.release.package.otto-security]
 opt-level = 2
+[profile.release.package.otto-apispec]
+opt-level = 2
 [profile.release.package.tree-sitter]
 opt-level = 2
 [profile.release.package.tree-sitter-java]
@@ -297,6 +306,8 @@ opt-level = 2
 [profile.release.package.tree-sitter-rust]
 opt-level = 2
 [profile.release.package.tree-sitter-c-sharp]
+opt-level = 2
+[profile.release.package.tree-sitter-kotlin-ng]
 opt-level = 2
 [profile.release.package.tree-sitter-c]
 opt-level = 2
@@ -346,6 +357,8 @@ opt-level = 2
 opt-level = 2
 [profile.dist.package.otto-security]
 opt-level = 2
+[profile.dist.package.otto-apispec]
+opt-level = 2
 [profile.dist.package.tree-sitter]
 opt-level = 2
 [profile.dist.package.tree-sitter-java]
@@ -361,6 +374,8 @@ opt-level = 2
 [profile.dist.package.tree-sitter-rust]
 opt-level = 2
 [profile.dist.package.tree-sitter-c-sharp]
+opt-level = 2
+[profile.dist.package.tree-sitter-kotlin-ng]
 opt-level = 2
 [profile.dist.package.tree-sitter-c]
 opt-level = 2

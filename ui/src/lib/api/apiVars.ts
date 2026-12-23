@@ -5,6 +5,7 @@ import { getCollator } from '../intlCache.ts';
 // the save sheet, and small URL / cookie parsers. Framework-free so
 // `unit/apiVars.test.ts` can exercise it.
 
+import { splitMessageUrl } from './messageShape.ts';
 import type { ApiAuth, ApiCollection, ApiKeyVal } from './types';
 
 /** Built-ins the daemon generates at send time (they always win). */
@@ -170,6 +171,8 @@ export function collectionPaths(collections: ApiCollection[]): { id: string; pat
 
 /** Host + path of a URL for list rows; falls back to the raw text. */
 export function splitUrl(url: string): { host: string; path: string } {
+  const message = splitMessageUrl(url);
+  if (message) return { host: message.connection, path: message.destination };
   try {
     const u = new URL(url);
     return { host: u.host, path: `${u.pathname}${u.search}` || '/' };

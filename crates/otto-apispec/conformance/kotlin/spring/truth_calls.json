@@ -1,0 +1,60 @@
+{
+ "POST /camp/staff": {
+  "json": {
+   "name": "Bo",
+   "hours": 7.5
+  }
+ },
+ "GET /camp/staff": {
+  "query": {
+   "role": "cook"
+  }
+ },
+ "GET /camp/v1/pitches": {
+  "query": {
+   "page": 2,
+   "season": "WINTER"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /camp/v1/pitches": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "tent_no": 2,
+   "note": "n",
+   "guests": [
+    {
+     "name": "Al",
+     "child": true
+    }
+   ]
+  }
+ },
+ "PUT /camp/v1/pitches/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "tent_no": 2,
+   "note": "n",
+   "guests": [
+    {
+     "name": "Al",
+     "child": true
+    }
+   ]
+  }
+ },
+ "PATCH /camp/v1/pitches/{id}/name": {
+  "form": {
+   "name": "Al"
+  }
+ },
+ "POST /camp/v1/pitches/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

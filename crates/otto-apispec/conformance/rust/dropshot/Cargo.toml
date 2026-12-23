@@ -1,0 +1,21 @@
+[package]
+name = "boatshed"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+async-trait = "0.1"
+dropshot = "0.18.0"
+http = "1"
+schemars = "0.8"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lib]
+name = "boatshed"
+path = "src/lib.rs"

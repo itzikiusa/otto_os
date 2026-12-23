@@ -32,6 +32,8 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { rel } from '../../lib/stores/now.svelte';
   import { formatSeconds } from '../../lib/metric-format';
+  import { isMessageMethod } from '../../lib/api/messageShape';
+  import { requestAddress } from '../../lib/stores/apiClient/tabLabels';
   import type { ApiAutomationRun, ApiAssertion, ApiAutomation, ApiExtract, Id } from '../../lib/api/types';
 
   interface Props {
@@ -131,7 +133,7 @@
   // every saved request for every step on every render).
   const reqById = $derived(new Map(apiClient.requests.map((r) => [r.id, r])));
   const req = (id: Id) => reqById.get(id);
-  const reqLabel = (r: { name: string; method: string; url: string }) => `${r.name} · ${r.method} ${r.url}`;
+  const reqLabel = (r: { name: string; method: string; url: string }) => `${r.name} · ${r.method} ${isMessageMethod(r.method) ? requestAddress(r.url) : r.url}`;
 
   // One shared, filterable picker instead of a <select> per step holding every
   // saved request as an <option> (20 steps × 3k requests = 60k nodes, all

@@ -1,0 +1,87 @@
+{
+ "GET /api/v1/seeds": {
+  "query": {
+   "limit": 1,
+   "tag": "herb"
+  }
+ },
+ "POST /api/v1/seeds": {
+  "json": {
+   "title": "Mint",
+   "price": 3.5,
+   "tags": [
+    "herb"
+   ],
+   "origin": {
+    "country": "NL",
+    "year": 2024
+   }
+  }
+ },
+ "PATCH /api/v1/seeds/{id}": {
+  "json": {
+   "title": "Mint"
+  },
+  "untyped": [
+   "title"
+  ]
+ },
+ "POST /api/v1/seeds/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "GET /api/v1/seeds/{word}": {
+  "path": {
+   "word": "popular"
+  }
+ },
+ "POST /shop/orders": {
+  "form": {
+   "guest": "Kim",
+   "packets": 2
+  }
+ },
+ "GET /search": {
+  "query": {
+   "q": "mint",
+   "page": 2
+  }
+ },
+ "GET /staff/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "GET /seasons/{season}": {
+  "path": {
+   "season": "spring"
+  }
+ },
+ "GET /days/{day}": {
+  "path": {
+   "day": "2026-05-06"
+  }
+ },
+ "GET /pages/{name}.{_format}": {
+  "path": {
+   "_format": "json"
+  }
+ },
+ "GET /kinds/{kind}": {
+  "path": {
+   "kind": "herb"
+  }
+ },
+ "GET /{_locale}/welcome": {
+  "path": {
+   "_locale": "nl"
+  }
+ }
+}

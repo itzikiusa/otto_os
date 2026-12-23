@@ -1,0 +1,49 @@
+{
+ "GET /api/trails": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/trails": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "stop_no": 2,
+   "legs": [
+    {
+     "to": "x",
+     "km": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/trails/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "stop_no": 2,
+   "legs": [
+    {
+     "to": "x",
+     "km": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/trails/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/trails/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

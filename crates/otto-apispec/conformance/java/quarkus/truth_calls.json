@@ -1,0 +1,66 @@
+{
+ "GET /tram/api/stops": {
+  "query": {
+   "line": "7",
+   "max-count": 3
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /tram/api/stops": {
+  "json": {
+   "id": 1,
+   "name": "Pier",
+   "wheel_chair": true,
+   "lines": [
+    "7"
+   ],
+   "zone": "COAST"
+  }
+ },
+ "PUT /tram/api/stops/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Pier",
+   "wheel_chair": true,
+   "lines": [
+    "7"
+   ],
+   "zone": "COAST"
+  }
+ },
+ "PATCH /tram/api/stops/{id}/name": {
+  "form": {
+   "name": "Quay"
+  }
+ },
+ "POST /tram/api/stops/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "n"
+  }
+ },
+ "GET /tram/api/timetable/{line}/{day}": {
+  "path": {
+   "line": "7",
+   "day": "monday"
+  }
+ },
+ "POST /tram/live/position": {
+  "json": {
+   "id": 1,
+   "name": "Pier",
+   "wheel_chair": true,
+   "lines": [
+    "7"
+   ],
+   "zone": "COAST"
+  }
+ }
+}

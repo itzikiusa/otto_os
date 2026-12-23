@@ -1,0 +1,59 @@
+{
+ "GET /search": {
+  "query": {
+   "q": "x",
+   "page": 2
+  }
+ },
+ "GET /api/v1/looms": {
+  "query": {
+   "page": 2
+  },
+  "more": [
+   {
+    "query": {
+     "name": "x"
+    }
+   },
+   {}
+  ]
+ },
+ "POST /api/v1/looms": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "kind": "power",
+   "threads": [
+    {
+     "colour": "blue",
+     "metres": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/v1/looms/{id}": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "kind": "power",
+   "threads": [
+    {
+     "colour": "blue",
+     "metres": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/v1/looms/{id}/name": {
+  "json": {
+   "name": "x"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

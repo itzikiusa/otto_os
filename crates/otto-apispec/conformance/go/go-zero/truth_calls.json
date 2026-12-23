@@ -1,0 +1,28 @@
+{
+ "POST /api/v1/books": {
+  "json": {
+   "title": "Dune",
+   "isbn": "123",
+   "copies": 2,
+   "shelf": {
+    "room": "B",
+    "row": 4
+   }
+  }
+ },
+ "GET /api/v1/books": {
+  "query": {
+   "author": "Herbert",
+   "page": 3
+  },
+  "headers": {
+   "X-Trace-Id": "t9"
+  }
+ },
+ "PUT /api/v1/books/{bookId}/cover": {
+  "form": {
+   "style": "soft"
+  }
+ },
+ "GET /version": {}
+}

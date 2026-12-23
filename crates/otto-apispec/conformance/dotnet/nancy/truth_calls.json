@@ -1,0 +1,47 @@
+{
+ "GET /trees": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /trees": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "rowNo": 2,
+   "crops": [
+    {
+     "kind": "x",
+     "kilos": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /trees/{id}": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "rowNo": 2,
+   "crops": [
+    {
+     "kind": "x",
+     "kilos": 2.5
+    }
+   ]
+  }
+ },
+ "PATCH /trees/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /trees/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

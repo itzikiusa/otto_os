@@ -161,6 +161,9 @@ pub async fn start_run(
     .await?;
     if let Some(binding) = binding.as_mut() {
         binding.flow_check = flow_run.is_some();
+        if !agent {
+            binding.confirmed_messages = options.confirm_messages.clone();
+        }
     }
     let unique_rids: std::collections::HashSet<&str> = steps
         .iter()
@@ -469,6 +472,7 @@ pub async fn run_planned(
             body,
             auth: json!({"type": "none"}),
             ssh_connection_id: None,
+            k8s_route: None,
             // Loopback is allowed for this run only: never a hop beyond it.
             extras: Some(json!({"settings": {"follow_redirects": false}})),
             position: i as i64,
@@ -916,6 +920,7 @@ mod tests {
                     body: String::new(),
                     auth: json!({"type": "none"}),
                     ssh_connection_id: None,
+                    k8s_route: None,
                     extras: None,
                     position: i,
                 })

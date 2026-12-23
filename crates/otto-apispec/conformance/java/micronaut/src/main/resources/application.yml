@@ -1,0 +1,20 @@
+micronaut:
+  application:
+    name: apiary
+  server:
+    context-path: /apiary
+  router:
+    static-resources:
+      labels:
+        paths: classpath:public
+        mapping: /labels/**
+  security:
+    enabled: true
+    intercept-url-map-prepend-pattern-with-context-path: false
+    intercept-url-map:
+      - pattern: /apiary/labels/**
+        access: isAnonymous()
+      - pattern: /labels/**
+        access: isAnonymous()
+api:
+  root: /v1

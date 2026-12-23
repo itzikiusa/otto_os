@@ -403,9 +403,10 @@ pub async fn send(
             args.push(attrs_arg.as_str());
         }
     }
-    // The body goes through stdin, never argv (`ps` shows argv).
+    // The body goes through stdin, never argv (`ps` shows argv). One attempt: a
+    // retry after a lost answer would deliver the message twice.
     let v = svc
-        .run_json_stdin(a, region, &args, req.body.as_bytes())
+        .run_json_stdin_once(a, region, &args, req.body.as_bytes())
         .await?;
     let message_id = v
         .get("MessageId")

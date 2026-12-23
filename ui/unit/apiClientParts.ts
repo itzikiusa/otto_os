@@ -4,6 +4,8 @@
 // store's forwarded calls run the real part, not a stub.
 import * as readIssue from '../src/lib/readIssue.ts';
 import * as id from '../src/lib/id.ts';
+import * as k8sRoute from '../src/lib/api/k8sRoute.ts';
+import * as messageShape from '../src/lib/api/messageShape.ts';
 import { transpileFileCached } from './sourceHarness.ts';
 
 function createLiveStub() {
@@ -30,6 +32,7 @@ const PARTS = {
   'tabs.svelte': '../src/lib/stores/apiClient/tabs.svelte.ts',
   'cookies.svelte': '../src/lib/stores/apiClient/cookies.svelte.ts',
   'storage.svelte': '../src/lib/stores/apiClient/storage.svelte.ts',
+  confirmSend: '../src/lib/stores/apiClient/confirmSend.ts',
   'execute.svelte': '../src/lib/stores/apiClient/execute.svelte.ts',
   saves: '../src/lib/stores/apiClient/saves.ts',
   'drafts.svelte': '../src/lib/stores/apiClient/drafts.svelte.ts',
@@ -38,7 +41,7 @@ const PARTS = {
 } as const;
 type Part = keyof typeof PARTS;
 
-export function apiClientParts() {
+export function apiClientParts(confirmProd: (o: Record<string, unknown>) => Promise<boolean> = async () => { throw new Error('unexpected confirmProd'); }) {
   const names = Object.keys(PARTS) as Part[];
   const exports = Object.fromEntries(names.map((k) => [k, {}])) as Record<Part, Record<string, any>>;
   const appLive = createLiveStub();
@@ -49,6 +52,9 @@ export function apiClientParts() {
     entries: [
       ...names.flatMap((k) => [[`/apiClient/${k}`, exports[k]], [`./${k}`, exports[k]]] as const),
       ['/id', id] as const,
+      ['/api/k8sRoute', k8sRoute] as const,
+      ['/api/messageShape', messageShape] as const,
+      ['/confirmProd', { confirmProd }] as const,
       ['/readIssue', readIssue] as const,
       ['/live', { appLive }] as const,
     ],

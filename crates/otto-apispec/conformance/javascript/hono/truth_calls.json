@@ -1,0 +1,62 @@
+{
+ "GET /api/v1/films": {
+  "query": {
+   "limit": 1,
+   "tag": "sea"
+  }
+ },
+ "POST /api/v1/films": {
+  "json": {
+   "title": "Tides",
+   "minutes": 30,
+   "kind": "short"
+  }
+ },
+ "PATCH /api/v1/films/{id}": {
+  "json": {
+   "title": "Tides"
+  }
+ },
+ "POST /api/v1/films/{id}/reviews": {
+  "form": {
+   "text": "good"
+  }
+ },
+ "PUT /api/v1/films/{id}/poster": {
+  "files": {
+   "poster": "a.png"
+  }
+ },
+ "POST /api/v1/films/{id}/seats": {
+  "json": {
+   "row": "A",
+   "seat": 3
+  }
+ },
+ "GET /admin/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "POST /screens": {
+  "json": {
+   "name": "Red",
+   "seats": 40,
+   "size": 2.5
+  }
+ },
+ "GET /archive/{date}/{title}": {
+  "path": {
+   "date": "2026",
+   "title": "abc"
+  }
+ },
+ "GET /pictures/{filename}": {
+  "path": {
+   "filename": "a.png"
+  }
+ }
+}

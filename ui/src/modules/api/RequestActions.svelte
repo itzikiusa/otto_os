@@ -1,19 +1,26 @@
+<script lang="ts" module>
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const CodeDialog = lazyComponent(() => import('./CodeDialog.svelte'));
+  const CookieJar = lazyComponent(() => import('./CookieJarDialog.svelte'));
+</script>
+
 <script lang="ts">
   // Where the open request is saved, Save (⌘S) and its ⋯, with the dialogs they
   // open. The page shows them at the end of the tab strip, beside the tab that
   // names the request; the docked panel keeps them in its name row.
   import Icon from '../../lib/components/Icon.svelte';
   import Modal from '../../lib/components/Modal.svelte';
-  import CookieJarDialog from './CookieJarDialog.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
   import SaveRequestDialog from './SaveRequestDialog.svelte';
-  import ImportDialog from './LazyImport.svelte';
-  import { buildMoveToMenuItems, moveSavedRequest, renameOpenRequest } from './requestActions';
+  import ImportDialog, { preloadImport } from './LazyImport.svelte';
+  import { messageConnections } from './message/messageConnections.svelte';
+  import { buildMoveToMenuItems, moveSavedRequest, outsideOttoNote, renameOpenRequest } from './requestActions';
   import { variableMenu } from './variableActions';
   import { shortValue } from './variableText';
   import { ownsRequestKey } from './requestKeys';
   import { copyApiText } from './copyApiText';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { generateCode, CODE_LANGS, type CodeLang } from '../../lib/api/codegen';
+  import type { CodeLang } from '../../lib/api/codegen';
   import { collectionPaths, requestVarNames, resolveVarForSend, varNames } from '../../lib/api/apiVars';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -73,7 +80,6 @@
   // ── ⋯ ──────────────────────────────────────────────────────────────────────
   let codeOpen = $state(false);
   let codeLang = $state<CodeLang>('curl');
-  const codeSnippet = $derived(codeOpen ? generateCode(draft, codeLang) : '');
   let importOpen = $state(false);
   let cookiesOpen = $state(false);
 
@@ -81,16 +87,24 @@
     const target = saved;
     return target ? buildMoveToMenuItems(target.collection_id ?? null, (colId) => void moveSavedRequest(target.id, colId)) : [];
   }
+  // What a message's variables are is known by the module its editor loads.
+  let messages = $state.raw<typeof import('../../lib/api/messageModel') | null>(null);
+  $effect(() => {
+    if (draft.kind === 'message' && !messages) void import('../../lib/api/messageModel').then((m) => (messages = m)).catch(() => {});
+  });
   /** Every variable the request uses, each opening its own menu under the ⋯. */
   function variableItems(): MenuItem[] {
-    const env = apiClient.activeEnv;
-    return requestVarNames(draft, varNames(draft.body)).map((name) => {
-      const v = resolveVarForSend(name, apiClient.runtimeVars, env);
+    const env = apiClient.activeEnv, vars = apiClient.runtimeVars, inBody = varNames(draft.body);
+    const used = draft.kind === 'message'
+      ? (draft.message && messages?.messageVars(draft.message, inBody, vars, env)) || []
+      : requestVarNames(draft, inBody).map((name) => resolveVarForSend(name, vars, env));
+    return used.map((v) => {
       return { label: v.name, hint: shortValue(v), title: v.detail, action: () => ctxMenu.showAt(moreEl, variableMenu(v, env, canEdit), { align: 'end' }) };
     });
   }
   function moreMenu(e: MouseEvent): void {
-    const variables = variableItems();
+    const variables = variableItems(), isMessage = draft.kind === 'message';
+    if (!isMessage) { CodeDialog.prefetch(); CookieJar.prefetch(); preloadImport(); }
     const items: MenuItem[] = [
       ...(compact ? [] : [{ label: 'Rename…', icon: 'edit', action: () => void renameOpenRequest(draft.tabId) }]),
       { label: 'Duplicate  ⌘D', icon: 'copy', action: () => apiClient.duplicateDraft() },
@@ -99,13 +113,17 @@
         { label: 'Move to…', icon: 'folder', children: moveItems() },
       ] : []),
       { separator: true },
-      { label: 'Copy as curl', icon: 'terminal', action: () => void copyApiText(apiClient.toCurl(), 'as curl') },
-      { label: 'Generate code…', icon: 'function', action: () => (codeOpen = true) },
-      { label: 'Import from curl…', icon: 'download', action: () => (importOpen = true) },
+      ...(isMessage ? [
+        { label: 'Message connections…', icon: 'plug', action: () => messageConnections.open(draft.message?.target.kind) },
+      ] : [
+        { label: 'Copy as curl', icon: 'terminal', action: () => void copyApiText(apiClient.toCurl(), 'as curl', outsideOttoNote(draft)) },
+        { label: 'Generate code…', icon: 'function', action: () => (codeOpen = true) },
+        { label: 'Import from curl…', icon: 'download', action: () => (importOpen = true) },
+      ]),
       { separator: true },
       ...(variables.length ? [{ label: 'Variables used', icon: 'eye', children: variables }] : []),
       { label: 'Session variables…', icon: 'key', action: () => (varsOpen = true) },
-      { label: 'Cookie jar…', icon: 'archive', action: () => { cookiesOpen = true; } },
+      ...(isMessage ? [] : [{ label: 'Cookie jar…', icon: 'archive', action: () => { cookiesOpen = true; } }]),
     ];
     if (saved && canEdit) items.push({ separator: true }, { label: 'Delete request…', icon: 'trash', danger: true, action: () => void deleteSaved() });
     ctxMenu.show(e, items);
@@ -154,22 +172,13 @@
 {/if}
 
 {#if codeOpen}
-  <Modal title="Generate code" width={640} onclose={() => (codeOpen = false)}>
-    <div class="code-head">
-      <p class="dialog-help">This request as code you can paste into a script. Stored secrets appear as <code>***</code>.</p>
-      <select class="input" value={codeLang} onchange={(e) => (codeLang = (e.currentTarget as HTMLSelectElement).value as CodeLang)} aria-label="Language">
-        {#each CODE_LANGS as l (l.id)}<option value={l.id}>{l.label}</option>{/each}
-      </select>
-    </div>
-    <pre class="code-snippet mono" dir="ltr">{codeSnippet}</pre>
-    {#snippet footer()}
-      <button class="btn" onclick={() => (codeOpen = false)}>Close</button>
-      <button class="btn primary" onclick={() => void copyApiText(codeSnippet, 'code')}><Icon name="copy" size={13} />Copy code</button>
-    {/snippet}
-  </Modal>
+  <LazyMount lazy={CodeDialog} what="the code generator" quiet onerror={() => (codeOpen = false)}
+    props={{ draft, lang: codeLang, onlang: (l: CodeLang) => (codeLang = l), onclose: () => (codeOpen = false) }} />
 {/if}
 
-{#if cookiesOpen}<CookieJarDialog onclose={() => (cookiesOpen = false)} />{/if}
+{#if cookiesOpen}
+  <LazyMount lazy={CookieJar} what="the cookie jar" quiet onerror={() => (cookiesOpen = false)} props={{ onclose: () => (cookiesOpen = false) }} />
+{/if}
 
 {#if varsOpen}
   <Modal title="Session variables" width={560} onclose={() => (varsOpen = false)}>
@@ -206,9 +215,6 @@
   .edited { flex: none; font-size: var(--fs-s); color: var(--warning); }
   .dialog-help { margin: 0; font-size: var(--fs-s); line-height: 1.45; color: var(--text-dim); }
   code { font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text); }
-  .code-head { display: flex; align-items: flex-start; gap: 12px; margin-block-end: 8px; }
-  .code-head .dialog-help { flex: 1; }
-  .code-snippet { margin: 0; max-height: 360px; overflow: auto; white-space: pre; line-height: 1.5; padding: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); user-select: text; }
   .var-list { display: flex; flex-direction: column; gap: 4px; margin-block-start: 8px; }
   .var-row { display: flex; align-items: center; gap: 6px; }
   .var-key { flex: 0 1 38%; min-width: 0; font-size: var(--fs-s); }

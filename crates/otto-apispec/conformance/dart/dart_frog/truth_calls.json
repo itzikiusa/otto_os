@@ -1,0 +1,53 @@
+{
+ "GET /search": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/boats": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "sails": [
+    {
+     "colour": "y",
+     "area": 2.5
+    }
+   ],
+   "length": 3
+  }
+ },
+ "PUT /api/v1/boats/{id}": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "sails": [
+    {
+     "colour": "y",
+     "area": 2.5
+    }
+   ],
+   "length": 3
+  }
+ },
+ "PATCH /api/v1/boats/{id}/name": {
+  "json": {
+   "name": "x"
+  }
+ },
+ "POST /photos": {
+  "files": {
+   "photo": [
+    "a.png",
+    "image/png"
+   ]
+  },
+  "form": {
+   "caption": "c"
+  }
+ }
+}

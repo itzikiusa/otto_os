@@ -1,0 +1,71 @@
+{
+ "GET /api/v1/trees": {
+  "query": {
+   "limit": 1,
+   "kind": "Pear"
+  }
+ },
+ "POST /api/v1/trees": {
+  "json": {
+   "kind": "Pear",
+   "height": 2.5
+  },
+  "untyped": [
+   "kind"
+  ]
+ },
+ "PATCH /api/v1/trees/{tree_id}": {
+  "json": {
+   "height": 2.5
+  },
+  "untyped": [
+   "height"
+  ]
+ },
+ "PUT /api/v1/trees/{tree_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "GET /session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "POST /press": {
+  "form": {
+   "litres": "5"
+  }
+ },
+ "GET /batches/{batch_id}": {
+  "path": {
+   "batch_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "GET /teams/{team}": {
+  "path": {
+   "team": "12345678"
+  }
+ },
+ "GET /logs/{day}": {
+  "path": {
+   "day": "2026-01-02"
+  }
+ },
+ "GET /weights/{kilos}": {
+  "path": {
+   "kilos": "2.5"
+  }
+ },
+ "GET /rows/{row}": {
+  "path": {
+   "row": "abc"
+  }
+ }
+}

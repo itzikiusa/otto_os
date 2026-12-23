@@ -3,6 +3,8 @@
 
 import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiCollection, ApiRequest, ApiRequestExtras } from './types';
 import { isSecretRef } from './types';
+import { routeLabel } from './k8sRoute';
+import { messageColumns, sanitizeMessage, withoutHeaderSecrets } from './messageShape';
 import { safeJsonParseResult } from '../safeJson.ts';
 
 export interface ImportedRequest {
@@ -51,10 +53,6 @@ export function secretShapedName(key: string): boolean {
 
 export type ImportedDoc = ImportedCollection | ImportedEnvironment;
 
-export function isImportedEnvironment(d: ImportedDoc): d is ImportedEnvironment {
-  return d.format === 'postman-env';
-}
-
 const kv = (key: string, value: string): ApiKeyVal => ({ key, value, enabled: true });
 
 const NOT_A_DOCUMENT = 'File is not valid JSON or YAML';
@@ -73,12 +71,20 @@ async function parseText(text: string): Promise<unknown> {
   }
 }
 
-export async function detectAndParse(input: string | Record<string, unknown>, filename: string): Promise<ImportedDoc> {
+/** `readOpenApi` reads an OpenAPI / Swagger text (the daemon does: it follows
+ *  shared schemas and converts Swagger 2); without it the paths alone are read. */
+export async function detectAndParse(
+  input: string | Record<string, unknown>,
+  filename: string,
+  readOpenApi?: (text: string) => Promise<ImportedCollection>,
+): Promise<ImportedDoc> {
   const doc = typeof input === 'string' ? await parseText(input) : input;
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error(NOT_A_DOCUMENT);
   const json = doc as Record<string, unknown>;
   if (json.info && Array.isArray(json.item)) return parsePostman(json);
-  if (json.openapi || json.swagger) return parseOpenApi(json);
+  if (json.openapi || json.swagger) {
+    return readOpenApi && typeof input === 'string' ? readOpenApi(input) : parseOpenApi(json);
+  }
   if (json.log && (json.log as { entries?: unknown }).entries) return parseHar(json, filename);
   if (Array.isArray(json.values) && (json.name || json._postman_variable_scope)) {
     return parsePostmanEnvironment(json);
@@ -201,12 +207,14 @@ function pmRequest(item: Record<string, unknown>, path: string[]): ImportedReque
     }
   }
 
+  const extras = pmExtras(item, req, b);
   return {
     folderPath: path,
     name: String(item.name ?? `${method} ${url}`),
     method, url, headers, query, body_mode, body,
     auth: pmAuth(req.auth),
-    extras: pmExtras(item, req, b),
+    extras,
+    ...(extras?.message ? messageColumns(extras.message) : {}),
   };
 }
 
@@ -243,6 +251,8 @@ function pmExtras(
     };
     any = true;
   }
+  const message = (item._otto as { message?: unknown } | undefined)?.message;
+  if (message) { extras.transport = 'message'; extras.message = sanitizeMessage(message); any = true; }
   return any ? extras : null;
 }
 
@@ -503,6 +513,10 @@ function pmItem(r: ApiRequest): Record<string, unknown> {
       };
       if (extras.settings.timeout_ms != null) item._otto = { settings: { timeout_ms: extras.settings.timeout_ms } };
     }
+    if (extras.transport === 'message') item._otto = { ...(item._otto as object | undefined), message: withoutHeaderSecrets(sanitizeMessage(extras.message)) };
   }
+  // Postman can't port-forward: say how Otto sends it. Not read back, since the
+  // cluster belongs to this Otto.
+  if (r.k8s_route) item._otto = { ...(item._otto as object | undefined), sent_through: routeLabel(r.k8s_route) };
   return item;
 }

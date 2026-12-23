@@ -35,6 +35,7 @@ pub async fn create_environment(
             name: req.name.trim().to_string(),
             variables,
             secret_keys: secret_keys.clone(),
+            k8s_route: saved_route(req.k8s_route.flatten(), None)?,
         })
         .await?;
     let blob: BTreeMap<String, String> = req
@@ -68,53 +69,23 @@ pub async fn update_environment(
         api_secrets::strip_secret_variables(&normalize_json_object(req.variables), &secret_keys);
     let sref = api_secrets::env_ref(&id);
     let mut blob = api_secrets::load_blob_async(&ctx.secrets, &sref).await;
-    apply_secret_changes(
+    api_secrets::apply_secret_changes(
         &mut blob,
         &secret_keys,
         &req.secret_renames,
         req.secret_values,
     );
+    let route = req.k8s_route.map(|route| saved_route(route, None));
+    let route = route.transpose()?;
     api_secrets::store_blob_async(&ctx.secrets, &sref, &blob).await?;
-    let env = repo
+    let mut env = repo
         .update_environment(&id, Some(req.name.trim()), Some(&vars), Some(&secret_keys))
         .await?;
+    if let Some(route) = route {
+        env = repo.set_environment_route(&id, route.as_ref()).await?;
+    }
     notify_changed(&ctx, &env.workspace_id, "environment", Some(&id), false);
     Ok(Json(env))
-}
-
-/// Update an environment's Keychain blob in place: renamed secrets carry
-/// their stored value to the new name first (`renames` = old → new, only onto
-/// a key that is still secret), then values for keys no longer marked secret
-/// are dropped, then the write-only new/changed values are overlaid.
-pub(crate) fn apply_secret_changes(
-    blob: &mut BTreeMap<String, String>,
-    secret_keys: &[String],
-    renames: &BTreeMap<String, String>,
-    new_values: BTreeMap<String, String>,
-) {
-    // Phase 1: extract all renamed sources; Phase 2: overwrite renamed targets;
-    // Phase 3: drop non-secrets and apply explicit new-value overrides last.
-    let moved: Vec<(String, Option<String>)> = renames
-        .iter()
-        .filter(|(old, new)| old != new && secret_keys.contains(new))
-        .map(|(old, new)| (new.clone(), blob.remove(old)))
-        .collect();
-    for (new, value) in moved {
-        match value {
-            Some(v) => {
-                blob.insert(new, v);
-            }
-            None => {
-                blob.remove(&new);
-            }
-        }
-    }
-    blob.retain(|k, _| secret_keys.contains(k));
-    for (k, v) in new_values {
-        if secret_keys.contains(&k) {
-            blob.insert(k, v);
-        }
-    }
 }
 
 /// `DELETE /workspaces/{wid}/api-client/environments/{id}`
@@ -148,42 +119,4 @@ pub async fn activate_environment(
     let env = repo.set_active(&wid, &id).await?;
     notify_changed(&ctx, &ws, "environment", Some(&id), false);
     Ok(Json(env))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::apply_secret_changes;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn swapping_and_chaining_secret_renames_preserves_every_value() {
-        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-            pairs
-                .iter()
-                .map(|(k, v)| ((*k).into(), (*v).into()))
-                .collect()
-        };
-        let run = |ks: &[&str], renames: &[(&str, &str)], vals: &[(&str, &str)]| {
-            let mut blob = map(&[("A", "val-a"), ("B", "val-b")]);
-            let keys: Vec<String> = ks.iter().map(|k| (*k).into()).collect();
-            apply_secret_changes(&mut blob, &keys, &map(renames), map(vals));
-            blob
-        };
-        assert_eq!(
-            run(&["A", "B"], &[("A", "B"), ("B", "A")], &[]),
-            map(&[("A", "val-b"), ("B", "val-a")])
-        );
-        assert_eq!(
-            run(&["B", "C"], &[("A", "B"), ("B", "C")], &[]),
-            map(&[("B", "val-a"), ("C", "val-b")])
-        );
-        assert_eq!(
-            run(&["A", "B"], &[("A", "B"), ("B", "A")], &[("A", "new-a")]),
-            map(&[("A", "new-a"), ("B", "val-a")])
-        );
-        assert_eq!(
-            run(&["A", "B"], &[("A", "B")], &[("A", "new-a")]),
-            map(&[("A", "new-a"), ("B", "val-a")])
-        );
-    }
 }

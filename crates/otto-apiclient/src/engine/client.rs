@@ -17,9 +17,7 @@ pub fn jar_scope(wid: &Id, user_id: &Id) -> Id {
 /// client holds and nobody used for [`JAR_IDLE_TTL`] is dropped (S6-310 —
 /// per-user keys made the map grow with every user × workspace).
 pub fn cookie_jar(scope: &Id) -> Arc<reqwest_cookie_store::CookieStoreMutex> {
-    static JARS: OnceLock<StdMutex<JarMap>> = OnceLock::new();
-    let jars = JARS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut map = jars.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = jars().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     sweep_idle_jars(&mut map, now);
     let (jar, used) = map.entry(scope.clone()).or_insert_with(|| {
@@ -32,6 +30,28 @@ pub fn cookie_jar(scope: &Id) -> Arc<reqwest_cookie_store::CookieStoreMutex> {
     });
     *used = now;
     jar.clone()
+}
+
+/// The jar of `scope`'s sends through one Kubernetes cluster.
+pub(crate) fn cluster_jar_scope(scope: &Id, cluster_id: &Id) -> Id {
+    format!("{scope}\u{1f}k8s:{cluster_id}")
+}
+
+/// Every jar of `scope`: its own and one per cluster it sent through, for
+/// listing and clearing.
+pub fn cookie_jars(scope: &Id) -> Vec<Arc<CookieJar>> {
+    let own = cookie_jar(scope);
+    let clusters = cluster_jar_scope(scope, &Id::new());
+    let map = jars().lock().unwrap_or_else(|e| e.into_inner());
+    let through = map.iter().filter(|(key, _)| key.starts_with(&clusters));
+    std::iter::once(own)
+        .chain(through.map(|(_, (jar, _))| jar.clone()))
+        .collect()
+}
+
+fn jars() -> &'static StdMutex<JarMap> {
+    static JARS: OnceLock<StdMutex<JarMap>> = OnceLock::new();
+    JARS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 pub(crate) type CookieJar = reqwest_cookie_store::CookieStoreMutex;
@@ -179,21 +199,35 @@ pub(crate) fn build_settings_client(
     proxy: Option<&str>,
     allow_local: bool,
 ) -> Result<Option<reqwest::Client>, String> {
-    build_settings_client_for(wid, req, proxy, allow_local, false)
+    build_settings_client_for(wid, req, Via::proxy(proxy), allow_local, false)
 }
 
 /// [`build_settings_client`] for a request that may carry a credential
 /// (`credentialed`): its client never follows a redirect to another host
-/// ([`credential_redirect_policy`]), so it is never the shared one.
+/// ([`credential_redirect_policy`]), so it is never the shared one. A client
+/// for a cluster route lives as long as its request: the endpoint it connects
+/// to does too.
 pub(crate) fn build_settings_client_for(
     wid: &Id,
     req: &ExecuteApiReq,
-    proxy: Option<&str>,
+    via: Via<'_>,
     allow_local: bool,
     credentialed: bool,
 ) -> Result<Option<reqwest::Client>, String> {
     let no_redirect = req.follow_redirects == Some(false);
     let no_verify = req.verify_ssl == Some(false);
+    let proxy = via.proxy_url();
+    if via.cluster().is_some() {
+        return build_settings_client_uncached(
+            &via.jar(wid),
+            no_redirect,
+            no_verify,
+            via,
+            allow_local,
+            credentialed,
+        )
+        .map(Some);
+    }
     if !no_redirect && !no_verify && proxy.is_none() && !credentialed {
         return Ok(None);
     }
@@ -217,7 +251,7 @@ pub(crate) fn build_settings_client_for(
         wid,
         no_redirect,
         no_verify,
-        proxy,
+        via,
         allow_local,
         credentialed,
     )?;
@@ -233,10 +267,16 @@ pub(crate) fn build_settings_client_uncached(
     wid: &Id,
     no_redirect: bool,
     no_verify: bool,
-    proxy: Option<&str>,
+    via: Via<'_>,
     allow_local: bool,
     credentialed: bool,
 ) -> Result<reqwest::Client, String> {
+    let proxy = via.proxy_url();
+    let through = if via.cluster().is_some() {
+        "Kubernetes port-forward"
+    } else {
+        "SSH tunnel"
+    };
     // Tunnelled: the target resolves and is dialled at the FAR end — the local
     // guard would only false-block bastion-only hosts (and would refuse the
     // local SOCKS endpoint itself); cloud metadata stays refused per hop
@@ -256,6 +296,8 @@ pub(crate) fn build_settings_client_uncached(
         .pool_max_idle_per_host(8);
     builder = if no_redirect {
         builder.redirect(reqwest::redirect::Policy::none())
+    } else if let Some(route) = via.cluster() {
+        builder.redirect(cluster_redirect_policy(route.allowed))
     } else if credentialed {
         builder.redirect(credential_redirect_policy(guarded))
     } else {
@@ -273,12 +315,12 @@ pub(crate) fn build_settings_client_uncached(
         // `socks5h://` so the bastion does the DNS — the target host is resolved
         // and dialled from the SSH server's network, not ours.
         let px = reqwest::Proxy::all(url)
-            .map_err(|e| format!("Couldn't route through the SSH tunnel ({e})"))?;
+            .map_err(|e| format!("Couldn't route through the {through} ({e})"))?;
         builder = builder.proxy(px);
     }
     builder.build().map_err(|e| {
         if proxy.is_some() {
-            format!("Couldn't route through the SSH tunnel ({e})")
+            format!("Couldn't route through the {through} ({e})")
         } else {
             format!("couldn't build the HTTP client for this request's settings ({e})")
         }

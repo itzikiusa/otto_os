@@ -1,0 +1,45 @@
+{
+ "GET /api/v1/tins": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/tins": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "lot_no": 2,
+   "labels": [
+    {
+     "text": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  },
+  "untyped": [
+   "labels.0"
+  ]
+ },
+ "PUT /api/v1/tins/{path}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "lot_no": 2,
+   "labels": [
+    {
+     "text": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  },
+  "untyped": [
+   "labels.0"
+  ]
+ }
+}

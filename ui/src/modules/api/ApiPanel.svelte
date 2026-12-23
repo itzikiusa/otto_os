@@ -7,7 +7,7 @@
   /** The API client's home workspace: stable across workspace switches. */
   const homeWs = $derived(apiClient.wsId());
   import RequestBuilder from './RequestBuilder.svelte';
-  import ResponseViewer from './ResponseViewer.svelte';
+  import ResponseViewer from './ResponsePane.svelte';
   import EnvSelector from './EnvSelector.svelte';
   import MethodTag from './MethodTag.svelte';
   import { router } from '../../lib/router.svelte';

@@ -1,0 +1,47 @@
+{
+ "GET /api/v1/trees": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/trees": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "branches": [
+    {
+     "height": 2.5,
+     "apples": 3
+    }
+   ],
+   "planted": "2026-01-02T03:04:05.000Z"
+  }
+ },
+ "PUT /api/v1/trees/{id}": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "branches": [
+    {
+     "height": 2.5,
+     "apples": 3
+    }
+   ],
+   "planted": "2026-01-02T03:04:05.000Z"
+  }
+ },
+ "PATCH /api/v1/trees/{id}/name": {
+  "json": {
+   "name": "x"
+  }
+ },
+ "GET /files/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

@@ -1,0 +1,12 @@
+.{
+    .name = .lighthouse,
+    .version = "0.0.1",
+    .fingerprint = 0x8ba29100456144c0,
+    .dependencies = .{
+        .jetzig = .{
+            .url = "https://github.com/jetzig-framework/jetzig/archive/2c52792217b9441ed5e91d67e7ec5a8959285307.tar.gz",
+            .hash = "jetzig-0.0.0-IpAgLbMeDwDYRqWu0OJixGbcDUoUbfAN0xGe1xsYRHTj",
+        },
+    },
+    .paths = .{""},
+}

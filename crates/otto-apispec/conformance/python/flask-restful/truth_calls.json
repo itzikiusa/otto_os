@@ -1,0 +1,58 @@
+{
+ "GET /api/v1/observatory/telescopes": {
+  "query": {
+   "name": "Bo",
+   "limit": 1,
+   "filter": "blue"
+  }
+ },
+ "POST /api/v1/observatory/telescopes": {
+  "json": {
+   "name": "Bo",
+   "aperture": 120.5,
+   "active": true
+  }
+ },
+ "PATCH /api/v1/observatory/telescopes/{telescope_id}": {
+  "json": {
+   "name": "Bo",
+   "aperture": 120.5
+  }
+ },
+ "POST /nights": {
+  "form": {
+   "title": "Clear",
+   "seeing": 3
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "PUT /nights/{night_id}": {
+  "json": {
+   "title": "Fog"
+  },
+  "untyped": [
+   "title"
+  ]
+ },
+ "PUT /logbook/{night_id}": {
+  "json": {
+   "title": "Fog"
+  },
+  "untyped": [
+   "title"
+  ]
+ },
+ "POST /api/v1/observatory/plates/{folder}": {
+  "files": {
+   "picture": "m31.png"
+  },
+  "path": {
+   "folder": "2026/m31"
+  }
+ }
+}

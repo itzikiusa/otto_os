@@ -1,5 +1,7 @@
 <script lang="ts">
   import Icon from '../../lib/components/Icon.svelte';
+  import { repoLinks } from './repo/repoLinks.svelte';
+  import { startMessage } from './message/messageConnections.svelte';
   let { create, onimport }: { create: (value: string, name?: string) => Promise<void>; onimport: () => void } = $props();
   let address = $state('');
   let busy = $state(false);
@@ -32,6 +34,16 @@
       <button disabled={busy} onclick={onimport}>
         <Icon name="download" size={16} />
         <span>Import from curl, Postman or OpenAPI…</span>
+        <Icon name="chevronRight" size={14} />
+      </button>
+      <button disabled={busy} onclick={() => repoLinks.open()}>
+        <Icon name="branch" size={16} />
+        <span>Add a repository…</span>
+        <Icon name="chevronRight" size={14} />
+      </button>
+      <button disabled={busy} onclick={startMessage}>
+        <Icon name="send" size={16} />
+        <span>Send a message to Kafka, SQS, RabbitMQ or ActiveMQ</span>
         <Icon name="chevronRight" size={14} />
       </button>
       <button disabled={busy} onclick={() => void start('https://httpbin.org/json', 'Example: get JSON')}>

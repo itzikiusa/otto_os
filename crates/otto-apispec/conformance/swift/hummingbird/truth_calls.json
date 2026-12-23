@@ -1,0 +1,55 @@
+{
+ "GET /api/v1/stops": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/stops": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "kind": "depot",
+   "platforms": [
+    {
+     "letter": "x",
+     "metres": 2.5
+    }
+   ],
+   "opened_on": "2026-01-02T03:04:05Z"
+  }
+ },
+ "PUT /api/v1/stops/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "kind": "depot",
+   "platforms": [
+    {
+     "letter": "x",
+     "metres": 2.5
+    }
+   ],
+   "opened_on": "2026-01-02T03:04:05Z"
+  }
+ },
+ "PATCH /api/v1/stops/{id}/name": {
+  "json": {
+   "name": "x"
+  }
+ },
+ "POST /api/v1/tickets": {
+  "json": {
+   "passenger": "Ann",
+   "zones": 2
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

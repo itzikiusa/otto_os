@@ -547,6 +547,18 @@ pub(crate) async fn inspect_secret_bindings(
             });
         }
     }
+    // Through a cluster the URL's host is only a name: whoever picks the route
+    // picks who gets the secret. So a stored secret takes only a route a person
+    // chose, on an environment or on a request of their own.
+    if let Some(route) = req.k8s_route.as_ref().filter(|_| unbound.is_none()) {
+        let carries = uses_env || !prefetched.is_empty();
+        if carries && !repo.known_routes(wid).await?.contains(route) {
+            unbound = Some(UnboundSecret {
+                target: route.label(),
+                bound: None,
+            });
+        }
+    }
     Ok(SecretCheckResult {
         unbound,
         uses_env_secret: uses_env,
@@ -838,11 +850,19 @@ pub async fn saved_request_target(
         Some(eid) => repo.get_environment(eid).await.ok(),
         None => repo.active_environment(wid).await.ok().flatten(),
     };
+    let env = env.filter(|env| repo.reaches(&env.workspace_id, wid));
+    let route = saved_request_route(&request, env.as_ref());
     let vars = env
-        .filter(|env| repo.reaches(&env.workspace_id, wid))
         .and_then(|env| env.variables.as_object().cloned())
         .unwrap_or_default();
-    Some(approval_target(&request.method, &request.url, &vars))
+    if is_message(&request) {
+        return message_approval_target(repo, &request, &vars).await;
+    }
+    let target = approval_target(&request.method, &request.url, &vars);
+    Some(match route {
+        Some(route) => format!("{target} through {}", named_route(repo, &route).await),
+        None => target,
+    })
 }
 
 /// `"POST api.example.com"`: the method and the host of `url` after `vars`;

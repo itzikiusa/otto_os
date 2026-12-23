@@ -1,0 +1,38 @@
+{
+ "GET /api/shelves": {
+  "query": {
+   "label": "top"
+  }
+ },
+ "POST /api/shelves": {
+  "json": {
+   "label": "top",
+   "depth": 20
+  }
+ },
+ "GET /api/items": {
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /users": {
+  "json": {
+   "email": "a@b.test",
+   "name": "Ann"
+  },
+  "untyped": [
+   "email",
+   "name"
+  ]
+ },
+ "PUT /users/{userId}": {
+  "json": {
+   "name": "Ann"
+  }
+ },
+ "GET /api/items/{itemId}": {
+  "path": {
+   "itemId": "0123456789abcdef01234567"
+  }
+ }
+}

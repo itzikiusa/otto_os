@@ -1,0 +1,1694 @@
+{
+ "framework": "flask-smorest",
+ "version": "0.47.0",
+ "how_obtained": "the OpenAPI document of the running application plus app.url_map; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/api/ovens/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Oven"
+      }
+     }
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "ovens"
+   ],
+   "summary": "All ovens",
+   "raw_path": "/api/ovens/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "heat": {
+          "type": "integer"
+         },
+         "number": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/ovens/by-code/{code}",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Oven"
+     }
+    },
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Oven"
+     }
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "ovens"
+   ],
+   "summary": "Oven of a recipe",
+   "deprecated": true,
+   "raw_path": "/api/ovens/by-code/<recipe:code>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "heat": {
+         "type": "integer"
+        },
+        "number": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/ovens/{number}/heat",
+   "parameters": [
+    {
+     "name": "number",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "minimum": 0
+     }
+    },
+    {
+     "name": "theme",
+     "in": "cookie",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Oven1"
+     }
+    }
+   },
+   "responses": {
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Oven"
+     }
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "ovens"
+   ],
+   "raw_path": "/api/ovens/<int:number>/heat",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "heat": {
+         "type": "integer"
+        },
+        "number": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "json": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "status": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/recipes/",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "vegan",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "boolean"
+     }
+    },
+    {
+     "name": "order_by",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string",
+      "enum": [
+       "name",
+       "weight"
+      ]
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "default": 1,
+      "minimum": 1
+     }
+    },
+    {
+     "name": "page_size",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 50
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Recipe"
+      }
+     }
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "recipes"
+   ],
+   "summary": "List recipes",
+   "raw_path": "/api/recipes/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "kind": {
+          "type": "string"
+         },
+         "name": {
+          "type": "string"
+         },
+         "steps": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "order": {
+             "type": "integer"
+            },
+            "text": {
+             "type": "string"
+            }
+           }
+          }
+         },
+         "vegan": {
+          "type": "boolean"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/recipes/",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Recipe"
+     }
+    }
+   },
+   "responses": {
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "409": {},
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Recipe"
+     }
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "tags": [
+    "recipes"
+   ],
+   "summary": "Add a recipe",
+   "raw_path": "/api/recipes/",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "json": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "status": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/recipes/{recipe_id}",
+   "parameters": [
+    {
+     "name": "recipe_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "minimum": 0
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "recipes"
+   ],
+   "summary": "Delete a recipe",
+   "raw_path": "/api/recipes/<int:recipe_id>",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/recipes/{recipe_id}",
+   "parameters": [
+    {
+     "name": "recipe_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "minimum": 0
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Recipe"
+     }
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "recipes"
+   ],
+   "summary": "Get one recipe",
+   "raw_path": "/api/recipes/<int:recipe_id>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "steps": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "order": {
+            "type": "integer"
+           },
+           "text": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "vegan": {
+         "type": "boolean"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "message": {
+         "type": "string"
+        },
+        "status": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/recipes/{recipe_id}",
+   "parameters": [
+    {
+     "name": "recipe_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "minimum": 0
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Recipe1"
+     }
+    }
+   },
+   "responses": {
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Recipe2"
+     }
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "recipes"
+   ],
+   "summary": "Change a recipe",
+   "raw_path": "/api/recipes/<int:recipe_id>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "json": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "status": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/recipes/{recipe_id}/picture",
+   "parameters": [
+    {
+     "name": "recipe_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "minimum": 0
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/Picture"
+     }
+    }
+   },
+   "responses": {
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "201": {
+     "application/json": "unknown"
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "recipes"
+   ],
+   "summary": "Add a picture",
+   "raw_path": "/api/recipes/<int:recipe_id>/picture",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "422": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "files": {
+           "type": "object",
+           "properties": {
+            "picture": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
+        },
+        "status": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/shop/hours",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "open": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "shop"
+   ],
+   "raw_path": "/api/shop/hours",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "open": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/shop/orders",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/Order"
+     }
+    }
+   },
+   "responses": {
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "202": {
+     "application/json": {
+      "$ref": "#/components/schemas/Order"
+     }
+    },
+    "default": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "tags": [
+    "shop"
+   ],
+   "raw_path": "/api/shop/orders",
+   "status_without_login": 401,
+   "status_with_login": 202,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "202": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "guest": {
+         "type": "string"
+        },
+        "pieces": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "422": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "form": {
+           "type": "object",
+           "properties": {
+            "guest": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             }
+            },
+            "pieces": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
+        },
+        "status": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/healthz",
+   "raw_path": "/healthz",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "file": "bakery/__init__.py",
+   "line": 37
+  }
+ ],
+ "implicit": [
+  {
+   "method": "HEAD",
+   "path": "/api/ovens/",
+   "raw_path": "/api/ovens/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/ovens/",
+   "raw_path": "/api/ovens/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/ovens/by-code/{code}",
+   "raw_path": "/api/ovens/by-code/<recipe:code>",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "pattern": "recipe",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/ovens/by-code/{code}",
+   "raw_path": "/api/ovens/by-code/<recipe:code>",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "pattern": "recipe",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/ovens/{number}/heat",
+   "raw_path": "/api/ovens/<int:number>/heat",
+   "parameters": [
+    {
+     "name": "number",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/recipes/",
+   "raw_path": "/api/recipes/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/recipes/",
+   "raw_path": "/api/recipes/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/recipes/{recipe_id}",
+   "raw_path": "/api/recipes/<int:recipe_id>",
+   "parameters": [
+    {
+     "name": "recipe_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/recipes/{recipe_id}",
+   "raw_path": "/api/recipes/<int:recipe_id>",
+   "parameters": [
+    {
+     "name": "recipe_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/recipes/{recipe_id}/picture",
+   "raw_path": "/api/recipes/<int:recipe_id>/picture",
+   "parameters": [
+    {
+     "name": "recipe_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/shop/hours",
+   "raw_path": "/api/shop/hours",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/shop/hours",
+   "raw_path": "/api/shop/hours",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/shop/orders",
+   "raw_path": "/api/shop/orders",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/docs/openapi.json",
+   "raw_path": "/docs/openapi.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/docs/openapi.json",
+   "raw_path": "/docs/openapi.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/docs/openapi.json",
+   "raw_path": "/docs/openapi.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/healthz",
+   "raw_path": "/healthz",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/healthz",
+   "raw_path": "/healthz",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/static/{filename}",
+   "raw_path": "/static/<path:filename>",
+   "parameters": [
+    {
+     "name": "filename",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "application/json",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/static/{filename}",
+   "raw_path": "/static/<path:filename>",
+   "parameters": [
+    {
+     "name": "filename",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": null,
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/static/{filename}",
+   "raw_path": "/static/<path:filename>",
+   "parameters": [
+    {
+     "name": "filename",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  }
+ ],
+ "components": {
+  "Error": {
+   "type": "object",
+   "properties": {
+    "code": {
+     "type": "integer",
+     "description": "Error code"
+    },
+    "status": {
+     "type": "string",
+     "description": "Error name"
+    },
+    "message": {
+     "type": "string",
+     "description": "Error message"
+    },
+    "errors": {
+     "type": "object",
+     "description": "Errors",
+     "additionalProperties": {}
+    }
+   },
+   "additionalProperties": false
+  },
+  "PaginationMetadata": {
+   "type": "object",
+   "properties": {
+    "total": {
+     "type": "integer",
+     "description": "Total number of items."
+    },
+    "total_pages": {
+     "type": "integer",
+     "description": "Total number of pages."
+    },
+    "first_page": {
+     "type": "integer",
+     "description": "First available page number."
+    },
+    "last_page": {
+     "type": "integer",
+     "description": "Last available page number."
+    },
+    "page": {
+     "type": "integer",
+     "description": "Current page number."
+    },
+    "previous_page": {
+     "type": "integer",
+     "description": "Previous page number."
+    },
+    "next_page": {
+     "type": "integer",
+     "description": "Next page number."
+    }
+   },
+   "additionalProperties": false
+  },
+  "Step": {
+   "type": "object",
+   "properties": {
+    "order": {
+     "type": "integer"
+    },
+    "text": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "order",
+    "text"
+   ],
+   "additionalProperties": false
+  },
+  "Recipe": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "readOnly": true
+    },
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 80
+    },
+    "kind": {
+     "type": "string",
+     "default": "bread",
+     "enum": [
+      "bread",
+      "cake"
+     ]
+    },
+    "weight": {
+     "type": "number",
+     "nullable": true
+    },
+    "vegan": {
+     "type": "boolean"
+    },
+    "bakedOn": {
+     "type": "string",
+     "format": "date"
+    },
+    "author": {
+     "type": "string",
+     "format": "uuid"
+    },
+    "secret": {
+     "type": "string",
+     "writeOnly": true
+    },
+    "steps": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/Step"
+     }
+    },
+    "notes": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "additionalProperties": false
+  },
+  "Recipe1": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "readOnly": true
+    },
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 80
+    },
+    "kind": {
+     "type": "string",
+     "default": "bread",
+     "enum": [
+      "bread",
+      "cake"
+     ]
+    },
+    "weight": {
+     "type": "number",
+     "nullable": true
+    },
+    "vegan": {
+     "type": "boolean"
+    },
+    "bakedOn": {
+     "type": "string",
+     "format": "date"
+    },
+    "author": {
+     "type": "string",
+     "format": "uuid"
+    },
+    "secret": {
+     "type": "string",
+     "writeOnly": true
+    }
+   },
+   "additionalProperties": false
+  },
+  "Recipe2": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "readOnly": true
+    },
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 80
+    },
+    "weight": {
+     "type": "number",
+     "nullable": true
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "additionalProperties": false
+  },
+  "Picture": {
+   "type": "object",
+   "properties": {
+    "picture": {
+     "type": "string",
+     "format": "binary"
+    }
+   },
+   "required": [
+    "picture"
+   ],
+   "additionalProperties": false
+  },
+  "Oven": {
+   "type": "object",
+   "properties": {
+    "number": {
+     "type": "integer"
+    },
+    "heat": {
+     "type": "integer"
+    }
+   },
+   "additionalProperties": false
+  },
+  "Oven1": {
+   "type": "object",
+   "properties": {
+    "heat": {
+     "type": "integer"
+    }
+   },
+   "additionalProperties": false
+  },
+  "Order": {
+   "type": "object",
+   "properties": {
+    "guest": {
+     "type": "string"
+    },
+    "pieces": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "guest",
+    "pieces"
+   ],
+   "additionalProperties": false
+  }
+ }
+}

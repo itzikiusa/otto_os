@@ -1,0 +1,47 @@
+{
+ "GET /api/ponds": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/ponds": {
+  "json": {
+   "Id": 1,
+   "Name": "Bo",
+   "depth_m": 2.5,
+   "Fish": [
+    {
+     "Kind": "x",
+     "Count": 2
+    }
+   ]
+  }
+ },
+ "PUT /api/ponds/{id}": {
+  "json": {
+   "Id": 1,
+   "Name": "Bo",
+   "depth_m": 2.5,
+   "Fish": [
+    {
+     "Kind": "x",
+     "Count": 2
+    }
+   ]
+  }
+ },
+ "PATCH /api/ponds/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/ponds/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

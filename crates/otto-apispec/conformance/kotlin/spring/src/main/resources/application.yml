@@ -1,0 +1,8 @@
+server:
+  servlet:
+    context-path: /camp
+camp:
+  version: v1
+logging:
+  level:
+    root: error

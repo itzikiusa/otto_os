@@ -1,0 +1,48 @@
+{
+ "GET /api/stones/": {
+  "query": {
+   "kind": "x",
+   "page": 2
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/stones/": {
+  "json": {
+   "id": 1,
+   "kind": "Bo",
+   "pit_no": 2,
+   "cuts": [
+    {
+     "shape": "x",
+     "tons": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /api/stones/{stoneId}/kind": {
+  "json": {
+   "kind": "x"
+  }
+ },
+ "POST /api/stones/{stoneId}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ },
+ "GET /pits/{pit}/depth-{metres}": {
+  "path": {
+   "pit": "a",
+   "metres": "12"
+  }
+ }
+}

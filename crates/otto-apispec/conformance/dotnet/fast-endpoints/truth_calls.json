@@ -1,0 +1,41 @@
+{
+ "GET /api/ships": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/ships": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "decksCount": 2,
+   "cabins": [
+    {
+     "no": "x",
+     "price": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/ships/{Id}": {
+  "json": {
+   "name": "x",
+   "decks": 2
+  }
+ },
+ "PATCH /api/ships/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/ships/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

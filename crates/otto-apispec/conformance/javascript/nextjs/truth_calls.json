@@ -1,0 +1,47 @@
+{
+ "GET /studio/api/shoots": {
+  "query": {
+   "limit": 1,
+   "tag": "studio"
+  }
+ },
+ "POST /studio/api/shoots": {
+  "json": {
+   "title": "Wedding",
+   "hours": 3.5,
+   "kind": "outdoor"
+  }
+ },
+ "PATCH /studio/api/shoots/{id}": {
+  "json": {
+   "title": "Wedding"
+  }
+ },
+ "PATCH /studio/v0/shoots/{id}": {
+  "json": {
+   "title": "Wedding"
+  }
+ },
+ "PUT /studio/api/shoots/{id}/photos": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "GET /studio/api/admin/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "POST /studio/api/orders": {
+  "json": {
+   "guest": "Kim",
+   "prints": 3
+  }
+ }
+}

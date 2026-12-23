@@ -1,5 +1,6 @@
 <script lang="ts">
   import { environmentLabel } from './environmentLabels.svelte';
+  import EnvironmentRoute from './EnvironmentRoute.svelte';
   // Environments, edited in the main area (they used to be squeezed into the
   // 280 px sidebar). A list of environments on the left — the active one is
   // what {{variables}} resolve against when you send — and the selected
@@ -18,7 +19,8 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
-  import type { ApiEnvironment, Id } from '../../lib/api/types';
+  import { routeFromUrl } from '../../lib/api/k8sRoute';
+  import type { ApiEnvironment, Id, K8sRoute } from '../../lib/api/types';
 
   interface Props {
     /** Preselect this environment (e.g. from the header switcher). */
@@ -55,6 +57,9 @@
   interface VarRow { id: number; key: string; value: string; secret: boolean; touched: boolean; storedKey: string | null; }
   let nextRowId = 1;
   let rows: VarRow[] = $state([]);
+  /** The cluster its requests go through by default. */
+  let route: K8sRoute | null = $state.raw(null);
+  const internalUrl = $derived(rows.find((r) => !r.secret && routeFromUrl(r.value))?.value ?? '');
   let dirty = $state(false);
   let loadedFor = $state<string | null>(null);
 
@@ -86,6 +91,7 @@
     editorGeneration++;
     loadedFor = env?.id ?? null;
     dirty = false;
+    route = env?.k8s_route ?? null;
     rows = env
       ? [
           ...Object.entries(env.variables).map(([key, value]) => ({ id: nextRowId++, key, value, secret: false, touched: false, storedKey: null })),
@@ -190,7 +196,7 @@
   async function saveDraft(): Promise<boolean> {
     const env = selected;
     if (!env) return false;
-    const submittedRows = rows;
+    const submittedRows = rows, submittedRoute = route;
     const submittedGeneration = editorGeneration;
     const workspaceId = apiClient.wsId();
     const variables: Record<string, string> = {};
@@ -212,9 +218,9 @@
       }
     }
     saving = true;
-    const saved = await apiClient.saveEnvironment({ name: env.name, variables, secret_keys, secret_values, secret_renames }, env.id);
+    const saved = await apiClient.saveEnvironment({ name: env.name, variables, secret_keys, secret_values, secret_renames, k8s_route: route }, env.id);
     if (!saved || selected?.id !== env.id || loadedFor !== env.id || apiClient.wsId() !== workspaceId) return false;
-    if (rows === submittedRows || (editorGeneration !== submittedGeneration && !dirty)) {
+    if ((rows === submittedRows && route === submittedRoute) || (editorGeneration !== submittedGeneration && !dirty)) {
       seed(saved);
     } else {
       // An unchanged secret row can drop its submitted plaintext. A secret
@@ -447,6 +453,9 @@
             {/each}
           </div>
           <p class="foot">Use a variable as <code>{'{{base_url}}'}</code>. Session variables (set by scripts or in a request’s ⋯ menu) override these for the current session only.</p>
+          {#key loadedFor}
+            <EnvironmentRoute value={route} url={internalUrl} disabled={!canEdit} onchange={(next) => { route = next; markDirty(); }} />
+          {/key}
         </section>
       {/if}
     </div>

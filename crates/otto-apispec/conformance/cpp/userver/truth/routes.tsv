@@ -1,0 +1,20 @@
+GET	/v1/kites
+POST	/v1/kites
+GET	/v1/kites/{kite_id}
+PUT	/v1/kites/{kite_id}
+DELETE	/v1/kites/{kite_id}
+PATCH	/v1/kites/{kite_id}/name
+POST	/v1/kites/{kite_id}/photo
+GET	/winds/{from}/to/{to}
+GET	/ping
+GET	/assets/*	static
+GET	/files/*
+GET	/staff/rota
+DELETE	/staff/people/{name}
+GET	/feed
+POST	/feed
+PUT	/feed
+GET	/sides/east
+GET	/sides/west
+POST	/from-env/hook
+GET	/live	websocket

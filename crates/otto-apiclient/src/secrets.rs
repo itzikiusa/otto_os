@@ -897,6 +897,41 @@ pub fn strip_secret_variables(variables: &Value, secret_keys: &[String]) -> Valu
     Value::Object(out)
 }
 
+/// Update an environment's Keychain blob in place: renamed secrets carry
+/// their stored value to the new name first (`renames` = old → new, only onto
+/// a key that is still secret), then values for keys no longer marked secret
+/// are dropped, then the write-only new/changed values are overlaid.
+pub fn apply_secret_changes(
+    blob: &mut BTreeMap<String, String>,
+    secret_keys: &[String],
+    renames: &BTreeMap<String, String>,
+    new_values: BTreeMap<String, String>,
+) {
+    // Phase 1: extract all renamed sources; Phase 2: overwrite renamed targets;
+    // Phase 3: drop non-secrets and apply explicit new-value overrides last.
+    let moved: Vec<(String, Option<String>)> = renames
+        .iter()
+        .filter(|(old, new)| old != new && secret_keys.contains(new))
+        .map(|(old, new)| (new.clone(), blob.remove(old)))
+        .collect();
+    for (new, value) in moved {
+        match value {
+            Some(v) => {
+                blob.insert(new, v);
+            }
+            None => {
+                blob.remove(&new);
+            }
+        }
+    }
+    blob.retain(|k, _| secret_keys.contains(k));
+    for (k, v) in new_values {
+        if secret_keys.contains(&k) {
+            blob.insert(k, v);
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests: plain sync fs / process / secret store is fine
 mod tests;

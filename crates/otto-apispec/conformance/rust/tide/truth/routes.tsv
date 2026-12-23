@@ -1,0 +1,26 @@
+GET	/
+GET	/api/v1/buoys
+POST	/api/v1/buoys
+GET	/api/v1/buoys/:id
+PUT	/api/v1/buoys/:id
+DELETE	/api/v1/buoys/:id
+PATCH	/api/v1/buoys/:id/name
+GET	/staff/rota
+DELETE	/staff/:name
+GET	/secret
+HEAD	/probe
+OPTIONS	/probe
+GET	/files/*path
+GET	/ropes/:from/to/:to
+ANY	/any
+REPORT	/cache
+GET	/old
+GET	/skip/*
+GET	/assets/*	static
+GET	/logo.txt
+GET	/sides/east
+GET	/sides/west
+GET	/tides
+GET	/tides/today
+POST	/tides/today
+POST	/from-env/hook

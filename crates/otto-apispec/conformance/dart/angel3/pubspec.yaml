@@ -1,0 +1,9 @@
+name: aquarium
+publish_to: none
+environment:
+  sdk: ^3.12.0
+dependencies:
+  angel3_container_mirrors: ^10.0.0
+  angel3_framework: ^10.4.0
+  angel3_static: ^10.0.0
+  file: ^7.0.0

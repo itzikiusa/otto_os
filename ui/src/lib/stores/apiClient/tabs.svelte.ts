@@ -20,6 +20,7 @@ import { safeJsonParseObject } from '../../safeJson.ts';
 import type { ApiAuth, ApiRequest, ApiResponse, Id } from '../../api/types';
 import type { TestResult } from '../../api/scripts';
 import { stillLost, stripSecretsForStorage } from '../../api/apiSecretShapes';
+import { withoutHeaderSecrets } from '../../api/messageShape';
 import { confirmer } from '../../confirm.svelte';
 import type { ApiClientStore } from '../apiClient.svelte';
 import {
@@ -88,6 +89,7 @@ export class ApiTabs {
    *  is the tab's own: `saved` may be a newer version than the tab came from. */
   private forStorage(tab: ApiDraft, saved: ApiRequest | undefined): ApiDraft {
     const { lost, ...stripped } = stripSecretsForStorage(tab, saved, !!tab.base && saved?.updated_at === tab.base.version);
+    if (tab.message) stripped.message = withoutHeaderSecrets(tab.message, saved?.extras?.message);
     const missing = [...stillLost(tab, tab.lostCredentials ?? []), ...(tab.requestId ? lost : [])];
     if (tab.base && lost.length && !editedSince(tab, tab.base)) stripped.base = baseWithout(stripped, tab.base);
     stripped.lostCredentials = missing.length ? missing : undefined;

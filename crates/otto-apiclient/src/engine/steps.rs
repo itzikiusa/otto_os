@@ -20,6 +20,10 @@ pub struct StepSecretBinding {
     /// A Thread Flow check's run ([`run_planned`]): a loopback URL is allowed
     /// without the workspace opt-in, and each step keeps a response excerpt.
     pub flow_check: bool,
+    /// Production message connections a person confirmed for this run.
+    pub confirmed_messages: Vec<Id>,
+    /// The environment's Kubernetes route, for steps that choose none.
+    pub k8s_route: Option<otto_core::api::ForwardTarget>,
 }
 
 impl StepSecretBinding {
@@ -49,6 +53,8 @@ impl StepSecretBinding {
                 .map(|env| env.secret_keys.clone())
                 .unwrap_or_default(),
             flow_check: false,
+            confirmed_messages: Vec::new(),
+            k8s_route: environment.and_then(|env| env.k8s_route.clone()),
         }))
     }
 }
@@ -85,14 +91,15 @@ pub async fn run_step(
     };
 
     // Honour the saved request's SSH tunnel choice, if any. Keep the leased
-    // tunnel alive across `build_and_send_with`.
-    let proxy =
-        match resolve_socks_proxy_leased(ctx, request.ssh_connection_id.as_ref(), actor).await {
-            Ok(p) => p,
-            Err(msg) => {
-                return not_sent(request_id, request.name, msg);
-            }
-        };
+    // tunnel alive across the send. A cluster route opens right before it: what
+    // it may do depends on the method and path the scripts leave.
+    let ssh = match resolve_socks_proxy_leased(ctx, request.ssh_connection_id.as_ref(), actor).await
+    {
+        Ok(p) => p,
+        Err(msg) => {
+            return not_sent(request_id, request.name, msg);
+        }
+    };
 
     // The persisted `extras` unlock scripts / settings / GraphQL variables for
     // stored-request replay (this is what automations previously lost).
@@ -101,6 +108,9 @@ pub async fn run_step(
         .get("transport")
         .and_then(Value::as_str)
         .unwrap_or("http");
+    if transport == MESSAGE_TRANSPORT {
+        return run_message_step(ctx, wid, step, vars, request, actor, binding).await;
+    }
     if transport != "http" {
         return not_sent(
             request_id,
@@ -111,6 +121,14 @@ pub async fn run_step(
 
     let mut exec = request_to_execute(&request);
     apply_extras_settings(&extras, &mut exec);
+    // A Thread Flow check targets the app it started, never the cluster the
+    // environment names.
+    let environment_route = binding
+        .filter(|b| !b.flow_check)
+        .and_then(|b| b.k8s_route.as_ref());
+    if let Err(error) = choose_route(&mut exec, environment_route) {
+        return not_sent(request_id, request.name, error.to_string());
+    }
     let graphql_vars = if exec.body_mode == "graphql" {
         match parse_graphql_variables(&extras) {
             Ok(vars) => Some(vars),
@@ -251,11 +269,31 @@ pub async fn run_step(
     } else {
         jar_scope(wid, actor)
     };
+    // Nobody is there to confirm a change on a production cluster: such a step
+    // is refused, whoever started the run.
+    let person = binding.is_some_and(|b| !b.enforce);
+    let route = match (&exec.k8s_route, ssh) {
+        (Some(route), _) => match open_route(ctx, &exec, vars, actor, person).await {
+            Ok(route) => route,
+            Err(error) if is_route_refusal(&error) && person => {
+                let mut error = route_error_text(error);
+                if error.contains(otto_core::k8s_route::NEEDS_CONFIRM) {
+                    error = format!(
+                        "Not sent: {} is on a production cluster, and an automation can't confirm a change there. Send this request on its own from the API page",
+                        route.label()
+                    );
+                }
+                return not_sent(request_id, request.name, error);
+            }
+            Err(error) => return not_sent(request_id, request.name, route_error_text(error)),
+        },
+        (None, ssh) => ssh.map_or(Route::Direct, Route::Ssh),
+    };
     match build_and_send_captured(
         &jar,
         &exec,
         vars,
-        proxy.as_ref().map(LeasedSocksProxy::url),
+        route.via(),
         allow_local,
         credentialed,
         capture,
@@ -418,6 +456,9 @@ pub fn apply_extras_settings(extras: &Value, exec: &mut ExecuteApiReq) {
     if let Some(b) = settings.get("tls_verify").and_then(Value::as_bool) {
         exec.verify_ssl = Some(b);
     }
+    if let Some(b) = settings.get("send_direct").and_then(Value::as_bool) {
+        exec.send_direct = b;
+    }
 }
 
 /// Match interactive execution: missing/blank variables mean {}, but malformed
@@ -476,6 +517,9 @@ pub fn request_to_execute(request: &ApiRequest) -> ExecuteApiReq {
         verify_ssl: None,
         vars: None,
         ssh_connection_id: request.ssh_connection_id.clone(),
+        k8s_route: request.k8s_route.clone(),
+        send_direct: false,
+        confirm_target: None,
         confirm_new_host: false,
         debug_session_id: None,
     }

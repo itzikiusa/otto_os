@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import * as messageShape from '../src/lib/api/messageShape.ts';
 
 test('copying a saved GraphQL request from the tree includes its variables and settings', async () => {
   const model = loadSource(new URL('../src/lib/stores/apiClient/model.ts', import.meta.url), {
     '../../api/types': {isSecretRef:()=>false}, '../../confirm.svelte': {}, '../../id': {newId:()=> 'id'},
+    '../../api/messageShape': messageShape,
   });
   const {toCurl} = loadSource(new URL('../src/lib/stores/apiClient/curl.ts', import.meta.url), {
     './model':model, '../../api/types':{isSecretRef:()=>false}, '../../api/client':{}, '../../toast.svelte':{},

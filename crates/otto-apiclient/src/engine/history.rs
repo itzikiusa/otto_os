@@ -61,7 +61,7 @@ pub async fn storage_gauge(repo: &ApiClientRepo, wid: &Id) -> EngineResult<ApiCl
 
 /// Insert a history row best-effort, stamp its source metadata, then notify
 /// workspace clients. A failed insert emits no event.
-pub(crate) async fn record_history(
+pub async fn record_history(
     ctx: &dyn ApiClientCtx,
     repo: &ApiClientRepo,
     mut history: NewApiHistory,

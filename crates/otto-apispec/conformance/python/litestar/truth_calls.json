@@ -1,0 +1,71 @@
+{
+ "GET /api/v1/fish": {
+  "query": {
+   "water": "fresh"
+  }
+ },
+ "POST /api/v1/fish": {
+  "json": {
+   "name": "Dory"
+  }
+ },
+ "PUT /api/v1/fish/{fish_id}": {
+  "json": {
+   "name": "Dory"
+  }
+ },
+ "POST /api/v1/fish/{fish_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "GET /api/v1/fish/session": {
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "POST /api/v1/care/service/{tank_id}/fish": {
+  "json": {
+   "name": "Dory",
+   "water": "salt"
+  }
+ },
+ "POST /api/v1/care/service/order": {
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "PATCH /api/v1/care/tanks/{tank_id}": {
+  "json": {
+   "litres": 5.5
+  }
+ },
+ "PATCH /api/v2/tanks/{tank_id}": {
+  "json": {
+   "litres": 5.5
+  }
+ },
+ "PATCH /admin/users/{name}": {
+  "json": {
+   "role": "cook"
+  }
+ },
+ "GET /chips/{chip_id}": {
+  "path": {
+   "chip_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "GET /depths/{metres}": {
+  "path": {
+   "metres": "2.5"
+  }
+ },
+ "GET /feedings/{day}": {
+  "path": {
+   "day": "2026-01-02"
+  }
+ }
+}

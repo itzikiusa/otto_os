@@ -47,6 +47,8 @@ async function openInvoice(page: Page): Promise<void> {
   await environment(page).click();
   await page.getByRole('menuitem', { name: own('Staging'), exact: true }).click();
   await expect(environment(page)).toContainText(own('Staging'));
+  // The list holds other specs' requests too and renders only what is in view.
+  await page.getByLabel('Search collections and requests').fill(ws.slice(-8));
   await page.locator('.req-open', { hasText: own('Get invoice') }).click();
   await expect(page.getByLabel('Request URL', { exact: true })).toHaveValue(new RegExp(invoice()));
 }

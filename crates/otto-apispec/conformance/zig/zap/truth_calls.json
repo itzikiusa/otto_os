@@ -1,0 +1,33 @@
+{
+ "POST /api/crates": {
+  "json": {
+   "id": 1,
+   "label": "x",
+   "bags": [
+    {
+     "grain": "coarse",
+     "kilos": 2.5
+    }
+   ],
+   "sealed": true
+  }
+ },
+ "PUT /api/crates": {
+  "json": {
+   "id": 1,
+   "label": "x",
+   "bags": [
+    {
+     "grain": "coarse",
+     "kilos": 2.5
+    }
+   ],
+   "sealed": true
+  }
+ },
+ "ANY /search": {
+  "query": {
+   "q": "x"
+  }
+ }
+}

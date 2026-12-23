@@ -133,7 +133,7 @@ pub(crate) fn tunnel_cache() -> &'static SingleFlightTunnelCache<SshTunnel> {
 /// shape matches what the Connections page already stores (`host`/`port`/`user`/
 /// `identity_file`); auth flows through the system `ssh` client (agent /
 /// `~/.ssh/config` / identity file), so no secret is needed here.
-pub(crate) fn ssh_config_from_conn(conn: &Connection) -> Result<SshTunnelConfig, String> {
+pub fn ssh_config_from_conn(conn: &Connection) -> Result<SshTunnelConfig, String> {
     let p = &conn.params;
     let host = p
         .get("host")

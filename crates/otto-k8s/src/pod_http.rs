@@ -341,45 +341,10 @@ pub fn refuse_agent_confirm(confirm_name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Actuator-style endpoints whose GET returns secrets: resolved properties
-/// (`env`, `configprops`), a heap dump holding every in-memory credential, and
-/// Jolokia (JMX reads/writes). Matched as a path segment so a custom
-/// management base path (`/manage/env`, `/management/heapdump`, Boot 1's
-/// root `/env`) is covered too.
-const SENSITIVE_SEGMENTS: &[&str] = &["env", "heapdump", "configprops", "jolokia"];
-
-/// Whether a pod-HTTP path reads a secret-bearing endpoint (case-insensitive,
-/// `%xx`-decoded, `;matrix` params and a `.json` suffix ignored). Such a GET
-/// needs the same `exec` grant as a mutating call, not `workloads_view`.
-pub fn is_sensitive_path(path: &str) -> bool {
-    let path_only = path.split('?').next().unwrap_or(path);
-    let decoded = percent_decode_lossy(path_only).to_ascii_lowercase();
-    decoded.split('/').any(|seg| {
-        let seg = seg.split(';').next().unwrap_or(seg);
-        let stem = seg.split('.').next().unwrap_or(seg);
-        SENSITIVE_SEGMENTS.contains(&stem)
-    })
-}
-
-/// `%xx` → byte (invalid escapes kept verbatim), for the classifier only.
-fn percent_decode_lossy(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
-            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+/// Whether a pod-HTTP path reads a secret-bearing endpoint: such a GET needs
+/// the same `exec` grant as a mutating call. Shared with the API client's
+/// Kubernetes route, so both draw the line in one place.
+pub use otto_core::k8s_route::is_sensitive_path;
 
 /// Headers whose values never leave the daemon (responses + audit).
 pub fn is_secret_header(name: &str) -> bool {

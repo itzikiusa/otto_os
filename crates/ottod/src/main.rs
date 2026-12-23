@@ -83,6 +83,15 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
+    // `ottod repo-reader`: reads one repository into an API collection, out of
+    // process so nothing in a repository can take the daemon down.
+    if std::env::args().nth(1).as_deref() == Some(otto_apirepo::reader::CHILD_ARG) {
+        return if otto_apirepo::reader::child_main() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     // Subcommand dispatch. `ottod mcp-tools` runs the first-party read-only MCP
     // tool server (Task B2b) over stdio instead of starting the daemon. It is
     // spawned as a child of an agent's CLI via the workspace `.mcp.json`, talks
@@ -145,6 +154,7 @@ fn main() -> ExitCode {
     }
 
     if let Ok(exe) = std::env::current_exe() {
+        otto_apirepo::reader::set_reader_host(exe.clone());
         otto_server::register_api_script_host(exe);
     }
     // Test harnesses put isolated stand-ins first. A user-local bin
@@ -588,6 +598,9 @@ async fn run(cfg: Config) -> Result<(), String> {
         }
     };
     tokio::join!(drain_one(network_task), drain_one(alt_task));
+    // kubectl port-forwards of API requests: nothing sends through them any
+    // more, and a child must not outlive the daemon.
+    otto_server::otto_k8s::forward::shutdown();
 
     let signal_at = *shutdown_rx.borrow();
     let deadline = teardown_deadline(std::time::Instant::now(), signal_at);

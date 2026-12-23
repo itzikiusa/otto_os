@@ -192,6 +192,14 @@ export default defineConfig({
               test: /src[\\/]lib[\\/](events|stores[\\/](notifications|activity))\.svelte\.ts$/,
             },
             {
+              // What a saved request is made of. Every reader has the API store
+              // too: one chunk, not four in each list of files to preload.
+              name: 'api-model',
+              priority: 5,
+              includeDependenciesRecursively: false,
+              test: /src[\\/]lib[\\/](api[\\/](apiSecretShapes|messageShape|k8sRoute|types[\\/]api-client)|stores[\\/]apiClient[\\/](model|confirmSend))\.ts$/,
+            },
+            {
               name: 'shell-shared',
               priority: 5,
               test: /src[\\/]lib[\\/](components[\\/](Skeleton|LoadState|LazyMount)\.svelte|lazy-component\.svelte|toastError|labels|confirm\.svelte|contextmenu\.svelte)/,

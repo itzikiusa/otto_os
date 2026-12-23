@@ -316,7 +316,16 @@ export class ApiAutomations {
     this.running = true;
     this.runLost = null;
     try {
-      let run = await api.post<ApiAutomationRun>(`${base}/automations/${encodeURIComponent(id)}/runs`,options);
+      const start = (o: StartApiAutomationRunReq) => api.post<ApiAutomationRun>(`${base}/automations/${encodeURIComponent(id)}/runs`,o);
+      let run: ApiAutomationRun;
+      try { run = await start(options); }
+      catch (e) {
+        // It delivers messages to production: nothing ran yet, the person decides.
+        if (!current() || !(e instanceof Error && e.message.includes('needs_confirm=message'))) throw e;
+        const agreed = await (await import('./messageSend')).startWithMessages(start, options, e);
+        if (!agreed) return null;
+        run = agreed;
+      }
       if (!current()) return null;
       this.currentRun = run; this.lastRun = run.report;
       this.runPending = null;

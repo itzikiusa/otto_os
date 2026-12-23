@@ -1,0 +1,113 @@
+{
+ "POST /Home/Subscribe": {
+  "form": {
+   "email": "a@example.org"
+  }
+ },
+ "GET /api/trees": {
+  "query": {
+   "fruit": "Pear",
+   "per-page": 3
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/trees": {
+  "json": {
+   "name": "Bo",
+   "fruit": "Pear",
+   "row": 2
+  }
+ },
+ "PUT /api/trees/{id}": {
+  "json": {
+   "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+   "name": "Bo",
+   "fruit": "Pear",
+   "heightCm": 2.5,
+   "plantedOn": "2024-01-02",
+   "row_no": 2,
+   "harvests": [
+    {
+     "at": "2024-01-02T03:04:05Z",
+     "kilos": 2.5
+    }
+   ]
+  },
+  "path": {
+   "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "DELETE /api/trees/{id}": {
+  "path": {
+   "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "HEAD /api/trees/{id}": {
+  "path": {
+   "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "PATCH /api/trees/{id}/row": {
+  "form": {
+   "row": 2
+  },
+  "path": {
+   "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "POST /api/trees/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "c"
+  },
+  "path": {
+   "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "GET /api/trees/search": {
+  "query": {
+   "Text": "x",
+   "MinRow": 2
+  }
+ },
+ "GET /api/trees/find": {
+  "query": {
+   "Text": "x",
+   "MinRow": 2
+  }
+ },
+ "GET /status/{code}": {
+  "path": {
+   "code": "150"
+  }
+ },
+ "GET /api/v{version}/orders": {
+  "path": {
+   "version": "1.0"
+  }
+ },
+ "GET /api/v{version}/orders/open": {
+  "path": {
+   "version": "1.0"
+  }
+ },
+ "POST /api/v{version}/orders": {
+  "json": {
+   "id": 1,
+   "customer": "Bo"
+  },
+  "path": {
+   "version": "2.0"
+  }
+ },
+ "GET /api/v{version}/orders/{id}": {
+  "path": {
+   "version": "1.0"
+  },
+  "answer": 404
+ }
+}

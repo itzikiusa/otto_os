@@ -1,0 +1,50 @@
+{
+ "GET /api/papers": {
+  "query": {
+   "city": "x",
+   "page": 2
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/papers": {
+  "json": {
+   "id": 1,
+   "title": "Bo",
+   "page_count": 2,
+   "editions": [
+    {
+     "city": "x",
+     "price": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /api/papers/{paperId}": {
+  "json": {
+   "id": 1,
+   "title": "Bo",
+   "page_count": 2,
+   "editions": [
+    {
+     "city": "x",
+     "price": 2.5
+    }
+   ]
+  }
+ },
+ "POST /api/papers/{paperId}/cover": {
+  "files": {
+   "cover": "a.png"
+  }
+ },
+ "POST /api/papers/{paperId}/title": {
+  "form": {
+   "title": "T"
+  }
+ }
+}

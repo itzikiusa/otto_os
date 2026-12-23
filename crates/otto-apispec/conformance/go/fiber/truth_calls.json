@@ -1,0 +1,53 @@
+{
+ "GET /api/v1/lifts/": {
+  "query": {
+   "open": "true",
+   "page": 3
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/v1/lifts/": {
+  "json": {
+   "name": "Gondola",
+   "seats": 8
+  },
+  "more": [
+   {
+    "form": {
+     "name": "Gondola",
+     "seats": 8
+    }
+   }
+  ]
+ },
+ "PATCH /api/v1/lifts/{liftID}/name": {
+  "form": {
+   "name": "Snow"
+  },
+  "query": {
+   "lang": "de"
+  }
+ },
+ "POST /api/v1/lifts/{liftID}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /api/v1/staff/": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  }
+ },
+ "POST /api/v1/staff/{id}/shifts": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  }
+ },
+ "GET /slides/{path}": {
+  "path": {
+   "path": ".keep"
+  }
+ }
+}

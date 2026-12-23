@@ -78,3 +78,13 @@ test('postman urlencoded and formdata skip disabled fields on import (UX #74)', 
   assert.equal(parsed.requests[1].body_mode, 'multipart');
   assert.deepEqual(JSON.parse(parsed.requests[1].body), [{ key: 'title', type: 'text', value: 'doc' }]);
 });
+
+test('a Postman export says which cluster route a request takes, beside its timeout', () => {
+  const at = { workspace_id: 'w', created_at: '', updated_at: '', position: 0 };
+  const doc = importers.collectionToPostman('c', [{ ...at, id: 'c', name: 'C', parent_id: null }], [{
+    ...at, id: 'r', collection_id: 'c', name: 'Orders', method: 'GET', url: 'http://orders.shop.svc:8080', headers: [], query: [],
+    body_mode: 'none', body: '', auth: { type: 'none' }, extras: { v: 1, settings: { timeout_ms: 500 } },
+    k8s_route: { cluster_id: 'c1', namespace: 'shop', kind: 'service', name: 'orders', port: 8080 },
+  }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(doc.item[0]._otto)), { settings: { timeout_ms: 500 }, sent_through: 'service/orders:8080 in shop' });
+});

@@ -1,0 +1,26 @@
+{
+ "POST /api/v1/intake": {
+  "json": {
+   "id": "1",
+   "name": "x",
+   "price": 2.5,
+   "chapters": [
+    {
+     "title": "y",
+     "pages": 2
+    }
+   ]
+  }
+ },
+ "GET /search": {
+  "query": {
+   "q": "x",
+   "page": 3
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

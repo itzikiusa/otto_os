@@ -1,0 +1,52 @@
+{
+ "GET /v1/kites": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /v1/kites": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "hall_no": 2,
+   "lines": [
+    {
+     "colour": "x",
+     "length": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /v1/kites/{kite_id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "hall_no": 2,
+   "lines": [
+    {
+     "colour": "x",
+     "length": 2.5
+    }
+   ]
+  }
+ },
+ "PATCH /v1/kites/{kite_id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /v1/kites/{kite_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

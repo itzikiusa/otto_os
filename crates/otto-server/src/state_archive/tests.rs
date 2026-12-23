@@ -461,6 +461,77 @@ async fn export_drops_secret_settings_hashes_and_tokens_portable_or_not() {
     }
 }
 
+/// Broker connections travel like the other saved connections: with their
+/// settings, without the Keychain item. The restored one knows it had a
+/// password, so using it asks for that password again.
+#[tokio::test]
+async fn message_connections_travel_without_their_password() {
+    let source = otto_state::db::test_pool().await;
+    let route =
+        r#"{"cluster_id":"k8s","namespace":"mq","kind":"service","name":"rabbit","port":5672}"#;
+    for statement in [
+        "INSERT INTO users(id,username,password_hash,is_root,created_at) VALUES('old-user','same-name','x',1,'now')",
+        "INSERT INTO workspaces(id,name,root_path,created_at) VALUES('ws','Test','/external/repo','now')",
+        "INSERT INTO message_connections(id,workspace_id,kind,name,environment,hosts,port,vhost,username,secret_ref,has_password,has_client_key,created_by,created_at,updated_at) VALUES('mq','ws','rabbitmq','Orders','prod','mq.example.com',5672,'/shop','app','message-connection-key-1',1,0,'old-user','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+    ] {
+        sqlx::query(statement).execute(&source).await.unwrap();
+    }
+    sqlx::query("UPDATE message_connections SET k8s_route_json = ?")
+        .bind(route)
+        .execute(&source)
+        .await
+        .unwrap();
+    for portable in [false, true] {
+        let mut archive = snapshot_with(&source, portable).await;
+        let text = serde_json::to_string(&archive).unwrap();
+        assert!(!text.contains("message-connection-key-1"), "{text}");
+        assert!(
+            archive
+                .reconnect
+                .iter()
+                .any(|line| line.starts_with("message_connections/")),
+            "portable={portable}: {:?}",
+            archive.reconnect
+        );
+        archive.records.retain(|table, _| {
+            matches!(
+                table.as_str(),
+                "users" | "workspaces" | "message_connections"
+            )
+        });
+
+        let target = otto_state::db::test_pool().await;
+        sqlx::query("INSERT INTO users(id,username,password_hash,is_root,created_at) VALUES('local-user','same-name','x',1,'now')")
+            .execute(&target)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut tx = target.begin().await.unwrap();
+        let tables = validate_archive(&mut tx, &archive).await.unwrap();
+        apply_rows(&mut tx, dir.path(), &archive, &tables, "test")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let restored = otto_state::MessageConnectionsRepo::new(target)
+            .get(&"mq".to_string())
+            .await
+            .unwrap();
+        let fields = restored.fields;
+        assert_eq!(
+            (fields.name.as_str(), fields.environment.as_str()),
+            ("Orders", "prod")
+        );
+        assert_eq!(
+            (fields.hosts.as_str(), fields.port, fields.vhost.as_str()),
+            ("mq.example.com", 5672, "/shop")
+        );
+        assert_eq!(fields.username, "app");
+        assert_eq!(fields.k8s_route.unwrap().name, "rabbit");
+        assert_eq!((fields.secret_ref, fields.has_password), (None, true));
+        assert_eq!(restored.created_by, "local-user");
+    }
+}
+
 /// backend-performance-3-03: rows come out in primary-key order from SQL (the
 /// old in-memory sort compared re-serialized JSON, so id 10 sorted before 2).
 #[tokio::test]

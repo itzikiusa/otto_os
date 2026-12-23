@@ -1,0 +1,36 @@
+{
+ "GET /v1/stars": {
+  "query": {
+   "brightest": "yes"
+  }
+ },
+ "POST /v1/stars": {
+  "json": {
+   "id": "4",
+   "name": "Vega",
+   "magnitude": 0.5
+  }
+ },
+ "PUT /v1/stars/{starID}": {
+  "json": {
+   "name": "Vega",
+   "magnitude": 0.5
+  }
+ },
+ "GET /admin/users": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  }
+ },
+ "GET /admin/users/{userID}": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  }
+ },
+ "GET /sky/{year}-{month}": {
+  "path": {
+   "year": 2024,
+   "month": 12
+  }
+ }
+}

@@ -1,0 +1,37 @@
+{
+ "GET /api/v1/toys": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/toys": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "shelf_no": 2,
+   "parts": [
+    {
+     "colour": "x",
+     "grams": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /api/v1/toys/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "shelf_no": 2,
+   "parts": [
+    {
+     "colour": "x",
+     "grams": 2.5
+    }
+   ]
+  }
+ }
+}

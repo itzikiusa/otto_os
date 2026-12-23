@@ -26,6 +26,7 @@ use otto_core::auth::AuthContext;
 use otto_core::domain::ApiHistoryEntry;
 use otto_core::domain::{ApiEnvironment, ApiRequest, Connection, ConnectionKind, User};
 use otto_core::event::Event;
+use otto_core::k8s_route::{OpenRoute, RouteAsk};
 use otto_core::secrets::SecretStore;
 use otto_core::Id;
 use otto_ssh::{SshTunnel, SshTunnelConfig};
@@ -43,7 +44,10 @@ mod client;
 mod env;
 mod execute;
 mod history;
+mod message;
 mod multipart;
+mod pinned_proxy;
+mod route;
 mod runs;
 mod script_secrets;
 mod send;
@@ -57,6 +61,8 @@ pub use client::*;
 pub use env::*;
 pub use execute::*;
 pub use history::*;
+pub use message::*;
+pub use route::*;
 pub use runs::*;
 pub use script_secrets::*;
 pub use send::*;
@@ -70,6 +76,8 @@ use multipart::*;
 
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+mod route_tests;
 #[cfg(test)]
 mod tests;
 
@@ -106,6 +114,18 @@ pub trait ApiClientCtx: Send + Sync + 'static {
     /// checking `actor` may use it as a shell. Errors are human-readable
     /// (surfaced as a 502).
     async fn tunnel_connection(&self, conn_id: &Id, actor: &Id) -> Result<Connection, String>;
+    /// Open a port-forward into a Kubernetes cluster for `actor`, after the
+    /// checks of the Kubernetes page (`otto-k8s` in the daemon). Hosts without
+    /// it: refused.
+    async fn open_k8s_route(
+        &self,
+        _ask: RouteAsk<'_>,
+        _actor: &Id,
+    ) -> otto_core::Result<OpenRoute> {
+        Err(otto_core::Error::Invalid(
+            "Kubernetes routes can't be opened from here".into(),
+        ))
+    }
     /// Broadcast an event to connected clients (history appends).
     fn broadcast(&self, event: Event);
     /// Park a response body in the bounded download cache for `(wid, user)`;
@@ -115,6 +135,14 @@ pub trait ApiClientCtx: Send + Sync + 'static {
     /// debug request rides on it). Hosts without an IDE: none.
     fn live_debug_session(&self, _user: &User, _debug_id: &str) -> bool {
         false
+    }
+    /// Deliver a saved message to its broker (`otto-messaging` in the
+    /// daemon). An error means nothing was sent; anything after that is in the
+    /// answer. Hosts without messaging: refused.
+    async fn send_message(&self, _message: MessageSend<'_>) -> EngineResult<MessageSent> {
+        Err(EngineError::Invalid(
+            "messages can't be sent from here".into(),
+        ))
     }
 }
 
@@ -148,6 +176,10 @@ impl ApiClientCtx for Arc<dyn ApiClientCtx> {
         (**self).tunnel_connection(conn_id, actor).await
     }
 
+    async fn open_k8s_route(&self, ask: RouteAsk<'_>, actor: &Id) -> otto_core::Result<OpenRoute> {
+        (**self).open_k8s_route(ask, actor).await
+    }
+
     fn broadcast(&self, event: Event) {
         (**self).broadcast(event)
     }
@@ -158,6 +190,10 @@ impl ApiClientCtx for Arc<dyn ApiClientCtx> {
 
     fn live_debug_session(&self, user: &User, debug_id: &str) -> bool {
         (**self).live_debug_session(user, debug_id)
+    }
+
+    async fn send_message(&self, message: MessageSend<'_>) -> EngineResult<MessageSent> {
+        (**self).send_message(message).await
     }
 }
 

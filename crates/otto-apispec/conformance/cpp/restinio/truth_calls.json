@@ -1,0 +1,60 @@
+{
+ "GET /api/v1/comets": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/comets": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "sky_no": 2,
+   "tails": [
+    {
+     "colour": "x",
+     "length": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/v1/comets/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "sky_no": 2,
+   "tails": [
+    {
+     "colour": "x",
+     "length": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/v1/comets/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /telescopes": {
+  "json": {
+   "mirror": 2.5
+  }
+ },
+ "GET /nights/{path}/{path2}": {
+  "path": {
+   "path": "2026",
+   "path2": "12"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

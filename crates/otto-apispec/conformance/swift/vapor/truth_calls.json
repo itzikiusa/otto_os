@@ -1,0 +1,68 @@
+{
+ "GET /api/v1/ships": {
+  "query": {
+   "kind": "foot",
+   "page": 2
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "POST /api/v1/ships": {
+  "json": {
+   "id": "11111111-2222-4333-8444-555555555555",
+   "name": "Freya",
+   "kind": "car",
+   "decks": [
+    {
+     "level": 1,
+     "seats": 80
+    }
+   ],
+   "built_on": "2026-01-02T03:04:05Z"
+  }
+ },
+ "PUT /api/v1/ships/{shipID}": {
+  "json": {
+   "id": "11111111-2222-4333-8444-555555555555",
+   "name": "Freya",
+   "kind": "car",
+   "decks": [
+    {
+     "level": 1,
+     "seats": 80
+    }
+   ],
+   "built_on": "2026-01-02T03:04:05Z"
+  }
+ },
+ "PATCH /api/v1/ships/{shipID}/name": {
+  "json": {
+   "name": "Odin"
+  }
+ },
+ "POST /api/v1/ships/{shipID}/photo": {
+  "query": {
+   "limit": 5
+  }
+ },
+ "POST /api/v1/crew/photos": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "GET /api/v1/crew/members/search": {
+  "query": {
+   "q": "ada"
+  }
+ },
+ "POST /api/v1/tickets": {
+  "json": {
+   "passenger": "Ann",
+   "seats": 2
+  }
+ }
+}

@@ -23,8 +23,9 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import MethodTag, { methodWord } from './MethodTag.svelte';
+  import { repoLinks } from './repo/repoLinks.svelte';
   import { apiPageState as filters } from './apiPageState.svelte';
-  import { requestAddress } from '../../lib/stores/apiClient/tabLabels';
+  import { requestAddress } from '../../lib/stores/apiClient/tabLabels'; import { BROKER_LABEL, BROKERS, isMessageMethod } from '../../lib/api/messageShape';
   import { apiClient, HTTP_METHODS } from '../../lib/stores/apiClient.svelte';
   /** The API client's home workspace: stable across workspace switches. */
   const homeWs = $derived(apiClient.wsId());
@@ -32,7 +33,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import type { ApiCollection, ApiRequestItem as ApiRequest } from '../../lib/api/types';
+  import type { ApiCollection, ApiRequestItem as ApiRequest, BrokerKind } from '../../lib/api/types';
   import {
     buildMoveToMenuItems,
     copySavedRequestCurl,
@@ -254,9 +255,11 @@
   let jumpIndex = $state(-1);
   let jumpVersion = $state(0);
   let searchEl: HTMLInputElement;
+  /** A message's saved method is its broker: "SQS messages". */
+  const methodName = (m: string): string => (isMessageMethod(m) ? `${BROKER_LABEL[m.toLowerCase() as BrokerKind]} messages` : m);
   function openMethodFilter(e: MouseEvent): void {
-    ctxMenu.showAt(e.currentTarget as HTMLElement, ['ALL', ...HTTP_METHODS].map((m) => ({
-      label: m === 'ALL' ? 'All methods' : m,
+    ctxMenu.showAt(e.currentTarget as HTMLElement, ['ALL', ...HTTP_METHODS, ...BROKERS.map((b) => b.toUpperCase())].map((m) => ({
+      label: m === 'ALL' ? 'All methods' : methodName(m),
       checked: methodFilter === m,
       action: () => { filters.collectionMethod = m; },
     })), { align: 'end' });
@@ -312,6 +315,7 @@
     }
     const items: MenuItem[] = [];
     if (canEdit) items.push({ label: 'New collection…', icon: 'folder', action: () => void newCollection(null) });
+    if (canEdit) items.push({ label: 'Add a repository…', icon: 'branch', action: () => repoLinks.open() });
     if (apiClient.collections.length > 0) {
       if (items.length > 0) items.push({ separator: true });
       items.push(
@@ -429,6 +433,7 @@
 
   function collectionMenu(e: MouseEvent | KeyboardEvent, col: ApiCollection): void {
     const items: MenuItem[] = [
+      ...repoLinks.menu(col.id, canEdit),
       { label: 'New request here', icon: 'plus', action: () => newRequestIn(col) },
       ...(canEdit ? [{ label: 'New folder…', icon: 'folder', action: () => void newCollection(col.id) }] : []),
       { label: 'Export as OpenAPI', icon: 'download', action: () => void exportOpenApi(col) },
@@ -460,7 +465,7 @@
             },
           ]
         : []),
-      { label: 'Copy as cURL', icon: 'terminal', action: () => void copySavedRequestCurl(r) },
+      ...(isMessageMethod(r.method) ? [] : [{ label: 'Copy as cURL', icon: 'terminal' as const, action: () => void copySavedRequestCurl(r) }]),
       ...(canEdit
         ? [{ separator: true }, { label: 'Delete…', icon: 'trash', danger: true, action: () => void deleteRequest(r) }]
         : []),
@@ -525,7 +530,7 @@
     {/if}
   </div>
   <button type="button" class="icon-btn method-filter" class:filtered={methodFilter !== 'ALL'} aria-haspopup="menu"
-    aria-label={methodFilter === 'ALL' ? 'Filter by method' : `Filter by method: ${methodFilter}`} title="Filter by method" onclick={openMethodFilter}>
+    aria-label={methodFilter === 'ALL' ? 'Filter by method' : `Filter by method: ${methodName(methodFilter)}`} title="Filter by method" onclick={openMethodFilter}>
     <Icon name="filter" size={14} />
   </button>
 {/snippet}
@@ -533,7 +538,7 @@
 <!-- Only while a method filters the list: which one, how many are left, and a way out. -->
 {#snippet methodState()}
   <div class="filters">
-    <button type="button" class="pill-toggle small on" aria-label="Show all methods" title="Show all methods" onclick={() => (filters.collectionMethod = 'ALL')}>{methodFilter} only<Icon name="x" size={12} /></button>
+    <button type="button" class="pill-toggle small on" aria-label="Show all methods" title="Show all methods" onclick={() => (filters.collectionMethod = 'ALL')}>{methodName(methodFilter)} only<Icon name="x" size={12} /></button>
     <span class="count">{plural(reqCount, 'request')}</span>
   </div>
 {/snippet}
@@ -589,7 +594,7 @@
         </EmptyState>
       {:else if isFiltering && rows.length === 0}
         <div class="state no-match">
-          No requests match{query.trim() ? ` “${query.trim()}”` : ''}{methodFilter !== 'ALL' ? ` (${methodFilter})` : ''}.
+          No requests match{query.trim() ? ` “${query.trim()}”` : ''}{methodFilter !== 'ALL' ? ` (${methodName(methodFilter)})` : ''}.
           <button class="btn ghost small" onclick={resetFilters}>Clear filters</button>
         </div>
       {:else}
@@ -626,6 +631,7 @@
       <button use:rowMenu class="side-row-main col-toggle" id={`${treeId}-col-${node.col.id}`} data-side-row data-side-toggle aria-expanded={isOpen} onclick={() => toggle(node.col.id)} oncontextmenu={(e) => collectionMenu(e, node.col)}>
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
         <span class="side-row-title col-name" title={node.col.name}>{node.col.name}</span>
+        {#if repoLinks.links.has(node.col.id)}<span class="from-repo" role="img" aria-label="Read from a repository" title="Read from a repository"><Icon name="branch" size={12} /></span>{/if}
         {#if origins.get(node.col.id)}<span class="origin ellipsis" title="From {origins.get(node.col.id)}">{origins.get(node.col.id)}</span>{/if}
         <span class="side-row-trailing count" title="{node.count} requests">{node.count}</span>
       </button>
@@ -718,6 +724,11 @@
   .col-name {
     color: var(--text);
     font-weight: 600;
+  }
+  .from-repo {
+    display: inline-flex;
+    flex: none;
+    color: var(--text-dim);
   }
   .count {
     margin-inline-start: auto;

@@ -1,0 +1,3857 @@
+{
+ "framework": "Litestar",
+ "version": "2.25.0",
+ "how_obtained": "the OpenAPI document of the running application (app.openapi_schema) plus app.routes; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/html": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "Index",
+   "summary": "Index",
+   "deprecated": false,
+   "raw_path": "/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/admin/cache/{region}",
+   "parameters": [
+    {
+     "name": "region",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "AdminCacheRegionDropCache",
+   "summary": "DropCache",
+   "deprecated": false,
+   "raw_path": "/admin/cache/{region:str}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/admin/jobs/{job_id}/retry",
+   "parameters": [
+    {
+     "name": "job_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "202": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "integer"
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "AdminJobsJobIdRetryRetry",
+   "tags": [
+    "jobs"
+   ],
+   "summary": "Try again",
+   "deprecated": false,
+   "raw_path": "/admin/jobs/{job_id:int}/retry",
+   "status_without_login": 401,
+   "status_with_login": 202,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "202": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "job": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/admin/users/{name}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "AdminUsersNameChangeUser",
+   "summary": "ChangeUser",
+   "deprecated": true,
+   "raw_path": "/admin/users/{name:str}",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "role": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status_code": {
+         "type": "integer"
+        },
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/care/service/order",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1CareServiceOrderOrder",
+   "summary": "Order",
+   "deprecated": false,
+   "raw_path": "/api/v1/care/service/order",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "guest": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/care/service/readings",
+   "parameters": [
+    {
+     "name": "limit",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "default": 5
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "items": {
+       "$ref": "#/components/schemas/Reading"
+      },
+      "type": "array"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1CareServiceReadingsReadings",
+   "summary": "Readings",
+   "deprecated": false,
+   "raw_path": "/api/v1/care/service/readings",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "at": {
+          "type": "string"
+         },
+         "celsius": {
+          "type": "number"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/care/service/{tank_id}/fish",
+   "parameters": [
+    {
+     "name": "tank_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/PutFishNewFishRequestBody"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1CareServiceTankIdFishPutFish",
+   "summary": "PutFish",
+   "deprecated": false,
+   "raw_path": "/api/v1/care/service/{tank_id:int}/fish",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status_code": {
+         "type": "integer"
+        },
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/care/tanks",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "items": {
+       "$ref": "#/components/schemas/Tank"
+      },
+      "type": "array"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1CareTanksListTanks",
+   "summary": "ListTanks",
+   "deprecated": false,
+   "raw_path": "/api/v1/care/tanks",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "tankId": {
+          "type": "integer"
+         },
+         "litres": {
+          "type": "number"
+         },
+         "openedOn": {
+          "nullable": true
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/care/tanks/{tank_id}",
+   "parameters": [
+    {
+     "name": "tank_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/TankChange"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Tank"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1CareTanksTankIdChangeTank",
+   "summary": "ChangeTank",
+   "deprecated": false,
+   "raw_path": "/api/v1/care/tanks/{tank_id:int}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "tankId": {
+         "type": "integer"
+        },
+        "litres": {
+         "type": "number"
+        },
+        "openedOn": {
+         "nullable": true
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status_code": {
+         "type": "integer"
+        },
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/fish",
+   "parameters": [
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "default": 1
+     }
+    },
+    {
+     "name": "size",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "maximum": 50.0,
+      "minimum": 1.0,
+      "default": 10
+     }
+    },
+    {
+     "name": "water",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Water"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    {
+     "name": "name",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "oneOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Page_aquarium.models.Fish_"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1FishListFish",
+   "tags": [
+    "fish"
+   ],
+   "summary": "ListFish",
+   "deprecated": false,
+   "raw_path": "/api/v1/fish",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "water",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "items": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "id": {
+            "type": "integer"
+           },
+           "name": {
+            "type": "string"
+           },
+           "water": {
+            "type": "string"
+           },
+           "length": {
+            "nullable": true
+           },
+           "tags": {
+            "type": "array",
+            "items": {}
+           }
+          }
+         }
+        },
+        "total": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/fish",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/NewFish"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Fish"
+     }
+    },
+    "404": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Not Found Exception",
+      "examples": [
+       {
+        "status_code": 404,
+        "detail": "Not Found",
+        "extra": {}
+       }
+      ]
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "BearerToken": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "ApiV1FishCreateFish",
+   "tags": [
+    "fish"
+   ],
+   "summary": "CreateFish",
+   "deprecated": false,
+   "raw_path": "/api/v1/fish",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "water": {
+         "type": "string"
+        },
+        "length": {
+         "nullable": true
+        },
+        "tags": {
+         "type": "array",
+         "items": {}
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status_code": {
+         "type": "integer"
+        },
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/fish/session",
+   "parameters": [
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "theme",
+     "in": "cookie",
+     "required": false,
+     "schema": {
+      "oneOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    {
+     "name": "sortBy",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string",
+      "default": "name"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "oneOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1FishSessionSession",
+   "tags": [
+    "fish"
+   ],
+   "summary": "Session",
+   "deprecated": false,
+   "raw_path": "/api/v1/fish/session",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "trace": {
+         "type": "string"
+        },
+        "theme": {
+         "nullable": true
+        },
+        "sort": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/fish/{fish_id}",
+   "parameters": [
+    {
+     "name": "fish_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "ApiV1FishFishIdDeleteFish",
+   "tags": [
+    "fish"
+   ],
+   "summary": "DeleteFish",
+   "deprecated": false,
+   "raw_path": "/api/v1/fish/{fish_id:int}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/fish/{fish_id}",
+   "parameters": [
+    {
+     "name": "fish_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Fish"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/NewFish"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1FishFishIdGetFish",
+   "tags": [
+    "fish"
+   ],
+   "summary": "GetFish",
+   "deprecated": false,
+   "raw_path": "/api/v1/fish/{fish_id:int}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "water": {
+         "type": "string"
+        },
+        "length": {
+         "nullable": true
+        },
+        "tags": {
+         "type": "array",
+         "items": {}
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/fish/{fish_id}",
+   "parameters": [
+    {
+     "name": "fish_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/NewFish"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Fish"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1FishFishIdReplaceFish",
+   "tags": [
+    "fish"
+   ],
+   "summary": "ReplaceFish",
+   "deprecated": false,
+   "raw_path": "/api/v1/fish/{fish_id:int}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "water": {
+         "type": "string"
+        },
+        "length": {
+         "nullable": true
+        },
+        "tags": {
+         "type": "array",
+         "items": {}
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status_code": {
+         "type": "integer"
+        },
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/fish/{fish_id}/photo",
+   "parameters": [
+    {
+     "name": "fish_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/PhotoForm"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV1FishFishIdPhotoAddPhoto",
+   "tags": [
+    "fish"
+   ],
+   "summary": "AddPhoto",
+   "deprecated": false,
+   "raw_path": "/api/v1/fish/{fish_id:int}/photo",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "caption": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status_code": {
+         "type": "integer"
+        },
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/tanks",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "items": {
+       "$ref": "#/components/schemas/Tank"
+      },
+      "type": "array"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV2TanksListTanks",
+   "summary": "ListTanks",
+   "deprecated": false,
+   "raw_path": "/api/v2/tanks",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "tankId": {
+          "type": "integer"
+         },
+         "litres": {
+          "type": "number"
+         },
+         "openedOn": {
+          "nullable": true
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v2/tanks/{tank_id}",
+   "parameters": [
+    {
+     "name": "tank_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/TankChange"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Tank"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ApiV2TanksTankIdChangeTank",
+   "summary": "ChangeTank",
+   "deprecated": false,
+   "raw_path": "/api/v2/tanks/{tank_id:int}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "tankId": {
+         "type": "integer"
+        },
+        "litres": {
+         "type": "number"
+        },
+        "openedOn": {
+         "nullable": true
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status_code": {
+         "type": "integer"
+        },
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/assets/{file_path}",
+   "raw_path": "/assets/{file_path:path}",
+   "parameters": [
+    {
+     "name": "file_path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "static",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "application/json",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/chips/{chip_id}",
+   "parameters": [
+    {
+     "name": "chip_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string",
+       "format": "uuid"
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ChipsChipIdChip",
+   "summary": "Chip",
+   "deprecated": false,
+   "raw_path": "/chips/{chip_id:uuid}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/depths/{metres}",
+   "parameters": [
+    {
+     "name": "metres",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "number"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "number"
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "DepthsMetresDepth",
+   "summary": "Depth",
+   "deprecated": false,
+   "raw_path": "/depths/{metres:float}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "metres": {
+         "type": "number"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/documents/{file_path}",
+   "parameters": [
+    {
+     "name": "file_path",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uri"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "DocumentsFilePathDocument",
+   "summary": "Document",
+   "deprecated": false,
+   "raw_path": "/documents/{file_path:path}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/echo",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "EchoGetEcho",
+   "summary": "Echo",
+   "deprecated": false,
+   "raw_path": "/echo",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "method": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/echo",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "EchoPostEcho",
+   "summary": "Echo",
+   "deprecated": false,
+   "raw_path": "/echo",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "method": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/events",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/event-stream": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "EventsEvents",
+   "summary": "Events",
+   "deprecated": false,
+   "raw_path": "/events",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/event-stream",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/event-stream": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/export",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/csv": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ExportExport",
+   "summary": "Export",
+   "deprecated": false,
+   "raw_path": "/export",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/csv",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/csv": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/feed.xml",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "boolean"
+      },
+      "type": "object"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "FeedXmlPing",
+   "summary": "Ping",
+   "deprecated": false,
+   "raw_path": "/feed.xml",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "pong": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/feedings",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "FeedingsFeedings",
+   "summary": "Feedings",
+   "deprecated": false,
+   "raw_path": "/feedings",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "day": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/feedings/{day}",
+   "parameters": [
+    {
+     "name": "day",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "oneOf": [
+       {
+        "type": "string",
+        "format": "date"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     }
+    },
+    "400": {
+     "application/json": {
+      "properties": {
+       "status_code": {
+        "type": "integer"
+       },
+       "detail": {
+        "type": "string"
+       },
+       "extra": {
+        "additionalProperties": {},
+        "type": [
+         "null",
+         "object",
+         "array"
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "detail",
+       "status_code"
+      ],
+      "description": "Validation Exception",
+      "examples": [
+       {
+        "status_code": 400,
+        "detail": "Bad Request",
+        "extra": {}
+       }
+      ]
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "FeedingsDayFeedings",
+   "summary": "Feedings",
+   "deprecated": false,
+   "raw_path": "/feedings/{day:date}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "day": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/healthz",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "HealthzHealth",
+   "summary": "Health",
+   "deprecated": false,
+   "raw_path": "/healthz",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/hidden",
+   "raw_path": "/hidden",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "hidden": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/late",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "boolean"
+      },
+      "type": "object"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "LatePing",
+   "summary": "Ping",
+   "deprecated": false,
+   "raw_path": "/late",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "pong": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/old",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "301": {},
+    "302": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "OldOld",
+   "summary": "Old",
+   "deprecated": false,
+   "raw_path": "/old",
+   "status_without_login": 302,
+   "status_with_login": 302,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "302": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "HEAD",
+   "path": "/probe",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ProbeProbe",
+   "summary": "Probe",
+   "deprecated": false,
+   "raw_path": "/probe",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "ANY",
+   "path": "/raw",
+   "raw_path": "/raw",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "raw": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "201": {
+     "application/json": {
+      "additionalProperties": {
+       "type": "boolean"
+      },
+      "type": "object"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "FromEnvHookPing",
+   "summary": "Ping",
+   "deprecated": false,
+   "other_parameters": "declared",
+   "file": "aquarium/app.py",
+   "line": 127
+  }
+ ],
+ "implicit": [
+  {
+   "method": "OPTIONS",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/admin/cache/{region}",
+   "raw_path": "/admin/cache/{region:str}",
+   "parameters": [
+    {
+     "name": "region",
+     "in": "path",
+     "required": true,
+     "pattern": "str",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/admin/jobs/{job_id}/retry",
+   "raw_path": "/admin/jobs/{job_id:int}/retry",
+   "parameters": [
+    {
+     "name": "job_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/admin/users/{name}",
+   "raw_path": "/admin/users/{name:str}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "pattern": "str",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/care/service/order",
+   "raw_path": "/api/v1/care/service/order",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/care/service/readings",
+   "raw_path": "/api/v1/care/service/readings",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/care/service/{tank_id}/fish",
+   "raw_path": "/api/v1/care/service/{tank_id:int}/fish",
+   "parameters": [
+    {
+     "name": "tank_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/care/tanks",
+   "raw_path": "/api/v1/care/tanks",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/care/tanks/{tank_id}",
+   "raw_path": "/api/v1/care/tanks/{tank_id:int}",
+   "parameters": [
+    {
+     "name": "tank_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/fish",
+   "raw_path": "/api/v1/fish",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/fish/session",
+   "raw_path": "/api/v1/fish/session",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/fish/{fish_id}",
+   "raw_path": "/api/v1/fish/{fish_id:int}",
+   "parameters": [
+    {
+     "name": "fish_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/fish/{fish_id}/photo",
+   "raw_path": "/api/v1/fish/{fish_id:int}/photo",
+   "parameters": [
+    {
+     "name": "fish_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v2/tanks",
+   "raw_path": "/api/v2/tanks",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v2/tanks/{tank_id}",
+   "raw_path": "/api/v2/tanks/{tank_id:int}",
+   "parameters": [
+    {
+     "name": "tank_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/assets/{file_path}",
+   "raw_path": "/assets/{file_path:path}",
+   "parameters": [
+    {
+     "name": "file_path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": null,
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/assets/{file_path}",
+   "raw_path": "/assets/{file_path:path}",
+   "parameters": [
+    {
+     "name": "file_path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/chips/{chip_id}",
+   "raw_path": "/chips/{chip_id:uuid}",
+   "parameters": [
+    {
+     "name": "chip_id",
+     "in": "path",
+     "required": true,
+     "pattern": "uuid",
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/depths/{metres}",
+   "raw_path": "/depths/{metres:float}",
+   "parameters": [
+    {
+     "name": "metres",
+     "in": "path",
+     "required": true,
+     "pattern": "float",
+     "schema": {
+      "type": "number"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/documents/{file_path}",
+   "raw_path": "/documents/{file_path:path}",
+   "parameters": [
+    {
+     "name": "file_path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/echo",
+   "raw_path": "/echo",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/events",
+   "raw_path": "/events",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/export",
+   "raw_path": "/export",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/feed.xml",
+   "raw_path": "/feed.xml",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/feedings",
+   "raw_path": "/feedings",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/feedings/{day}",
+   "raw_path": "/feedings/{day:date}",
+   "parameters": [
+    {
+     "name": "day",
+     "in": "path",
+     "required": true,
+     "pattern": "date",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/healthz",
+   "raw_path": "/healthz",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/hidden",
+   "raw_path": "/hidden",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/late",
+   "raw_path": "/late",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/live",
+   "raw_path": "/live",
+   "parameters": [],
+   "kind": "websocket",
+   "status_without_login": 405,
+   "status_with_login": 405,
+   "content_type": "application/json",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/old",
+   "raw_path": "/old",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema",
+   "raw_path": "/schema",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema",
+   "raw_path": "/schema",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema/elements",
+   "raw_path": "/schema/elements",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema/elements",
+   "raw_path": "/schema/elements",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema/oauth2-redirect.html",
+   "raw_path": "/schema/oauth2-redirect.html",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema/oauth2-redirect.html",
+   "raw_path": "/schema/oauth2-redirect.html",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema/openapi.json",
+   "raw_path": "/schema/openapi.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/vnd.oai.openapi+json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/vnd.oai.openapi+json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema/openapi.json",
+   "raw_path": "/schema/openapi.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema/openapi.yaml",
+   "raw_path": "/schema/openapi.yaml",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/vnd.oai.openapi",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/vnd.oai.openapi": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema/openapi.yaml",
+   "raw_path": "/schema/openapi.yaml",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema/openapi.yml",
+   "raw_path": "/schema/openapi.yml",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/vnd.oai.openapi",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/vnd.oai.openapi": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema/openapi.yml",
+   "raw_path": "/schema/openapi.yml",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema/rapidoc",
+   "raw_path": "/schema/rapidoc",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema/rapidoc",
+   "raw_path": "/schema/rapidoc",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema/redoc",
+   "raw_path": "/schema/redoc",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema/redoc",
+   "raw_path": "/schema/redoc",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema/swagger",
+   "raw_path": "/schema/swagger",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema/swagger",
+   "raw_path": "/schema/swagger",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/schema/{path}",
+   "raw_path": "/schema/{path:str}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "pattern": "str",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/schema/{path}",
+   "raw_path": "/schema/{path:str}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "pattern": "str",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  }
+ ],
+ "components": {
+  "Fish": {
+   "properties": {
+    "id": {
+     "type": "integer"
+    },
+    "name": {
+     "type": "string"
+    },
+    "water": {
+     "$ref": "#/components/schemas/Water"
+    },
+    "length": {
+     "oneOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "tags": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    }
+   },
+   "type": "object",
+   "required": [
+    "id",
+    "name",
+    "water"
+   ],
+   "title": "Fish"
+  },
+  "NewFish": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "water": {
+     "$ref": "#/components/schemas/Water"
+    },
+    "length": {
+     "oneOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "type": "object",
+   "required": [
+    "name"
+   ],
+   "title": "NewFish"
+  },
+  "Page_aquarium.models.Fish_": {
+   "properties": {
+    "items": {
+     "items": {
+      "$ref": "#/components/schemas/Fish"
+     },
+     "type": "array"
+    },
+    "total": {
+     "type": "integer"
+    }
+   },
+   "type": "object",
+   "required": [
+    "items",
+    "total"
+   ],
+   "title": "Page[Fish]"
+  },
+  "PhotoForm": {
+   "properties": {
+    "photo": {
+     "type": "string",
+     "format": "binary",
+     "contentMediaType": "application/octet-stream"
+    },
+    "caption": {
+     "type": "string",
+     "default": ""
+    }
+   },
+   "type": "object",
+   "required": [
+    "photo"
+   ],
+   "title": "PhotoForm"
+  },
+  "PutFishNewFishRequestBody": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "water": {
+     "$ref": "#/components/schemas/Water"
+    }
+   },
+   "type": "object",
+   "required": [
+    "name"
+   ],
+   "title": "PutFishNewFishRequestBody"
+  },
+  "Reading": {
+   "properties": {
+    "at": {
+     "type": "string"
+    },
+    "celsius": {
+     "type": "number"
+    }
+   },
+   "type": "object",
+   "required": [
+    "at",
+    "celsius"
+   ],
+   "title": "Reading"
+  },
+  "Tank": {
+   "properties": {
+    "tankId": {
+     "type": "integer"
+    },
+    "litres": {
+     "type": "number"
+    },
+    "openedOn": {
+     "oneOf": [
+      {
+       "type": "string",
+       "format": "date"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "type": "object",
+   "required": [
+    "litres",
+    "tankId"
+   ],
+   "title": "Tank"
+  },
+  "TankChange": {
+   "properties": {
+    "litres": {
+     "oneOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "shape": {
+     "type": "string",
+     "enum": [
+      "round",
+      "square"
+     ],
+     "default": "square"
+    },
+    "tankLabel": {
+     "type": "string",
+     "default": ""
+    }
+   },
+   "type": "object",
+   "required": [],
+   "title": "TankChange"
+  },
+  "Water": {
+   "type": "string",
+   "enum": [
+    "salt",
+    "fresh"
+   ],
+   "title": "Water",
+   "default": "salt"
+  }
+ }
+}

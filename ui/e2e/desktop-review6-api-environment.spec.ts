@@ -7,16 +7,18 @@ for (const revisit of [false, true]) test(`environment pending Save reconciles $
   const {ctx, base} = await apiCtx();
   try {
     const workspace = await seedWorkspace(ctx, base);
+    // Environments of every workspace are listed: name these for this one.
+    const [nameA, nameB] = ['A', 'B'].map((n) => `Environment ${n} ${workspace}`);
     const api = `${base}/api/v1/workspaces/${workspace}/api-client`;
-    const a = await ctx.post(`${api}/environments`, {data: {name: 'Environment A', variables: {base_url: 'original'}, secret_keys: ['token'], secret_values: {token: 'isolated-test-secret'}}});
+    const a = await ctx.post(`${api}/environments`, {data: {name: nameA, variables: {base_url: 'original'}, secret_keys: ['token'], secret_values: {token: 'isolated-test-secret'}}});
     expect(a.ok()).toBe(true); const env = await a.json();
-    expect((await ctx.post(`${api}/environments`, {data: {name: 'Environment B', variables: {base_url: 'other'}}})).ok()).toBe(true);
+    expect((await ctx.post(`${api}/environments`, {data: {name: nameB, variables: {base_url: 'other'}}})).ok()).toBe(true);
     await page.addInitScript(id => localStorage.setItem('otto_workspace', id), workspace);
     await openApiEditor(page);
     await page.getByRole('button', {name: /^Environment:/}).click();
     await page.getByRole('menuitem', {name: 'Manage environments…', exact: true}).click();
-    await page.getByTestId('api-env-row').filter({hasText: 'Environment A'}).click();
-    const editor = page.getByRole('region', {name: 'Variables in Environment A'});
+    await page.getByTestId('api-env-row').filter({hasText: nameA}).click();
+    const editor = page.getByRole('region', {name: `Variables in ${nameA}`});
     const value = editor.getByRole('textbox', {name: 'Value of base_url', exact: true});
     const secretKey = editor.locator('.var-row').filter({has: page.getByLabel('Value of token', {exact: true})}).getByLabel('Variable name', {exact: true});
     await value.fill('submitted'); await secretKey.fill('first_token');
@@ -32,9 +34,9 @@ for (const revisit of [false, true]) test(`environment pending Save reconciles $
     await editor.getByRole('button', {name: 'Save changes', exact: true}).click();
     await expect.poll(() => writes.length).toBe(1);
     if (revisit) {
-      await page.getByTestId('api-env-row').filter({hasText: 'Environment B'}).click();
+      await page.getByTestId('api-env-row').filter({hasText: nameB}).click();
       await page.getByRole('dialog').getByRole('button', {name: 'Discard', exact: true}).click();
-      await page.getByTestId('api-env-row').filter({hasText: 'Environment A'}).click();
+      await page.getByTestId('api-env-row').filter({hasText: nameA}).click();
     } else {
       await value.fill('newer');
       await editor.locator('.var-row').filter({has: page.getByLabel('Value of first_token', {exact: true})}).getByLabel('Variable name', {exact: true}).fill('second_token');

@@ -1,0 +1,8 @@
+{
+ "POST /plots": {
+  "json": {
+   "code": "B2",
+   "area": 30.5
+  }
+ }
+}

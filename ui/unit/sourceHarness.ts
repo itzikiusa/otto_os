@@ -141,6 +141,11 @@ export function loadSource(
       if (!(name in imports) && pure) {
         return loadSource(new URL(`../src/lib/${pure[1]}.ts`, import.meta.url), {}, globals);
       }
+      // A request's way into a cluster and the shape of a message are pure TS.
+      const shape = /(?:^|\/)(k8sRoute|messageShape)(?:\.ts)?$/.exec(name);
+      if (!(name in imports) && shape) {
+        return loadSource(new URL(`../src/lib/api/${shape[1]}.ts`, import.meta.url), {}, globals, { relative: true });
+      }
       if (!(name in imports) && options.relative && name.startsWith('.')) {
         const file = resolveRelative(name, path);
         const key = file && srcKey(file);

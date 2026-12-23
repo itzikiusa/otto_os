@@ -1,0 +1,9 @@
+session:
+    path: /session
+    controller: App\Controller\StaffController::session
+    methods: [GET]
+
+drop_cache:
+    path: /cache/{region<\w+>}
+    controller: App\Controller\StaffController::dropCache
+    methods: DELETE

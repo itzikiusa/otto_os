@@ -2,6 +2,10 @@
   import type { ApiAuth as ModuleApiAuth, ApiBodyMode as ModuleApiBodyMode } from '../../lib/api/types';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const LazyApiDocsTab = lazyComponent(() => import('./ApiDocsTab.svelte'));
+  const MessageAddress = lazyComponent(() => import('./message/MessageAddress.svelte'));
+  const MessageEditor = lazyComponent(() => import('./message/MessageEditor.svelte'));
+  const SendThrough = lazyComponent(() => import('./SendThrough.svelte'));
+  const warmOAuth = (): void => void import('./oauthFlow').catch(() => {});
   interface GrpcMethod { name: string; full: string; input_type: string; output_type: string; input_schema: string; client_streaming: boolean; server_streaming: boolean; }
   interface GrpcService { name: string; methods: GrpcMethod[]; }
   const grpcServicesCache = new Map<string, GrpcService[]>();
@@ -27,7 +31,6 @@
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
   import { safeJsonParseResult } from '../../lib/safeJson';
-  import { runOAuthTokenFlow } from './oauthFlow';
   import Tabs from '../../lib/components/Tabs.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -40,6 +43,7 @@
   import MissingVariable from './MissingVariable.svelte';
   import { variableHint } from './variableText';
   import { ownsRequestKey } from './requestKeys';
+  import { fromMessage, toMessage } from './message/messageKind';
   import { composeDisplayUrl, syncUrlToParams } from './urlParams';
   import {
     beautifyXml, BODY_CHOICES, contentTypeFor, fileToBase64,
@@ -48,7 +52,8 @@
   } from './builderHelpers';
   import { apiClient, HTTP_METHODS, defaultSettings, confirmNewHost, draftSecrets, type ApiDraft, type ApiRequestKind, type ApiSettings } from '../../lib/stores/apiClient.svelte';
   import { apiStream } from '../../lib/stores/apiStream.svelte';
-  import { api, baseUrl, isAbortError, newHostConfirmHost } from '../../lib/api/client';
+  import { sendConfirmed } from '../../lib/stores/apiClient/confirmSend';
+  import { api, baseUrl, isAbortError } from '../../lib/api/client';
   import { confirmProd } from '../../lib/confirmProd';
   import { classifyProdTarget } from './prodGuard';
   import { fullRequestUrl, requestVarNames, resolveVarForSend, splitVars, varNames } from '../../lib/api/apiVars';
@@ -302,7 +307,7 @@
     apiClient.draft = { ...draft, [k]: v };
   }
   const settings = $derived(draft.settings ?? defaultSettings());
-  const sshMissing = $derived(!!draft.ssh_connection_id && !apiClient.sshConnections.some((c) => c.id === draft.ssh_connection_id)); const settingsChanged = $derived(settings.timeout_ms != null || !settings.follow_redirects || !settings.verify_ssl || !!draft.ssh_connection_id);
+  const settingsChanged = $derived(settings.timeout_ms != null || !settings.follow_redirects || !settings.verify_ssl || !!settings.send_direct || !!draft.ssh_connection_id || !!draft.k8s_route);
   function setSetting<K extends keyof ApiSettings>(k: K, v: ApiSettings[K]): void {
     apiClient.draft = { ...draft, settings: { ...settings, [k]: v } };
   }
@@ -370,10 +375,11 @@
     oauthAbort = ac;
     fetchingToken = true;
     try {
-      const outcome = await runOAuthTokenFlow({
-        wid, draft, signal: ac.signal,
-        isCurrent: () => apiClient.wsId() === wid && apiClient.draft.tabId === tabId,
-      });
+      // The flow saves the open draft: leave it alone when the tab changed meanwhile.
+      const owner = draft, isCurrent = () => apiClient.wsId() === wid && apiClient.draft.tabId === tabId;
+      const { runOAuthTokenFlow } = await import('./oauthFlow');
+      if (ac.signal.aborted || !isCurrent()) return;
+      const outcome = await runOAuthTokenFlow({ wid, draft: owner, signal: ac.signal, isCurrent });
       if (outcome.kind === 'signed_in') {
         toasts.success('Signed in', 'The access token is stored in the Keychain.');
       } else if (outcome.kind === 'token') {
@@ -391,6 +397,12 @@
   const isStreaming = $derived(draft.kind === 'sse' || draft.kind === 'websocket');
   function setKind(k: ApiRequestKind): void {
     if (apiStream.active) apiStream.disconnect(draft.tabId);
+    if (k === 'message' || draft.kind === 'message') {
+      if (k === draft.kind || apiClient.sending) return;
+      if (draft.kind === 'websocket') setKind('http');
+      apiClient.draft = k === 'message' ? toMessage(apiClient.draft) : fromMessage(apiClient.draft);
+      if (k === 'message' || k === 'http') return;
+    }
     const tabKey = draft.tabId;
     if (k === 'websocket' && draft.kind !== 'websocket') {
       // Preserve HTTP body, method & SSH tunnel across HTTP↔WebSocket round-trip
@@ -411,7 +423,8 @@
       const restored = wsSavedBody.get(tabKey);
       if (restored) {
         wsSavedBody.delete(tabKey);
-        apiClient.draft = { ...draft, kind: k, ...restored };
+        // A route chosen meanwhile replaces the tunnel that was put aside.
+        apiClient.draft = { ...draft, kind: k, ...restored, ...(draft.k8s_route || draft.settings?.send_direct ? { ssh_connection_id: null } : {}) };
         return;
       }
     }
@@ -429,11 +442,11 @@
   const headerCount = $derived(liveCount(draft.headers));
   const tabs = $derived.by((): { id: Tab; label: string; count?: string }[] => {
     const n = (v: number) => (v ? String(v) : undefined);
-    if (tabKind === 'grpc') return [{ id: 'body', label: 'Message' }, { id: 'headers', label: 'Metadata', count: n(headerCount) }];
     const params = { id: 'params' as Tab, label: 'Params', count: n(queryCount) };
     const headers = { id: 'headers' as Tab, label: 'Headers', count: n(headerCount) };
     const auth = { id: 'auth' as Tab, label: 'Auth', count: AUTH_SHORT[authType] || undefined };
     const settingsTab = { id: 'settings' as Tab, label: 'Settings', count: settingsChanged ? 'custom' : undefined };
+    if (tabKind === 'grpc') return [{ id: 'body', label: 'Message' }, { id: 'headers', label: 'Metadata', count: n(headerCount) }, settingsTab];
     if (tabKind === 'websocket') return [params, headers, auth, settingsTab];
     return [
       params, headers,
@@ -527,17 +540,14 @@
     grpcReflecting = true;
     try {
       const body: GrpcReflectReq = {url:owner.url, headers:owner.headers.filter(h => h.enabled !== false && h.key.trim() !== ''),
-        environment_id:env?.id ?? null,vars:{...apiClient.runtimeVars}};
-      let res: {services:GrpcService[]};
-      try { res = await api.long.post<{services:GrpcService[]}>(`/workspaces/${wid}/api-client/grpc/reflect`, body); }
-      catch (e) {
-        const host = newHostConfirmHost(e);
-        if (host === null || !current()) throw e;
-        const ok = await confirmNewHost(host, {method:'gRPC reflection',url:body.url,secrets:draftSecrets(owner,env)});
-        if (!ok || !current()) return;
-        res = await api.long.post<{services:GrpcService[]}>(`/workspaces/${wid}/api-client/grpc/reflect`, {...body,confirm_new_host:true});
-      }
-      if (!current()) return;
+        environment_id:env?.id ?? null,vars:{...apiClient.runtimeVars},
+        k8s_route:owner.k8s_route ?? null,send_direct:owner.settings?.send_direct || !!owner.ssh_connection_id || undefined};
+      const res = await sendConfirmed(
+        (confirms) => api.long.post<{services:GrpcService[]}>(`/workspaces/${wid}/api-client/grpc/reflect`, {...body,...confirms}),
+        (host) => confirmNewHost(host, {method:'gRPC reflection',url:body.url,secrets:draftSecrets(owner,env)}),
+        current,
+      );
+      if (!res || !current()) return;
       const first = firstSupportedGrpcMethod(res.services);
       if (!first) { toasts.error('The server has no supported gRPC methods'); return; }
       if (owner.proto?.trim()) apiClient.draft = { ...apiClient.draft, proto: '' };
@@ -606,6 +616,7 @@
   async function send(): Promise<void> {
     if (isStreaming && apiStream.active) { apiStream.disconnect(draft.tabId); return; }
     if (apiClient.sending) return;
+    if (draft.kind === 'message') { void apiClient.executeMessage(); return; }
     const envId = apiClient.activeEnv?.id ?? null;
     const envName = apiClient.activeEnv?.name;
     const plainVars = { ...apiClient.activeEnv?.variables, ...apiClient.runtimeVars };
@@ -656,6 +667,8 @@
           verify_ssl: draft.settings?.verify_ssl ?? true,
           // WebSocket relay does not support SSH tunnels; omit any leftover tunnel id.
           ssh_connection_id: draft.kind === 'websocket' ? null : (draft.ssh_connection_id ?? null),
+          k8s_route: draft.k8s_route ?? null,
+          send_direct: draft.settings?.send_direct || (draft.kind === 'websocket' && !!draft.ssh_connection_id) || undefined,
         }, draft.tabId);
         break;
     }
@@ -681,7 +694,7 @@
     void send();
   }
 
-  const canStop = $derived((draft.kind === 'http' || draft.kind === 'grpc') && apiClient.sending);
+  const canStop = $derived((draft.kind === 'http' || draft.kind === 'grpc' || draft.kind === 'message') && apiClient.sending);
 
   /** Paste a curl command straight into the address bar → import it. */
   function onUrlPaste(e: ClipboardEvent): void {
@@ -761,7 +774,7 @@
   {/if}
 
   <div class="urlbar">
-    <div class="url-box">
+    <div class="url-box" class:segments={draft.kind === 'message'}>
     {#if draft.kind !== 'http'}<span class="pick" style:--chars={REQUEST_KINDS.find((k) => k.id === draft.kind)?.label.length}><select class="kind" value={draft.kind} aria-label="Request type" title={REQUEST_KINDS.find((k) => k.id === draft.kind)?.title}
       onchange={(e) => setKind((e.currentTarget as HTMLSelectElement).value as ApiRequestKind)}>
       {#each REQUEST_KINDS as k (k.id)}<option value={k.id} title={k.title}>{k.label}</option>{/each}
@@ -771,7 +784,7 @@
         {#each HTTP_METHODS as m (m)}<option value={m}>{m}</option>{/each}{#if draft.kind === 'http'}<optgroup label="Protocol">{#each REQUEST_KINDS.slice(1) as k (k.id)}<option value={k.id} title={k.title}>{k.label}</option>{/each}</optgroup>{/if}
       </select><Icon name="chevronDown" size={12} /></span>
     {/if}
-    <div class="url-wrap">
+    {#if draft.kind === 'message'}<LazyMount lazy={MessageAddress} what="the message address" variant="compact" props={{ compact }} />{:else}<div class="url-wrap">
       <!-- Highlight layer mirrors the input value exactly (same font + padding + scrollLeft). -->
       <div class="url-layer url-highlight" bind:this={urlHighlightEl} aria-hidden="true">
         {#each urlSegments as seg, i (i)}<span class:var={seg.isVar} class:missing={seg.isVar && !!seg.name && usedVarsMap.get(seg.name)?.kind === 'missing'} data-name={seg.name}>{seg.text}</span>{/each}
@@ -793,7 +806,7 @@
         aria-label="Request URL"
         dir="ltr"
       />
-    </div>
+    </div>{/if}
     </div>
     <button class="btn primary send" bind:this={sendButton} onclick={send} disabled={sendBusy} title="{sendLabel} (⌘↵)">
       {sendBusy ? 'Sending…' : sendLabel}
@@ -803,13 +816,17 @@
     {/if}
   </div>
 
-  {#key draft.tabId}<MissingVariable missing={missingVars} env={envForVars} {canEdit} ondone={() => urlEl?.focus()} />{/key}
+  <!-- A message's variables are its own: MessageEditor names the missing one. -->
+  {#if draft.kind !== 'message'}{#key draft.tabId}<MissingVariable missing={missingVars} env={envForVars} {canEdit} ondone={() => urlEl?.focus()} />{/key}{/if}
 
 </div>
 {/snippet}
 
 {#snippet editor()}
 <div class="builder parts" class:compact>
+  {#if draft.kind === 'message'}
+    {#key draft.tabId}<LazyMount lazy={MessageEditor} what="the message editor" variant="panel" props={{ compact, root: ws.current?.root_path ?? '' }} />{/key}
+  {:else}
   {#if usedVars.length === 0 && !compact && !draft.url.trim()}
     <p class="tip">Paste a URL or <code>curl</code> command above. Use <code>{'{{name}}'}</code> to insert a value from the active environment.</p>
   {/if}
@@ -850,7 +867,7 @@
   {#if draft.kind === 'websocket'}<p class="tab-help">WebSocket connections support query parameters, headers, auth and a connection timeout. They can’t send a body, use an SSH tunnel, follow redirects or skip TLS verification.</p>{/if}
   {#if isStreaming && scriptCount}<p class="tab-help">Scripts only run for HTTP requests; this streaming connection ignores them.</p>{/if}
 
-  <Tabs variant="pill" label="Request parts" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="api-req" />
+  <Tabs variant="pill" label="Request parts" {tabs} value={tab} onchange={(id) => (tab = id)} onwarm={(id) => { if (id === 'settings') SendThrough.prefetch(); }} idBase="api-req" />
 
   <div class="tabbody" role="tabpanel" id="api-req-panel-{tab}" aria-labelledby="api-req-tab-{tab}">
     {#if tab === 'params'}
@@ -1075,7 +1092,7 @@
           </div>
           <div class="field-row">
             <span class="field-spacer"></span>
-            <button class="btn small" onclick={fetchOAuthToken} disabled={fetchingToken}>
+            <button class="btn small" onpointerenter={warmOAuth} onfocus={warmOAuth} onclick={fetchOAuthToken} disabled={fetchingToken}>
               <Icon name="key" size={12} />{fetchingToken ? 'Getting token…' : 'Get token'}
             </button>
             {#if fetchingToken}
@@ -1128,6 +1145,7 @@
       />
     {:else if tab === 'settings'}
       <div class="settings-pane">
+        {#if draft.kind !== 'grpc'}
         <label class="set-row">
           <span class="set-label">Timeout</span>
           <span class="set-control">
@@ -1139,21 +1157,13 @@
         </label>
         {@render settingSwitch('Follow redirects', 'Up to 10; each hop is checked like the original URL.', settings.follow_redirects, (on) => setSetting('follow_redirects', on))}
         {@render settingSwitch('Verify TLS certificates', settings.verify_ssl ? 'Turn off only for self-signed development servers.' : 'This request trusts any TLS certificate. Turn verification back on when you finish testing.', settings.verify_ssl, (on) => setSetting('verify_ssl', on))}
-        {#if draft.kind === 'http'}
-          <label class="set-row">
-            <span class="set-label">Send through</span>
-            <span class="set-control">
-              <select class="input set-select" value={draft.ssh_connection_id ?? ''}
-                onchange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; apiClient.draft = { ...draft, ssh_connection_id: v === '' ? null : v }; }}>
-                <option value="">Directly from this Mac</option>
-                {#each apiClient.sshConnections as c (c.id)}<option value={c.id}>SSH tunnel: {c.name}</option>{/each}{#if sshMissing}<option value={draft.ssh_connection_id}>SSH tunnel: no longer available</option>{/if}
-              </select>
-              <span class="set-unit">
-                {sshMissing ? 'This request’s SSH connection was deleted, or you can’t see it. Choose another one, or send directly.' : apiClient.sshConnections.length === 0 ? 'Add an SSH connection on the Connections page to call IP-restricted APIs from a bastion.' : 'For APIs that only accept calls from a whitelisted IP.'}
-              </span>
-            </span>
-          </label>
         {/if}
+        {#key draft.tabId}
+          <div class="send-slot"><LazyMount lazy={SendThrough} what="the ways to send" variant="compact" props={{
+            draft, env: apiClient.activeEnv, vars: { ...apiClient.activeEnv?.variables, ...apiClient.runtimeVars }, sshConnections: apiClient.sshConnections,
+            onchange: (patch: Partial<ApiDraft>) => { apiClient.draft = { ...apiClient.draft, ...patch }; },
+          }} /></div>
+        {/key}
         <div class="ws-setting">
           <div class="section-title">Workspace</div>
           {@render settingSwitch('Allow private addresses', 'Lets API requests reach localhost and private networks (10.x, 192.168.x…). Cloud-metadata addresses (169.254.x) and Otto’s own port (7700) stay blocked. Off by default; admins only; applies to everyone in this workspace.', apiClient.allowLocal, setAllowLocal)}
@@ -1161,6 +1171,7 @@
       </div>
     {/if}
   </div>
+  {/if}
 </div>
 {/snippet}
 
@@ -1187,6 +1198,8 @@
   /* Method and URL are one field: one border, one focus ring. */
   .url-box { display: flex; flex: 1; min-width: 0; border: 1px solid var(--control-border); border-radius: var(--radius-m); background: var(--surface); }
   .url-box:has(.url-input:focus) { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
+  .url-box.segments { flex-wrap: wrap; overflow: hidden; }
+  .segments .pick { margin-block-end: -1px; border-block-end: 1px solid var(--separator); }
   /* A native menu as wide as its word, not as its longest option. */
   .pick { position: relative; display: flex; flex-shrink: 0; }
   .pick > :global(svg) { position: absolute; inset-block-start: calc(50% - 6px); inset-inline-end: 8px; pointer-events: none; }
@@ -1267,13 +1280,13 @@
   .script-hint { font-size: var(--fs-xs); color: var(--text-dim); overflow-wrap: anywhere; }
   .script-editor { height: 140px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
   .settings-pane { display: flex; flex-direction: column; gap: 12px; padding: 2px; }
+  .send-slot { min-block-size: 68px; }
   .set-row { display: flex; align-items: center; gap: 10px; font-size: var(--fs-m); color: var(--text); flex-wrap: wrap; }
   .set-toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .set-toggle-text { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
   .set-label { min-width: 150px; }
   .set-control { display: inline-flex; min-width: 0; max-width: 100%; align-items: center; gap: 8px; flex-wrap: wrap; }
   .set-num { width: 110px; }
-  .set-select { min-width: 0; max-width: min(300px, 100%); }
   .set-unit { font-size: var(--fs-xs); color: var(--text-dim); }
   .ws-setting .section-title { margin: 6px 0 8px; }
   @container (max-width: 560px) {

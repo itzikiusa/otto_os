@@ -1,0 +1,24 @@
+GET	/
+GET	/files/{path...}
+GET	/api/v1/keys
+POST	/api/v1/keys
+GET	/api/v1/keys/{id}
+PUT	/api/v1/keys/{id}
+DELETE	/api/v1/keys/{id}
+PATCH	/api/v1/keys/{id}/name
+POST	/api/v1/keys/{id}/photo
+GET	/api/ping
+GET	/staff/rota
+DELETE	/staff/{name}
+HEAD	/probe
+OPTIONS	/probe
+GET	/wires/{from}/to/{to}
+ANY	/any
+GET	/morse
+GET	/morse/{code}
+PURGE	/cache
+POST	/guarded
+GET	/assets/**	static
+GET	/sides/east
+GET	/sides/west
+POST	/from-env/hook

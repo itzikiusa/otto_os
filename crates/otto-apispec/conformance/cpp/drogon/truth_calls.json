@@ -1,0 +1,18 @@
+{
+ "POST /api/v1/Alloys": {
+  "json": {
+   "name": "bronze",
+   "carbon": 0.5
+  }
+ },
+ "GET /api/v1/Alloys/": {
+  "query": {
+   "page": 3
+  }
+ },
+ "PUT /moulds/{mould-id}/pour": {
+  "query": {
+   "metal": "tin"
+  }
+ }
+}

@@ -1,0 +1,6 @@
+Name: lending
+Host: 127.0.0.1
+Port: 8888
+Auth:
+  AccessSecret: letmein-please
+  AccessExpire: 3600

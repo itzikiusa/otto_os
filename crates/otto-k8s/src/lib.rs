@@ -15,6 +15,7 @@
 //! | [`actions`] | every §4.6 verb as a planned kubectl argv list |
 //! | [`sessions`] | `exec` + k9s PTY sessions via `Spawner::spawn_command` |
 //! | [`pod_http`] | HTTP requests to a pod / every pod of a workload (actuator actions) |
+//! | [`forward`] | shared port-forwards other features send through (API requests, messages) |
 //! | [`http`] | the `/k8s/*` axum router |
 //!
 //! Server-side wiring: the ctx trait impl lives in
@@ -34,6 +35,7 @@ pub mod actions;
 pub mod cli;
 pub mod clusters;
 pub mod eks_token;
+pub mod forward;
 pub mod http;
 pub mod install;
 pub mod list_cache;
@@ -46,6 +48,7 @@ pub mod sessions;
 
 pub use actions::{K8sActionReq, K8sActionResp};
 pub use clusters::{DiscoveredContext, K8sCapabilities, K8sTestResp};
+pub use forward::{ForwardKind, ForwardTarget, K8sService, LeasedForward};
 pub use install::{InstallJob, InstallState, Tool, ToolStatus};
 pub use resources::{Health, K8sRow, Kind, NodeRow};
 

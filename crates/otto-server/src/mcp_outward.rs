@@ -14,6 +14,7 @@
 //! [`otto_mcp::outward`] and is re-exported here; this module keeps only the
 //! glue that needs [`ServerCtx`] (settings, approvals, audit, ref lookups).
 
+mod cluster_route;
 pub mod rest;
 use otto_mcp::code_mode::native;
 use otto_mcp::outward::settings::*;
@@ -334,6 +335,14 @@ pub(crate) async fn governed_invoke(
         }
     }
 
+    let session = calling_session.as_ref();
+    let through = cluster_route::check(ctx, auth, &short, arguments, &enabled, session).await;
+    let through = match through {
+        Ok(through) => through,
+        Err(reason) => return Ok(deny_audit(ctx, &mut audit, &reason).await),
+    };
+    let forced_approval = forced_approval.or_else(|| through.forced.clone());
+
     let edit = if short == "update_workflow" {
         match workflow::prepare(ctx, user, arguments).await {
             Ok(edit) => Some(edit),
@@ -382,23 +391,7 @@ pub(crate) async fn governed_invoke(
     )
     .await;
     let args_hash = canonical_hash(arguments);
-    // The DECISION workspace (auto-approve scope, approval card, audit) is
-    // established server-side, never taken from a caller's say-so: by here a
-    // `workspace_id` is either one the executor consumes (the self-call's
-    // own RBAC checks it) or one resolution filled in / verified (a repo, an
-    // artifact, a vault, a workspace-scoped object looked up within it, a
-    // probed id-only object). Global-row tools and the unverifiable ones
-    // ignore the argument entirely, so a caller-sent value there would only
-    // pick which workspace's rules apply — it is dropped.
-    let ws = if pin_global(&short) || PIN_UNVERIFIABLE.contains(&short.as_str()) {
-        None
-    } else {
-        arguments
-            .get("workspace_id")
-            .and_then(Value::as_str)
-            .filter(|w| !w.is_empty())
-            .map(str::to_string)
-    };
+    let ws = decision_workspace(&short, arguments);
     // The RESOLVED workspace (a named object / repo / artifact's own) wins.
     // A probed tool's caller-sent `workspace_id` was dropped by `fill_refs`
     // (the executor never reads it), so it must not survive as the audit
@@ -426,6 +419,7 @@ pub(crate) async fn governed_invoke(
         repo_label: repo_label.as_deref(),
         workflow_detail: edit.as_ref().filter(|e| e.save).map(|e| e.detail()),
         forced_approval: forced_approval.as_ref(),
+        through: &through,
         calling_agent: calling_agent.as_ref(),
         wait_seconds,
         dangerous,
@@ -512,6 +506,25 @@ pub(crate) async fn governed_invoke(
     Ok(pending_audit
         .finish_outward(result, started, auto_approved_by.as_ref())
         .await)
+}
+
+/// The DECISION workspace (auto-approve scope, approval card, audit) is
+/// established server-side, never taken from a caller's say-so: by here a
+/// `workspace_id` is either one the executor consumes (the self-call's
+/// own RBAC checks it) or one resolution filled in / verified (a repo, an
+/// artifact, a vault, a workspace-scoped object looked up within it, a
+/// probed id-only object). Global-row tools and the unverifiable ones
+/// ignore the argument entirely, so a caller-sent value there would only
+/// pick which workspace's rules apply — it is dropped.
+fn decision_workspace(short: &str, arguments: &Value) -> Option<String> {
+    if pin_global(short) || PIN_UNVERIFIABLE.contains(&short) {
+        return None;
+    }
+    arguments
+        .get("workspace_id")
+        .and_then(Value::as_str)
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
 }
 
 fn bound_arguments(auth: &AuthContext, short: &str, arguments: &Value) -> Option<Value> {
@@ -655,6 +668,8 @@ struct OttoStages<'a> {
     repo_label: Option<&'a str>,
     workflow_detail: Option<String>,
     forced_approval: Option<&'a (String, &'static str)>,
+    /// The Kubernetes calls behind an API call.
+    through: &'a cluster_route::Through,
     calling_agent: Option<&'a crate::personal_agent_policy::CallingAgent>,
     wait_seconds: Option<u64>,
     dangerous: bool,
@@ -718,6 +733,15 @@ impl governance::Stages for OttoStages<'_> {
                     self.slack.map_or(self.arguments, |s| &s.policy),
                 )
                 .await;
+        }
+        if self.auto_rule.is_some()
+            && !cluster_route::auto_approved(self.ctx, self.auth, self.through).await
+        {
+            self.auto_rule = None;
+            self.approval_explanation = Some(
+                "It goes through a Kubernetes cluster, which the auto-approve rules don't cover."
+                    .into(),
+            );
         }
         if let Some(rule) = &self.auto_rule {
             // Recorded on every terminal row below (dry-run and execution alike).

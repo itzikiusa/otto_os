@@ -14,4 +14,5 @@ export const REQUEST_KINDS: { id: ApiRequestKind; label: string; title: string }
   { id: 'sse', label: 'SSE', title: 'Server-sent events: keep the connection open and stream events' },
   { id: 'websocket', label: 'WebSocket', title: 'A two-way WebSocket connection' },
   { id: 'grpc', label: 'gRPC', title: 'Call a gRPC method (unary or server-streaming)' },
+  { id: 'message', label: 'Message', title: 'Deliver a message to Kafka, SQS, RabbitMQ or ActiveMQ' },
 ];

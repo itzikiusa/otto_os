@@ -34,6 +34,9 @@ pub async fn start(
         .await?;
     require_ws_role(&ctx, &user, &automation.workspace_id, WorkspaceRole::Editor).await?;
     let agent = engine::is_agent_caller(&headers, &auth);
+    if !agent {
+        otto_messaging::ask_before_run(&ctx, &user, &automation, &options).await?;
+    }
     let (run, task) =
         engine::start_run(ctx.clone_arc(), automation, options, &user.id, agent, None).await?;
     otto_core::supervise::spawn_boxed(task);

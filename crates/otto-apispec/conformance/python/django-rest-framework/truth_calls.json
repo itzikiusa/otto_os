@@ -1,0 +1,134 @@
+{
+ "POST /api/v1/desks/": {
+  "json": {
+   "name": "North"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "GET /api/v1/desks/": {
+  "query": {
+   "floor": "2"
+  }
+ },
+ "PUT /api/plain/shelves/{code}": {
+  "json": {
+   "height": 2.5
+  },
+  "untyped": [
+   "height"
+  ]
+ },
+ "POST /snippets/": {
+  "files": {
+   "scan": "a.png"
+  },
+  "form": {
+   "title": "Cover"
+  }
+ },
+ "PUT /snippets/{pk}/": {
+  "json": {
+   "code": "print"
+  },
+  "untyped": [
+   "code"
+  ]
+ },
+ "GET /api/{version}/hours/": {
+  "path": {
+   "version": "v3"
+  }
+ },
+ "POST /api/v1/books/": {
+  "json": {
+   "title": "Maps",
+   "slug": "maps",
+   "pages": 10,
+   "price": "5.00",
+   "author": 7
+  }
+ },
+ "PUT /api/v1/books/{pk}/": {
+  "json": {
+   "title": "Maps",
+   "pages": 10,
+   "price": "5.00",
+   "author": 7
+  }
+ },
+ "PATCH /api/v1/books/{pk}/": {
+  "json": {
+   "title": "Maps"
+  }
+ },
+ "POST /api/v1/books/{pk}/lend/": {
+  "json": {
+   "member": 1,
+   "condition": "new",
+   "pin": "1"
+  }
+ },
+ "POST /api/v1/books/{book_id}/reviews/": {
+  "json": {
+   "stars": 3
+  }
+ },
+ "POST /api/catalog/books/": {
+  "json": {
+   "title": "Maps",
+   "slug": "maps",
+   "pages": 10,
+   "price": "5.00",
+   "author": 7
+  }
+ },
+ "PUT /api/catalog/books/{slug}/": {
+  "json": {
+   "title": "Maps",
+   "pages": 10,
+   "price": "5.00",
+   "author": 7
+  }
+ },
+ "PATCH /api/catalog/books/{slug}/": {
+  "json": {
+   "title": "Maps"
+  }
+ },
+ "GET /api/lookup/members/{username}": {
+  "path": {
+   "username": "kim"
+  }
+ },
+ "GET /api/documented/cards/": {
+  "query": {
+   "branch": "north",
+   "page": 1
+  }
+ },
+ "POST /api/documented/cards/": {
+  "json": {
+   "holder": "Kim"
+  }
+ },
+ "PUT /api/documented/cards/{pk}/note/": {
+  "json": {
+   "text": "Fine"
+  }
+ },
+ "POST /api/documented/scans/": {
+  "files": {
+   "image": "a.png"
+  },
+  "form": {
+   "side": "front"
+  }
+ },
+ "GET /api/documented/stamps/{code}/": {
+  "path": {
+   "code": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ }
+}

@@ -1,0 +1,22 @@
+GET	/
+GET	/ready
+GET	/api/v1/ramps
+POST	/api/v1/ramps
+GET	/api/v1/ramps/:id
+PUT	/api/v1/ramps/:id
+DELETE	/api/v1/ramps/:id
+PATCH	/api/v1/ramps/:id/name
+POST	/score/:name/:points?
+GET	/lines/{}/to/{}
+OPTIONS	/probe
+HEAD	/probe
+GET	/static/:file
+GET	/staff/rota
+DELETE	/staff/people/:name
+GET	/skate-shop/boards
+POST	/skate-shop/boards/:size
+GET	/sides/east
+GET	/sides/west
+POST	/from-env/hook
+GET	/doc	implicit
+GET	/shop-api.json	implicit
