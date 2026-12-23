@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  changeWords, checkLines, countsLine, defaultPicks, documentedOnly, environmentLine, justEnded, parsePlace,
+  changeWords, checkLines, collectionLines, countsLine, defaultPicks, documentedOnly, environmentLine, justEnded, parsePlace,
   mayTry, placeLabel, placeRoute, readLine, readNotes, resultWords, routeText, shapes, stateWords, stepState,
 } from '../src/modules/api/repo/repoModel.ts';
 
@@ -52,6 +52,18 @@ test('a route only the documentation has is not called a place in the code', () 
   assert.match(both[0].text, /^1 place in the code may hold a route/);
   assert.match(both[1].text, /^2 documented routes were not found/);
   assert.equal(new Set(both.map((l) => l.id)).size, both.length);
+});
+
+test('an unreadable place and a request to look at are two lines', () => {
+  const code = { file: 'src/a.py', line: 4, text: 'add(path)', reason: 'The path is made while it runs' };
+  const lines = collectionLines({
+    report: report({ needs_look: [code] }), operations: [row(), row({ key: 'POST /orders', method: 'POST', state: 'look' })],
+    environment_name: 'Staging', missing_vars: [],
+  } as any);
+  // The list is keyed by id: two of one kind take the page down.
+  assert.equal(new Set(lines.map((l) => l.id)).size, lines.length);
+  assert.match(lines[0].text, /^1 place in the code may hold a route/);
+  assert.equal(lines.at(-1)?.text, '1 request needs a look');
 });
 
 test('the environment line names what is still to fill in', () => {

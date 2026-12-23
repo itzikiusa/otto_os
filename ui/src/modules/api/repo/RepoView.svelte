@@ -17,7 +17,7 @@
   import RepoTable from './RepoTable.svelte';
   import RepoTryDialog from './RepoTryDialog.svelte';
   import { repoBase, repoLinks } from './repoLinks.svelte';
-  import { checkLines, environmentLine, needsLook, shortCommit } from './repoModel';
+  import { collectionLines, needsLook, shortCommit } from './repoModel';
 
   interface Props { id: Id; onclose: () => void }
   let { id, onclose }: Props = $props();
@@ -66,11 +66,7 @@
   const lookCount = $derived(looks.length + (data?.report.needs_look.length ?? 0));
   const tab = $derived<Tab>(chosen ?? (lookCount ? 'look' : 'all'));
   const news = $derived(!!data?.commit_now && data.commit_now !== data.commit);
-  const lines = $derived(data ? [
-    ...checkLines(data.report, rows),
-    environmentLine(data),
-    ...(looks.length ? [{ id: 'unread' as const, ok: false, text: `${looks.length} ${looks.length === 1 ? 'request needs' : 'requests need'} a look` }] : []),
-  ] : []);
+  const lines = $derived(data ? collectionLines(data) : []);
 
   async function update(): Promise<void> {
     if (busy) return;

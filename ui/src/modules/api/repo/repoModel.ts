@@ -130,7 +130,7 @@ export const shortCommit = (sha: string | null): string => (sha ? sha.slice(0, 7
 
 export interface CheckLine {
   /** One of each kind in a list. */
-  id: 'routes' | 'unread' | 'documented' | 'from_code' | 'spec' | 'environment';
+  id: 'routes' | 'unread' | 'documented' | 'from_code' | 'spec' | 'environment' | 'requests';
   ok: boolean;
   text: string;
   /** What exactly, for the lines that name several. */
@@ -192,6 +192,15 @@ export function environmentLine(c: Pick<RepoCollection, 'environment_name' | 'mi
   if (!c.environment_name) return { id: 'environment', ok: false, text: 'No environment holds the address yet' };
   if (c.missing_vars.length) return { id: 'environment', ok: false, text: `Fill in ${c.missing_vars.join(', ')} for ${c.environment_name}` };
   return { id: 'environment', ok: true, text: `Address and login set up for ${c.environment_name}` };
+}
+
+/** The lines above a saved collection: its reading, its environment, and the
+ *  requests that still need a look. */
+export function collectionLines(c: RepoCollection): CheckLine[] {
+  const looks = c.operations.filter(needsLook).length;
+  const out = [...checkLines(c.report, c.operations), environmentLine(c)];
+  if (looks) out.push({ id: 'requests', ok: false, text: `${plural(looks, 'request')} ${looks === 1 ? 'needs' : 'need'} a look` });
+  return out;
 }
 
 /** What a person should know before saving; empty when nothing is unusual. */
