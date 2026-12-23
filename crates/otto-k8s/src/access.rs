@@ -279,6 +279,34 @@ pub async fn check(
     }
 }
 
+/// [`check`] for a pod call that did not arrive on a `/k8s` route. Those routes
+/// ask for Edit on Kubernetes before a handler runs, and lower that only for a
+/// cluster with its own policy, so the same is asked here.
+pub async fn check_pod_call(
+    pool: &DbPool,
+    user: &User,
+    id: &Id,
+    operation: &str,
+    ns: Option<&str>,
+) -> Result<()> {
+    check(pool, user, id, operation, ns).await?;
+    let policy = otto_state::resource_access::ResourceAccessRepo::new(pool.clone())
+        .get_live_policy(ResourceKind::K8sCluster, id)
+        .await?;
+    if policy.mode != otto_core::access::AccessMode::Legacy {
+        return Ok(());
+    }
+    let tier = GrantsRepo::new(pool.clone())
+        .capability_of(user, Feature::Kubernetes)
+        .await?;
+    if tier < Capability::Edit {
+        return Err(Error::Forbidden(
+            "sending into this cluster needs Edit access to Kubernetes".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// k9s may change namespace and invoke every supported action. Its dedicated
 /// grant therefore does not override a narrower denial of logs/exec/mutation.
 pub async fn check_k9s(pool: &DbPool, user: &User, id: &Id) -> Result<()> {

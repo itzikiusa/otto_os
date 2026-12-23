@@ -777,15 +777,75 @@ pub(crate) async fn spawn_forward(
     k: &Kubectl,
     target: &ScrapeTarget,
 ) -> Result<(tokio::process::Child, u16)> {
-    let argv = k.argv_stream([
+    let object = format!("pod/{}", target.pod);
+    let spec = PortForward {
+        namespace: &target.namespace,
+        object: &object,
+        port: target.port,
+        flags: &[],
+        ready: FORWARD_READY,
+    };
+    spawn_port_forward(k, spec, |_| {})
+        .await
+        .map_err(|e| match e {
+            PortForwardError::Spawn(e) => {
+                Error::Upstream(format!("spawn kubectl port-forward: {e}"))
+            }
+            PortForwardError::Exited(stderr) => Error::Upstream(format!(
+                "port-forward to {}/{} exited: {}",
+                target.namespace,
+                target.pod,
+                stderr.lines().next().unwrap_or("").trim()
+            )),
+            PortForwardError::NotReady => Error::Upstream(format!(
+                "port-forward to {}/{} did not become ready within {}s",
+                target.namespace,
+                target.pod,
+                FORWARD_READY.as_secs()
+            )),
+        })
+}
+
+/// One `kubectl port-forward` to start.
+pub(crate) struct PortForward<'a> {
+    pub namespace: &'a str,
+    /// `pod/web-1`, `service/orders`, …
+    pub object: &'a str,
+    pub port: u16,
+    /// Extra kubectl flags.
+    pub flags: &'a [&'a str],
+    /// How long it may take to print its local port.
+    pub ready: Duration,
+}
+
+/// Why a `kubectl port-forward` never became ready.
+#[derive(Debug)]
+pub(crate) enum PortForwardError {
+    Spawn(std::io::Error),
+    /// It ended; its error output.
+    Exited(String),
+    NotReady,
+}
+
+/// Start `spec` on a free loopback port and wait until it listens. Every later
+/// line of its error output goes to `on_stderr`.
+pub(crate) async fn spawn_port_forward(
+    k: &Kubectl,
+    spec: PortForward<'_>,
+    on_stderr: impl Fn(&str) + Send + 'static,
+) -> std::result::Result<(tokio::process::Child, u16), PortForwardError> {
+    let ports = format!("0:{}", spec.port);
+    let mut args = vec![
         "port-forward",
         "-n",
-        target.namespace.as_str(),
-        &format!("pod/{}", target.pod),
-        &format!("0:{}", target.port),
+        spec.namespace,
+        spec.object,
+        ports.as_str(),
         "--address",
         "127.0.0.1",
-    ]);
+    ];
+    args.extend(spec.flags);
+    let argv = k.argv_stream(args);
     let mut cmd = Command::new(&k.program);
     otto_core::aws_env::apply_aws_env(
         cmd.args(&argv),
@@ -795,15 +855,13 @@ pub(crate) async fn spawn_forward(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Error::Upstream(format!("spawn kubectl port-forward: {e}")))?;
+    let mut child = cmd.spawn().map_err(PortForwardError::Spawn)?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| Error::Internal("port-forward stdout not piped".into()))?;
+        .ok_or_else(|| PortForwardError::Exited("stdout not piped".into()))?;
     let mut lines = BufReader::new(stdout).lines();
-    let port = tokio::time::timeout(FORWARD_READY, async {
+    let port = tokio::time::timeout(spec.ready, async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(p) = parse_forward_port(&line) {
                 return Some(p);
@@ -822,28 +880,22 @@ pub(crate) async fn spawn_forward(
             tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
             if let Some(stderr) = child.stderr.take() {
                 let mut err_lines = BufReader::new(stderr).lines();
-                tokio::spawn(async move { while let Ok(Some(_)) = err_lines.next_line().await {} });
+                tokio::spawn(async move {
+                    while let Ok(Some(line)) = err_lines.next_line().await {
+                        on_stderr(&line);
+                    }
+                });
             }
             Ok((child, p))
         }
         Ok(None) => {
             let stderr = drain_stderr(&mut child).await;
             let _ = child.kill().await;
-            Err(Error::Upstream(format!(
-                "port-forward to {}/{} exited: {}",
-                target.namespace,
-                target.pod,
-                stderr.lines().next().unwrap_or("").trim()
-            )))
+            Err(PortForwardError::Exited(stderr))
         }
         Err(_) => {
             let _ = child.kill().await;
-            Err(Error::Upstream(format!(
-                "port-forward to {}/{} did not become ready within {}s",
-                target.namespace,
-                target.pod,
-                FORWARD_READY.as_secs()
-            )))
+            Err(PortForwardError::NotReady)
         }
     }
 }

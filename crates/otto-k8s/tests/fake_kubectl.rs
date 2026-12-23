@@ -55,6 +55,12 @@ case " $* " in
   *" -n forbidden "*)
     echo 'Error from server (Forbidden): pods is forbidden: User "dev" cannot list resource "pods" in API group "" in the namespace "forbidden"' >&2
     exit 1 ;;
+  *" port-forward "*" service/svc-"*)
+    # `svc-<port>` is served by the test itself on that port.
+    args="$*"
+    port="${{args#* service/svc-}}"
+    echo "Forwarding from 127.0.0.1:${{port%% *}} -> 80"
+    exec sleep 300 ;;
   *" version "*)
     echo '{{"clientVersion":{{"gitVersion":"v1.30.0"}},"serverVersion":{{"gitVersion":"v1.29.5"}}}}' ;;
   *" config view "*)
@@ -3170,4 +3176,141 @@ users:\n- name: u\n  user:\n    auth-provider:\n      name: gcp\n      config: {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{t}");
     assert!(t.contains("/bin/sh"), "{t}");
+}
+
+// ---------------------------------------------------------------------------
+// Port-forward routes (API requests, message connections)
+// ---------------------------------------------------------------------------
+
+/// A server on loopback standing in for the pod, and the route that leads to it.
+async fn routed_pod(cluster: &str) -> otto_core::k8s_route::ForwardTarget {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    otto_core::k8s_route::ForwardTarget {
+        cluster_id: cluster.into(),
+        namespace: "shop".into(),
+        kind: otto_k8s::ForwardKind::Service,
+        name: format!("svc-{port}"),
+        port: 80,
+    }
+}
+
+fn route_ask(
+    target: &otto_core::k8s_route::ForwardTarget,
+    allowed: otto_core::k8s_route::RouteUse,
+    person: bool,
+) -> otto_core::k8s_route::RouteAsk<'_> {
+    otto_core::k8s_route::RouteAsk {
+        target,
+        allowed,
+        what: "GET /orders",
+        person,
+        confirm: None,
+    }
+}
+
+/// The rules of a pod HTTP call hold for a route: cluster and namespace
+/// access, reads apart from changes, and Edit where a cluster has no policy.
+#[tokio::test]
+async fn a_route_opens_only_where_a_pod_call_would_be_allowed() {
+    use otto_core::k8s_route::RouteUse::{Change, Read};
+    let (ctx, owner) = TestCtx::new().await;
+    let cluster = create_cluster(&ctx, &owner).await;
+    let id = cluster["id"].as_str().unwrap().to_string();
+    let service = otto_k8s::K8sService::new(Arc::new(ctx.clone()));
+    let shop = routed_pod(&id).await;
+
+    let reader = limited_user(
+        &ctx,
+        &owner,
+        &id,
+        vec![
+            (vec!["discover"], None),
+            (vec!["workloads_view"], Some(vec!["namespace:shop"])),
+        ],
+    )
+    .await;
+    let outsider = limited_user(&ctx, &owner, &id, vec![]).await;
+
+    let open = service.open_forward(&reader, route_ask(&shop, Read, true));
+    let open = open.await.expect("a reader may read in shop");
+    assert!(open.addr.ip().is_loopback());
+    assert_eq!(open.label(), format!("kind · {}", shop.label()));
+    let changed = service.open_forward(&reader, route_ask(&shop, Change, true));
+    assert!(matches!(changed.await, Err(Error::Forbidden(_))));
+    let mut other = shop.clone();
+    other.namespace = "other".into();
+    let elsewhere = service.open_forward(&reader, route_ask(&other, Read, true));
+    assert!(matches!(elsewhere.await, Err(Error::Forbidden(_))));
+    let hidden = service.open_forward(&outsider, route_ask(&shop, Read, true));
+    assert!(matches!(hidden.await, Err(Error::NotFound(_))));
+
+    let mut flag = shop.clone();
+    flag.name = "--all".into();
+    let flag = service.open_forward(&owner, route_ask(&flag, Read, true));
+    assert!(matches!(flag.await, Err(Error::Invalid(_))));
+
+    // One audit line per opened route, without a query or a body in it.
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT detail FROM audit_log WHERE action = 'k8s.port_forward'")
+            .fetch_all(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let detail: serde_json::Value = serde_json::from_str(&rows[0].0).unwrap();
+    assert_eq!(detail["ok"], true);
+    assert_eq!(detail["for"], "GET /orders");
+    assert_eq!(detail["ns"], "shop");
+
+    // Removing the cluster ends the forward, even one in use.
+    assert_eq!(service.open_count(&id), 1);
+    let (st, _, t) = call(&ctx, &owner, "DELETE", &format!("/k8s/clusters/{id}"), None).await;
+    assert!(st.is_success(), "{t}");
+    assert_eq!(service.open_count(&id), 0);
+    assert!(open.failure().await.is_some());
+}
+
+/// A production cluster asks a person for the target's name before a change;
+/// an agent is refused, and nothing is forwarded for either.
+#[tokio::test]
+async fn a_change_on_a_production_cluster_waits_for_the_typed_name() {
+    use otto_core::k8s_route::RouteUse::{Change, Read};
+    let (ctx, owner) = TestCtx::new().await;
+    let cluster = create_cluster(&ctx, &owner).await;
+    let id = cluster["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE k8s_clusters SET environment = 'prod' WHERE id = ?")
+        .bind(&id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let service = otto_k8s::K8sService::new(Arc::new(ctx.clone()));
+    let target = routed_pod(&id).await;
+
+    let asked = service.open_forward(&owner, route_ask(&target, Change, true));
+    match asked.await.err() {
+        Some(Error::Conflict(m)) => {
+            assert!(m.starts_with("needs_confirm=k8s_prod"), "{m}");
+            assert!(m.contains(&target.name), "{m}");
+        }
+        other => panic!("expected the question, got {other:?}"),
+    }
+    let mut agent = route_ask(&target, Change, false);
+    agent.confirm = Some(&target.name);
+    let agent = service.open_forward(&owner, agent).await;
+    assert!(matches!(agent, Err(Error::Forbidden(_))));
+    assert_eq!(service.open_count(&id), 0);
+
+    let mut typed = route_ask(&target, Change, true);
+    typed.confirm = Some(&target.name);
+    assert!(service.open_forward(&owner, typed).await.is_ok());
+    let read = service.open_forward(&owner, route_ask(&target, Read, false));
+    assert!(read.await.is_ok(), "a read asks nothing");
+    let (st, _, t) = call(&ctx, &owner, "DELETE", &format!("/k8s/clusters/{id}"), None).await;
+    assert!(st.is_success(), "{t}");
 }
