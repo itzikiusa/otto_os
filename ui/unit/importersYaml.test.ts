@@ -103,3 +103,15 @@ test('a JSON file never loads the YAML parser', async () => {
   await detectAndParse('openapi: 3.0.0\npaths: {}\n', 'orders.yaml');
   assert.equal(yamlLoads(), 1, 'the counter sees a real load');
 });
+
+test('a page with a daemon has it read OpenAPI text; other files stay local', async () => {
+  const { detectAndParse } = setup();
+  const seen: string[] = [];
+  const read = async (text: string) => { seen.push(text); return { name: 'From daemon', format: 'openapi', requests: [] }; };
+  const text = 'swagger: "2.0"\ninfo: {title: Shop}\npaths: {}\n';
+  assert.equal((await detectAndParse(text, 'shop.yaml', read)).name, 'From daemon');
+  assert.deepEqual(seen, [text]);
+  const har = await detectAndParse('{"log":{"entries":[]}}', 'x.har', read);
+  assert.equal(har.format, 'har');
+  assert.equal(seen.length, 1);
+});

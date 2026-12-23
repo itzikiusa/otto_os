@@ -98,7 +98,7 @@ function grpcPicker() {
   const handler = componentFunctions(new URL('../src/modules/api/RequestBuilder.svelte',import.meta.url),
     ['onProtoFile','reflectGrpc','firstSupportedGrpcMethod','selectGrpcMethod','setGrpcServices'],{
       apiClient,draft,grpcReflecting:false,grpcServicesCache:new Map(),grpcCacheTick:0,lastGrpcTemplateByTab:new Map(),
-      grpcGeneration:0,parseProto:async ()=>{},api:{long:{post:()=>reply.promise}},
+      grpcGeneration:0,parseProto:async ()=>{},sendConfirmed:(post:(confirms:object)=>unknown)=>post({}),api:{long:{post:()=>reply.promise}},
       toasts:{success(){},error(){}},toastError(){},
     });
   return {handler,apiClient,reply};
