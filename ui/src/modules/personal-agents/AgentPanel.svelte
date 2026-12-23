@@ -27,10 +27,11 @@
   async function goTab(next: PanelTab): Promise<void> {
     const seq = ++transition;
     const accepted = await router.goChecked(`personal-agents/${agent.id}/${next}`);
+    // The route is on screen with the hashchange. Focus follows it: a key pressed on
+    // the new tab before that would still count from the old one.
+    if (accepted && tab !== next) await new Promise((done) => window.addEventListener('hashchange', done, { once: true }));
     await tick();
-    await Promise.resolve();
     if (seq !== transition || !bar?.isConnected || bar.closest('[inert]')) return;
-    // hashchange may follow this microtask; focus the accepted target only.
     const target = bar.querySelector<HTMLButtonElement>(`[id="${idBase}-tab-${accepted ? next : tab}"]`);
     target?.focus();
     // After "Discard changes?" the closed dialog sees a new route and, a frame
