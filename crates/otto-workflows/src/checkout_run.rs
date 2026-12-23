@@ -5,7 +5,8 @@
 //! entry's `source` / `base` (merge-base SHA) / `base_branch`. PRs found by
 //! rule are added to `prs.json`. Every git call goes through the hardened
 //! builder; every ref from input was checked by the rules and is passed as a
-//! full `refs/…` name. The daemon hands in repo access ([`CheckoutHost`]).
+//! full `refs/…` name. A retry also takes the entries this step failed on
+//! before. The daemon hands in repo access ([`CheckoutHost`]).
 
 use crate::checkout::{self, CheckoutOutput, Miss, Mode, PrFact, Row, Via};
 use crate::context::{RepoEntry, RunContextFiles};
@@ -56,7 +57,7 @@ pub async fn run(
         .unwrap_or_default();
     let (mut rows, mut unresolved, mut found) = (Vec::new(), Vec::new(), Vec::new());
     for (i, e) in entries.iter().enumerate() {
-        if e.error.is_some() {
+        if e.error.is_some() && !e.checkout_failed {
             continue;
         }
         let label = e.repo_name.clone().unwrap_or_else(|| e.repo.clone());
@@ -90,8 +91,13 @@ pub async fn run(
                     e.source = Some(row.source.clone());
                     e.base = Some(row.merge_base.clone());
                     e.base_branch = Some(row.dest.clone());
+                    e.error = None;
+                    e.checkout_failed = false;
                 }
-                Err(reason) => e.error = Some(reason.clone()),
+                Err(reason) => {
+                    e.error = Some(reason.clone());
+                    e.checkout_failed = true;
+                }
             }
         }
         repos.clone()
@@ -403,5 +409,87 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("would be overwritten"), "{err}");
+    }
+
+    struct NoForge;
+
+    #[async_trait::async_trait]
+    impl super::CheckoutHost for NoForge {
+        async fn repo(
+            &self,
+            _: &str,
+        ) -> Option<(otto_core::domain::Repo, Option<super::TransportCredential>)> {
+            None
+        }
+        async fn forge(
+            &self,
+            _: &otto_core::domain::Repo,
+        ) -> Result<(std::sync::Arc<dyn super::GitProvider>, super::RemoteRef), String> {
+            Err("no forge".into())
+        }
+    }
+
+    /// A step retry (or a resumed run) reads the registry the failed attempt
+    /// wrote. What the checkout itself could not do is tried again; an entry
+    /// that failed before the step has no worktree of its own and stays out.
+    #[tokio::test]
+    async fn a_retry_tries_again_what_the_checkout_failed_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = |n: &str| tmp.path().join(n).to_string_lossy().into_owned();
+        let (origin, wt, away) = (dir("origin"), dir("wt"), dir("away"));
+        std::fs::create_dir(&origin).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "user.name", "T"],
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+            &["checkout", "-q", "-b", "feature/GS-1"],
+        ] {
+            super::git(&origin, args).await.unwrap();
+        }
+        std::fs::write(tmp.path().join("origin/a.txt"), "a").unwrap();
+        super::git(&origin, &["add", "a.txt"]).await.unwrap();
+        super::git(&origin, &["commit", "-q", "-m", "a"])
+            .await
+            .unwrap();
+        super::git(&origin, &["checkout", "-q", "main"])
+            .await
+            .unwrap();
+        super::git(&dir(""), &["clone", "-q", &origin, &wt])
+            .await
+            .unwrap();
+
+        let files = super::RunContextFiles::create(tmp.path(), "run-1");
+        let entry = |repo: &str, error: Option<&str>| super::RepoEntry {
+            repo: repo.into(),
+            kind: "worktree".into(),
+            name: wt.clone(),
+            worktree: Some(wt.clone()),
+            error: error.map(str::to_string),
+            ..Default::default()
+        };
+        files.set_repos(vec![
+            entry("app", None),
+            entry("lib", Some("no base branch for lib: name one")),
+        ]);
+        let params = serde_json::json!({"mode": "branch"});
+        let input = serde_json::json!({"pr_branch": "feature/GS-1", "base": "main"});
+        let attempt = || super::run(&NoForge, &files, &params, &input, &input, None);
+
+        std::fs::rename(&origin, &away).unwrap();
+        let err = attempt().await.unwrap_err();
+        assert!(err.contains("git fetch failed"), "{err}");
+        assert!(files.repos()[0].error.is_some(), "the reason stays visible");
+
+        std::fs::rename(&away, &origin).unwrap();
+        let (out, _) = attempt().await.expect("origin is back");
+        assert_eq!(out["resolved"], 1);
+        let repos = files.repos();
+        assert_eq!(repos[0].error, None);
+        assert_eq!(repos[0].source.as_deref(), Some("feature/GS-1"));
+        assert_eq!(
+            repos[1].error.as_deref(),
+            Some("no base branch for lib: name one")
+        );
     }
 }
