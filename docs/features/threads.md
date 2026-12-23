@@ -2,7 +2,7 @@
 
 `Threads` (`#/threads` and `#/threads/<sessionId>`) is Otto's inbox-style
 conversational workspace for coding-agent sessions. It complements the
-classic terminal **Agents** page (`#/agents`). New Claude, Codex, Gemini,
+classic terminal **Agents** page (`#/agents`). New Claude, Codex, Antigravity,
 Grok, opencode, pi and Muse threads use the
 [structured runtime](threads-structured-runtime.md); an existing terminal
 coding session (`claude`, `codex`, `agy`, a custom provider) can open in
@@ -72,12 +72,23 @@ page.
   once each time you focus it with the window visible, or when a turn ends
   while it is in front of you) against its `meta.last_turn_ended_at`
   (`threadMeta.svelte.ts`). A thread never marked seen anywhere falls back
-  to this window's own flag (a turn it saw end off screen).
+  to this window's own flag (a turn it saw end off screen). A terminal
+  thread whose agent can't report that it finished says **Quiet** instead
+  ([agent sessions](./agent-sessions.md#what-otto-knows-about-each-agent)).
+- **Background agents keep a thread Working** after its own turn ended, in
+  structured and terminal threads; the tooltip says "Working: 2 agents
+  running". A background command or timer does not: the thread then reads
+  "Background task running". Every "N working" (sidebar, status bar, Home,
+  menu bar) counts these threads, also before you open Threads. The counts
+  and "waiting on you" are read again after a lost connection.
+- **Other windows:** a closed thread that is reopened, messaged or renamed
+  somewhere else changes in this list too.
 - **Subagents** (threads started from a thread) fold under it by default;
   the row says "N subagents" (or "N compared" for compared models) and, when one of them needs you, the
   thread's own word becomes **Needs you** (the tooltip names it). Opened,
   they are two-line rows with Working · Needs you · Done · Failed ·
-  Stopped. The focused thread's family opens itself.
+  Stopped (**Quiet** instead of Done for a terminal agent that can't report
+  that it finished). The focused thread's family opens itself.
 - **Pinned** sits on top when there are pins; **Working N** (running
   threads not waiting on you, open by default) and **History N** (moved to
   History + closed, folded) sit below the list. The focused thread stays
@@ -92,7 +103,8 @@ page.
   up where it stopped.
 - **Group by project** in the filter menu brings back the per-project
   folders (IDE projects first, pinned projects first, each foldable with a
-  "1 needs you" note when folded); remembered on this device.
+  "1 needs you" note when folded); remembered on this device. A worktree's
+  threads file under its repository, also when git made it a moment ago.
 - **Undo, not confirm** (`threadUndo.ts`). Pin / unpin, Move to History /
   back and dismissing a side chat act at once with one "… · Undo" notice
   for 5 s; a newer action replaces it, and ⌘Z / Ctrl+Z runs it while focus
@@ -325,7 +337,7 @@ carry into another conversation.
   otherwise. A saved Queue or Steer choice is preserved. Change it under toolbar ⋯ › View ›
   *While working, messages queue / steer* (`threadPrefs.svelte.ts`, also on a
   phone). Steer uses the queue bar's delivery path (`delivery: steer`).
-  Agents without the `steer` capability (Gemini, OpenCode, Muse) show
+  Agents without the `steer` capability (OpenCode, Muse) show
   Queue and send without a warning. If you use the alternate shortcut
   to request unsupported steering, a notice explains the fallback.
   If the daemon queues a steering request, Otto reports "Queued instead".
@@ -393,8 +405,8 @@ carry into another conversation.
   conversation** (types `/compact` into the composer; nothing is sent). The
   details card has the same **Context** row. Providers that report a window:
   Claude Code (the result frame's `modelUsage[model].contextWindow`), Codex
-  (`thread/tokenUsage/updated` `modelContextWindow`), ACP agents (Gemini,
-  agy, Grok, opencode, Muse) when they send `usage_update`, pi
+  (`thread/tokenUsage/updated` `modelContextWindow`), ACP agents (agy,
+  Grok, opencode, Muse) when they send `usage_update`, pi
   (`context_window`). Until one does, there is no meter.
 - **Usage limit as a state** (`usageLimit.ts`, `RuntimeUsageLimit.svelte`,
   `runtime/usage_hook/resume_at.rs`): a turn that failed on the provider's
@@ -403,7 +415,7 @@ carry into another conversation.
   14:00"*, with **Resume at reset** and **Continue with <other provider>**
   (arms the provider switch). The reset time comes from the provider's own
   words (Claude's `…limit reached|<epoch>` / "resets 3pm", Codex "try again
-  in 2 hours", Gemini "retry in 41s", an ISO time) or else the Usage meter's
+  in 2 hours", Google's "retry in 41s", an ISO time) or else the Usage meter's
   limits snapshot (the shared 60 s visible-only poller, mounted only while
   the line shows and the error does not say); unknown → the line says
   *reset time unknown* and offers only the switch. **Resume at reset** calls
@@ -413,7 +425,7 @@ carry into another conversation.
   cancelled, the thread was closed or its last turn no longer ended on the
   limit. Stop (a family Stop too) and any new message — a provider switch,
   a fresh start — cancel it. A daemon restart re-arms it (`recover`). Detection: Codex's
-  structured `usageLimitExceeded`, and for Claude, Gemini / ACP agents and pi
+  structured `usageLimitExceeded`, and for Claude, ACP agents and pi
   their limit text ("usage limit", "rate limit", "quota", "429",
   `RESOURCE_EXHAUSTED`), the same lists the daemon's `error_class` uses.
 
@@ -645,7 +657,7 @@ permission. Completed or skipped requests remain under **Previous questions**.
 
 Supported forms are Claude `AskUserQuestion`, Codex
 `item/tool/requestUserInput`, and session-scoped ACP `elicitation/create` forms
-from providers that emit them (including the Gemini/Grok/opencode transport).
+from providers that emit them (including the Grok/opencode transport).
 ACP support is limited to flat text and string-choice fields, including
 multiple choices. Numeric/boolean fields, nested forms, validation constraints,
 URL/auth/request-scoped elicitations and secret questions are refused explicitly.
@@ -667,7 +679,8 @@ into that tool call's result. It is never put in the composer, a draft, the
 timeline or Otto's database: the request lives in the daemon's memory for up
 to about 3 minutes, and the thread masks the value as `••••••` in everything
 it shows or stores afterwards (values shorter than 4 characters are not
-masked). The agent CLI's own transcript on disk still records the tool
+masked). A request raised or answered while this window had no connection
+shows, or goes, when it is back. The agent CLI's own transcript on disk still records the tool
 result, as it does for any tool. Threads only (T3 Code #15907, #30257).
 
 ## Details card and git
@@ -757,7 +770,13 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   automatically. Tabs belong to the current machine, project and thread.
   Use Left and Right on the tab strip, Delete to close a file and Escape
   to leave the panel. Markdown and HTML switch between preview and source.
-  HTML previews disable scripts. Source accepts `file:line:column` links,
+  HTML previews disable scripts. When an agent or an editor writes the open
+  file, its new content appears within a few seconds (`GET /fs/stat` names
+  the file's version). Your place stays; while you have text selected in a
+  preview, the new content waits. An HTML or PDF preview would start again
+  from the top, so it stays as it is and a line above it says **This file
+  changed** with **Reload**. A deleted file keeps what was read.
+  Source accepts `file:line:column` links,
   keeps code left to right and shares **Wrap lines** with Changes and Git.
   To review the design later, choose **File actions → Save mockup to
   Scratches** on an HTML or ZIP tab. For linked pages and local assets,
@@ -779,7 +798,9 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   Changes holds the quoted lines steady until you save or cancel it.
 - **Pull request:** The branch's open PR and its review conversations,
   including replies and outdated/resolved markers. **Add to chat** attaches
-  a conversation with its author, PR URL and file/line location.
+  a conversation with its author, PR URL and file/line location. While it is
+  on screen Otto asks the forge again every 2 minutes, as it does for the
+  **Pull requests** list; a pull request merged meanwhile stays, marked merged.
 - **Side chat:** ask about the focused thread without interrupting it —
   `/btw <question>` in its composer, the thread ⋯ menu, or this tab. The
   side chat is a normal agent session tagged `meta.side_of = <main id>`
@@ -840,7 +861,7 @@ In **Changes** (`ThreadChangesTab.svelte`, `runtime/reviewNotes.ts`,
   workspace**. An MCP server's question shows in the same place.
 - Turning a server on or off while the agent runs shows **MCP servers
   changed · Restart agent to apply**; the conversation continues.
-- **ACP agents** (Gemini, Antigravity, Grok, opencode, Muse) answer
+- **ACP agents** (Antigravity, Grok, opencode, Muse) answer
   session-scoped `elicitation/create` forms with flat text and string-choice
   fields (see *Approvals › Questions*), report their context window through
   `usage_update`, and only queue mid-turn messages unless they have the

@@ -1,4 +1,4 @@
-//! Gemini and Muse have no native per-launch append-system flag. A workspace
+//! Muse has no native per-launch append-system flag. A workspace
 //! administrator may instead opt into a small, separate ACP background block.
 //! Only the six fields shown in Settings are eligible. No filesystem reads,
 //! automatic memories, skills, review rules or session metadata enter it.
@@ -8,7 +8,7 @@ use otto_core::api::WorkspaceContextConfig;
 use serde_json::{Map, Value};
 
 fn eligible(s: &RuntimeSession, req: &RuntimePromptReq, has_prompt: bool) -> bool {
-    matches!(s.provider, RuntimeProvider::Gemini | RuntimeProvider::Muse)
+    s.provider == RuntimeProvider::Muse
         && s.provider_slug() == s.provider.as_str()
         && (req.fresh_context || !has_prompt)
         && !crate::driver::is_slash_command(&req.text)
@@ -115,18 +115,18 @@ mod tests {
             "repo_rules_md":"EXCLUDED", "skills":["EXCLUDED"], "soul":"EXCLUDED",
             "include_memory":true, "include_repo_map":true
         }});
-        assert!(background(&settings, "gemini").is_none());
-        settings["context"]["thread_context_providers"] = json!(["gemini"]);
         assert!(background(&settings, "muse").is_none());
-        let shared = background(&settings, "gemini").unwrap();
+        settings["context"]["thread_context_providers"] = json!(["muse"]);
+        assert!(background(&settings, "grok").is_none());
+        let shared = background(&settings, "muse").unwrap();
         assert!(!shared.contains("EXCLUDED"));
         let block: Value = serde_json::from_str(shared.split_once('\n').unwrap().1).unwrap();
         assert_eq!(block.as_object().unwrap().len(), 6);
         assert_eq!(block["references"], json!(["/reference"]));
         assert_eq!(block["curated_memory"], "Shared by the team");
         assert!(background(
-            &json!({"context":{"thread_context_providers":["gemini"]}}),
-            "gemini"
+            &json!({"context":{"thread_context_providers":["muse"]}}),
+            "muse"
         )
         .is_none());
     }

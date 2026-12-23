@@ -3,8 +3,10 @@
   // opened from the Usage details card. A local copy of usage.budgets.config,
   // saved on demand; enforcement and hard blocking stay opt-in, and turning
   // blocking on confirms what it will refuse right away.
+  import { untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { harnessLabel } from '../../lib/providers';
@@ -43,6 +45,35 @@
   let budgetsDirty = $state(false);
   let budgetValidated = $state(false);
   let confirming = $state(false);
+  // The page follows budgets saved in another window: an untouched editor takes
+  // them, unsaved caps stay and say so. `base`: the saved version the rows came from.
+  // svelte-ignore state_referenced_locally
+  let base = JSON.stringify(usage.budgets?.config ?? null);
+  let before: string | null = null; // …and the one a save here began from
+  let newer = $state(false);
+  $effect(() => {
+    const now = JSON.stringify(usage.budgets?.config ?? null);
+    const saving = usage.savingBudgets;
+    const dirty = budgetsDirty;
+    untrack(() => followSaved(now, saving, dirty));
+  });
+  function followSaved(now: string, saving: boolean, dirty: boolean): void {
+    if (saving) {
+      before ??= now;
+      return;
+    }
+    // Saved here: rows typed meanwhile are newer than what came back.
+    if (before !== null && now !== before) base = now;
+    before = null;
+    if (now === base) newer = false;
+    else if (dirty) newer = true;
+    else showSaved();
+  }
+  function showSaved(): void {
+    budgetCfg = makeInitialConfig();
+    base = JSON.stringify(usage.budgets?.config ?? null);
+    budgetsDirty = budgetValidated = newer = false;
+  }
   let destroyed = false;
   $effect(() => () => {
     destroyed = true;
@@ -188,6 +219,7 @@
 
 <Modal title="Budgets" width={560} onclose={() => void close()}>
   <p class="dim small">Spend caps per workspace or provider. They only warn until you turn on enforcement.</p>
+  {#if newer}<SavedElsewhere what="The budget" disabled={usage.savingBudgets || confirming} onshow={showSaved} />{/if}
       <div class="budget-editor" id="usage-budget-editor">
   <label class="checkbox-row">
     <input type="checkbox" bind:checked={budgetCfg.enforce} onchange={() => (budgetsDirty = true)} />

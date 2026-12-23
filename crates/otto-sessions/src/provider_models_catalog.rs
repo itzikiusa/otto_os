@@ -14,9 +14,8 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 /// Built-in providers covered by the dynamic model catalog and refresher.
-pub const KNOWN_CATALOG_PROVIDERS: [&str; 8] = [
-    "claude", "codex", "agy", "gemini", "grok", "opencode", "pi", "muse",
-];
+pub const KNOWN_CATALOG_PROVIDERS: [&str; 7] =
+    ["claude", "codex", "agy", "grok", "opencode", "pi", "muse"];
 
 /// A catalog older than this many hours is marked `stale` in `/providers/models`.
 pub const CATALOG_STALE_AFTER_HOURS: i64 = 24;
@@ -209,7 +208,7 @@ pub fn parse_models_dev(json: &Value, provider: &str) -> Vec<(String, String)> {
     let (key, family) = match provider {
         "claude" => ("anthropic", "claude-"),
         "codex" => ("openai", "gpt-"),
-        "agy" | "gemini" => ("google", "gemini-"),
+        "agy" => ("google", "gemini-"),
         "grok" => ("xai", "grok-"),
         _ => return Vec::new(),
     };
@@ -246,7 +245,7 @@ pub fn catalog_scrape_target(provider: &str) -> Option<CatalogScrapeTarget> {
             extract_claude_ids,
         )),
         "codex" => Some(("https://learn.chatgpt.com/docs/models", extract_codex_ids)),
-        "agy" | "gemini" => Some((
+        "agy" => Some((
             "https://ai.google.dev/gemini-api/docs/models",
             extract_gemini_ids,
         )),
@@ -338,12 +337,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn known_catalog_providers_covers_all_eight_builtins() {
+    fn known_catalog_providers_covers_all_seven_builtins() {
         assert_eq!(
             KNOWN_CATALOG_PROVIDERS,
-            ["claude", "codex", "agy", "gemini", "grok", "opencode", "pi", "muse"]
+            ["claude", "codex", "agy", "grok", "opencode", "pi", "muse"]
         );
-        for p in ["claude", "codex", "agy", "gemini", "grok"] {
+        for p in ["claude", "codex", "agy", "grok"] {
             assert!(catalog_scrape_target(p).is_some(), "missing scrape for {p}");
         }
     }
@@ -377,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_and_grok_parse_from_scrape_and_models_dev() {
+    fn agy_and_grok_parse_from_scrape_and_models_dev() {
         let html = r#"<code>grok-4.6</code> "grok-4.5-mini" not grok-api or grok-4.jpg"#;
         assert_eq!(
             extract_grok_ids(html),
@@ -399,7 +398,7 @@ mod tests {
             }
         });
         assert_eq!(
-            parse_models_dev(&dev, "gemini"),
+            parse_models_dev(&dev, "agy"),
             vec![("gemini-2.5-pro".into(), "Gemini 2.5 Pro".into())]
         );
         assert_eq!(

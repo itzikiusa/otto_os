@@ -6,7 +6,8 @@
   // Navigator's language: workspace tile, Back/Forward, Bell, Now button,
   // group-tinted icons with scroll-aware fades, grouped More menu, footer
   // icons, and a right-edge drag handle to expand back to Navigator.
-  import { navBadge, runningCount } from '../lib/navBadge';
+  import { navBadge } from '../lib/navBadge';
+  import { workingNow } from '../lib/workingNow';
   import NavWorkspace from './NavWorkspace.svelte';
   import { triage } from './triage.svelte';
   import Icon from '../lib/components/Icon.svelte';
@@ -170,7 +171,7 @@
 
   triage.watchApprovals();
   const nowNeeds = $derived(triage.items.length);
-  const nowRunning = $derived(runningCount());
+  const nowRunning = $derived(workingNow().total);
   const nowLabel = $derived(
     [nowNeeds === 1 ? '1 needs you' : nowNeeds ? `${nowNeeds} need you` : '', nowRunning ? `${nowRunning} running` : ''].filter(Boolean).join(' · '),
   );

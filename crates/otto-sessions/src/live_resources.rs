@@ -33,6 +33,9 @@ pub enum RuleScope {
     /// The workspace in the path (viewers+); every client, id-less, when the
     /// route has no workspace segment.
     Path,
+    /// As `Path`, but never with an id: the list also holds objects some of
+    /// the workspace's viewers may not see.
+    PathNoId,
     /// Every client, id-less — the workspace list itself (a deleted or
     /// left workspace has no members to scope to).
     Global,
@@ -51,7 +54,7 @@ pub struct ResourceRule {
     pub scope: RuleScope,
 }
 
-use RuleScope::{Actor, Global, Path};
+use RuleScope::{Actor, Global, Path, PathNoId};
 
 /// The table. Keep each kind's routes to writes that change what its list or
 /// open view shows — not runs, tests, previews or remote side effects.
@@ -87,6 +90,14 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         scope: Path,
     },
     ResourceRule {
+        kind: "broker_lag_alert",
+        routes: &[
+            "/brokers/clusters/{}/lag-alerts",
+            "/brokers/clusters/{}/lag-alerts/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
         kind: "jenkins_controller",
         routes: &[
             "/jenkins/controllers",
@@ -95,6 +106,11 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/jenkins/controllers/{}/env-presets",
         ],
         scope: Path,
+    },
+    ResourceRule {
+        kind: "jenkins_pin",
+        routes: &["/jenkins/pins"],
+        scope: Actor,
     },
     ResourceRule {
         kind: "argocd_connection",
@@ -116,6 +132,8 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/workspaces/{}/mcp/servers",
             "/mcp/servers/{}",
             "/mcp/servers/{}/oauth",
+            "/mcp/servers/{}/discover",
+            "/mcp/servers/{}/health",
             "/mcp/tools/{}",
             "/workspaces/{}/mcp-servers",
             "/mcp-servers/{}",
@@ -143,6 +161,18 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         scope: Path,
     },
     ResourceRule {
+        kind: "mcp_otto_server",
+        routes: &["/mcp/otto-server", "/workspaces/{}/mcp/session-attach"],
+        scope: Path,
+    },
+    // Sent by the MCP service itself (`otto-server/src/live_cues.rs`): no
+    // route stands for a governed call's audit row.
+    ResourceRule {
+        kind: "mcp_audit",
+        routes: &[],
+        scope: Path,
+    },
+    ResourceRule {
         kind: "mcp_token",
         routes: &["/mcp/tokens", "/mcp/tokens/{}", "/mcp/tokens/{}/rotate"],
         scope: Path,
@@ -156,8 +186,92 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/workflows/{}/optimize/apply",
             "/workflows/{}/versions/{}/restore",
             "/scheduled-tasks/{}/convert-to-workflow",
+            // A goal is a workflow.
+            "/workspaces/{}/goals",
+            "/workspaces/{}/goals/from-loop",
+            "/goal-loops/{}/continue",
         ],
         scope: Path,
+    },
+    ResourceRule {
+        kind: "goal_loop",
+        routes: &["/goal-loops/{}", "/goal-loops/{}/continue"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "insights_config",
+        routes: &["/insights/config"],
+        scope: Path,
+    },
+    // A run's start and end are announced by the engine itself, because the
+    // schedule starts runs too (`otto_insights::run_insights`).
+    ResourceRule {
+        kind: "insight_report",
+        routes: &["/insights/runs/{}/cancel"],
+        scope: Path,
+    },
+    // Collection on or off, retention and analysis (Usage › Diagnostics).
+    ResourceRule {
+        kind: "telemetry_config",
+        routes: &["/telemetry/config"],
+        scope: Path,
+    },
+    // Budgets, retention, the engine and its binary: root writes them, and
+    // everyone who may see Usage reads what they change.
+    ResourceRule {
+        kind: "usage_settings",
+        routes: &[
+            "/usage/budgets",
+            "/usage/budgets/unattended",
+            "/usage/config",
+            "/usage/install",
+        ],
+        scope: Path,
+    },
+    // A login's plan-limit check, switched or run. The Mac's own logins are
+    // shown to every root, so the cue is bare: a person's list holds only the
+    // logins they may see.
+    ResourceRule {
+        kind: "usage_limits",
+        routes: &[
+            "/usage/limits/claude-check",
+            "/usage/limits/claude-check/run",
+        ],
+        scope: Path,
+    },
+    // Daemon-wide, for root only: the public address, STUN / TURN and the local
+    // recap engines. A cue says no more than "changed"; the TURN secret never
+    // leaves the Keychain.
+    ResourceRule {
+        kind: "room_settings",
+        routes: &["/room-settings", "/room-recap-settings"],
+        scope: Path,
+    },
+    // The settings of one workspace, and an edit decided by a person: the runs
+    // themselves send `improvement_*`, a decision sends nothing else.
+    ResourceRule {
+        kind: "self_improvement",
+        routes: &[
+            "/self-improvement",
+            "/workspaces/{}/self-improvement",
+            "/improvement/edits/reject",
+            "/improvement/edits/{}/approve",
+            "/improvement/edits/{}/reject",
+            "/improvement/edits/{}/rollback",
+        ],
+        scope: Path,
+    },
+    // The lobby and the recap archives list the caller's own rooms only. What
+    // the daemon changes by itself goes through `RoomsCtx::owner_cue`.
+    ResourceRule {
+        kind: "room",
+        routes: &["/sessions/{}/room", "/rooms/{}"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "room_recap",
+        routes: &["/rooms/{}/recaps", "/room-recaps/{}/summary"],
+        scope: Actor,
     },
     ResourceRule {
         kind: "workflow_trigger",
@@ -195,6 +309,7 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/library/context/{}",
             "/library/souls/{}",
             "/library/default-soul",
+            "/skill-evaluations/{}/promote",
         ],
         scope: Path,
     },
@@ -205,6 +320,91 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/workspaces/{}/vault/vaults/{}",
         ],
         scope: Path,
+    },
+    // Starts, stops, retries and deletes of docs runs. Progress of a run is
+    // followed by the run view itself. A route without a workspace is id-less.
+    ResourceRule {
+        kind: "vault_docs_run",
+        routes: &[
+            "/workspaces/{}/vault/vaults/{}/docs-agents/run",
+            "/workspaces/{}/vault/vaults/{}/docs-agents/refine",
+            "/vault/docs-agents/runs/{}",
+            "/vault/docs-agents/runs/{}/cancel",
+            "/vault/docs-agents/runs/{}/resume",
+            "/vault/docs-agents/runs/{}/resolve",
+            "/vault/docs-agents/runs/{}/discard-drafts",
+            "/vault/docs-agents/runs/{}/agents/{}/retry",
+            "/vault/docs-agents/runs/{}/summarizer/retry",
+            "/vault/docs-agents/runs/{}/review/rounds/{}/reviewers/{}/retry",
+            "/vault/docs-agents/runs/{}/review/rounds/{}/revision/retry",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "ide_run_config",
+        routes: &[
+            "/ide/environments",
+            "/ide/environments/python-venv",
+            "/ide/run-configs",
+            "/ide/run-configs/{}",
+            "/ide/projects/folders",
+            "/ide/projects/folders/bulk",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "ide_toolchain",
+        routes: &[
+            "/ide/toolchains/install",
+            "/ide/toolchains/local",
+            "/ide/toolchains/python-venv",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "ide_plugin",
+        routes: &[
+            "/ide/plugins/install",
+            "/ide/plugins/{}",
+            "/ide/plugins/{}/toggle",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "ide_security",
+        routes: &[
+            "/ide/projects/{}/security",
+            "/ide/projects/{}/security/review-policy",
+            "/ide/projects/{}/security/scans",
+            "/ide/projects/{}/security/scans/{}",
+            "/ide/projects/{}/security/scans/{}/review-task",
+            "/ide/projects/{}/security/manage",
+            "/ide/projects/{}/security/dast",
+            "/ide/projects/{}/security/dast/run",
+            "/ide/projects/{}/security/dast/schedule",
+            "/ide/projects/{}/security/edge/{}",
+        ],
+        scope: Path,
+    },
+    // The live targets a Security Review may test, and their accounts (a login
+    // test is kept on the account). Resolving a host changes nothing.
+    ResourceRule {
+        kind: "security_target",
+        routes: &[
+            "/workspaces/{}/security-targets",
+            "/security-targets/{}",
+            "/security-targets/{}/confirm",
+            "/security-targets/{}/profiles",
+            "/security-profiles/{}",
+            "/security-profiles/{}/test",
+        ],
+        scope: Path,
+    },
+    // A debug session is its owner's: only their windows list it.
+    ResourceRule {
+        kind: "ide_debug_session",
+        routes: &["/ide/debug/sessions"],
+        scope: Actor,
     },
     ResourceRule {
         kind: "thread_flow_preset",
@@ -223,6 +423,7 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/plugin-admin/{}",
             "/plugin-admin/{}/enable",
             "/plugin-admin/{}/disable",
+            "/plugins/{}/restart",
         ],
         scope: Path,
     },
@@ -248,6 +449,21 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         scope: Path,
     },
     ResourceRule {
+        // A review's drafts; the run itself sends `review_changed`.
+        kind: "review_comment",
+        routes: &[
+            "/pr-review-comments/{}",
+            "/pr-review-comments/{}/approve",
+            "/pr-review-comments/{}/decline",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "review_config",
+        routes: &["/repos/{}/review-config"],
+        scope: Path,
+    },
+    ResourceRule {
         kind: "db_saved_query",
         routes: &["/workspaces/{}/db/saved-queries", "/db/saved-queries/{}"],
         scope: Path,
@@ -262,6 +478,33 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         ],
         scope: Path,
     },
+    // Sent by the DB Explorer itself (`live_cues.rs`): agents, multi-runs and
+    // imports write history and change schemas too, not only the query route.
+    ResourceRule {
+        kind: "db_history",
+        routes: &[],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "db_schema",
+        routes: &[],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "connection_check",
+        routes: &["/connections/{}/test", "/connections/{}/db/test"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "api_cookie",
+        routes: &["/workspaces/{}/api-client/cookies"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "snip",
+        routes: &["/snips/{}", "/snips/{}/annotated"],
+        scope: Path,
+    },
     ResourceRule {
         kind: "network_profile",
         routes: &["/workspaces/{}/network-profiles", "/network-profiles/{}"],
@@ -271,6 +514,232 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         kind: "name_theme",
         routes: &["/name-themes", "/name-themes/active", "/name-themes/{}"],
         scope: Actor,
+    },
+    ResourceRule {
+        kind: "channel",
+        routes: &[
+            "/workspaces/{}/integrations/{}",
+            "/workspaces/{}/integrations/seed-from-loom",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "slack_identity",
+        routes: &[
+            "/integrations/slack/me",
+            "/integrations/slack/me/{}",
+            "/integrations/slack/as-me-default",
+            "/workspaces/{}/integrations/slack/as-me-default",
+        ],
+        scope: Actor,
+    },
+    // A repo rule is written into its workspace's context file. Its routes name
+    // no workspace: a bare cue, and the reader compares what it reads.
+    ResourceRule {
+        kind: "workspace_context",
+        routes: &[
+            "/workspaces/{}/context",
+            "/findings/{}/repo-rule",
+            "/repo-rules/{}",
+            "/repo-rules/{}/toggle",
+        ],
+        scope: Path,
+    },
+    // A memory can be private to the person who saved it.
+    ResourceRule {
+        kind: "memory",
+        routes: &[
+            "/workspaces/{}/memories",
+            "/workspaces/{}/memories/{}",
+            "/workspaces/{}/memory/ingest-text",
+            "/workspaces/{}/memory/import-graph",
+            "/workspaces/{}/memory/import",
+            "/workspaces/{}/memory/merge",
+            "/workspaces/{}/memory/{}/state",
+            "/workspaces/{}/memory/{}/forget",
+            "/workspaces/{}/memory/{}/forget/undo",
+            "/workspaces/{}/memory/{}/split",
+            "/workspaces/{}/product/stories/{}/memory/ingest",
+        ],
+        scope: PathNoId,
+    },
+    ResourceRule {
+        kind: "provider_account",
+        routes: &["/auth/provider-accounts"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "share_link",
+        routes: &[
+            "/sessions/{}/share",
+            "/auth/shares/{}",
+            "/auth/shares/revoke-all",
+        ],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "email_sender",
+        routes: &["/email-sender", "/email-sender/verify"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "phone",
+        routes: &[
+            "/phone/devices/{}",
+            "/phone/devices/revoke-all",
+            "/phone/device/me",
+            "/phone/serve",
+        ],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "storage",
+        routes: &["/admin/storage/{}/retention"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "database_storage",
+        routes: &["/admin/db/compact"],
+        scope: Path,
+    },
+    // A story and everything its tabs show; what an agent run or the watcher
+    // writes comes as `product_changed` or from the daemon itself.
+    ResourceRule {
+        kind: "product_story",
+        routes: &[
+            "/workspaces/{}/product/stories",
+            "/workspaces/{}/product/drafts",
+            "/workspaces/{}/product/stories/{}/analyze",
+            "/workspaces/{}/product/stories/{}/rewrite",
+            "/workspaces/{}/product/stories/{}/plan",
+            "/workspaces/{}/product/stories/{}/plan/generate",
+            "/workspaces/{}/product/stories/{}/testcases/generate",
+            "/product/stories/{}",
+            "/product/stories/{}/refresh",
+            "/product/stories/{}/children",
+            "/product/stories/{}/draft",
+            "/product/stories/{}/questions",
+            "/product/stories/{}/questions/post",
+            "/product/stories/{}/notes",
+            "/product/stories/{}/attachments",
+            "/product/stories/{}/transcripts",
+            "/product/stories/{}/refinement-threads",
+            "/product/stories/{}/discovery-chats",
+            "/product/stories/{}/publish-as-rfc",
+            "/product/stories/{}/publish-as-story",
+            "/product/questions/{}",
+            "/product/notes/{}",
+            "/product/transcripts/{}",
+            "/product/attachments/{}",
+            "/product/attachments/{}/content",
+            "/product/attachments/{}/annotations",
+            "/product/annotations/{}",
+            "/product/testcases/{}",
+            "/product/testcase-runs/{}/publish",
+            "/product/testcase-runs/{}/approve",
+            "/product/testcase-runs/{}/testcases/bulk-approve",
+            "/product/testcase-runs/{}/testcases/reorder",
+            "/product/versions/{}/publish",
+            "/product/refinement-threads/{}/messages",
+            "/product/refinement-threads/{}/stop",
+            "/product/refinement-threads/{}/apply",
+            "/product/refinement-threads/{}/archive",
+            "/product/discovery-chats/{}/messages",
+            "/product/discovery-chats/{}/stop",
+            "/product/discovery-chats/{}/apply",
+            "/product/discovery-chats/{}/archive",
+            "/product/analyses/{}/agents/{}/retry",
+            "/product/analyses/{}/agents/{}/stop",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "product_learning",
+        routes: &[
+            "/workspaces/{}/product/learnings",
+            "/product/learnings/{}",
+            "/product/learnings/{}/accept",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "design_project",
+        routes: &["/design/projects", "/design/projects/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "media_provider",
+        routes: &[
+            "/design/3d/providers",
+            "/design/3d/providers/{}",
+            "/product/tts/providers",
+            "/product/tts/providers/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "media_clip",
+        routes: &["/product/tts/synthesize", "/product/tts/clips/{}"],
+        scope: Path,
+    },
+    // Started, stopped or steered; a job that ends by itself sends its own cue.
+    ResourceRule {
+        kind: "media_job",
+        routes: &[
+            "/design/3d/jobs",
+            "/design/3d/jobs/{}/cancel",
+            "/product/audio/jobs",
+            "/product/audio/jobs/{}/cancel",
+            "/design/productions",
+            "/design/productions/{}",
+            "/design/productions/{}/start",
+            "/design/productions/{}/cancel",
+            "/design/productions/{}/steer",
+            "/design/productions/{}/revert",
+            "/design/productions/{}/scene",
+            "/design/productions/{}/items/{}/redraw",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "golden_task",
+        routes: &[
+            "/workspaces/{}/golden-tasks",
+            "/golden-tasks/{}",
+            "/skill-evaluations/{}/iterations/{}/regression",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "eval_matrix",
+        routes: &["/workspaces/{}/eval-matrices", "/eval-matrices/{}/cancel"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "browser_tab",
+        routes: &["/workspaces/{}/browser/tabs", "/browser/tabs/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "browser_annotation",
+        routes: &[
+            "/workspaces/{}/browser/annotations",
+            "/browser/annotations/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "browser_credential",
+        routes: &[
+            "/workspaces/{}/browser/credentials",
+            "/browser/credentials/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "browser_settings",
+        routes: &["/browser/live/settings"],
+        scope: Path,
     },
 ];
 
@@ -358,7 +827,8 @@ pub fn changes_for(method: &Method, template: &str, path: &str) -> Vec<ResourceC
             let (workspace_id, id) = match r.scope {
                 Global => (None, None),
                 // Workspace-less: it reaches every client, so no id.
-                Path if workspace_id.is_none() => (None, None),
+                Path | PathNoId if workspace_id.is_none() => (None, None),
+                PathNoId => (workspace_id.clone(), None),
                 Path | Actor => (workspace_id.clone(), id.clone()),
             };
             ResourceChange {
@@ -475,9 +945,247 @@ mod tests {
     }
 
     #[test]
+    fn jenkins_pins_and_lag_alerts_have_their_own_kinds() {
+        // Pins are per person: only their own windows hear about them.
+        for m in [Method::POST, Method::DELETE] {
+            let c = one(m, "/jenkins/pins", "/jenkins/pins");
+            assert_eq!((c.kind, c.scope), ("jenkins_pin", Actor));
+            assert_eq!((c.workspace_id, c.id), (None, None));
+        }
+        // Alerts belong to a cluster everyone may see: a bare cue, no ids.
+        let c = one(
+            Method::POST,
+            "/brokers/clusters/{id}/lag-alerts",
+            "/brokers/clusters/c1/lag-alerts",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id, c.id),
+            ("broker_lag_alert", None, None)
+        );
+        let c = one(
+            Method::DELETE,
+            "/brokers/clusters/{id}/lag-alerts/{alert_id}",
+            "/brokers/clusters/c1/lag-alerts/a1",
+        );
+        assert_eq!(
+            (c.kind, c.op, c.workspace_id, c.id),
+            ("broker_lag_alert", ResourceOp::Deleted, None, None)
+        );
+    }
+
+    #[test]
     fn per_user_rules_keep_their_id() {
         let c = one(Method::DELETE, "/auth/tokens/{id}", "/auth/tokens/t1");
         assert_eq!((c.scope, c.id.as_deref()), (Actor, Some("t1")));
+    }
+
+    #[test]
+    fn a_list_with_private_rows_names_its_workspace_but_no_id() {
+        let c = one(
+            Method::POST,
+            "/api/v1/workspaces/{ws}/memory/{mid}/forget",
+            "/api/v1/workspaces/w1/memory/m1/forget",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id.as_deref(), c.id),
+            ("memory", Some("w1"), None)
+        );
+        let c = one(
+            Method::DELETE,
+            "/workspaces/{ws}/memories/{id}",
+            "/workspaces/w1/memories/m1",
+        );
+        assert_eq!((c.op, c.id), (ResourceOp::Deleted, None));
+    }
+
+    #[test]
+    fn a_persons_own_settings_reach_only_that_person() {
+        for (m, t, kind) in [
+            (Method::PUT, "/email-sender", "email_sender"),
+            (Method::POST, "/auth/provider-accounts", "provider_account"),
+            (Method::POST, "/auth/shares/revoke-all", "share_link"),
+            (Method::DELETE, "/phone/devices/{id}", "phone"),
+            (
+                Method::PUT,
+                "/workspaces/{id}/integrations/slack/as-me-default",
+                "slack_identity",
+            ),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!((c.kind, c.scope), (kind, Actor), "{t}");
+        }
+    }
+
+    #[test]
+    fn self_improvement_settings_and_decisions_send_cues() {
+        let c = one(
+            Method::PUT,
+            "/workspaces/{id}/self-improvement",
+            "/workspaces/w1/self-improvement",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id.as_deref(), c.id),
+            ("self_improvement", Some("w1"), None)
+        );
+        for (m, t) in [
+            (Method::PUT, "/self-improvement"),
+            (Method::POST, "/improvement/edits/reject"),
+            (Method::POST, "/improvement/edits/{eid}/approve"),
+            (Method::POST, "/improvement/edits/{eid}/reject"),
+            (Method::POST, "/improvement/edits/{eid}/rollback"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("self_improvement", None, None),
+                "{t}"
+            );
+        }
+        // Starting a run is announced by the run.
+        let t = "/workspaces/{id}/self-improvement/run";
+        assert!(changes_for(&Method::POST, t, t).is_empty());
+    }
+
+    #[test]
+    fn security_targets_and_their_accounts_send_cues() {
+        let c = one(
+            Method::POST,
+            "/workspaces/{wid}/security-targets",
+            "/workspaces/w1/security-targets",
+        );
+        assert_eq!(
+            (c.kind, c.op, c.workspace_id.as_deref(), c.id),
+            ("security_target", ResourceOp::Created, Some("w1"), None)
+        );
+        for (m, t) in [
+            (Method::PUT, "/security-targets/{id}"),
+            (Method::DELETE, "/security-targets/{id}"),
+            (Method::POST, "/security-targets/{id}/confirm"),
+            (Method::POST, "/security-targets/{id}/profiles"),
+            (Method::PUT, "/security-profiles/{id}"),
+            (Method::DELETE, "/security-profiles/{id}"),
+            (Method::POST, "/security-profiles/{id}/test"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("security_target", None, None),
+                "{t}"
+            );
+        }
+        let t = "/security-targets/{id}/resolve";
+        assert!(changes_for(&Method::POST, t, t).is_empty());
+    }
+
+    #[test]
+    fn daemon_wide_settings_are_bare_cues() {
+        for (t, kind) in [
+            ("/room-settings", "room_settings"),
+            ("/room-recap-settings", "room_settings"),
+            ("/telemetry/config", "telemetry_config"),
+            ("/usage/budgets", "usage_settings"),
+            ("/usage/budgets/unattended", "usage_settings"),
+            ("/usage/config", "usage_settings"),
+            ("/usage/limits/claude-check", "usage_limits"),
+        ] {
+            let c = one(Method::PUT, t, t);
+            assert_eq!(
+                (c.kind, c.op, c.workspace_id, c.id, c.scope),
+                (kind, ResourceOp::Updated, None, None, Path),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_engine_install_and_a_limit_check_send_cues() {
+        for (t, kind) in [
+            ("/usage/install", "usage_settings"),
+            ("/usage/limits/claude-check/run", "usage_limits"),
+        ] {
+            let c = one(Method::POST, t, t);
+            assert_eq!((c.kind, c.workspace_id, c.id), (kind, None, None), "{t}");
+        }
+        for t in ["/usage/ccusage-check", "/usage/forecast"] {
+            assert!(changes_for(&Method::POST, t, t).is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_repo_rule_changes_the_workspace_context() {
+        for (m, t) in [
+            (Method::POST, "/findings/{id}/repo-rule"),
+            (Method::POST, "/repo-rules/{id}/toggle"),
+            (Method::DELETE, "/repo-rules/{id}"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("workspace_context", None, None),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_agent_runs_and_ide_objects_send_cues() {
+        // A docs run started in another window, or over MCP.
+        let base = "/workspaces/{ws}/vault/vaults/{id}/docs-agents";
+        for (route, path) in [
+            ("run", "/workspaces/w1/vault/vaults/7/docs-agents/run"),
+            ("refine", "/workspaces/w1/vault/vaults/7/docs-agents/refine"),
+        ] {
+            let c = one(Method::POST, &format!("{base}/{route}"), path);
+            assert_eq!(
+                (c.kind, c.workspace_id.as_deref(), c.id.as_deref()),
+                ("vault_docs_run", Some("w1"), Some("7"))
+            );
+        }
+        for t in ["cancel", "resume", "resolve", "discard-drafts"] {
+            let t = format!("/vault/docs-agents/runs/{{run_id}}/{t}");
+            let c = one(Method::POST, &t, &t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("vault_docs_run", None, None)
+            );
+        }
+        // /ide has no workspace in its path: bare cues, the refetch applies access.
+        for (m, t, kind) in [
+            (Method::PUT, "/ide/environments", "ide_run_config"),
+            (Method::POST, "/ide/run-configs", "ide_run_config"),
+            (Method::POST, "/ide/projects/folders", "ide_run_config"),
+            (Method::DELETE, "/ide/projects/folders", "ide_run_config"),
+            (Method::POST, "/ide/projects/folders/bulk", "ide_run_config"),
+            (Method::DELETE, "/ide/run-configs/{id}", "ide_run_config"),
+            (Method::POST, "/ide/toolchains/local", "ide_toolchain"),
+            (Method::POST, "/ide/toolchains/install", "ide_toolchain"),
+            (Method::POST, "/ide/plugins/{slug}/toggle", "ide_plugin"),
+            (Method::DELETE, "/ide/plugins/{slug}", "ide_plugin"),
+            (
+                Method::POST,
+                "/ide/projects/{id}/security/scans",
+                "ide_security",
+            ),
+            (
+                Method::POST,
+                "/ide/projects/{id}/security/manage",
+                "ide_security",
+            ),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!((c.kind, c.workspace_id, c.id), (kind, None, None), "{t}");
+        }
+        // Debug sessions are the person's own.
+        let c = one(Method::POST, "/ide/debug/sessions", "/ide/debug/sessions");
+        assert_eq!((c.kind, c.scope), ("ide_debug_session", Actor));
+        // Stepping, evaluating and saving files are not list changes.
+        for (m, t) in [
+            (Method::POST, "/ide/debug/sessions/{id}/command"),
+            (Method::PUT, "/ide/fs/file"),
+            (Method::POST, "/ide/environments/bridge-test"),
+        ] {
+            assert!(changes_for(&m, t, t).is_empty(), "{m} {t}");
+        }
     }
 
     #[test]
@@ -494,6 +1202,87 @@ mod tests {
     }
 
     #[test]
+    fn review_draft_and_review_config_writes_are_id_less_cues() {
+        for (m, template, path, kind) in [
+            (
+                Method::POST,
+                "/pr-review-comments/{cid}/approve",
+                "/pr-review-comments/c1/approve",
+                "review_comment",
+            ),
+            (
+                Method::POST,
+                "/pr-review-comments/{cid}/decline",
+                "/pr-review-comments/c1/decline",
+                "review_comment",
+            ),
+            (
+                Method::PATCH,
+                "/pr-review-comments/{cid}",
+                "/pr-review-comments/c1",
+                "review_comment",
+            ),
+            (
+                Method::PUT,
+                "/repos/{id}/review-config",
+                "/repos/r1/review-config",
+                "review_config",
+            ),
+        ] {
+            let c = one(m, template, path);
+            assert_eq!(c.kind, kind, "{template}");
+            assert_eq!((c.workspace_id, c.id), (None, None), "{template}");
+        }
+    }
+
+    #[test]
+    fn rooms_and_recaps_are_their_owners_alone() {
+        for (m, t, kind) in [
+            (Method::POST, "/sessions/{id}/room", "room"),
+            (Method::DELETE, "/rooms/{id}", "room"),
+            (Method::POST, "/rooms/{id}/recaps", "room_recap"),
+            (Method::POST, "/room-recaps/{id}/summary", "room_recap"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!((c.kind, c.scope), (kind, Actor), "{t}");
+        }
+        // A recap in progress uploads audio and screen samples all the time.
+        for t in ["audio", "screen", "gap"].map(|p| format!("/room-recaps/{{id}}/{p}")) {
+            assert!(changes_for(&Method::POST, &t, &t).is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn goals_and_older_loops_are_listed() {
+        let c = one(Method::DELETE, "/goal-loops/{id}", "/goal-loops/l1");
+        assert_eq!(
+            (c.kind, c.op, c.id),
+            ("goal_loop", ResourceOp::Deleted, None)
+        );
+        let c = one(
+            Method::POST,
+            "/workspaces/{id}/goals",
+            "/workspaces/w1/goals",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id.as_deref()),
+            ("workflow", Some("w1"))
+        );
+    }
+
+    #[test]
+    fn insights_runs_and_schedule_are_listed() {
+        let c = one(Method::PUT, "/insights/config", "/insights/config");
+        assert_eq!((c.kind, c.id), ("insights_config", None));
+        let c = one(
+            Method::POST,
+            "/insights/runs/{id}/cancel",
+            "/insights/runs/s1/cancel",
+        );
+        assert_eq!((c.kind, c.id), ("insight_report", None));
+    }
+
+    #[test]
     fn a_route_two_lists_show_emits_twice() {
         let kinds: Vec<_> = changes_for(
             &Method::POST,
@@ -504,6 +1293,32 @@ mod tests {
         .map(|c| c.kind)
         .collect();
         assert_eq!(kinds, ["workflow", "scheduled_task"]);
+    }
+
+    #[test]
+    fn a_story_section_write_is_a_story_cue() {
+        let c = one(
+            Method::POST,
+            "/workspaces/{ws_id}/product/stories/{sid}/plan",
+            "/workspaces/w1/product/stories/s1/plan",
+        );
+        assert_eq!(
+            (c.kind, c.op, c.workspace_id.as_deref(), c.id.as_deref()),
+            ("product_story", ResourceOp::Updated, Some("w1"), Some("s1"))
+        );
+        // A story-less route has no workspace to scope to: no id either.
+        for t in [
+            "/product/notes/{nid}",
+            "/product/questions/{qid}",
+            "/product/attachments/{aid}",
+            "/product/refinement-threads/{tid}/messages",
+        ] {
+            let c = one(Method::POST, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("product_story", None, None)
+            );
+        }
     }
 
     #[test]

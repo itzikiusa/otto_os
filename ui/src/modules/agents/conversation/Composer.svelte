@@ -45,7 +45,7 @@
   import { transcript } from '../../../lib/stores/transcript.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { events } from '../../../lib/events.svelte';
-  import { sessionState } from '../../../lib/status';
+  import { onlyAgentsWork, sessionState } from '../../../lib/status';
   import Icon from '../../../lib/components/Icon.svelte';
 
   interface Props {
@@ -166,15 +166,11 @@
   const mentionedFiles = $derived(extractMentionedFiles(text));
 
   const st = $derived(
-    sessionState(
-      ws.getSession(sessionId),
-      status,
-      ws.needsYou[sessionId] === true,
-      { stale: events.state !== 'connected' },
-    ),
+    sessionState(ws.getSession(sessionId), status, ws.needsYou[sessionId] === true, { stale: events.state !== 'connected' }),
   );
   const exited = $derived(st.inactive);
-  const busy = $derived(status === 'working');
+  // A turn runs. While only the agents it started work, it takes a message now.
+  const busy = $derived(status === 'working' && !onlyAgentsWork(ws.getSession(sessionId), status));
   const needsApproval = $derived(!exited && !busy && ((status as string) === 'approval' || waiting));
 
   let paneH = $state(0);

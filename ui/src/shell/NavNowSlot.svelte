@@ -5,11 +5,11 @@
   // approvals are what can make the block appear.
   import LazyMount from '../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../lib/lazy-component.svelte';
-  import { runningCount } from '../lib/navBadge';
+  import { workingNow } from '../lib/workingNow';
   import { triage } from './triage.svelte';
 
   const NavNow = lazyComponent(() => import('./NavNow.svelte'));
   triage.watchApprovals();
 </script>
 
-{#if triage.items.length > 0 || runningCount() > 0}<LazyMount lazy={NavNow} what="the Now block" quiet />{/if}
+{#if triage.items.length > 0 || workingNow().total > 0}<LazyMount lazy={NavNow} what="the Now block" quiet />{/if}

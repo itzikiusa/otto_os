@@ -14,6 +14,11 @@
 //!    turn is `Idle` however the TUI repaints; an open one is `Working` through
 //!    a quiet tool call — unless the screen shows an approval prompt (the agent
 //!    is waiting on a person, and the monitor must be able to say so).
+//!    A session whose own turn is closed is still `Working` while an agent it
+//!    started is ([`super::child_agents`]). agy's transcript tells its turns
+//!    too. It lags behind the terminal and stays open after an interrupt, so it
+//!    counts only while agy's footer does not say the opposite. When the footer
+//!    goes on saying so, the turn was interrupted.
 //! 2. **Otherwise the screen content**: the visible text, with spinner glyphs
 //!    and clock / elapsed-time digits masked ([`crate::screen::mask_volatile`]),
 //!    must have changed — a repaint changes nothing.
@@ -27,13 +32,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use dashmap::DashMap;
-use otto_core::domain::{Session, SessionStatus};
+use otto_core::domain::{Session, SessionKind, SessionStatus};
 use otto_core::Id;
 use otto_pty::PtyHandle;
 use otto_state::SessionsRepo;
 
+use super::child_agents::{with_children, AgentsRunning, ChildProbe, Settle, CHILD_SETTLE};
 use super::{read_tail, SessionManager, REAP_UNRESUMABLE_GRACE, WORKING_WINDOW};
-use crate::screen::{awaits_approval, blank_row_print, screen_prints};
+use crate::attention::{Waiting, WaitingKind};
+use crate::screen::{
+    agy_shows_command, agy_turn_runs, awaits_approval, blank_row_print, closing_question,
+    screen_prints,
+};
 #[cfg(test)]
 use crate::screen::{busy_prints, row_prints};
 
@@ -68,6 +78,10 @@ const RESIZE_SETTLE: Duration = Duration::from_secs(4);
 /// parseable message (one huge tool result) is "unknown", never "idle".
 const STATUS_TAIL_BYTES: u64 = 64 * 1024;
 
+/// How much a rollout may grow between two looks and still be read whole: one
+/// line can hold the output of a command, and must not hide the turn's mark.
+const CODEX_GROWTH_BYTES: u64 = 1024 * 1024;
+
 /// How often a session whose transcript is not located yet (codex mints its
 /// id a few seconds after spawn) retries the lookup.
 const LOCATE_RETRY: Duration = Duration::from_secs(60);
@@ -75,7 +89,35 @@ const LOCATE_RETRY: Duration = Duration::from_secs(60);
 /// When a session's PTY has printed zero new bytes since the last tick, back
 /// off `TranscriptProbe`'s `spawn_blocking` + `stat()` cadence to 10 s instead
 /// of hitting the filesystem every 2 s for dozens of quiet sessions.
-const QUIET_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const QUIET_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// A turn end reaches the transcript and Otto's hook together. A hook this much
+/// newer than the transcript's own turn mark is about a turn the file never
+/// got (Claude moved to another one, e.g. with its own `/resume`), so its
+/// question is an old one.
+const QUESTION_HOOK_LAG: Duration = Duration::from_secs(10);
+
+/// The time of one tick, on the clock the terminal uses and on the files'.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Clock {
+    pub now: Instant,
+    pub wall: SystemTime,
+}
+
+impl Clock {
+    fn read() -> Self {
+        Self {
+            now: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    /// The moment `wall` was, as an [`Instant`]. Now, for a time to come.
+    fn instant_of(self, wall: SystemTime) -> Instant {
+        let ago = self.wall.duration_since(wall).unwrap_or_default();
+        self.now.checked_sub(ago).unwrap_or(self.now)
+    }
+}
 
 /// A turn verdict and the moment it was true.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,20 +126,41 @@ pub(super) struct TurnMark {
     pub at: Instant,
 }
 
-/// The per-session turn marks the agent hooks leave (see
+/// What the agent hooks said about one session.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HookMarks {
+    pub turn: Option<TurnMark>,
+    /// Claude's session id since its last `/clear`, which starts a new
+    /// transcript. The row keeps the id it was started with.
+    pub cleared_to: Option<String>,
+}
+
+/// The per-session marks the agent hooks leave (see
 /// [`SessionManager::note_claude_hook`]); read by the status task.
-pub(super) type TurnMarks = Arc<DashMap<Id, TurnMark>>;
+pub(super) type TurnMarks = Arc<DashMap<Id, HookMarks>>;
 
 impl SessionManager {
     /// A Claude Code hook for `id` arrived (`/ingest/claude`):
     /// `UserPromptSubmit` opens a turn, `Stop` closes it. Other events say
     /// nothing about the turn boundary (`PostToolUse` can land after `Stop`
-    /// on the wire, `Notification` is mid-turn) and are ignored.
-    pub fn note_claude_hook(&self, id: &Id, event: &str) {
+    /// on the wire, `Notification` is mid-turn) and are ignored, except the
+    /// `SessionStart` of a `/clear`, which names the new transcript. Any other
+    /// `SessionStart` may come from a `claude` the agent itself ran: it
+    /// inherits the ingest token.
+    pub fn note_claude_hook(&self, id: &Id, payload: &serde_json::Value) {
+        let field = |key: &str| payload[key].as_str().unwrap_or_default();
+        let event = field("hook_event_name");
         if let Some(open) = claude_hook_turn(event) {
-            let at = Instant::now();
-            self.turn_marks.insert(id.clone(), TurnMark { open, at });
+            self.note_turn(id, open);
+        } else if event == "SessionStart" && field("source") == "clear" {
+            let to = field("session_id").to_string();
+            self.turn_marks.entry(id.clone()).or_default().cleared_to = Some(to);
         }
+    }
+
+    fn note_turn(&self, id: &Id, open: bool) {
+        let at = Instant::now();
+        self.turn_marks.entry(id.clone()).or_default().turn = Some(TurnMark { open, at });
     }
 
     /// A Codex `notify` payload for `id` arrived (`/ingest/codex`):
@@ -105,9 +168,7 @@ impl SessionManager {
     /// notify, so the next input or the rollout re-opens it.
     pub fn note_codex_notify(&self, id: &Id, kind: &str) {
         if kind == "agent-turn-complete" {
-            let at = Instant::now();
-            let mark = TurnMark { open: false, at };
-            self.turn_marks.insert(id.clone(), mark);
+            self.note_turn(id, false);
         }
     }
 }
@@ -130,21 +191,28 @@ pub(super) fn newer(hook: Option<TurnMark>, transcript: Option<TurnMark>) -> Opt
     }
 }
 
+/// Whether a question written at `asked` belongs to the last turn the agent's
+/// hooks reported ([`QUESTION_HOOK_LAG`]).
+fn question_is_current(hook: Option<TurnMark>, asked: Instant) -> bool {
+    hook.is_none_or(|h| h.at.saturating_duration_since(asked) < QUESTION_HOOK_LAG)
+}
+
 /// The newest turn mark ([`newer`]) as "is the turn open?"
-/// (`None` = unknown). A CLOSED verdict is void once input reached the PTY
-/// after it when `input_reopens` (codex: no hook announces the next turn);
+/// (`None` = unknown). A CLOSED verdict is void once Enter reached the PTY
+/// after it when `enter_reopens` (codex: no hook announces the next turn, and
+/// after its `/new` the rollout Otto follows does not either);
 /// an OPEN one is void once nothing renewed it for [`REAP_UNRESUMABLE_GRACE`]
 /// (the idle sweep's freshness bound for the same record).
 pub(super) fn effective_turn(
     mark: Option<TurnMark>,
-    last_input: Option<Instant>,
-    input_reopens: bool,
+    last_enter: Option<Instant>,
+    enter_reopens: bool,
     now: Instant,
 ) -> Option<bool> {
     let mark = mark?;
     if mark.open {
         (now.saturating_duration_since(mark.at) < REAP_UNRESUMABLE_GRACE).then_some(true)
-    } else if input_reopens && last_input.is_some_and(|i| i > mark.at) {
+    } else if enter_reopens && last_enter.is_some_and(|i| i > mark.at) {
         None
     } else {
         Some(false)
@@ -223,6 +291,10 @@ pub(super) struct ScreenTracker {
     pub busy_at: Option<Instant>,
     prev_changed: bool,
     pub awaiting_approval: bool,
+    /// Whether agy's footer says that a turn runs ([`crate::screen::agy_turn_runs`]).
+    pub turn_runs: Option<bool>,
+    /// Whether agy shows a command of its own ([`crate::screen::agy_shows_command`]).
+    pub shows_command: bool,
 }
 
 impl ScreenTracker {
@@ -273,6 +345,12 @@ impl ScreenTracker {
         self.busy = Some(busy);
     }
 
+    /// What agy's screen says about its turn and its commands.
+    pub fn read_agy(&mut self, rows: &[String]) {
+        self.turn_runs = agy_turn_runs(rows);
+        self.shows_command = agy_shows_command(rows);
+    }
+
     /// A tick with no new bytes: nothing changed on screen.
     pub fn quiet_tick(&mut self) {
         self.prev_changed = false;
@@ -283,9 +361,9 @@ impl ScreenTracker {
 /// cached byte offset when the file appends rather than re-reading 64 KiB.
 pub(super) struct TranscriptProbe {
     family: String,
-    session: Session,
+    pub session: Session,
     roots: otto_transcript::roots::TranscriptRoots,
-    repo: SessionsRepo,
+    pub repo: SessionsRepo,
     path: Option<PathBuf>,
     next_locate: Instant,
     last_probe: Option<Instant>,
@@ -293,13 +371,76 @@ pub(super) struct TranscriptProbe {
     /// File length at last probe (combined with `mtime` to skip unchanged files).
     file_len: u64,
     /// Complete-line byte offset already folded; subsequent appends read only
-    /// `offset..file_len` (bounded to `STATUS_TAIL_BYTES`).
+    /// `offset..file_len` (bounded, see [`Self::mark`]).
     offset: u64,
     mark: Option<TurnMark>,
+    /// The question the last closed turn ended with, and when it was written.
+    /// Read from the transcript, so it is known again after a restart.
+    pub question: Option<(String, Instant)>,
 }
 
 impl TranscriptProbe {
-    async fn mark(&mut self, pty_moved: bool, now: Instant) -> Option<TurnMark> {
+    fn new(
+        family: String,
+        session: Session,
+        repo: SessionsRepo,
+        roots: otto_transcript::roots::TranscriptRoots,
+    ) -> Self {
+        Self {
+            family,
+            session,
+            roots,
+            repo,
+            path: None,
+            next_locate: Instant::now(),
+            last_probe: None,
+            mtime: None,
+            file_len: 0,
+            offset: 0,
+            mark: None,
+            question: None,
+        }
+    }
+
+    /// Catch up with the agent's hooks before a [`Self::mark`]. Only Claude
+    /// moves to another transcript on `/clear`; from another CLI's session the
+    /// hook is not its own.
+    fn heed(&mut self, hooks: &HookMarks, now: Instant) {
+        let cleared_to = hooks.cleared_to.as_ref();
+        if let Some(to) = cleared_to.filter(|_| self.family == "claude") {
+            if self.session.provider_session_id.as_ref() != Some(to) {
+                self.session.provider_session_id = Some(to.clone());
+                self.forget_file();
+                self.next_locate = now;
+            }
+        }
+        // The new file appears with the first prompt: a turn mark newer than
+        // the last lookup is worth another one before [`LOCATE_RETRY`] is up.
+        let moved = |t: TurnMark| t.at + LOCATE_RETRY > self.next_locate;
+        if self.path.is_none() && hooks.turn.is_some_and(moved) {
+            self.next_locate = now;
+        }
+    }
+
+    fn forget_file(&mut self) {
+        self.path = None;
+        self.mtime = None;
+        self.file_len = 0;
+        self.offset = 0;
+        self.mark = None;
+        self.question = None;
+        self.last_probe = None;
+    }
+
+    /// The next [`Self::mark`] reads the file, and looks for it first when it is
+    /// not found yet.
+    fn look_now(&mut self, now: Instant) {
+        self.next_locate = self.next_locate.min(now);
+        self.last_probe = None;
+    }
+
+    async fn mark(&mut self, pty_moved: bool, clock: Clock) -> Option<TurnMark> {
+        let now = clock.now;
         if self.path.is_none() {
             if now < self.next_locate {
                 return None;
@@ -319,6 +460,12 @@ impl TranscriptProbe {
         let seen_mtime = self.mtime;
         let seen_len = self.file_len;
         let seen_offset = self.offset;
+        let codex = self.family == "codex";
+        let growth = if codex {
+            CODEX_GROWTH_BYTES
+        } else {
+            STATUS_TAIL_BYTES
+        };
         let probe = tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
             let meta = std::fs::metadata(&path).ok()?;
@@ -328,15 +475,14 @@ impl TranscriptProbe {
                 return Some((mtime, len, seen_offset, None, false));
             }
             // Append-only fast path: read only newly appended bytes when the
-            // delta fits within `STATUS_TAIL_BYTES`; fall back to full tail
+            // delta fits within `growth`; fall back to full tail
             // read on initial probe, truncation, or oversized jump.
             let (tail, next_offset, incremental) =
-                if seen_offset > 0 && len > seen_offset && (len - seen_offset) <= STATUS_TAIL_BYTES
-                {
+                if seen_offset > 0 && len > seen_offset && (len - seen_offset) <= growth {
                     let mut file = std::fs::File::open(&path).ok()?;
                     file.seek(SeekFrom::Start(seen_offset)).ok()?;
                     let mut buf = Vec::with_capacity((len - seen_offset) as usize);
-                    file.take(STATUS_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+                    file.take(growth).read_to_end(&mut buf).ok()?;
                     let complete_len = buf
                         .iter()
                         .rposition(|&b| b == b'\n')
@@ -347,7 +493,13 @@ impl TranscriptProbe {
                         return Some((mtime, len, seen_offset, None, true));
                     }
                     buf.truncate(complete_len);
-                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let mut text = String::from_utf8_lossy(&buf).into_owned();
+                    // Codex names the turn, and asks its multiple-choice
+                    // question, on lines before the one that ends the turn.
+                    let ends = |m: &&str| text.contains(m);
+                    if codex && ["\"task_complete\"", "\"turn_aborted\""].iter().any(ends) {
+                        text = read_tail(&path, STATUS_TAIL_BYTES).unwrap_or(text);
+                    }
                     (Some(text), seen_offset + complete_len as u64, true)
                 } else {
                     let tail = read_tail(&path, STATUS_TAIL_BYTES).ok();
@@ -363,28 +515,27 @@ impl TranscriptProbe {
         .ok()
         .flatten();
         let Some((mtime, len, next_offset, tail, incremental)) = probe else {
-            // Gone (a `/clear` rotates claude's file): locate again later.
-            (
-                self.path,
-                self.mtime,
-                self.file_len,
-                self.offset,
-                self.mark,
-                self.last_probe,
-            ) = (None, None, 0, 0, None, None);
+            // Gone: locate again later.
+            self.forget_file();
             return None;
         };
         self.mtime = Some(mtime);
         self.file_len = len;
         self.offset = next_offset;
         if let Some(tail) = tail {
-            let at = Instant::now()
-                .checked_sub(mtime.elapsed().unwrap_or_default())
-                .unwrap_or_else(Instant::now);
+            let at = clock.instant_of(mtime);
             let parsed = otto_transcript::turn::tail_open(&self.family, &tail)
                 .map(|open| TurnMark { open, at });
+            let question = match parsed {
+                Some(TurnMark { open: true, .. }) => None,
+                _ => otto_transcript::turn::tail_question(&self.family, &tail),
+            };
             if parsed.is_some() || !incremental {
                 self.mark = parsed;
+            }
+            // A Codex turn longer than the window ends without a `parsed` mark.
+            if parsed.is_some() || !incremental || question.is_some() {
+                self.question = question.map(|q| (q, at));
             }
         }
         self.mark
@@ -426,22 +577,236 @@ impl TranscriptProbe {
     }
 }
 
+/// What one tick read from the terminal, apart from its text.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reading {
+    pub current: SessionStatus,
+    /// It printed something since the last tick.
+    pub moved: bool,
+    pub last_input: Option<Instant>,
+    pub last_enter: Option<Instant>,
+    pub quiet_for: Duration,
+    pub burst: bool,
+    pub touched: bool,
+}
+
+/// What one tick decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Verdict {
+    pub status: SessionStatus,
+    /// The status without the children.
+    pub own: SessionStatus,
+    pub agents: AgentsRunning,
+}
+
+/// What one look at the files said.
+struct Look {
+    /// The child agents that work.
+    working: usize,
+    /// agy goes on by itself when its own command is over.
+    waits: bool,
+    /// The session's own turn.
+    mark: Option<TurnMark>,
+}
+
+impl Look {
+    fn busy(&self) -> usize {
+        self.working + usize::from(self.waits)
+    }
+}
+
+/// Decides the status of one process, tick by tick.
+pub(super) struct Judge {
+    pub transcript: Option<TranscriptProbe>,
+    pub children: Option<ChildProbe>,
+    enter_reopens: bool,
+    /// agy: since when its footer rests although the transcript's turn is open.
+    cut_at: Option<Instant>,
+    /// An open mark already outlived [`OPEN_TURN_SILENCE`]: ignored from then
+    /// on, so a later stray repaint cannot revive it (a flap every repaint).
+    spent_open: Option<Instant>,
+    settle: Settle,
+    /// The session's own status while only its children keep it `Working`.
+    held: Option<SessionStatus>,
+}
+
+impl Judge {
+    pub fn new(
+        family: &str,
+        transcript: Option<TranscriptProbe>,
+        children: Option<ChildProbe>,
+    ) -> Self {
+        Self {
+            transcript,
+            children,
+            enter_reopens: family != "claude",
+            cut_at: None,
+            spent_open: None,
+            settle: Settle::of(family),
+            held: None,
+        }
+    }
+
+    async fn look(
+        &mut self,
+        r: &Reading,
+        screen: &ScreenTracker,
+        hooks: &HookMarks,
+        clock: Clock,
+    ) -> Look {
+        let now = clock.now;
+        let transcript = match self.transcript.as_mut() {
+            Some(p) => {
+                p.heed(hooks, now);
+                p.mark(r.moved, clock).await
+            }
+            None => None,
+        };
+        let working = match self.children.as_mut() {
+            Some(c) => {
+                let path = self.transcript.as_ref().and_then(|t| t.path.clone());
+                c.working(path, r, clock).await
+            }
+            None => 0,
+        };
+        let own = self.children.as_ref().and_then(|c| c.own);
+        // agy writes nothing about an interrupt: the last step stays open, and a
+        // command goes on without agy waiting for it. The end of a normal turn
+        // can be on the screen a moment before it is in the transcript.
+        let rests = screen.turn_runs == Some(false);
+        let cut = rests && own.is_some_and(|t| t.open);
+        self.cut_at = cut.then(|| self.cut_at.unwrap_or(now));
+        let cut_at = self.cut_at;
+        let cut = cut_at.is_some_and(|t| now.saturating_duration_since(t) >= CHILD_SETTLE);
+        let waits = own.is_some_and(|t| {
+            let goes_on = !t.open && (t.timer || screen.shows_command);
+            t.waits && (goes_on || !rests)
+        });
+        let own = own.map(|t| TurnMark {
+            open: t.open && !cut,
+            at: clock.instant_of(t.at),
+        });
+        let agrees = |m: &TurnMark| screen.turn_runs.is_none_or(|runs| runs == m.open);
+        let transcript = transcript.or(own.filter(agrees));
+        Look {
+            working,
+            waits,
+            mark: newer(hooks.turn, transcript),
+        }
+    }
+
+    /// The status without the children.
+    fn own(
+        &mut self,
+        r: &Reading,
+        screen: &ScreenTracker,
+        mark: Option<TurnMark>,
+        now: Instant,
+    ) -> SessionStatus {
+        let spent = self.spent_open;
+        let mark = mark.filter(|m| !(m.open && Some(m.at) == spent));
+        if let Some(m) = mark.filter(|m| m.open && r.quiet_for >= OPEN_TURN_SILENCE) {
+            self.spent_open = Some(m.at);
+        }
+        let held = self.held.filter(|_| r.current == SessionStatus::Working);
+        let age = |t: Instant| now.saturating_duration_since(t);
+        classify(&Observation {
+            current: held.unwrap_or(r.current),
+            turn: effective_turn(mark, r.last_enter, self.enter_reopens, now),
+            awaiting_approval: screen.awaiting_approval,
+            quiet_for: r.quiet_for,
+            content_age: screen.changed_at.map(age),
+            burst: r.burst,
+            busy_age: screen.busy_at.map(age),
+            touched: r.touched,
+        })
+    }
+
+    pub async fn decide(
+        &mut self,
+        r: &Reading,
+        screen: &ScreenTracker,
+        hooks: &HookMarks,
+        clock: Clock,
+    ) -> Verdict {
+        use SessionStatus::Working;
+        let now = clock.now;
+        let mut look = self.look(r, screen, hooks, clock).await;
+        let mut own = self.own(r, screen, look.mark, now);
+        // About to leave Working. What the answer rests on may be some seconds
+        // old, or not found yet: look again first, whatever the pauses say.
+        if r.current == Working && own != Working && look.busy() == 0 {
+            if let Some(p) = self.transcript.as_mut() {
+                p.look_now(now);
+            }
+            if let Some(c) = self.children.as_mut() {
+                c.look_now();
+            }
+            look = self.look(r, screen, hooks, clock).await;
+            own = self.own(r, screen, look.mark, now);
+        }
+        let (busy, own_turn) = (look.busy(), own == Working);
+        let settling = self.settle.observe(busy, own_turn, now);
+        let asks = screen.awaiting_approval;
+        let status = with_children(own, r.current, asks, busy, settling);
+        self.held = (status != own).then_some(own);
+        let shown = if own_turn || asks { 0 } else { look.working };
+        Verdict {
+            status,
+            own,
+            agents: AgentsRunning {
+                working: busy,
+                shown,
+                command: look.waits && !own_turn && !asks,
+            },
+        }
+    }
+}
+
 /// One status task's classifier state (see the module doc).
 pub(super) struct StatusClassifier {
     id: Id,
     handle: Arc<PtyHandle>,
     marks: TurnMarks,
-    input_reopens: bool,
+    judge: Judge,
+    agents: AgentsRunning,
     interactive_agent: bool,
     screen: ScreenTracker,
+    /// The CLI's replies are only read from the screen
+    /// ([`crate::screen::closing_question`]).
+    asks_on_screen: bool,
+    /// The last sampled rows, until an idle tick reads the question in them.
+    unread_rows: Option<Vec<String>>,
+    screen_question: Option<String>,
+    /// What this tick's session waits on its owner for.
+    waiting: Option<Waiting>,
+    family: String,
     seen_rev: Option<u64>,
-    transcript: Option<TranscriptProbe>,
-    /// An open mark already outlived [`OPEN_TURN_SILENCE`]: ignored from then
-    /// on, so a later stray repaint cannot revive it (a flap every repaint).
-    spent_open: Option<Instant>,
     /// Re-adopted after a daemon restart: it may be mid-work with no new
     /// input, so its output counts from the first tick ([`Observation::touched`]).
     adopted: bool,
+}
+
+/// The CLI families that tell Otto when a turn starts or ends (module docs, 1).
+fn reports_turns(family: &str) -> bool {
+    matches!(family, "claude" | "codex")
+}
+
+impl SessionManager {
+    /// How `session`'s working / idle is known: `"turns"` when its agent
+    /// reports them, `"screen"` when Otto only sees the terminal go quiet.
+    /// `None` for a session that is no agent (a shell, a connection).
+    pub fn status_source(&self, session: &Session) -> Option<&'static str> {
+        let family = self.cli_family(&session.provider);
+        if session.kind != SessionKind::Agent || family == "shell" {
+            return None;
+        }
+        Some(if reports_turns(&family) {
+            "turns"
+        } else {
+            "screen"
+        })
+    }
 }
 
 impl StatusClassifier {
@@ -455,42 +820,77 @@ impl StatusClassifier {
     ) -> Self {
         manager.turn_marks.remove(&session.id);
         let family = manager.cli_family(&session.provider);
-        let transcript = matches!(family.as_str(), "claude" | "codex").then(|| TranscriptProbe {
-            roots: manager.transcript_roots_for(session),
-            session: session.clone(),
-            repo: manager.repo.clone(),
-            path: None,
-            next_locate: Instant::now(),
-            last_probe: None,
-            mtime: None,
-            file_len: 0,
-            offset: 0,
-            mark: None,
-            family: family.clone(),
+        let transcript = reports_turns(&family).then(|| {
+            TranscriptProbe::new(
+                family.clone(),
+                session.clone(),
+                manager.repo.clone(),
+                manager.transcript_roots_for(session),
+            )
         });
+        let children = manager.child_probe(&family, session, &handle, adopted);
         Self {
             id: session.id.clone(),
             handle,
             marks: Arc::clone(&manager.turn_marks),
-            input_reopens: family != "claude",
+            judge: Judge::new(&family, transcript, children),
+            agents: AgentsRunning::default(),
             interactive_agent: crate::attention::attention_wanted(session) && family != "shell",
             screen: ScreenTracker::default(),
+            asks_on_screen: matches!(family.as_str(), "agy" | "grok" | "opencode"),
+            unread_rows: None,
+            screen_question: None,
+            waiting: None,
+            family,
             seen_rev: None,
-            transcript,
-            spent_open: None,
             adopted,
         }
     }
 
-    pub(super) fn awaiting_approval(&self) -> bool {
-        self.screen.awaiting_approval
+    /// What the session waits on its owner for, as of the last [`Self::next`].
+    pub(super) fn waiting(&self) -> Option<&Waiting> {
+        self.waiting.as_ref()
+    }
+
+    /// The session's child agents, as of the last [`Self::next`].
+    pub(super) fn agents(&self) -> AgentsRunning {
+        self.agents
+    }
+
+    /// An approval dialog, else the question an idle agent ended its turn
+    /// with. `own` is its status without its children: the question is open
+    /// while they work.
+    fn waits_on(&mut self, own: SessionStatus, hook: Option<TurnMark>) -> Option<Waiting> {
+        if self.screen.awaiting_approval {
+            return Some(Waiting {
+                kind: WaitingKind::Approval,
+                text: None,
+            });
+        }
+        if !self.interactive_agent || own != SessionStatus::Idle {
+            return None;
+        }
+        if let Some(rows) = self.unread_rows.take() {
+            self.screen_question = closing_question(&self.family, &rows);
+        }
+        let written = self.judge.transcript.as_ref();
+        let written = written.and_then(|p| p.question.as_ref());
+        let text = match written {
+            Some((q, at)) => question_is_current(hook, *at).then(|| q.clone()),
+            None => self.screen_question.clone(),
+        }?;
+        Some(Waiting {
+            kind: WaitingKind::Question,
+            text: Some(text),
+        })
     }
 
     /// This tick's status for a row that currently reads `current`. Samples
     /// the screen only when new bytes arrived since the last tick (one grid
     /// walk on the blocking pool), and the transcript only when it moved.
     pub async fn next(&mut self, current: SessionStatus) -> SessionStatus {
-        let now = Instant::now();
+        let clock = Clock::read();
+        let now = clock.now;
         let last_out = self.handle.last_output_at();
         let mut burst = false;
         let rev = self.handle.screen_revision();
@@ -501,6 +901,9 @@ impl StatusClassifier {
             let sample = tokio::task::spawn_blocking(move || h.screen_size_and_rows()).await;
             if let Ok((size, rows)) = sample {
                 self.screen.awaiting_approval = self.interactive_agent && awaits_approval(&rows);
+                if self.family == "agy" {
+                    self.screen.read_agy(&rows);
+                }
                 let settling = self
                     .handle
                     .last_resize_at()
@@ -508,43 +911,35 @@ impl StatusClassifier {
                 let (prints, busy) = screen_prints(&rows);
                 burst = self.screen.observe(size, prints, now, settling);
                 self.screen.observe_busy(busy, now);
+                if self.asks_on_screen && self.interactive_agent {
+                    self.unread_rows = Some(rows);
+                }
             }
         } else {
             self.screen.quiet_tick();
         }
-        let transcript = match self.transcript.as_mut() {
-            Some(p) => p.mark(pty_moved, now).await,
-            None => None,
-        };
-        let hook = self.marks.get(&self.id).map(|m| *m.value());
-        let spent = self.spent_open;
-        let mark = newer(hook, transcript).filter(|m| !(m.open && Some(m.at) == spent));
-        let quiet_for = last_out.elapsed();
-        if let Some(m) = mark.filter(|m| m.open && quiet_for >= OPEN_TURN_SILENCE) {
-            self.spent_open = Some(m.at);
-        }
+        let hooks = self.marks.get(&self.id).map(|m| m.clone());
+        let hooks = hooks.unwrap_or_default();
         let last_input = self.handle.last_input_at();
-        classify(&Observation {
+        let reading = Reading {
             current,
-            turn: effective_turn(mark, last_input, self.input_reopens, now),
-            awaiting_approval: self.screen.awaiting_approval,
-            quiet_for,
-            content_age: self
-                .screen
-                .changed_at
-                .map(|t| now.saturating_duration_since(t)),
+            moved: pty_moved,
+            last_input,
+            last_enter: self.handle.last_enter_at(),
+            quiet_for: last_out.elapsed(),
             burst,
-            busy_age: self
-                .screen
-                .busy_at
-                .map(|t| now.saturating_duration_since(t)),
             touched: self.adopted || last_input.is_some(),
-        })
+        };
+        let judge = &mut self.judge;
+        let verdict = judge.decide(&reading, &self.screen, &hooks, clock).await;
+        self.agents = verdict.agents;
+        self.waiting = self.waits_on(verdict.own, hooks.turn);
+        verdict.status
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use otto_core::domain::SessionStatus::{Idle, Running, Working};
 
@@ -674,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn status_classify_newer_turn_mark_wins_and_input_reopens_codex() {
+    fn status_classify_newer_turn_mark_wins_and_enter_reopens_codex() {
         let now = Instant::now();
         let t0 = now - Duration::from_secs(60);
         let t1 = now - Duration::from_secs(30);
@@ -697,12 +1092,12 @@ mod tests {
             Some(true)
         );
         assert_eq!(effective_turn(None, None, false, now), None);
-        // Typing after codex's turn-complete: unknown, the screen decides.
-        let typed = Some(now - Duration::from_secs(5));
-        assert_eq!(effective_turn(Some(closed_hook), typed, true, now), None);
-        // Claude announces its next turn itself: input does not void Stop.
+        // Enter after codex's turn-complete: unknown, the screen decides.
+        let enter = Some(now - Duration::from_secs(5));
+        assert_eq!(effective_turn(Some(closed_hook), enter, true, now), None);
+        // Claude announces its next turn itself: Enter does not void Stop.
         assert_eq!(
-            effective_turn(Some(closed_hook), typed, false, now),
+            effective_turn(Some(closed_hook), enter, false, now),
             Some(false)
         );
         // An open mark nothing renewed for the sweep's bound is stale.
@@ -869,6 +1264,207 @@ mod tests {
         let mut old = ScreenTracker::default();
         old.observe((80, 3), prints(&["$ ls", "a b", "$ "]), now, false);
         assert!(old.observe((80, 3), redrawn(), now, false));
+    }
+
+    pub(in crate::manager) async fn probe(family: &str, path: &std::path::Path) -> TranscriptProbe {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+        crate::test_tmp::keep_until_exit(dir);
+        let session = serde_json::from_value(serde_json::json!({
+            "id": "s", "workspace_id": "w", "kind": "agent", "provider": family, "title": "t",
+            "status": "idle", "cwd": "/tmp", "created_by": "u", "created_at": "2026-10-11T00:00:00Z",
+            "last_active_at": "2026-10-11T00:00:00Z", "archived": false, "meta": {}
+        }))
+        .unwrap();
+        TranscriptProbe {
+            path: Some(path.to_path_buf()),
+            ..TranscriptProbe::new(
+                family.into(),
+                session,
+                SessionsRepo::new(pool),
+                Default::default(),
+            )
+        }
+    }
+
+    /// A Codex session `psid` whose rollout under `sessions` is not found yet.
+    pub(in crate::manager) async fn unlocated_codex(
+        sessions: &std::path::Path,
+        psid: &str,
+    ) -> TranscriptProbe {
+        let mut p = probe("codex", sessions).await;
+        p.path = None;
+        p.session.provider_session_id = Some(psid.into());
+        p.roots.codex = vec![otto_transcript::roots::Root {
+            dir: sessions.to_path_buf(),
+            label: "codex".into(),
+            kind: otto_transcript::roots::RootKind::Default,
+        }];
+        p
+    }
+
+    /// A terminal whose status is judged every 2 s, on the test's clock.
+    pub(in crate::manager) struct Ticks {
+        pub judge: Judge,
+        pub screen: ScreenTracker,
+        pub status: SessionStatus,
+        zero: Clock,
+        /// The second of the last tick, input and change of the screen.
+        pub secs: u64,
+        pub input: Option<u64>,
+        /// The last key that is not Enter.
+        pub key: Option<u64>,
+        moved: Option<u64>,
+    }
+
+    impl Ticks {
+        /// `zero`: second 0 in the files.
+        pub fn new(judge: Judge, zero: SystemTime) -> Self {
+            Self {
+                judge,
+                screen: ScreenTracker::default(),
+                status: Idle,
+                zero: Clock {
+                    now: Instant::now() + Duration::from_secs(1),
+                    wall: zero,
+                },
+                secs: 0,
+                input: None,
+                key: None,
+                moved: None,
+            }
+        }
+
+        /// The tick at second `secs`; `moves`: the screen shows something new.
+        pub async fn tick(&mut self, secs: u64, moves: bool) -> Verdict {
+            self.secs = secs;
+            let now = self.zero.now + Duration::from_secs(secs);
+            let instant = |s: u64| self.zero.now + Duration::from_secs(s);
+            if moves {
+                self.moved = Some(secs);
+                self.screen.changed_at = Some(now);
+            }
+            let reading = Reading {
+                current: self.status,
+                moved: moves,
+                last_input: self.input.max(self.key).map(instant),
+                last_enter: self.input.map(instant),
+                quiet_for: Duration::from_secs(secs - self.moved.unwrap_or(0)),
+                burst: moves,
+                touched: self.input.is_some(),
+            };
+            let clock = Clock {
+                now,
+                wall: self.zero.wall + Duration::from_secs(secs),
+            };
+            let hooks = HookMarks::default();
+            let v = self.judge.decide(&reading, &self.screen, &hooks, clock);
+            let v = v.await;
+            self.status = v.status;
+            v
+        }
+    }
+
+    /// The probe reads only what was appended. Codex asks in one append and
+    /// closes the turn in a later one that names neither the turn's start nor
+    /// the question.
+    #[tokio::test]
+    async fn transcript_probe_keeps_a_codex_question_asked_before_the_last_append() {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let mut p = probe("codex", f.path()).await;
+        let clock = Clock::read();
+        let mut append = |v: serde_json::Value| writeln!(f, "{v}").unwrap();
+        let event = |p: serde_json::Value| serde_json::json!({"type": "event_msg", "payload": p});
+        let asked = |p: &TranscriptProbe| p.question.as_ref().map(|(q, _)| q.clone());
+        append(event(
+            serde_json::json!({"type": "task_started", "turn_id": "t"}),
+        ));
+        assert!(p.mark(true, clock).await.is_some_and(|m| m.open));
+        append(
+            serde_json::json!({"type": "response_item", "payload": {"type": "function_call",
+            "name": "request_user_input_async",
+            "arguments": r#"{"questions":[{"title":"Red or blue?","options":["Red","Blue"]}]}"#}}),
+        );
+        p.mark(true, clock).await;
+        assert_eq!(asked(&p), None, "the turn still runs");
+        append(event(
+            serde_json::json!({"type": "task_complete", "turn_id": "t",
+            "last_agent_message": "I've sent the question."}),
+        ));
+        assert!(p.mark(true, clock).await.is_some_and(|m| !m.open));
+        assert_eq!(asked(&p).as_deref(), Some("Red or blue?"));
+        // A line that says nothing about the turn keeps it, the next turn clears it.
+        append(event(serde_json::json!({"type": "token_count"})));
+        p.mark(true, clock).await;
+        assert_eq!(asked(&p).as_deref(), Some("Red or blue?"));
+        append(event(
+            serde_json::json!({"type": "task_started", "turn_id": "t2"}),
+        ));
+        p.mark(true, clock).await;
+        assert_eq!(asked(&p), None);
+    }
+
+    /// A `/clear` hook names Claude's new transcript. Any session can send that
+    /// hook, so it says nothing about a Codex one.
+    #[tokio::test]
+    async fn transcript_probe_follows_a_cleared_session_for_claude_only() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let cleared = HookMarks {
+            cleared_to: Some("sid-other".into()),
+            ..Default::default()
+        };
+        for (family, followed) in [("codex", None), ("claude", Some("sid-other"))] {
+            let mut p = probe(family, file.path()).await;
+            p.heed(&cleared, Instant::now());
+            assert_eq!(p.session.provider_session_id.as_deref(), followed);
+            assert_eq!(p.path.is_none(), followed.is_some(), "{family}");
+        }
+    }
+
+    /// The id in that hook becomes a file name: it must not leave the session's
+    /// own transcript folder.
+    #[tokio::test]
+    async fn transcript_probe_opens_no_file_outside_the_project_for_a_cleared_id() {
+        let config = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize("/tmp").unwrap();
+        let project = otto_transcript::roots::encode_cwd(&cwd.to_string_lossy());
+        let projects = config.path().join("projects");
+        std::fs::create_dir_all(projects.join(&project)).unwrap();
+        let own = projects.join(project).join("sid-new.jsonl");
+        std::fs::write(&own, "{}\n").unwrap();
+        std::fs::write(projects.join("outside.jsonl"), "{}\n").unwrap();
+        let absolute = projects.join("outside").to_string_lossy().into_owned();
+        for (id, opened) in [
+            ("sid-new", Some(own)),
+            ("../outside", None),
+            (absolute.as_str(), None),
+            ("", None),
+        ] {
+            let mut p = probe("claude", config.path()).await;
+            p.roots = otto_transcript::roots::TranscriptRoots::default()
+                .with_custom_claude_config_dir("test", config.path());
+            let cleared = HookMarks {
+                cleared_to: Some(id.into()),
+                ..Default::default()
+            };
+            p.heed(&cleared, Instant::now());
+            p.mark(true, Clock::read()).await;
+            assert_eq!(p.path, opened, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_question_from_a_transcript_the_agent_left_behind_is_stale() {
+        let asked = Instant::now();
+        let stop = |after| {
+            let at = asked + after;
+            Some(TurnMark { open: false, at })
+        };
+        assert!(question_is_current(None, asked), "a restart: no hook yet");
+        assert!(question_is_current(stop(Duration::from_secs(1)), asked));
+        // Claude moved to another file: later turns never reach this one.
+        assert!(!question_is_current(stop(QUESTION_HOOK_LAG), asked));
     }
 
     #[test]

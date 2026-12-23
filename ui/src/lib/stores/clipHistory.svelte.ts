@@ -74,78 +74,121 @@ function openDb(): Promise<IDBDatabase | null> {
   return dbPromise;
 }
 
+/** One change to the ring, applied to this window's copy at once and to the
+ *  stored one when it is written. */
+type RingOp = (ring: ClipEntry[]) => ClipEntry[];
+
+function readRing(stored: unknown): ClipEntry[] {
+  if (!Array.isArray(stored)) return [];
+  return stored
+    .filter(
+      (e): e is ClipEntry =>
+        !!e && typeof e.text === 'string' && typeof e.source === 'string' && typeof e.at === 'number',
+    )
+    .map((e) => ({ text: e.text, source: e.source, at: e.at, pinned: e.pinned === true }));
+}
+
+/** Tells Otto's other windows the stored ring changed. It carries no text: they
+ *  read the ring themselves. */
+function openChannel(): BroadcastChannel | null {
+  try {
+    return typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(DB_NAME);
+  } catch {
+    return null;
+  }
+}
+
 class ClipHistoryStore {
   entries: ClipEntry[] = $state.raw([]);
   enabled = $state(loadEnabled());
   private loaded: Promise<void> | null = null;
   private guard: (() => boolean) | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Changes made here and not written yet. */
+  private pending: RingOp[] = [];
+  private readSeq = 0;
+  private readonly channel = openChannel();
+
+  constructor() {
+    if (this.channel) this.channel.onmessage = () => { if (this.loaded) void this.read(); };
+    // The switch is one setting for every window (localStorage tells the others).
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('storage', (e) => {
+        if (e.key === ENABLED_KEY) this.followEnabled(e.newValue !== '0');
+      });
+    }
+  }
 
   /** Install a "don't record now" predicate (a masked DB tab is active). */
   setGuard(fn: (() => boolean) | null): void {
     this.guard = fn;
   }
 
-  /** Load the persisted ring once (cheap; called before the picker opens). */
+  /** Load the persisted ring once (cheap; called before the picker opens).
+   *  From then on the other windows' copies arrive by themselves. */
   load(): Promise<void> {
-    if (this.loaded) return this.loaded;
-    this.loaded = (async () => {
-      const db = await openDb();
-      if (!db) return;
-      const stored = await new Promise<unknown>((resolve) => {
-        try {
-          const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(RING_KEY);
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => resolve(null);
-        } catch {
-          resolve(null);
-        }
-      });
-      if (!Array.isArray(stored)) return;
-      const disk = stored.filter(
-        (e): e is ClipEntry =>
-          !!e && typeof e.text === 'string' && typeof e.source === 'string' && typeof e.at === 'number',
-      );
-      // Copies made before the load finished are newer — merge them on top.
-      let ring = disk.map((e) => ({ ...e, pinned: e.pinned === true }));
-      for (const e of [...this.entries].reverse()) ring = pushClip(ring, e.text, e.source, e.at);
-      this.entries = ring;
-    })();
-    return this.loaded;
+    return (this.loaded ??= this.read());
+  }
+
+  /** The stored ring with this window's unwritten changes on top. */
+  private async read(): Promise<void> {
+    const seq = ++this.readSeq;
+    const db = await openDb();
+    if (!db) return;
+    const stored = await new Promise<unknown>((resolve) => {
+      try {
+        const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(RING_KEY);
+        req.onsuccess = () => resolve(req.result ?? []);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (seq !== this.readSeq || !Array.isArray(stored) || !this.enabled) return;
+    this.entries = this.pending.reduce((ring, op) => op(ring), readRing(stored));
+  }
+
+  private change(op: RingOp): void {
+    this.entries = op([...this.entries]);
+    this.pending.push(op);
+    this.scheduleSave();
   }
 
   /** Record a copy made in Otto. No-op when disabled or guarded. */
   record(text: string, source: string): void {
     if (!this.enabled || !text.trim()) return;
     if (this.guard?.()) return;
-    this.entries = pushClip(this.entries, text, source, Date.now());
+    const at = Date.now();
+    this.change((ring) => pushClip(ring, text, source, at));
     void this.load();
-    this.scheduleSave();
   }
 
   remove(text: string): void {
-    this.entries = this.entries.filter((e) => e.text !== text);
-    this.scheduleSave();
+    this.change((ring) => ring.filter((e) => e.text !== text));
   }
 
   /** Clear every unpinned entry. */
   clear(): void {
-    this.entries = this.entries.filter((e) => e.pinned);
-    this.scheduleSave();
+    this.change((ring) => ring.filter((e) => e.pinned));
   }
 
   setEnabled(on: boolean): void {
-    this.enabled = on;
+    this.followEnabled(on);
     try {
       localStorage.setItem(ENABLED_KEY, on ? '1' : '0');
     } catch {
       /* preference only */
     }
-    if (!on) {
-      // Off means off: nothing copied earlier stays on disk either.
-      this.entries = [];
-      this.scheduleSave();
-    }
+    // Off means off: nothing copied earlier stays on disk either.
+    if (!on) this.change(() => []);
+  }
+
+  /** The switch as it now stands, turned here or in another window. */
+  private followEnabled(on: boolean): void {
+    this.enabled = on;
+    if (on) return;
+    this.entries = [];
+    this.pending = []; // a copy not written yet must not come back
   }
 
   private scheduleSave(): void {
@@ -156,12 +199,29 @@ class ClipHistoryStore {
     }, 500);
   }
 
+  /** Apply this window's changes to the stored ring, in one transaction: a copy
+   *  another window wrote meanwhile stays. */
   private async save(): Promise<void> {
     const db = await openDb();
-    if (!db) return;
-    const snapshot = $state.snapshot(this.entries);
+    if (!db) { // nowhere to write: the ring lives as long as this window
+      this.pending = [];
+      return;
+    }
+    const ops = [...this.pending]; // a copy made during the write is the next save's
+    if (ops.length === 0) return;
     try {
-      db.transaction(STORE, 'readwrite').objectStore(STORE).put(snapshot, RING_KEY);
+      const tx = db.transaction(STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      const req = store.get(RING_KEY);
+      req.onsuccess = () => {
+        const ring = ops.reduce((r, op) => op(r), readRing(req.result));
+        store.put(ring, RING_KEY);
+      };
+      tx.oncomplete = () => {
+        this.pending = this.pending.filter((op) => !ops.includes(op));
+        this.channel?.postMessage('changed');
+        void this.read();
+      };
     } catch {
       /* storage blocked — the in-memory ring still works this session */
     }

@@ -114,10 +114,11 @@ impl Drop for Capture {
 /// The recap archive store under `<data dir>/room-recaps`, opened once.
 pub async fn store(ctx: &dyn RoomsCtx) -> Result<Arc<Store>> {
     let root = ctx.data_dir().join("room-recaps");
+    let cue = ctx.owner_cue();
     ctx.rooms()
         .recaps
         .get_or_try_init(|| async move {
-            tokio::task::spawn_blocking(move || Store::open(root).map(Arc::new))
+            tokio::task::spawn_blocking(move || Store::open_with(root, cue).map(Arc::new))
                 .await
                 .map_err(|e| Error::Internal(e.to_string()))?
         })

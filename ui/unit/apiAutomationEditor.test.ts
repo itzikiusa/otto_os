@@ -8,7 +8,7 @@ function editor(apiClient: Record<string, unknown>) {
   return componentFunctions(new URL('../src/modules/api/AutomationEditor.svelte',import.meta.url),
     ['run','startRun','save','remove'], {
       apiClient,automation:{id:'a',name:'A'},automationId:'a',canEdit:true,
-      steps:[{request_id:'r',extract:[],assertions:[]}],dirty:true,savedSteps,
+      steps:[{request_id:'r',extract:[],assertions:[]}],dirty:true,savedSteps,saving:false,basis:'',loadedFor:'a',changedElsewhere:false,
       preparing:false,disposed:false,validateExtractions:()=>true,
       toasts:{success(){}},datasetText:'',datasetError:'',environmentId:'',
       stopOnFailure:false,NO_ENV_SENTINEL:'none',req:()=>({url:'https://test.invalid'}),

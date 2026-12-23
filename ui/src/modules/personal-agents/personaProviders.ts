@@ -1,6 +1,6 @@
 // Which agent CLIs can run a personal agent. A persona (its instructions,
 // rules, team and personality) reaches the CLI as a context file handed over
-// for one launch (pi: `--append-system-prompt` + `--skill`); Gemini (and a
+// for one launch (pi: `--append-system-prompt` + `--skill`); Muse (and a
 // custom CLI) have no such mechanism, so the daemon refuses them (`otto_context::materialize::delivers_context`,
 // `personal_agents_engine::persona_provider`). Keep the list in step.
 

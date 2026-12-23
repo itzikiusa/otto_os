@@ -19,7 +19,7 @@ function analysisTab(getAnalysis: (id: string) => Promise<any>) {
   } };
   const toasts: string[] = [];
   const state = componentFunctions(new URL('../src/modules/product/AnalysisTab.svelte', import.meta.url),
-    ['selectHistory', 'selectRun', 'retrySelect', 'clearPoll', 'isTerminal', 'startPolling'], {
+    ['selectRun', 'retrySelect', 'clearPoll', 'isTerminal', 'startPolling'], {
       activeId: null, activeDetail: null, detailLoading: false, detailError: null,
       viewGeneration: 0, readSequence: 0, pollTimer: null, polling: false, pollStartedAt: 0,
       pollFailures: 0, lastPollError: null, pollStopped: null,
@@ -37,7 +37,7 @@ test('a past run that fails to load shows inline (no toast) and re-picking it re
     if (calls === 1) throw new Error('daemon unreachable');
     return { analysis: { id, status: 'done' } };
   });
-  await state.selectHistory({ id: 'R1' });
+  await state.selectRun('R1');
   assert.equal(state.detailError, 'daemon unreachable');
   assert.equal(state.detailLoading, false);
   assert.equal(state.activeDetail, null);
@@ -52,7 +52,7 @@ test('a past run that fails to load shows inline (no toast) and re-picking it re
   assert.equal((state.activeDetail as { analysis: { id: string } } | null)?.analysis.id, 'R1');
 
   // Once loaded, re-picking the same run is a no-op.
-  await state.selectHistory({ id: 'R1' });
+  await state.selectRun('R1');
   assert.equal(calls, 2);
 });
 

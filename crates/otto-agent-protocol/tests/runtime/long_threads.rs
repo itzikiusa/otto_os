@@ -167,7 +167,7 @@ async fn closed_threads_beyond_the_inbox_are_searchable_and_do_not_block_creatio
             workspace_id: workspaces[0].clone(),
             title: id.clone(),
             cwd: cwd.into(),
-            provider: RuntimeProvider::Gemini,
+            provider: RuntimeProvider::Muse,
             model: None,
             access_mode: RuntimeAccessMode::ApprovalRequired,
             created_by: owner.clone(),

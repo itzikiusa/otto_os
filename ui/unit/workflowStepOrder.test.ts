@@ -199,7 +199,9 @@ test('runtimeChildStatus maps live runtime session states into step-list words',
   assert.equal(runtimeChildStatus(rtSession('a', { status: 'working' })), 'running');
   assert.equal(runtimeChildStatus(rtSession('a', { status: 'starting' })), 'running');
   assert.equal(runtimeChildStatus(rtSession('a', { status: 'awaiting_permission' })), 'needs_you');
-  assert.equal(runtimeChildStatus(rtSession('a', { status: 'idle', background_tasks: [{ id: 'bg', label: 'cmd', kind: 'command', started_at: at(0) }] })), 'running');
+  const left = (kind: 'agent' | 'command') => rtSession('a', { status: 'idle', last_turn_status: 'completed', background_tasks: [{ id: 'bg', label: 'x', kind, started_at: at(0) }] });
+  assert.equal(runtimeChildStatus(left('agent')), 'running');
+  assert.equal(runtimeChildStatus(left('command')), 'success', 'a server it left running is no work');
   assert.equal(runtimeChildStatus(rtSession('a', { status: 'idle', last_turn_status: 'completed' })), 'success');
   assert.equal(runtimeChildStatus(rtSession('a', { status: 'idle', last_turn_status: 'failed' })), 'error');
   assert.equal(runtimeChildStatus(rtSession('a', { status: 'idle', last_turn_status: 'interrupted' })), 'skipped');
@@ -507,7 +509,7 @@ test('groupLoopRounds groups a review-fix loop by round, nests each review’s r
     ...Array.from({ length: 9 }, (_, i) => ({ id: `rev-3.${i}`, label: `Lens ${i + 1}`, provider: 'codex', status: 'success' as const, note: '2 findings', thread_id: `t3-${i}` })),
     { id: 'rev-3.9', label: 'Security · Claude', provider: 'claude', status: 'running' as const, started_at: at(8), thread_id: 't3-9' },
     { id: 'rev-3.10', label: 'Correctness · Codex', provider: 'codex', status: 'running' as const, started_at: at(9), thread_id: 't3-10' },
-    { id: 'rev-3.11', label: 'Performance · Gemini', provider: 'gemini', status: 'queued' as const },
+    { id: 'rev-3.11', label: 'Performance · Muse', provider: 'muse', status: 'queued' as const },
     { id: 'rev-3.12', label: 'Summarizer', provider: 'claude', status: 'pending' as const },
   ];
 

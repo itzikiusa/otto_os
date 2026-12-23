@@ -103,7 +103,7 @@ test('ReviewPanel.poll enforces MAX_POLLS and resumePolling resets stale state',
 
 test('ReviewPanel.load resets per-PR transient state and resolves pending postConfirm', async () => {
   let resolvedWith: unknown = 'unset';
-  const s = componentFunctions(git('ReviewPanel.svelte'), ['load', 'cancelPendingPostConfirm'], {
+  const s = componentFunctions(git('ReviewPanel.svelte'), ['load', 'resetRunState', 'cancelPendingPostConfirm'], {
     reviewGeneration: 0,
     disposed: false,
     loading: false,
@@ -111,6 +111,7 @@ test('ReviewPanel.load resets per-PR transient state and resolves pending postCo
     pollCount: 15,
     pollStale: true,
     editingBody: { c1: 'unsaved' },
+    newerRun: true,
     diffExpanded: { c1: true },
     historyExpanded: { 0: true },
     actionBusy: { c1: 'edit' },
@@ -314,6 +315,7 @@ test('LocalReviewPanel drops stale loadRefs, loadExisting, poll and startReview 
     MAX_POLLS: 10,
     budgetWarned: false,
     checked: {},
+    newer: null,
     git: { refs: () => refsDef.promise },
     api: {
       get: (url: string) => (url.endsWith('/local-reviews') ? existingDef.promise : pollDef.promise),

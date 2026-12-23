@@ -45,6 +45,7 @@ class ThreadSwitcherSource implements PaletteThreadSource {
           workingSince: cls === 'working' ? inboxLive.workingSince(s.id, s.meta as Record<string, unknown> | null) : null,
           now: cls === 'working' ? now() : 0,
           limited: cls === 'failed' && threadRowState(s).label === 'Limited',
+          quiet: cls === 'done' && threadRowState(s).label === 'Quiet',
         }) ?? rel(s.last_active_at);
       return { id: s.id, title: s.title, project: s.cwd ? projectName(s.cwd, '') : '', word, tone: wordTone(word) };
     });

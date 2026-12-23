@@ -1,0 +1,40 @@
+
+  /tmp/probecwd [Click here to Upgrade]                                     1.3k / 256k │ [Dashboard]
+
+     Hooks loaded with 13 errors. See /hooks or grok inspect.
+
+
+     ❯ Use your shell tool to run exactly this command: touch /tmp/        8:00 AM
+       scratchpad/probe/grok.txt
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    ⠹ Waiting for response… 4.0s                                                                    4.0s ⇣1.33k [stop]
+
+  [Click here to Upgrade] or use Ctrl+O
+
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                                                                │
+  ╰────────────────────────────────────────────────────────────────────────────────────────────── Grok 4.7 (medium) ─╯
+
+  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts
+

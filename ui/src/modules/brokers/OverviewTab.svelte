@@ -12,6 +12,8 @@
   import { pollWhileVisible } from '../../lib/poll';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { keepIfSame } from '../../lib/quietRead';
   import { quietCadence } from '../../lib/pollBackoff';
   import type { ClusterMetrics, ClusterOverview, Id } from '../../lib/api/types';
   import { metricsUnreachable, rateText, totalText } from './brokerFigures';
@@ -78,6 +80,20 @@
         if (alive) loading = false;
       });
 
+    // Brokers join and leave, the controller moves: read again quietly.
+    const summary = pagePollWhileVisible(
+      async (signal) => {
+        if (loading) return true;
+        const o = await api.get<ClusterOverview>(`/brokers/clusters/${id}/overview`, signal);
+        if (!alive || loading) return true;
+        overview = keepIfSame(overview, o);
+        error = null;
+        return true;
+      },
+      { ms: 30_000, immediate: false },
+      isPageActive,
+    );
+
     // Chained (never overlapping), paused while hidden, aborted on leave: the
     // metrics sweep is a cluster-wide ListOffsets pass that can outlast a 4 s
     // interval over a tunnel — an interval stacked sweeps and pinned sockets.
@@ -113,6 +129,7 @@
 
     return () => {
       alive = false;
+      summary.stop();
       stopPauseSync();
       poller.stop();
       clearTimeout(slowTimer);

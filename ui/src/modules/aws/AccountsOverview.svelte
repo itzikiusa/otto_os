@@ -16,9 +16,11 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
-  import { fmtAgo, roleFromArn, awsErrorText } from './util';
+  import { fmtAgo, roleFromArn, awsErrorText, SIGN_IN_POLL } from './util';
   import { createLimiter } from '../../lib/poll';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
   import type { AwsAccount, Feature } from '../../lib/api/types';
 
   interface Props {
@@ -82,18 +84,32 @@
   // every un-probed account at once (10 accounts → 70 processes) pinned the
   // CPU. Queued probes are dropped on leave; an explicit re-check bypasses
   // the gate.
+  // "Sign in needed" is asked again too: the sign-in may have been renewed in
+  // a terminal since.
+  const settled = (id: string): boolean => !!aws.perms(id) && !aws.perms(id)?.login_required;
   const probed = new Set<string>();
   const probeGate = createLimiter(2);
   const probeLife = new AbortController();
   onDestroy(() => probeLife.abort());
+  // While the page stays open, ask again once the daemon's snapshot is old (it
+  // answers from it for 10 minutes): a sign-in expires without any event.
+  const isPageActive = usePageActive();
+  $effect(() => {
+    const p = untrack(() => pagePollWhileVisible(async () => {
+      const due = aws.accounts.filter((a) => resourceAccess.can('aws_account', a.id, 'configure', 'aws', 'view') && !aws.permLoading[a.id]);
+      await Promise.all(due.map((a) => probeGate(() => aws.loadPermissions(a.id), probeLife.signal).catch(() => null)));
+      return !due.some((a) => aws.permFailed.has(a.id));
+    }, SIGN_IN_POLL, isPageActive));
+    return () => p.stop();
+  });
   $effect(() => {
     for (const a of aws.accounts) {
       if (!resourceAccess.can('aws_account', a.id, 'configure', 'aws', 'view')) continue;
-      if (probed.has(a.id) || aws.perms(a.id) || aws.permLoading[a.id]) continue;
+      if (probed.has(a.id) || settled(a.id) || aws.permLoading[a.id]) continue;
       probed.add(a.id);
       const id = a.id;
       // Re-checked while queued (the menu) → skip the now-redundant probe.
-      probeGate(async () => { if (!aws.perms(id) && !aws.permLoading[id]) await aws.loadPermissions(id); }, probeLife.signal).catch(() => {});
+      probeGate(async () => { if (!settled(id) && !aws.permLoading[id]) await aws.loadPermissions(id); }, probeLife.signal).catch(() => {});
     }
   });
 </script>

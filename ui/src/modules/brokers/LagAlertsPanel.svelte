@@ -7,12 +7,13 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   // Lag alert configuration UI. Lists configured alerts for a cluster with
   // their breach status — the daemon describes each alerted group when the
-  // list is fetched (there is no background evaluator or notifier yet).
-  // Allows creating and deleting alerts.
+  // list is fetched (there is no background evaluator or notifier yet), so
+  // the open panel fetches it every minute, and when another window adds or
+  // deletes an alert. Allows creating and deleting alerts.
 
   import { api } from '../../lib/api/client';
   import { toastError } from '../../lib/toastError';
@@ -20,6 +21,10 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { keepRows } from '../../lib/quietRead';
   import type { BrokerCluster, GroupSummary, TopicSummary } from '../../lib/api/types';
   import type { LagAlert } from './types';
 
@@ -98,24 +103,39 @@
     };
   });
 
-  function loadAlerts(): void {
+  const isPageActive = usePageActive();
+  useResourceSync({ kinds: ['broker_lag_alert'], refetch: () => loadAlerts(true), ignoreOwn: true });
+  $effect(() => {
+    void cluster.id;
+    const p = untrack(() => pagePollWhileVisible(() => loadAlerts(true), { ms: 60_000, immediate: false }, isPageActive));
+    return () => p.stop();
+  });
+
+  /** `quiet`: a background check — no "Checking…", a failure keeps the rows. False when it failed. */
+  function loadAlerts(quiet = false): Promise<boolean> | void {
+    if (quiet && loading) return;
     const cid = cluster.id;
     const seq = ++alertsSeq;
     alertsAbort?.abort();
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     alertsAbort = ctrl;
-    loading = true;
-    loadError = null;
-    api
+    if (!quiet) {
+      loading = true;
+      loadError = null;
+    }
+    return api
       .get<LagAlert[]>(`/brokers/clusters/${encodeURIComponent(cid)}/lag-alerts`, ctrl?.signal)
       .then((a) => {
-        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return;
-        alerts = a;
+        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return true;
+        alerts = quiet ? keepRows(alerts, a, (x) => x.id) : a;
+        loadError = null;
         evaluatedAt = new Date();
+        return true;
       })
       .catch((e) => {
-        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return;
-        loadError = loadErrorText(e);
+        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return true;
+        if (!quiet) loadError = loadErrorText(e);
+        return false;
       })
       .finally(() => {
         if (alertsAbort === ctrl) alertsAbort = null;
@@ -183,18 +203,18 @@
   <div class="intro">
     <p class="muted small">
       An alert is breached when the group’s lag on the topic reaches the threshold.
-      Lag is checked when this panel opens or you refresh it — nothing watches it
-      in the background or notifies you yet.
-      {#if evaluatedAt && !loading}Last checked at {fmtAlertTime(evaluatedAt)}.{/if}
+      Lag is checked every minute while this panel is open. Nothing watches it
+      after you leave or notifies you yet.
+      {#if evaluatedAt && !loading}Checked {fmtAlertTime(evaluatedAt)}.{/if}
     </p>
-    <button class="btn small" onclick={loadAlerts} disabled={loading} title="Check the current lag of every alerted group">
+    <button class="btn small" onclick={() => void loadAlerts()} disabled={loading} title="Check the current lag of every alerted group">
       {loading ? 'Checking…' : 'Refresh'}
     </button>
   </div>
 
   <!-- First load: skeleton; failed load: inline error (or a stale bar over the
        last good list); a reload after add/delete keeps the rows on screen. -->
-  <LoadState what="lag alerts" variant="compact" {loading} error={loadError} empty={alerts.length === 0} onretry={loadAlerts}>
+  <LoadState what="lag alerts" variant="compact" {loading} error={loadError} empty={alerts.length === 0} onretry={() => void loadAlerts()}>
     {#snippet emptyView()}<p class="muted pad">No lag alerts yet.</p>{/snippet}
       <table>
         <thead>

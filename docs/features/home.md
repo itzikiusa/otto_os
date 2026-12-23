@@ -120,9 +120,18 @@ explicitly (with **Check all repos**, **Open Git**, or a source-specific
 unresolved row you can **Review** (read-only navigation to the evidence),
 **Snooze 15 min** (sharing snooze state with Home and Notifications for
 approvals and work updates), or **Dismiss** (hiding that exact revision until
-it changes). Choosing **Refresh** reconciles changes made elsewhere so
-completed reviews or resolved failures disappear without creating duplicate
-tasks.
+it changes).
+
+While it is open the briefing keeps itself current: each source is read again
+when something it shows changes, and every few minutes otherwise. Pull request
+lists come from a remote host, so they are read at most every two minutes (every
+fifteen after **Check all repos**). A refresh never moves focus or announces
+anything. What could be read shows at once, even when another part failed: a
+pull request host that can’t be reached never holds back your local reviews. The
+first failed read of a source is silent; the second in a row marks it, and its
+last data stays. While pull requests can’t be read, the **Updated** time waits
+for them and their host is tried less often, down to every 30 minutes.
+**Refresh** reads everything at once.
 
 Expand **Timezone & quiet hours** inside the briefing to adjust your local IANA
 timezone and quiet-hours marker on this device. Preferences, visit timestamps,
@@ -153,6 +162,13 @@ of the current results. Undated saved links appear after dated events and
 show **Time unavailable**. Git history and pull requests each cover up to
 six repositories per refresh, with up to 20 commits or 15 pull requests per
 repository. **All** includes the entire loaded history.
+
+The open timeline adds new commits, reviews and workflow runs by itself and
+keeps your place in the list, including a commit made in a terminal. It is also
+read again every five minutes. Pull requests come from a remote host, so they
+are read at most every two minutes, and less often (down to every 30 minutes)
+while that host can’t be reached. Local work keeps appearing meanwhile, and the
+second failed read in a row marks the source.
 
 Choose **Resume** to open an entry’s source or restore its saved task link.
 Git commits open their repository's history. Returning to Home keeps the

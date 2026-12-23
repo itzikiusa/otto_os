@@ -37,7 +37,7 @@
     aria-label="Compare models"
     disabled={disabled || (!runtime && !council.on)}
     title={!runtime && !council.on
-      ? 'Comparing models works with Claude Code, Codex, Antigravity, Gemini, Grok, OpenCode, Pi and Muse'
+      ? 'Comparing models works with Claude Code, Codex, Antigravity, Grok, OpenCode, Pi and Muse'
       : 'Compare models: send this prompt to 2–10 models and compare their answers (⌘ or ⇧-click models to add them)'}
     data-testid="new-thread-ask-several"
     onclick={() => council.toggle({ provider, accountId, model, effort })}

@@ -125,7 +125,11 @@ pass.
 - The UI polls `/status` every 5 s while the page is visible; a content-generation
   token refreshes clean open notes, tree, tags, search and graph even if counts
   are unchanged. Dirty drafts show a conflict instead of being replaced; **edits made
-  externally (e.g. in Obsidian) appear within one poll cycle.** Concurrent scan
+  externally (e.g. in Obsidian) appear within one poll cycle.** An open file
+  that is not a note (D2, JSON, CSV, text) follows the disk the same way,
+  behind what is shown and at the same scroll position. An HTML page or a PDF
+  would lose your place in it, so it stays as it is and a line above it says
+  "This file changed." with **Reload**. Concurrent scan
   kicks coalesce; a scan diffs `(size, mtime)` and re-parses only changes, then
   re-resolves links touching the changed paths.
 
@@ -147,7 +151,8 @@ the active tab, and the center mode (note / file / graph / docs-agents) are
 restarting the app, restores exactly the view you left, including a
 docs-agents run you were watching. When any docs-agent run is active, the
 topbar shows a pulsing **"N agent runs active"** chip regardless of the
-current view — click it to jump to the runs.
+current view — click it to jump to the runs. If the run you have open is deleted in
+another window, it closes with a short notice and the form is back.
 
 ### 4.1 File explorer
 
@@ -487,6 +492,11 @@ several writers edited the same file concurrently. Pick a revision to compare
 changes and restore its before or after content. Every restore checks the
 current hash and creates another revision; it never removes later history.
 Use **Load older edits** to browse beyond the newest 200 records.
+The trash and the edit history follow the vault while they are open: a delete, a
+restore or an edit made anywhere appears within a few seconds, and the filter, the
+chosen revision and a typed restore path stay as they are. When the file of the open
+revision changes after you opened it, a line says so and a restore is refused until
+you press **Use the current version**, so newer text is never replaced unseen.
 
 Snapshots live in the vault's hidden `.otto-history/` directory and survive
 restarts and unregister/re-register. Records marked **write not confirmed**
@@ -606,7 +616,9 @@ The run panel is the audit ledger visible to the caller: round N of the cap,
 each reviewer's provider/model/method/focus/status, live terminal, findings and
 source/bundle evidence, then the final-author revision status/session and
 changed paths. `reviewing` and `revising` count as active states for the topbar
-chip and 1.5 s polling. `done` means review was skipped or all reviewers were
+chip and 1.5 s polling. A run started, retried, resolved or deleted in another
+window or over MCP shows at once (`resource_changed`, kind `vault_docs_run`).
+`done` means review was skipped or all reviewers were
 clean; `done_with_findings` means the cap was exhausted.
 
 A malformed/missing reviewer result or failed revision remains visible as an

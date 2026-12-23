@@ -44,7 +44,7 @@ export interface WsActivity {
 
 /** Working / needs-you counts per workspace. */
 export function workspaceActivity(
-  sessions: Iterable<Pick<Session, 'id' | 'workspace_id'> & { meta?: Session['meta'] }>,
+  sessions: Iterable<Pick<Session, 'id' | 'workspace_id'> & Partial<Pick<Session, 'status' | 'meta'>>>,
   status: Readonly<Record<Id, string>>,
   needsYou: Readonly<Record<Id, boolean>>,
 ): Map<Id, WsActivity> {
@@ -53,8 +53,8 @@ export function workspaceActivity(
   for (const s of sessions) {
     if (seen.has(s.id) || hiddenFromAgents(s)) continue;
     seen.add(s.id);
-    const working = status[s.id] === 'working';
     const needs = needsYou[s.id] === true;
+    const working = !needs && (status[s.id] ?? s.status) === 'working';
     if (!working && !needs) continue;
     const a = out.get(s.workspace_id) ?? { working: 0, needs: 0 };
     if (working) a.working++;

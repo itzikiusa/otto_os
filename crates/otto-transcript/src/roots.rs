@@ -465,6 +465,24 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// The folder with OpenCode's database: `$OTTO_OPENCODE_DATA_DIR`, else its own
+/// default. The isolated e2e daemon never reads the real one.
+pub fn opencode_data_dir() -> Option<PathBuf> {
+    let var = |name: &str| {
+        let value = std::env::var(name).ok()?;
+        let value = value.trim();
+        (!value.is_empty()).then(|| PathBuf::from(value))
+    };
+    if let Some(dir) = var("OTTO_OPENCODE_DATA_DIR") {
+        return Some(dir);
+    }
+    if otto_core::e2e::isolated() {
+        return None;
+    }
+    let share = var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))?;
+    Some(share.join("opencode"))
+}
+
 /// Immediate subdirectories of `dir` (empty on any error).
 #[allow(clippy::disallowed_methods)] // sync helper: root discovery is blocking by contract — async callers offload it
 fn read_subdirs(dir: &Path) -> Vec<PathBuf> {

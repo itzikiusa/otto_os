@@ -17,6 +17,7 @@
   import { scrollBehavior } from '../../lib/motion';
   import Icon from '../../lib/components/Icon.svelte';
   import { git } from '../../lib/stores/git.svelte';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
   import { now, rel } from '../../lib/stores/now.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import type { Session } from '../../lib/api/types';
@@ -29,7 +30,8 @@
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import { councilOf } from './runtime/council';
   import { inboxClass, statusWord, subagentWord, threadInboxClass, threadScrollRoot } from './threadInbox';
-  import { flowPresetName, isFlowRootSession, threadOrigin, threadParentId } from './threadOrigins';
+  import { isFlowRootSession } from '../../lib/factoryRuns.ts';
+  import { flowPresetName, threadOrigin, threadParentId } from './threadOrigins';
   import { threadsChrome } from './threadsChrome.svelte';
   import { wordTone } from '../../lib/statusWords';
   import { childRollup, familyCountLabel } from './runtime/childThreads';
@@ -117,7 +119,7 @@
   const subs = $derived(
     kids.length === 0
       ? null
-      : childRollup(kids.map((id) => ({ title: ws.getSession(id)?.title ?? runtimeThreads.get(id)?.title ?? '', word: subagentWord(threadStateById(id)?.key, { limited: threadStateById(id)?.label === 'Limited' }) }))),
+      : childRollup(kids.map((id) => ({ title: ws.getSession(id)?.title ?? runtimeThreads.get(id)?.title ?? '', word: subagentWord(threadStateById(id)?.key, { limited: threadStateById(id)?.label === 'Limited', quiet: threadStateById(id)?.label === 'Quiet' }) }))),
   );
   const subNeeds = $derived(!history && !!subs && subs.needsYou > 0);
   const cls = $derived(history ? 'rest' : threadInboxClass(
@@ -132,12 +134,13 @@
   });
   const word = $derived(
     s.archived ? (threadOrigin(s) === 'factory' && runtimeThreads.get(s.id)?.last_turn_status === 'completed' ? 'Done' : 'Closed') :
-    child ? subagentWord(cls === 'working' ? 'working' : st.key, { limited: st.label === 'Limited' }) :
+    child ? subagentWord(cls === 'working' ? 'working' : st.key, { limited: st.label === 'Limited', quiet: st.label === 'Quiet' }) :
     subNeeds || (cls === 'needs' && threadRunStates.waits(s.id)) ? 'Needs you' : statusWord(cls, {
       kinds: inboxLive.kindsOf(s.id),
       workingSince: cls === 'working' ? inboxLive.workingSince(s.id, s.meta as Record<string, unknown> | null) : null,
       now: cls === 'working' ? now() : 0,
       limited: st.label === 'Limited',
+      quiet: st.label === 'Quiet',
     }),
   );
   const tone = $derived(wordTone(word));
@@ -159,9 +162,7 @@
   const linked = $derived(worktreeProjects.of(s.cwd));
   const worktreeBranch = $derived(typeof meta?.worktree_branch === 'string' && meta.worktree_branch.trim() ? meta.worktree_branch.trim() : (linked?.branch ?? null));
   const repo = $derived(history || worktreeBranch ? null : threadRepos.forInbox(s.cwd, s.workspace_id));
-  $effect(() => {
-    if (repo) git.ensureStatus(repo.id);
-  });
+  useRepoStatuses(() => [repo?.id]);
   const branch = $derived(
     worktreeBranch ??
       (['git_branch', 'branch'].map((k) => meta?.[k]).find((v): v is string => typeof v === 'string' && v.trim() !== '') ||

@@ -9,7 +9,7 @@
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import { PRIMARY_SCROLLBACK } from '../../lib/components/termFlow';
   import { events } from '../../lib/events.svelte';
-  import { sessionState } from '../../lib/status';
+  import { idleWord, sessionState } from '../../lib/status';
   import { elapsed, sessionWord, type StatusWord } from '../../lib/statusWords';
   import { loadPtyConversationView, type PtyConversationViewProps } from '../../lib/runtimeThreadPort';
   import { lsGet, lsRemove, lsSet } from '../../lib/storage';
@@ -40,6 +40,7 @@
   import { tick, untrack } from 'svelte';
   import { cwdLabel, paneDetails, paneTier, tierAtMost } from '../../lib/paneHeader';
   import { observePaneTier } from './paneTierObserver';
+  import { paneWorkspaceTip } from './PaneWorkspace.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const AttachIssueView = lazyComponent(() => import('./AttachIssue.svelte'));
@@ -113,7 +114,7 @@
     const leftMs = graceSecs > 0 ? graceSecs * 1000 - (untrack(() => now()) - lastActiveMs) : Infinity;
     // Subscribe to 1s `now()` only within 90s of auto-suspend; else 60s `nowMinute()`.
     if (leftMs > 0 && leftMs < 90_000) now(); else nowMinute();
-    return suspendHint(Date.now() - lastActiveMs, userStarted, policy);
+    return suspendHint(Date.now() - lastActiveMs, userStarted, policy, idleWord(session.status_source));
   });
   const readOnly = $derived(ws.myRole === 'viewer');
 
@@ -447,7 +448,7 @@
       account: typeof session?.meta?.account_label === 'string' ? session.meta.account_label : null,
       state: suspendNote ?? (paneState.key === 'needs-you' || paneState.key === 'suspended' || paneState.key === 'stale' ? paneState.label : null),
       usage: usageLabel,
-      idle: idleHint?.label,
+      idle: idleHint?.label, idleWord: idleWord(session?.status_source),
       tasks: summary && summary.total > 0 ? { done: summary.done, total: summary.total } : null,
       now: summary?.in_progress,
       handoverFrom: handoverFromId ? (handoverFrom?.title ?? 'another session') : null,
@@ -612,10 +613,9 @@
       </button>
     {/if}
     <PanePhoneRow part="lead" /><!-- phone: ‹ Sessions (the session is pushed over #/agents) -->
-    <PaneIdentity state={paneState} {word} hint={suspendNote}>
+    <PaneIdentity state={paneState} {word} hint={suspendNote} workspaceId={session?.workspace_id}>
       {#if renaming}
-        <input dir="auto"
-          class="rename-input"
+        <input dir="auto" class="rename-input"
           aria-label="Session name"
           bind:value={draftTitle}
           use:focusOnMount
@@ -633,7 +633,7 @@
           class="pane-title"
           class:draggable={gripOn}
           draggable={gripOn ? 'true' : undefined}
-          title="{session?.title ?? sessionId}{nameFull && nameFull !== session?.title ? ` (${nameFull})` : ''} — double-click to rename, right-click for options"
+          title="{session?.title ?? sessionId}{nameFull && nameFull !== session?.title ? ` (${nameFull})` : ''}{paneWorkspaceTip(session?.workspace_id)} — double-click to rename, right-click for options"
           ondragstart={gripOn ? onGripDragStart : undefined}
           ondragend={gripOn ? onGripDragEnd : undefined}
           ondblclick={startRename}
@@ -1019,7 +1019,7 @@
        full    ≥720  word · title · folder · Terminal|Chat · ⋯
        compact 420–719  the same, chip labels shortened
        minimal 200–419  word · title · ⋯   (folder, view, zoom, ✕ → ⋯)
-       micro   <200     word · title · ⋯   (tighter padding)
+       micro   <200     word · title · ⋯   (tighter padding; the workspace in the title's tooltip)
      The word, the title and ⋯ never go. */
   @container pane (width < 720px) {
     .pane-head .head-lbl {

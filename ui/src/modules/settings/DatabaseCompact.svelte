@@ -20,6 +20,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
   import { RUN_HISTORY_CHOICES, runHistoryDays, runHistoryLabel, withRunHistoryDays } from './runHistory';
 
   let stats = $state<DbStatsResp | null>(null);
@@ -45,36 +47,50 @@
   let destroyed = false;
   onDestroy(() => { destroyed = true; ++loadSeq; ++settingsSeq; });
 
-  async function loadSettings() {
+  // `background` (both reads): no loading state, and a failed read keeps
+  // what is shown.
+  async function loadSettings(background = false) {
     const seq = ++settingsSeq;
-    historyError = '';
+    if (!background) historyError = '';
     try {
       const next = await api.get<Record<string, unknown>>('/settings');
       if (destroyed || seq !== settingsSeq) return;
       settings = next;
+      historyError = '';
     } catch (e) {
-      if (destroyed || seq !== settingsSeq) return;
+      if (destroyed || seq !== settingsSeq || background) return;
       historyError = loadErrorText(e);
     }
   }
 
-  async function load() {
+  async function load(background = false): Promise<boolean> {
+    const quiet = background && !loading;
     const seq = ++loadSeq;
-    loading = true;
-    loadError = '';
-    void loadSettings();
+    if (!quiet) {
+      loading = true;
+      loadError = '';
+      void loadSettings();
+    }
     try {
       const next = await api.get<DbStatsResp>('/admin/db/stats');
-      if (destroyed || seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq) return true;
       stats = next;
+      loadError = '';
+      return true;
     } catch (e) {
-      if (destroyed || seq !== loadSeq) return;
-      loadError = loadErrorText(e);
+      if (!destroyed && seq === loadSeq && !quiet) loadError = loadErrorText(e);
+      return false;
     } finally {
       if (!destroyed && seq === loadSeq) loading = false;
     }
   }
-  onMount(load);
+  onMount(() => void load());
+  useResourceSync({ kinds: ['settings'], refetch: () => (savingHistory ? undefined : loadSettings(true)) });
+  // The file also grows, and is compacted hourly, with no event of its own.
+  // The figures are SQLite header fields, not a scan.
+  const follow = () => (compacting || scheduling ? true : load(true));
+  useResourceSync({ kinds: ['database_storage'], refetch: follow });
+  usePagePoll(follow, 60_000);
 
   async function setHistory(ev: Event) {
     if (savingHistory) return;

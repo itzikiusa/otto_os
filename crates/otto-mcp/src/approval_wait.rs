@@ -29,7 +29,6 @@ const _: () = assert!(
 /// holds long, and never past its CLI's own per-call MCP timeout:
 /// - claude: `MCP_TOOL_TIMEOUT` default far above it (Otto sets none);
 /// - codex: Otto passes `tool_timeout_sec` = `CLIENT_TOOL_TIMEOUT_SECS`;
-/// - gemini: 10 min default (`DEFAULT_MCP_TIMEOUT_MSEC`);
 /// - grok 1.0.92: `tool_timeout_sec` default 6000 s (its own config docs);
 /// - agy, opencode, muse, pi: not established → [`UNKNOWN_CLIENT_WAIT_SECS`].
 pub fn hold_secs(cli_family: &str, interactive: bool) -> u64 {
@@ -37,7 +36,7 @@ pub fn hold_secs(cli_family: &str, interactive: bool) -> u64 {
         return HEADLESS_WAIT_SECS;
     }
     match cli_family {
-        "claude" | "codex" | "gemini" | "grok" => otto_core::mcp_budgets::GOVERNED_WAIT_SECS,
+        "claude" | "codex" | "grok" => otto_core::mcp_budgets::GOVERNED_WAIT_SECS,
         _ => UNKNOWN_CLIENT_WAIT_SECS,
     }
 }
@@ -167,7 +166,7 @@ mod tests {
     #[test]
     fn only_a_person_s_session_holds_long_and_never_past_its_cli_timeout() {
         let long = otto_core::mcp_budgets::GOVERNED_WAIT_SECS;
-        for f in ["claude", "codex", "gemini", "grok"] {
+        for f in ["claude", "codex", "grok"] {
             assert_eq!(hold_secs(f, true), long, "{f}");
             assert_eq!(hold_secs(f, false), HEADLESS_WAIT_SECS, "{f} headless");
         }

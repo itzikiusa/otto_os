@@ -31,7 +31,7 @@ pub(super) fn is_preamble(text: &str) -> bool {
 
 /// The rules a thread's agent gets once per conversation.
 pub const RULES: &str = "## Otto subagents
-Ordinary tasks need none of this. When the user asks for a subagent, another provider or model (Codex, Gemini, Claude, …), or parallel parts:
+Ordinary tasks need none of this. When the user asks for a subagent, another provider or model (Codex, Grok, Claude, …), or parallel parts:
 - Delegate with otto_thread_open: one subagent per part, `prompt` = a self-contained task (it does not see this conversation; no secrets). For your own provider and model your native subagent tool is fine.
 - Call otto_thread_capabilities once before the first otto_thread_open: the providers, models and efforts enabled here. A provider or model that is missing: say so; never substitute another.
 - Completion wakes you: each subagent's reply arrives here when it finishes. Do not poll it (otto_thread_read, sleep, loops). After delegating, do the rest of your own work, then end your turn.

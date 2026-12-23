@@ -29,9 +29,10 @@ function setup(overrides: Record<string, unknown> = {}, ask = async () => false)
   warned.length = 0; stored.length = 0;
   const source = readFileSync(new URL('../src/modules/vault/vault.svelte.ts', import.meta.url), 'utf8');
   const $state = Object.assign((v: unknown) => v, { raw: (v: unknown) => v });
+  const authedResponse = overrides.authedResponse ?? (async () => new Response('file contents'));
   function sibling(name: string) {
     const source = readFileSync(new URL(`../src/modules/vault/${name}.ts`, import.meta.url), 'utf8');
-    const ctx = { exports: {} as Record<string, unknown>, $state, require: strictRequire([['/api/client', {ApiError}]]) };
+    const ctx = { exports: {} as Record<string, unknown>, $state, URL, require: strictRequire([['/api/client', {ApiError, authedResponse}]]) };
     runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
     return ctx.exports;
   }
@@ -44,8 +45,8 @@ function setup(overrides: Record<string, unknown> = {}, ask = async () => false)
       ['/backlinkPaging', backlinkPaging],
       ['/vaultNavigation', vaultNavigation],
       ['/api/vault', api],
-      ['/api/client', {ApiError, authedBlobUrl: unused('client.authedBlobUrl'),
-        authedResponse: overrides.authedResponse ?? (async () => new Response('file contents'))}],
+      ['/vaultFileRead', sibling('vaultFileRead')],
+      ['/api/client', {ApiError}],
       ['/api/types', unused('/api/types')],
       ['/workspace.svelte', {ws: {current: {id: 'ws'}}}],
       ['/toast.svelte', {toasts: {error() {}, success() {}, push() {}, warn(t: string) { warned.push(t); }}}],
@@ -681,4 +682,131 @@ test('a failed read after a successful rename never sends edits to the old path'
   assert.equal(v.notePath,'b.md');
   v.onDraftChange('more edits'); await v.saveNow();
   assert.deepEqual(writes,['b.md']);
+});
+
+// -- an open file that changes on disk (live updates, B/V1) -------------------
+/** A daemon file: its text, the ETag that names it, and what was asked of it. */
+function servedFile(text: string) {
+  const f = {
+    text, tag: '"1"', reads: 0, down: false,
+    status: { generation: 'g1', scan_state: 'idle', last_scan_at: 'x', notes: 1, links: 0, attachments: 1 },
+    set(next: string) { f.text = next; f.tag = `"${Number(f.tag.slice(1, -1)) + 1}"`; f.bump(); },
+    bump() { f.status = { ...f.status, generation: f.status.generation + '+' }; },
+    authedResponse: async () => {
+      f.reads += 1;
+      if (f.down) throw new Error('offline');
+      return new Response(f.text, { headers: { etag: f.tag } });
+    },
+    vaultStatus: async () => f.status,
+  };
+  return f;
+}
+async function openServed(f: ReturnType<typeof servedFile>, path = 'page.json') {
+  const v = setup({ authedResponse: f.authedResponse, vaultStatus: f.vaultStatus });
+  v.dirty = false;
+  await v.refreshStatus();
+  await v.openFile(path);
+  return v;
+}
+
+test('an open file follows the disk without a loading state', async () => {
+  const f = servedFile('one');
+  const v = await openServed(f);
+  assert.equal(v.fileText, 'one');
+  f.set('two');
+  await v.refreshStatus();
+  let loading = false;
+  const refresh = v.refreshOpenFile();
+  loading ||= v.fileLoading; assert.equal(v.fileText, 'one', 'the old text stays up until the new one is here');
+  await refresh;
+  assert.equal(loading, false);
+  assert.equal(v.fileText, 'two');
+  assert.equal(v.fileSize, 3);
+});
+
+test('an open HTML page or PDF stays as it is when it changes; the new version waits for the reader', async () => {
+  const f = servedFile('one');
+  const v = await openServed(f, 'page.html');
+  const refresh = async () => { await v.refreshStatus(); await v.refreshOpenFile(); };
+  assert.equal(v.fileUpdate, null);
+  f.set('two'); await refresh();
+  assert.equal(v.fileText, 'one', 'new text would reload the frame and lose the place in it');
+  assert.equal(v.fileUpdate.text, 'two');
+  f.bump(); await refresh();
+  assert.equal(v.fileUpdate.text, 'two', 'nothing new: it keeps waiting');
+  f.set('three'); await refresh();
+  v.showFileUpdate();
+  assert.deepEqual([v.fileText, v.fileSize, v.fileUpdate], ['three', 5, null]);
+  f.bump(); await refresh();
+  assert.equal(v.fileUpdate, null, 'the version just shown is not news');
+  f.set('four'); await refresh();
+  f.text = 'three'; f.tag = '"3"'; f.bump(); await refresh();
+  assert.equal(v.fileUpdate, null, 'changed back: nothing to reload');
+  f.set('five'); await refresh();
+  await v.openFile('other.html');
+  assert.equal(v.fileUpdate, null);
+});
+
+test('a waiting PDF is released when a newer one replaces it or the file is closed', async () => {
+  const made: string[] = [], revoked: string[] = [];
+  const real = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+  URL.createObjectURL = () => { made.push(`blob:${made.length + 1}`); return made.at(-1)!; };
+  URL.revokeObjectURL = (u: string) => { revoked.push(u); };
+  try {
+    const f = servedFile('one');
+    const v = await openServed(f, 'doc.pdf');
+    const refresh = async () => { await v.refreshStatus(); await v.refreshOpenFile(); };
+    f.set('two'); await refresh();
+    assert.equal(v.fileBlobUrl, 'blob:1');
+    f.set('three'); await refresh();
+    assert.deepEqual(revoked, ['blob:2']);
+    v.showFileUpdate();
+    assert.equal(v.fileBlobUrl, 'blob:3');
+    assert.deepEqual(revoked, ['blob:2', 'blob:1']);
+    f.set('four'); await refresh();
+    await v.openFile('other.json');
+    assert.deepEqual(revoked.slice(2).sort(), ['blob:3', 'blob:4']);
+  } finally { URL.createObjectURL = real.create; URL.revokeObjectURL = real.revoke; }
+});
+
+test('a vault change elsewhere reads the open file once and keeps the same text', async () => {
+  const f = servedFile('one');
+  const v = await openServed(f);
+  await v.refreshOpenFile();
+  assert.equal(f.reads, 1, 'nothing moved: no read');
+  f.bump();
+  await v.refreshStatus();
+  await v.refreshOpenFile(); await v.refreshOpenFile();
+  assert.equal(f.reads, 2);
+  assert.equal(v.fileText, 'one');
+});
+
+test('a failed background read keeps the file and the next tick catches up', async () => {
+  const f = servedFile('one');
+  const v = await openServed(f);
+  f.set('two'); f.down = true;
+  await v.refreshStatus(); await v.refreshOpenFile();
+  assert.equal(v.fileText, 'one'); assert.equal(v.fileError, '');
+  f.down = false;
+  await v.refreshStatus(); await v.refreshOpenFile();
+  assert.equal(v.fileText, 'two');
+});
+
+test('a background read that loses to another file changes nothing', async () => {
+  const f = servedFile('one');
+  const v = await openServed(f);
+  const slow = deferred<Response>();
+  f.set('two'); await v.refreshStatus();
+  const real = f.authedResponse;
+  let first = true;
+  const v2 = setup({ authedResponse: () => { if (first) { first = false; return real(); } return slow.promise; }, vaultStatus: f.vaultStatus });
+  v2.dirty = false;
+  await v2.refreshStatus(); await v2.openFile('a.html');
+  f.bump(); await v2.refreshStatus();
+  const late = v2.refreshOpenFile();
+  await v2.open('b.md');
+  slow.resolve(new Response('late', { headers: { etag: '"9"' } }));
+  await late;
+  assert.equal(v2.filePath, null);
+  assert.equal(v2.fileText, null);
 });

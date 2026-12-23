@@ -745,7 +745,7 @@ every event it is allowed). Otto: `ui/src/lib/topicSocket.ts` (the tray).
 
 Every variant of `otto_core::event::Event` (`crates/otto-core/src/event.rs`). The tag is
 the `type` field (snake_case of the variant name); the remaining keys are the payload.
-Delivery scope: **session-family events** (`session_status`, `session_created`,
+Delivery scope: **session-family events** (`session_status`, `session_agents`, `session_created`,
 `session_meta_updated`, `session_renamed`, `session_archive_changed`, `session_removed`, `session_attention`, `trail_appended`,
 `tasks_updated`, `transcript_appended`, `transcript_live`, `artifact_added`, `agent_runtime_event`) reach only the session's owner (`created_by`), a workspace
 `admin`, or root — and only after the `viewer`+ membership gate on the event's
@@ -768,15 +768,24 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 
 ```json
 {"type":"session_status","session_id":"…","workspace_id":"…","status":{…SessionStatus…}}
+{"type":"session_agents","session_id":"…","workspace_id":"…","working_agents":2,"waits_for_command":false}
 {"type":"session_created","session":{…Session…}}
 {"type":"session_archive_changed","session":{…Session…}}
 {"type":"session_meta_updated","session_id":"…","workspace_id":"…","meta":{…}}
 {"type":"session_renamed","session_id":"…","workspace_id":"…","title":"…"}
 {"type":"session_removed","session_id":"…","workspace_id":"…","owner_id":"…"}
-{"type":"session_attention","session_id":"…","workspace_id":"…","reason":"turn_end"|"prompt"|"prompt_open"|"prompt_closed"}
+{"type":"session_attention","session_id":"…","workspace_id":"…","reason":"turn_end"|"prompt"|"prompt_open"|"prompt_closed"|"question_open"|"question_closed","text":"…"?}
 ```
 
-- `session_status` — a session's live status changed (`SessionStatus` enum).
+- `session_status` — a session's live status changed (`SessionStatus` enum). `working` =
+  its own turn runs, or an agent it started (a background agent, a teammate, an agent of
+  those) is still working. A background command is not an agent; only Antigravity, which
+  goes on by itself when its command is over, is `working` while one runs.
+- `session_agents` — how many child agents keep a `working` session working after its own
+  turn ended: the list/get field `working_agents`. `0` = none (its own turn runs, or nothing
+  does). `waits_for_command` (the row field of that name; absent from an older daemon) = its
+  turn is over and it goes on when its own background command ends (Antigravity only). Sent
+  on a change of either; a `session_status` other than `working` also means none and false.
 - `session_archive_changed` — archive or restore committed; carries the complete authoritative
   session row (including `archived` and `status`). Clients update active/archive membership
   idempotently in every window. It has the same session-owner/workspace visibility as
@@ -784,7 +793,8 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 - `session_created` — a session was created (by any client or the orchestrator); carries
   the full `Session`.
 - `session_meta_updated` — a session's `meta` changed; carries the full merged `meta`
-  object so clients update their cached session in place (e.g. live handover-progress flags).
+  object so clients update their cached session in place (e.g. live handover-progress flags,
+  the agent found running inside a plain shell, the MCP servers a start left out).
 - `session_renamed` — a session's `title` changed; carries the new `title` so clients
   update their cached session in place. Emitted on a user rename
   (`PATCH /sessions/{id}`, `meta.title_source = "user"`) and by the background
@@ -797,14 +807,24 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 - `session_attention` — an AGENT session signal: `reason: "prompt"` (an interactive approval
   or question prompt is blocked on the operator: Claude's Notification hook or a confirmed
   terminal approval prompt on any agent provider — raises the SPA's sticky "needs you" flag)
-  or `"turn_end"` (its turn finished normally: Working→Idle confirmed idle for
+  or `"turn_end"` (its turn, and the last agent it started, finished normally: Working→Idle confirmed idle for
   `idle_notice_confirm_secs` with a quiet process tree, `monitor.rs`). Sent **whatever**
   Settings → Notifications "session events" says (that setting only gates persisted notices).
   For a live PTY, `"prompt_open"` and `"prompt_closed"` report the appearance and
   dismissal of an interactive approval or question, even if the session stays idle.
-  They update the list/get field `prompt_waiting` independently of unread notices.
+  They update the list/get fields `prompt_waiting` and `waiting` (`kind: "approval"`)
+  independently of unread notices.
   Focusing a tab acknowledges its notice while an open prompt still needs an answer.
-  A non-idle status clears the prompt. Background sessions never send these events.
+  `"question_open"` and `"question_closed"` do the same for an agent that ended its turn
+  with a question (`waiting.kind: "question"`); `prompt_waiting` stays false. `text` is the
+  question, on `question_open` only and omitted otherwise. A second `question_open` replaces
+  the first question. An open prompt wins over a question: the question closes first and
+  opens again after `prompt_closed` if it is still unanswered. A question raises no notice of
+  its own; the turn's normal `turn_end` and `:idle` notice still follow.
+  A non-idle status clears the prompt or the question; for a question that is still open
+  while the session's child agents work, `question_open` follows the `working` status again.
+  Background sessions never send these
+  events.
 
 Sessions of the hidden scratch workspace (workspace-less sessions, see api.md
 #16a) carry `workspace_id: "scratch"`; delivery rules are unchanged (owner ∨
@@ -913,9 +933,14 @@ instead of waiting for the next timed tick.
   May be `null` for review-level status updates.
 - `review_id` — UUID of the `reviews` row that changed.
 - `status` — the new status string (mirrors the `status` column in `reviews`).
-- UI routing: `ReviewPanel.svelte` subscribes to `review_changed` events and
-  calls `schedulePoll()` immediately when the event's `review_id` matches the
-  currently viewed review, short-cutting the exponential back-off timer.
+- UI routing: `modules/git/reviewLive.svelte.ts` (`useReviewLive`) serves the PR
+  Review tab, the drafts in the Files tab and the local review panel. The id on
+  screen is re-read at once. An id the panel doesn't know may be a run started
+  elsewhere for the same PR or folder: it asks once, shows the run if it is its
+  own, and otherwise ignores that id. A reconnect / lag `resync` asks again.
+- A draft comment edited, posted or declined sends `resource_changed` with kind
+  `review_comment`, not this event: the run itself didn't move, and this event
+  also starts workflows and channel messages.
 - TypeScript type: added to the `OttoEvent` discriminated union in
   `ui/src/lib/api/types.ts` as `{ type: 'review_changed'; workspace_id: string;
   session_id?: string | null; review_id: string; status: string }`.
@@ -924,9 +949,9 @@ instead of waiting for the next timed tick.
 
 Workspace-scoped. Emitted by `crates/otto-server/src/routes/findings.rs`
 as the Review Findings workflow advances. The `FindingsBoard.svelte` board
-subscribes to both (routed through the `findingBus` in
-`ui/src/lib/events.svelte.ts`) and refetches the matching review's findings — the
-same pattern `review_changed` uses to drive the Review panel.
+listens to both on `appLive` and refetches the matching review's findings; the
+PR Review tab re-reads its merge readiness and triage on them too. Both also
+refetch after a reconnect / lag `resync`.
 
 **`finding_updated`** — a finding's workflow `status` (or a tracked field) changed,
 emitted after every triage action / transition:
@@ -959,7 +984,7 @@ regression-test) spawned a live, openable session:
 - `session_id` (finding_action_started) — the spawned agent session; omitted/`null`
   when the action ran without one.
 - UI routing: `finding_updated`/`finding_action_started` are
-  routed into `findingBus.apply(...)`; `FindingsBoard` re-fetches
+  delivered through `appLive`; `FindingsBoard` re-fetches
   `GET /reviews/{id}/findings` when the event's `review_id` matches the open board.
 - TypeScript types: added to the `OttoEvent` discriminated union in
   `ui/src/lib/api/types.ts`.
@@ -968,7 +993,7 @@ regression-test) spawned a live, openable session:
 
 `goal_loop_updated` is no longer emitted: goals are workflow runs (`workflow_run_updated`,
 whose `overview` carries `goal` and `hold`, goal.md §7.3). The older loops' history page
-reads `GET /goal-loops/{id}` when it opens.
+reads `GET /goal-loops/{id}` when it opens and follows `resource_changed` (`goal_loop`).
 
 ## Product AI-run completion (A3)
 
@@ -980,13 +1005,20 @@ AI-run task (analysis, rewrite, test-case generation, plan generation).
   "type": "product_changed",
   "workspace_id": "<Id>",
   "story_id": "<Id>",
-  "section": "analysis|rewrite|testcases|plan|source|tree",
-  "status": "done|error|draft|changed"
+  "section": "analysis|rewrite|testcases|plan|refine|source|tree",
+  "status": "done|partial|error|draft|suggested|changed"
 }
 ```
 
-- `section` — which product tab completed: `analysis`, `rewrite`, `testcases`, or `plan`.
-- `status` — final state of the run.
+- `section` — which product tab completed: `analysis`, `rewrite`, `testcases`, or `plan`;
+  `refine` is a chat turn that suggested a new body.
+- `status` — final state of the run. It is sent once per run, after every write of it
+  (questions, stage, history), so a client that re-reads on it sees all of them.
+- Everything else arrives as `resource_changed` (`product_story`, `product_learning`): what
+  a person or an agent writes through the API, and what the daemon writes by itself — a chat
+  message saved while its answer is awaited, a retried lens that settled, a change the story
+  watcher brought in. `product_changed` can start a workflow (an `event` trigger); a
+  `resource_changed` never does.
 - UI routing: `events.svelte.ts` dispatches to `product.applyEvent()` in the product store,
   which fires per-section subscriber callbacks registered by each product tab (`AnalysisTab`,
   `PlanTab`, `RewriteTab`, `TestCasesTab`). Each tab's callback triggers a single poll to
@@ -1096,20 +1128,21 @@ non-terminal so the view converges even with no WS connection.
 
 ## Skill-eval completion (A11)
 
-Workspace-scoped. Emitted by `crates/otto-server/src/skill_eval.rs` at the end
-of every skill evaluation (done/error/cancelled). Lets the Skill-Eval UI drop
-its 2s×600 polling pattern and refresh on demand.
+Workspace-scoped. Emitted by `crates/otto-server/src/skill_eval.rs` when a
+skill evaluation starts, when a round has its score (both `running`), at its end
+(done/error/cancelled) and when it is deleted. Lets the Skill-Eval UI drop its
+2s×600 polling pattern and refresh on demand.
 
 ```json
 {
   "type": "skill_eval_updated",
   "workspace_id": "<Id>",
   "run_id": "<eval_id>",
-  "status": "done|error|cancelled"
+  "status": "running|done|error|cancelled|deleted"
 }
 ```
 
-- `run_id` — the `skill_evals.id` that reached a terminal state.
+- `run_id` — the `skill_evals.id` that changed; the row is gone on `deleted`.
 - UI routing: `events.svelte.ts` dispatches to `skillEvalBus.apply()`.
 - TypeScript type: added to the `OttoEvent` union in `ui/src/lib/api/types.ts`
   as `{ type: 'skill_eval_updated'; workspace_id: Id; run_id: Id; status:
@@ -1121,7 +1154,7 @@ its 2s×600 polling pattern and refresh on demand.
 ## Skills-review update (A12)
 
 Workspace-scoped. Emitted by `crates/otto-server/src/skill_review.rs` as a skills
-review advances (running/done/error/cancelled). Lets the Skills Lab Review panel
+review advances (running/done/error/cancelled) or is deleted. Lets the Skills Lab Review panel
 refresh on demand; the reviewer/summarizer agent shells stream separately over
 each session's `/ws/term/{session_id}`.
 
@@ -1130,12 +1163,12 @@ each session's `/ws/term/{session_id}`.
   "type": "skill_review_updated",
   "workspace_id": "<Id>",
   "review_id": "<skill_review_id>",
-  "status": "running|done|error|cancelled"
+  "status": "running|done|error|cancelled|deleted"
 }
 ```
 
-- `review_id` — the `skill_reviews.id` that changed.
-- UI routing: `events.svelte.ts` dispatches to `skillReviewBus.apply()`.
+- `review_id` — the `skill_reviews.id` that changed; the row is gone on `deleted`.
+- UI routing: `SkillReviewPanel` follows it with `pageLiveQuery`.
 - TypeScript type: added to the `OttoEvent` union in `ui/src/lib/api/types.ts`
   as `{ type: 'skill_review_updated'; workspace_id: Id; review_id: Id; status:
   string }`.
@@ -1576,10 +1609,13 @@ delete in `crates/otto-product/src/media.rs`).
   `design_source_changed` (per-source trailing debounce, so an agent's
   per-poll writes merge into one sync). What changed in the graph then arrives
   as the usual `design_artifact_updated` (`created`, `content` for a `sync`
-  head, `archived` when the source row is gone) — UI views need not handle
-  this event; it is a refetch cue at most.
+  head, `archived` when the source row is gone), which is what Design Hall
+  views follow.
+- Consumer: the Canvas editor page re-reads its scene list and its open board
+  on `kind: "canvas_scene"` (a board with unsaved strokes keeps them).
 - Scope: `Workspace` (members with viewer+ on `workspace_id`).
-- UI routing: none (listed in `LIVE_ONLY_EVENTS`, `ui/src/lib/events/routes/index.ts`).
+- UI routing: no store route (listed in `LIVE_ONLY_EVENTS`,
+  `ui/src/lib/events/routes/index.ts`); `CanvasPage` reads it with `onLive`.
 - TypeScript type: `{ type: 'design_source_changed'; workspace_id: Id; kind: 'canvas_scene' | 'product_attachment'; id: Id }`.
 
 ### `design_assist_updated` / `design_variants_ready`
@@ -1642,13 +1678,14 @@ repository's working tree, index or refs change on disk: an editor save, a CLI
   `POST /repos/{id}/fetch`. It stops after 15 min with neither request, or when
   it is unregistered. At most 32 repos are watched at once (LRU). The OS
   watcher is FSEvents on macOS and inotify on Linux. A linked worktree also
-  watches its common git dir's `refs/` and `packed-refs`. A repo folder
+  watches its common git dir's `refs/`, `packed-refs` and `worktrees/`. A repo folder
   replaced at the same path (new device/inode) is re-armed on the next request.
 - Filtering: these changes are ignored:
   - `.git` internals other than `index`, `HEAD`, `packed-refs`, `refs/`,
     `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD`/`REBASE_HEAD`,
     `rebase-merge`/`rebase-apply`, `config`, `logs/refs/stash`,
-    `BISECT_LOG` and `sequencer`;
+    `BISECT_LOG`, `sequencer`, and the worktree list: `worktrees/<name>`
+    itself and its `HEAD`, `locked` and `gitdir` (never its index or logs);
   - `node_modules` (build folders such as `target`, `dist`, `build` are
     left to `.gitignore`: a tracked file there still counts);
   - paths ignored by the top-level and first-level `.gitignore` files, or by
@@ -1660,12 +1697,12 @@ repository's working tree, index or refs change on disk: an editor save, a CLI
   can't tell: more than 64 paths, a dropped-events rescan, or a change inside
   `.git` that can alter every file's diff (`index`, `HEAD`, branch refs,
   merge/rebase state). It is present and **empty** when only remote-tracking
-  refs or tags moved. Clients re-read `GET /repos/{id}/status` either way; it
+  refs, tags or the worktree list moved. Clients re-read `GET /repos/{id}/status` either way; it
   is local and lock-free (`GIT_OPTIONAL_LOCKS=0`), so it can't retrigger the
   watcher.
 - Payload: `refs` (always sent; absent from an older daemon) is true when the
-  burst moved refs, `HEAD`, the stash reflog, `config` (remotes, upstreams)
-  or operation state. Clients re-read branch / graph / stash lists exactly
+  burst moved refs, `HEAD`, the stash reflog, `config` (remotes, upstreams),
+  the worktree list or operation state. Clients re-read branch / graph / stash lists exactly
   then; without the field they guess (paths absent or empty → refs moved).
 - Scope: `Workspace`. The status read applies the per-repo role check.
 - UI routing: `events.svelte.ts` → `git.applyRepoChanged()`.
@@ -1682,7 +1719,8 @@ repository's working tree, index or refs change on disk: an editor save, a CLI
 ### `ide_fs_changed`
 
 Owner-scoped. Emitted by `crates/otto-ide/src/fs_watch.rs` when entries are
-created, removed or renamed directly inside a folder an IDE project tree shows:
+created, removed or renamed directly inside a folder an IDE project tree shows,
+or when a file an IDE editor shows is written, replaced or deleted:
 a terminal, an agent session, git (checkout/pull/stash) or any other program
 changed the project on disk.
 
@@ -1699,18 +1737,23 @@ changed the project on disk.
   60 s). Broad roots (`/`, `/Users`, …) and Remote SSH targets are not watched.
 - Filtering: only a change whose PARENT is a shown folder counts, so a build
   writing into a collapsed `target/` (or `node_modules`, or `.git`) sends
-  nothing. Content and metadata writes (a save) never count.
+  nothing. Content and metadata writes (a save) never count for `dirs`; a write,
+  replacement or delete of one of the lease's `files` counts wherever it lies.
 - Timing: one event per burst, 150 ms after the first change, and at most one
   per 400 ms per root; a branch switch touching 10k files is one event naming
   at most the tree's shown folders. A dropped-events rescan names all of them.
 - Payload: `dirs` are absolute, spelled as the tree registered them; one event
-  per lease (`client_id`) watching the root.
+  per lease (`client_id`) watching the root. `files` (absent when empty) are the
+  lease's files that changed, spelled the same way; `dirs` is then `[]` when no
+  folder changed. The files on screen have a lease of their own
+  (`ui/src/modules/ide/store/ideCleanTabWatch.ts`): an unedited one is read again
+  in place, one with unsaved edits is left alone.
 - UI routing: a `liveEvents` subscriber in `IdeProjectTree.svelte` →
   `IdeTreeLive.apply` (`ui/src/modules/ide/store/ideTreeLive.ts`): the tree with
   that `client_id` re-lists the named folders it still shows, in place (one
   listing per folder at a time). Window focus and a `resync` re-list every
   shown folder — also the only refresh a Remote SSH tree gets.
-- TypeScript type: `{ type: 'ide_fs_changed'; user_id: Id; client_id: string; dirs: string[] }`.
+- TypeScript type: `{ type: 'ide_fs_changed'; user_id: Id; client_id: string; dirs: string[]; files?: string[] }`.
 
 ### `ide_db_watch_checkpoint`
 
@@ -1888,7 +1931,7 @@ published on the streaming path, never through the internal bus.
   Optional `cached_input_tokens` (reads), `cache_write_tokens`, `cache_write_1h_tokens` (the part
   of the writes kept for an hour, Claude) and `reasoning_tokens` preserve a
   reported zero. An absent counter means the provider did not supply it.
-  Gemini, OpenCode and Antigravity report reasoning separately from output.
+  OpenCode and Antigravity report reasoning separately from output.
   Codex and Claude include it in output. `answered_by` is the model that answered, as the
   provider named it (`claude-opus-5-6` for a turn asked for `opus`). `provider_turn.turn_token_usage.cost_usd` is what the turn
   cost where the provider says (Claude `total_cost_usd`, ACP
@@ -1959,8 +2002,8 @@ Remote live browser (api.md "Browser — remote live view").
   became ready, crashed or closed (`state` ∈ `starting|ready|crashed|closed`).
   Deliberately carries **no URL/title** (the session is private to its owner —
   fetch `GET /browser/tabs/{id}/live`, or attach the live WS, for details).
-  Scope: `Workspace` (viewer+ on `workspace_id`) so every open Browser page can
-  badge the tab.
+  Scope: `Workspace` (viewer+ on `workspace_id`). Settings → Browser re-reads
+  its count of open live sessions on it.
 - `browser_engine_install_updated` — the Chromium download job changed state
   (`state` ∈ `downloading|verifying|extracting|installed|failed`; progress ticks
   at most 4/s while downloading; `error` is set on `failed`). Machine-wide like
@@ -2111,9 +2154,10 @@ each says "the list you cached changed — refetch it"; none carries the data.
 - `connections_changed` — a successful write to the connection library:
   `POST /workspaces/{id}/connections`, `…/connections/import/create`,
   `PATCH|DELETE /connections/{id}`, `POST /connections/{id}/duplicate`,
-  `PATCH /connections/{id}/pin`, and any write under
+  `PATCH /connections/{id}/pin`, `POST /connections/{id}/open|opened` (both
+  stamp `last_opened_at`), and any write under
   `/workspaces/{id}/connection-sections` or `/connection-sections/{id}` (not
-  the per-connection `db/*`, `sftp/*`, `test` or `open` routes). Emitted by
+  the per-connection `db/*`, `sftp/*` or `test` routes). Emitted by
   the same middleware (`live_events.rs`) after a 2xx. **Scope:** every
   authenticated client (no data). Consumer: the UI's one connection list
   (`lib/stores/connectionList.svelte.ts`), read by the Connections page and
@@ -2148,7 +2192,20 @@ computer) shows in every other client without a reload.
   kind in `RESOURCE_RULES` — handlers do nothing. A failed write sends
   nothing. A route two lists show emits once per kind
   (`POST /scheduled-tasks/{id}/convert-to-workflow` → `workflow` +
-  `scheduled_task`).
+  `scheduled_task`). One write is announced by its handler as well: a Vault
+  refine turn sends `vault_docs_run` when it starts, because its route answers
+  only when the turn ends.
+- **Also emitted** (`crates/otto-server/src/live_cues.rs`) for changes no single
+  HTTP write stands for: `mcp_audit` after audit rows are written or finalized,
+  `mcp_server` when a server's health status or error changes (sweep, governed
+  call), `db_history` after query-history rows are written (agents, multi-runs,
+  imports and exports too; failed statements are rows as well) — each id-less,
+  one cue per ~500 ms burst, sent after the burst's last write — and
+  `db_schema` after a statement that may have changed a connection's schema
+  (`CREATE`/`ALTER`/`DROP`/`RENAME`, also when it failed: a script can fail
+  half-way), whether run directly or as an approved database change, with
+  `workspace_id` + the connection's `id`, or neither for a shared connection;
+  one cue per connection per ~500 ms burst.
 - `op`: `deleted` for DELETE; `created` for a POST to a collection route (no
   object id in the path); otherwise `updated`.
 - **Ids only** — never names, contents or secrets. `origin` echoes the
@@ -2158,23 +2215,84 @@ computer) shows in every other client without a reload.
 - **Scope:**
   - a route under `/workspaces/{id}/…` → `workspace_id` (+ `id` when the path
     has one), delivered to that workspace's viewers+ (root receives all);
-  - a per-user kind (`api_token`, `name_theme`) → `user_id` = the actor
-    (+ `id`), delivered to that user's own windows and devices only;
+  - a per-user kind (`api_token`, `name_theme`, `connection_check`,
+    `api_cookie`, `jenkins_pin`, `slack_identity`, `provider_account`,
+    `share_link`, `email_sender`, `phone`, `ide_debug_session`,
+    `room`, `room_recap`) → `user_id` =
+    the actor (+ `id`), delivered to that user's own windows and devices only;
+  - `memory` → `workspace_id` and never an `id`: a workspace's list also holds
+    private entries, so its viewers learn only that the list changed;
   - any other route → no `workspace_id`, no `id`: every authenticated client
     gets the bare cue and the list refetch applies visibility (as
     `connections_changed` does). The `workspace` kind is always this shape (a
     deleted or left workspace has no members to scope to).
 - **Kinds** (`LIVE_RESOURCE_KINDS` in `ui/src/lib/api/types/events.ts` mirrors the
-  table): `workspace` (create/rename/archive/members), `repo`, `git_account`,
-  `issue_account`, `broker_cluster`, `jenkins_controller` (incl. env links and
-  presets), `argocd_connection`, `gha_connection` (incl. pins), `mcp_server`
-  (control-plane and legacy workspace servers, tool toggles, allowlist),
-  `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
-  `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
+  table): `workspace` (create/rename/archive/members), `repo`,
+  `review_comment` (a review draft edited, posted or declined; id-less),
+  `review_config` (one repository's review agents; id-less), `git_account`,
+  `issue_account`, `broker_cluster`, `broker_lag_alert`, `jenkins_controller`
+  (incl. env links and presets), `jenkins_pin`, `argocd_connection`, `gha_connection` (incl. pins), `mcp_server`
+  (control-plane and legacy workspace servers, tool toggles, allowlist,
+  discover, health),
+  `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_otto_server` (Otto's
+  own MCP server settings, a workspace's session attach), `mcp_audit`,
+  `mcp_token`, `workflow`,
+  `workflow_trigger`, `goal_loop` (the older loops' history: deleted, or
+  continued as a goal), `insights_config` (the report schedule and agent),
+  `insight_report`, `self_improvement` (its settings, and a suggested edit
+  approved, rejected or rolled back), `room`, `room_recap`, `room_settings`
+  (connection and local recap engines), `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
-  context), `vault`, `thread_flow_preset`, `factory_settings`, `plugin`, `user`, `api_token`,
+  context), `vault`, `vault_docs_run` (docs and refine runs; `id` is the
+  vault), `ide_run_config` (environments, attached folders and run configurations),
+  `ide_toolchain`, `ide_plugin`, `ide_security` (scans and their settings),
+  `security_target` (a Security Review's targets, their confirmation and accounts),
+  `ide_debug_session` (per user), `thread_flow_preset`, `factory_settings`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
-  `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`.
+  `db_dashboard` (dashboards and widgets), `db_history`, `db_schema`,
+  `connection_check` (the actor's own test results), `api_cookie` (the actor's
+  cookie jar was cleared), `snip` (annotated or deleted), `network_profile`,
+  `name_theme`,
+  `channel` (a workspace's Slack / Telegram / webhook setup), `slack_identity`
+  (your "act as me" tokens and default workspace), `workspace_context` (also a
+  repo rule added, switched or deleted: id-less, its route names no workspace),
+  `memory` (remembered material: add, edit, state, forget, merge, import),
+  `provider_account`, `share_link` (made, revoked), `email_sender`, `phone`
+  (paired devices, serving), `storage` (automatic clean-up settings),
+  `database_storage` (compacted, or a compaction scheduled),
+  `telemetry_config` (local diagnostics: collection, retention, analysis),
+  `usage_settings` (budgets, the unattended budget, retention, the engine),
+  `usage_limits` (a login's plan-limit check switched or run),
+  `product_story` (a story and everything on its tabs: draft, questions, notes,
+  attachments and their pins, transcripts, chats, versions, test cases,
+  analyses), `product_learning`, `design_project`, `media_provider` (3D and
+  voice), `media_clip`, `media_job` (3D and sound jobs; page-asset and film productions when
+  a person starts, steers, edits or cancels one),
+  `golden_task`, `eval_matrix`, `browser_tab`, `browser_annotation`,
+  `browser_credential`, `browser_settings`.
+- **Sent by the daemon itself**, in the same shape and with no `origin`, when no
+  request made the change: `plugin` when a plugin's process exits by itself,
+  `settings` after the nightly CLI update records its run, `storage` after a
+  clean-up (asked for or automatic) removed something, `phone` to the owner
+  when a phone finishes pairing, and `memory` (with its `workspace_id`) when
+  exporting a review's proof pack remembered verified findings: that route
+  names no workspace. After the CLI update `/meta` already has the new
+  versions when `settings` arrives.
+- **Insights and rooms, also from the daemon itself**, always
+  with `op: updated` and no `id`:
+  - `insight_report` — an Insights run (scheduled or manual) started, or ended
+    with or without a report (`otto-insights` `run_insights`). Every client gets
+    the bare cue. `insight_ready` stays the "a scheduled report is ready" notice;
+  - `room` — to the room owner only (`user_id`): someone was admitted or left,
+    or the room ended without a REST call (its session exited, the host was gone
+    past the grace period, it expired, or it was ended from the room window);
+  - `room_recap` — to the recap owner only: capture started, paused or stopped,
+    or a draft summary finished or failed.
+- `media_job`, `media_clip` and `product_story` are also sent by the daemon
+  itself when it writes one without a request (a 3D or sound job ends, a sound
+  job or a production saves a clip, a chat message or a watched change is
+  stored; a production's own progress sends no cue): `op: "updated"`, the object's
+  workspace and id, no `origin` (`Event::resource_updated`).
 - **Consumers** follow it through `syncResource` / `useResourceSync`
   (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
   only for their workspace (or a workspace-less cue), nothing while the window

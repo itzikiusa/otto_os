@@ -71,6 +71,7 @@
     untrack(() => {
       void k8s.loadStatus();
       void k8s.loadClusters();
+      k8s.resume();
     });
     return () => k8s.suspend();
   });

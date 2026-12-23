@@ -730,3 +730,94 @@ async fn ddl_runs_drop_cached_metadata() {
         .unwrap();
     assert_eq!(detail_reads(), 2, "DDL drops the cache");
 }
+
+/// A reviewed database change and a statement run by hand tell open pages the
+/// same thing, once each; a plain read says nothing about the schema.
+#[tokio::test]
+async fn a_reviewed_change_sends_the_same_schema_change_as_a_run() {
+    use otto_state::database_changes::{
+        ChangeInput, ChangeTarget, DatabaseChangesRepo, TargetSnapshot,
+    };
+    let (fx, stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = told.clone();
+    fx.svc.on_change(move |change| {
+        if let DbChange::Schema { .. } = change {
+            sink.lock().unwrap().push(change);
+        }
+    });
+    let expected = DbChange::Schema {
+        connection_id: conn.clone(),
+        workspace_id: None,
+    };
+    let run = |sql: &str| QueryRequest {
+        statement: sql.into(),
+        ..QueryRequest::default()
+    };
+    fx.svc.run(&conn, &fx.user, &run("SELECT 1")).await.unwrap();
+    assert!(told.lock().unwrap().is_empty());
+    fx.svc
+        .run(&conn, &fx.user, &run("CREATE TABLE shop.by_hand (id INT)"))
+        .await
+        .unwrap();
+    assert_eq!(
+        told.lock().unwrap().drain(..).collect::<Vec<_>>(),
+        std::slice::from_ref(&expected)
+    );
+
+    let author = otto_state::UsersRepo::new(fx.pool.clone())
+        .create("author", "", "Author", false)
+        .await
+        .unwrap()
+        .id;
+    let target = ChangeTarget {
+        connection_id: conn.clone(),
+        node: "shop".into(),
+    };
+    let policy = otto_state::resource_access::ResourceAccessRepo::new(fx.pool.clone())
+        .get_policy(otto_core::access::ResourceKind::Connection, &conn)
+        .await
+        .unwrap();
+    let snapshots = vec![TargetSnapshot {
+        target: target.clone(),
+        environment: "dev".into(),
+        policy_revision: policy.revision,
+        connection_fingerprint: fx
+            .svc
+            .change_target_fingerprint(&conn, &fx.user, Some("shop"))
+            .await
+            .unwrap(),
+    }];
+    let repo = DatabaseChangesRepo::new(fx.pool.clone());
+    let script = "CREATE TABLE shop.reviewed (id INT)";
+    let input = ChangeInput {
+        title: "Add a table".into(),
+        description: String::new(),
+        script: script.into(),
+        targets: vec![target],
+    };
+    let change = repo.create(&input, &author, &author).await.unwrap();
+    let change = repo
+        .validate(&change, &fx.user, &snapshots, &author, &author)
+        .await
+        .unwrap();
+    let change = repo
+        .transition(&change, "awaiting_review", &author, &author, "")
+        .await
+        .unwrap();
+    let change = repo
+        .transition(&change, "approved", &fx.user, &fx.user, "ok")
+        .await
+        .unwrap();
+    let attempts = repo
+        .claim(&change, &snapshots, &fx.user, &fx.user)
+        .await
+        .unwrap();
+    repo.start_attempt(&attempts[0].id).await.unwrap();
+    fx.svc
+        .execute_approved_change(&change.id, &attempts[0].id, &fx.user)
+        .await
+        .unwrap();
+    assert!(stub.ran.lock().unwrap().iter().any(|s| s == script));
+    assert_eq!(*told.lock().unwrap(), [expected]);
+}

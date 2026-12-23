@@ -12,6 +12,7 @@ import { threadCall } from './agentRows';
 import type { AgentTask, AgentTaskStatus } from './agentTasks';
 import type { RuntimeProjection } from './projection';
 import { backgroundTasks } from './backgroundTasks.ts';
+import { workingAgents } from '../../../lib/runtimeAgents.ts';
 import { latestTurn, workLabel } from './timeline';
 import { perfCount } from '../../../lib/perfCount.ts';
 
@@ -87,8 +88,8 @@ export function inWatchedFamily(
   return false;
 }
 
-/** `background`: no turn runs, but work the child's agent started does — its
- *  Stop stops that work (an interrupt would do nothing). */
+/** `background`: no turn runs, but agents the child started work — its Stop
+ *  stops them (an interrupt would do nothing). A command alone is no work. */
 export type ChildTone = 'starting' | 'working' | 'background' | 'needs-you' | 'done' | 'failed' | 'stopped';
 
 export interface ChildState {
@@ -124,7 +125,7 @@ export function childState(s: RuntimeSession | null | undefined, p: RuntimeProje
   if (s.status === 'starting') return state('starting');
   const turn = p ? latestTurn(p) : null;
   if (s.status === 'working' || turn?.status === 'running' || turn?.status === 'pending') return state('working');
-  if (backgroundTasks(p, s).length) return state('background');
+  if (workingAgents(backgroundTasks(p, s))) return state('background');
   // No projection loaded: the row says how its last turn ended (newer daemons).
   const ended = turn?.status ?? s.last_turn_status ?? null;
   if (ended === 'failed') return state('failed');
@@ -370,8 +371,9 @@ export function subagentTally(tones: readonly ChildTone[]): { text: string; tone
 // Commands and timers are not subagents (Background tasks). The one source
 // the details card and the sidebar read (unit/threadsSubagents.test.ts).
 
-/** Limited: failed on the provider's usage limit — rolls up as Failed. */
-export type SubagentWord = 'Queued' | 'Working' | 'Needs you' | 'Done' | 'Failed' | 'Limited' | 'Stopped';
+/** Limited: failed on the provider's usage limit — rolls up as Failed. Quiet:
+ *  a terminal agent that can't report that it finished. */
+export type SubagentWord = 'Queued' | 'Working' | 'Needs you' | 'Done' | 'Quiet' | 'Failed' | 'Limited' | 'Stopped';
 
 export interface SubagentRow {
   id: string;

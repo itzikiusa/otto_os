@@ -20,7 +20,7 @@ Providers
             custom_tool_call, timing is event_msg/task_complete. NO facets, so its
             insights are quantitative/behavioral only (message counts, durations,
             tools, hour histogram). The report must say so.
-  agy     — PLUGGABLE / BASIC. The exact transcript path for agy/gemini is NOT
+  agy     — PLUGGABLE / BASIC. The exact transcript path for agy is NOT
             confirmed in this codebase, so this is a clearly-marked adapter that
             *probes* a list of candidate locations and parses whatever it finds with
             the generic basic-metrics path. If nothing is found it emits an empty
@@ -97,7 +97,7 @@ CLAUDE_PROJECTS_DIR = os.path.join(HOME, ".claude", "projects")
 # codex
 CODEX_SESSIONS_DIR = os.path.join(HOME, ".codex", "sessions")
 
-# agy / gemini — UNCONFIRMED. We probe these candidates; we do NOT assert any of
+# Antigravity (agy) — UNCONFIRMED. We probe these candidates; we do NOT assert any of
 # them is "the" path. Add/adjust as the real layout is confirmed in Otto.
 AGY_CANDIDATE_DIRS = [
     os.path.join(HOME, ".agy", "sessions"),
@@ -1150,7 +1150,7 @@ def _parse_codex_jsonl(path, start, end, coverage_out=None):
 
 # ----------------------------------------------------------------------------- agy collector (PLUGGABLE STUB)
 def collect_agy(start, end, extra_facets_dir=None):
-    """Adapter STUB for agy / gemini.
+    """Adapter STUB for Antigravity (agy).
 
     The transcript path for agy is NOT confirmed in this codebase, so we probe a
     list of candidate locations rather than hardcode a (possibly wrong) one. If a
@@ -1873,7 +1873,7 @@ def main():
         "codex": "Basic signal: codex has NO facets — quantitative/behavioral only "
                  "(message counts, durations, tools, hour-of-day). No narrative "
                  "outcome/friction analysis is available for codex.",
-        "agy": "Basic signal: agy/gemini transcript path is not yet confirmed; "
+        "agy": "Basic signal: Antigravity (agy) transcript path is not yet confirmed; "
                "parsed via the pluggable adapter. No facets.",
     }
     depths = {"claude": "full", "codex": "basic", "agy": "basic"}
@@ -1888,7 +1888,7 @@ def main():
         else:
             note = (notes[name] + " (no sessions found this period.)")
             if name == "agy":
-                note = ("No agy/gemini sessions found. The transcript path is not "
+                note = ("No Antigravity (agy) sessions found. The transcript path is not "
                         "confirmed in this codebase — adapter probed candidate "
                         "locations and found nothing. See references/data-and-history.md.")
             per_provider[name] = empty_aggregate(name, depths[name], note)

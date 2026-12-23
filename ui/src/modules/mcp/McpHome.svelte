@@ -32,6 +32,10 @@
   import { mcpCpExtraApi } from './cp-api';
   import { argsLine, pendingOf, summarySentences } from './mcpHome';
   import { canOfferRule } from '../../lib/mcpApprovals';
+  import { EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { cueMatches } from '../../lib/resourceSync';
   import { isSlackPost, slackMessage } from '../../lib/slackMessage';
   import SlackMessage from './SlackMessage.svelte';
 
@@ -59,19 +63,37 @@
   let denied = $state.raw<McpApproval[] | null>(null);
   let ownError = $state<string | null>(null);
   let loadGeneration = 0;
-  async function load(): Promise<void> {
+  /** `quiet`: something changed elsewhere. The sentences stay as they are until
+   *  a complete newer answer replaces all of them; a failed read changes nothing. */
+  async function load(quiet = false): Promise<boolean> {
     const generation = ++loadGeneration;
-    ownError = null;
+    if (!quiet) ownError = null;
     const [s, r, d] = await Promise.allSettled([mcpCpApi.cpOttoServer(), mcpCpExtraApi.autoApproveRules(), mcpCpApi.cpApprovals('denied')]);
-    if (generation !== loadGeneration) return;
+    if (generation !== loadGeneration) return true;
+    const failed = [s, r, d].find((x) => x.status === 'rejected') as PromiseRejectedResult | undefined;
+    if (quiet && failed && status) return false;
     // Never combine rules from this read with a stale approval switch.
     status = s.status === 'fulfilled' ? s.value : null;
     rules = r.status === 'fulfilled' ? r.value.rules.filter((x) => x.enabled).length : null;
     denied = d.status === 'fulfilled' ? d.value : null;
-    const failed = [s, r, d].find((x) => x.status === 'rejected') as PromiseRejectedResult | undefined;
-    if (failed) ownError = loadErrorText(failed.reason);
+    ownError = failed ? loadErrorText(failed.reason) : null;
+    return !failed;
   }
   $effect(() => { void refreshKey; untrack(() => void load()); });
+  // The rules, the server's own switches and every decision move these
+  // sentences, whoever made the change.
+  const pageShowing = usePageActive();
+  $effect(() => {
+    const p = pageLiveQuery({
+      run: () => load(true),
+      on: ['resource_changed', 'mcp_approval_changed'],
+      match: (ev) => ev.type !== 'resource_changed' || cueMatches(ev, ['mcp_auto_approve', 'mcp_otto_server']),
+      fallbackMs: 60_000,
+      safetyMs: EVENT_COMPLETE_SAFETY_MS,
+      immediate: false,
+    }, pageShowing);
+    return () => p.stop();
+  });
 
   /** One outage, one line (the first failure says why). */
   const outage = $derived(approvalsError ?? serversError ?? ownError);

@@ -11,7 +11,7 @@
 //! Providers: Claude and Codex map every tool onto `file_change` /
 //! `command_execution` / `dynamic_tool` / `web_search` / `subagent` items, so
 //! both get the full line (Codex wraps commands in `zsh -lc '…'`, unwrapped
-//! here). ACP agents (Gemini, Grok, opencode, …) and Pi yield whatever items
+//! here). ACP agents (Grok, opencode, …) and Pi yield whatever items
 //! their driver emits — usually a tool title with no exit code — so their
 //! line is coarser. PTY sessions have no items at all: they keep the turn
 //! oracle's phase line (`otto_agent_run::turn_oracle::phase_line`).

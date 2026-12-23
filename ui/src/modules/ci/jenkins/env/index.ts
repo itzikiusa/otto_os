@@ -6,4 +6,6 @@
 import { envStore } from './envStore.svelte';
 
 export const hasEnvironments = (controller: string, job: string): boolean => envStore.hasLink(controller, job);
+/** Links or presets were saved in another window. */
+export const reloadEnvConfig = (controller: string): Promise<unknown> => envStore.loadConfig(controller, true);
 export const loadLinkEditor = () => import('./LinkEditor.svelte');

@@ -7,7 +7,7 @@ function analysis(getAnalysis: (id: string) => Promise<any>) {
     const id = this.selectedId; return () => this.selectedId === id;
   } };
   return componentFunctions(new URL('../src/modules/product/AnalysisTab.svelte', import.meta.url),
-    ['pollOnce', 'clearPoll', 'isTerminal', 'selectHistory', 'selectRun', 'startPolling'], {
+    ['pollOnce', 'clearPoll', 'isTerminal', 'selectRun', 'startPolling'], {
       activeId: 'A', activeDetail: null, detailLoading: false, detailError: null, pollStartedAt: 0, pollTimer: null,
       POLL_MAX_MS: 30 * 60_000, POLL_INTERVAL_MS: 3000, viewGeneration: 0, readSequence: 0,
       polling: false, pollFailures: 0, lastPollError: null, pollStopped: null, loadErrorText: String,
@@ -24,7 +24,7 @@ test('late analysis refresh cannot overwrite a newly selected run', async () => 
   const old = deferred<any>();
   const state = analysis(id => id === 'A' ? old.promise : Promise.resolve({ analysis: { id, status: 'running' } }));
   state.pollStartedAt = Date.now();
-  const pending = state.pollOnce(); await state.selectHistory({ id: 'B' });
+  const pending = state.pollOnce(); await state.selectRun('B');
   old.resolve({ analysis: { id: 'A', status: 'done' } }); await pending;
   assert.equal(state.activeDetail.analysis.id, 'B'); assert.equal(state.activeId, 'B');
 });

@@ -69,6 +69,12 @@ impl otto_phone::PhoneCtx for ServerCtx {
     fn audit(&self, entry: otto_state::NewAuditEntry) -> BoxFuture<'_, ()> {
         Box::pin(ServerCtx::audit(self, entry))
     }
+    fn devices_changed(&self, owner: &otto_core::Id) {
+        let _ = self.events.send(otto_core::event::Event::resource_cue_for(
+            "phone",
+            owner.clone(),
+        ));
+    }
 }
 
 impl otto_storage::StorageCtx for ServerCtx {
@@ -83,6 +89,11 @@ impl otto_storage::StorageCtx for ServerCtx {
     }
     fn audit(&self, entry: otto_state::NewAuditEntry) -> BoxFuture<'_, ()> {
         Box::pin(ServerCtx::audit(self, entry))
+    }
+    fn changed(&self) {
+        let _ = self
+            .events
+            .send(otto_core::event::Event::resource_cue("storage", None, None));
     }
 }
 
@@ -718,6 +729,29 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
             .await;
         });
     }
+    fn test_revision(&self, conn: &Id) -> u64 {
+        self.connections.checks.revision(conn)
+    }
+    fn on_tested(
+        &self,
+        user: &otto_core::domain::User,
+        conn: &Id,
+        revision: u64,
+        result: &otto_dbviewer::TestResult,
+    ) {
+        self.connections.checks.record(
+            &user.id,
+            revision,
+            otto_connections::checks::ConnectionCheck {
+                connection_id: conn.clone(),
+                ok: result.ok,
+                message: result.message.clone(),
+                latency_ms: result.latency_ms,
+                server_version: result.server_version.clone(),
+                checked_at: chrono::Utc::now(),
+            },
+        );
+    }
     fn on_mcp_activity<'a>(
         &'a self,
         auth: Option<&'a otto_core::auth::AuthContext>,
@@ -726,6 +760,7 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
     ) -> BoxFuture<'a, ()> {
         let manager = Arc::clone(&self.manager);
         let events = self.events.clone();
+        let db = Arc::clone(&self.db_explorer);
         let agent_sid = auth.and_then(|a| crate::feature_guard::agent_session_of(a).cloned());
         let conn_id = conn.id.clone();
         let conn_ws = conn.workspace_id.clone();
@@ -740,7 +775,7 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
             let Some(workspace_id) = ws_id else {
                 return;
             };
-            let _ = events.send(otto_core::event::Event::DbMcpActivity {
+            let ev = otto_core::event::Event::DbMcpActivity {
                 workspace_id,
                 connection_id: conn_id,
                 session_id,
@@ -756,7 +791,10 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
                 rows_preview: ev.rows_preview,
                 error: ev.error,
                 ts: chrono::Utc::now().to_rfc3339(),
-            });
+            };
+            // Kept first: a page that reads after this event sees at least it.
+            db.note_activity(ev.clone());
+            let _ = events.send(ev);
         })
     }
 }

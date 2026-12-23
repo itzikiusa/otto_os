@@ -36,6 +36,8 @@
     view: GhaRunView;
     /** The workflow's newest runs (the run picker). */
     runs: GhaRunSummary[];
+    /** Changes when one of the workflow's runs starts, moves or ends. */
+    seen: string;
     /** The job whose log is shown. */
     job: GhaJob | undefined;
     open: ReadonlySet<string>;
@@ -55,7 +57,7 @@
     onreview: () => void;
     onretry: () => void;
   }
-  let { conn, view, runs, job, open, tab, tabScroll, history, error, phoneAction, onpickrun, onattempt, onjob, ontoggle, ontab, onscroll, onhistory, onreview, onretry }: Props = $props();
+  let { conn, view, runs, seen, job, open, tab, tabScroll, history, error, phoneAction, onpickrun, onattempt, onjob, ontoggle, ontab, onscroll, onhistory, onreview, onretry }: Props = $props();
 
   const run = $derived(view.run);
   const attempt = $derived(view.jobs[0]?.run_attempt ?? run.run_attempt);
@@ -156,7 +158,7 @@
       {/if}
     {:else if tab === 'history'}
       {#if History.component}
-        <History.component connection={conn.id} repo={run.repo} workflow={run.workflow_id} filter={history} onfilter={onhistory} scroll={tabScroll.history ?? 0} onscroll={(top: number) => onscroll('history', top)} current={run.id} onpick={onpickrun} />
+        <History.component connection={conn.id} repo={run.repo} workflow={run.workflow_id} {seen} filter={history} onfilter={onhistory} scroll={tabScroll.history ?? 0} onscroll={(top: number) => onscroll('history', top)} current={run.id} onpick={onpickrun} />
       {:else}
         <div class="part"><LoadState variant="compact" what="the history" loading={!History.error} error={History.error ?? ''} onretry={History.retry} empty /></div>
       {/if}

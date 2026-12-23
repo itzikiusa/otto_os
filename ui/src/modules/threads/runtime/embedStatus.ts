@@ -9,6 +9,8 @@ export interface EmbedStatusInput {
   status: RuntimeSessionStatus | null | undefined;
   /** Background work the agent started that is still running. */
   backgroundTasks: number;
+  /** The agents among it (lib/runtimeAgents.ts). */
+  workingAgents: number;
   /** The conversation's latest turn is pending or running. */
   turnRunning: boolean;
   /** Approvals and questions waiting for an answer. */
@@ -20,7 +22,8 @@ export function embedStatus(s: EmbedStatusInput): RuntimeEmbedStatus {
   // Waiting on the person outranks working: the dot must ask for them.
   if (s.pendingRequests > 0 || s.status === 'awaiting_permission') return 'needs-you';
   if (s.turnRunning || s.status === 'working' || s.status === 'starting') return 'working';
-  // The agent is idle; only work it started runs on: calm, never the pulse.
+  if (s.status === 'idle' && s.workingAgents > 0) return 'working';
+  // The agent is idle; only a command or a timer runs on: calm, never the pulse.
   if (s.backgroundTasks > 0) return 'background';
   return 'idle';
 }

@@ -11,6 +11,10 @@
   import { loadErrorText } from '../../../lib/loadError';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
+  import { savedChange } from '../../../lib/heldRow';
+  import { keepIfSame } from '../../../lib/quietRead';
+  import ChangedElsewhere from '../../../lib/components/ChangedElsewhere.svelte';
   import * as mapi from '../../../lib/api/media';
   import { licenseWarningFor, split3dProviders } from './providers';
   import type {
@@ -55,16 +59,18 @@
   let fMaxMb = $state(128);
 
   let loadReqId = 0;
-  async function load(): Promise<void> {
+  /** `quiet`: a change made elsewhere. The list stays as it is meanwhile. */
+  async function load(quiet = false): Promise<void> {
     const reqId = ++loadReqId;
-    loading = true;
-    error = null;
+    if (!quiet) loading = true;
+    if (!quiet) error = null;
     try {
       const next = await mapi.list3dProviders();
       if (reqId !== loadReqId) return;
-      providers = next;
+      providers = keepIfSame(providers, next);
+      error = null;
     } catch (e) {
-      if (reqId === loadReqId) error = loadErrorText(e);
+      if (reqId === loadReqId && !(quiet && providers.length)) error = loadErrorText(e);
     } finally {
       if (reqId === loadReqId) loading = false;
     }
@@ -73,6 +79,14 @@
   $effect(() => {
     untrack(() => void load());
   });
+  useResourceSync({ kinds: ['media_provider'], refetch: () => load(true) });
+
+  /** The provider in the form was saved or deleted in another window. */
+  const change = $derived(
+    editing && editing !== 'new'
+      ? savedChange(providers, editing, ({ ready: _ready, status_detail: _detail, ...saved }) => JSON.stringify(saved))
+      : null,
+  );
 
   function openNew(): void {
     editing = 'new';
@@ -400,9 +414,10 @@
           </p>
         {/if}
 
+        <ChangedElsewhere {change} noun="provider" />
         <div class="pm-factions">
           <button type="button" class="btn" onclick={() => (editing = null)}>Cancel</button>
-          <button type="submit" class="btn primary" disabled={saving || !canAdmin}>
+          <button type="submit" class="btn primary" disabled={saving || !canAdmin || change === 'deleted'}>
             {saving ? 'Saving…' : 'Save provider'}
           </button>
         </div>

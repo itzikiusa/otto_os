@@ -1,6 +1,6 @@
 <script lang="ts">
   import Badge from '../../../lib/components/Badge.svelte';
-  import { announce } from '../../../lib/announce.svelte';
+  import { announce, announceShown, focusAppContent } from '../../../lib/announce.svelte';
   // Per-cluster monitoring settings: enable, cadence, namespaces, probes
   // (preset-fillable; JSON probes carry field mappings, prometheus probes
   // carry include/exclude globs), exclusions, transport / concurrency /
@@ -12,7 +12,8 @@
   import { toastError } from '../../../lib/toastError';
   import { kindLabel } from '../../../lib/labels';
   import { plural } from '../../../lib/plural';
-  import { untrack, tick } from 'svelte';
+  import { onDestroy, untrack, tick } from 'svelte';
+  import { appLive } from '../../../lib/live';
   import { toasts } from '../../../lib/toast.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { k8sApi } from '../../../lib/api/k8s';
@@ -87,6 +88,7 @@
     testOpen = false;
     toggleError = '';
     savedConfig = null;
+    changedElsewhere = false;
     cfg = null;
     try {
       const r = await k8sApi.monitor(id);
@@ -129,6 +131,49 @@
     untrack(() => void load());
   });
 
+  // Saved from another window, a teammate or an agent: a form without edits
+  // takes the saved values; one with edits keeps them and says so.
+  let changedElsewhere = $state(false);
+  let heard = $state(0);
+  onDestroy(appLive.on(['k8s_cluster_updated'], (ev) => { if (ev.cluster_id === cluster.id && !ev.deleted) heard += 1; }));
+  onDestroy(appLive.onResync(() => (heard += 1)));
+  $effect(() => {
+    // Waits for our own write or test: its answer is the newest version then.
+    if (!heard || loading || saving || toggling || testBusy) return;
+    heard = 0;
+    untrack(() => void followSaved());
+  });
+  const splitNamespaces = (text: string): string[] => text.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  function hasEdits(): boolean {
+    return !!cfg && !!savedConfig && JSON.stringify({ ...cfg, namespaces: splitNamespaces(nsText) }) !== JSON.stringify(savedConfig);
+  }
+  function showSaved(c: K8sMonitorConfig): void {
+    savedConfig = structuredClone(c);
+    cfg = c;
+    nsText = c.namespaces.join(', ');
+    errors = {};
+    changedElsewhere = false;
+  }
+  async function followSaved(): Promise<void> {
+    if (!savedConfig || !cfg) return;
+    const id = cluster.id;
+    const generation = loadGeneration;
+    try {
+      const r = await k8sApi.monitor(id);
+      if (generation !== loadGeneration || id !== cluster.id || !cfg || !savedConfig || saving || toggling || testBusy) return;
+      status = r.status;
+      if (JSON.stringify(r.config) === JSON.stringify(savedConfig)) return;
+      if (hasEdits()) {
+        savedConfig = structuredClone(r.config);
+        cfg.enabled = r.config.enabled; // the switch is never a draft
+        changedElsewhere = hasEdits();
+      } else showSaved(r.config);
+      onsaved?.(r.config, r.status);
+    } catch {
+      // The settings shown stay; the next change or reconnect reads again.
+    }
+  }
+
   function validate(c: K8sMonitorConfig): Record<string, string> {
     return validateMonitorConfig(c, NEEDS_NS);
   }
@@ -141,10 +186,7 @@
 
   function syncNamespaces(): void {
     if (!cfg) return;
-    cfg.namespaces = nsText
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    cfg.namespaces = splitNamespaces(nsText);
   }
 
   async function save(): Promise<void> {
@@ -165,10 +207,8 @@
     try {
       const r = await k8sApi.monitorSave(id, cfg);
       if (id !== cluster.id || generation !== loadGeneration) return;
-      savedConfig = structuredClone(r.config);
-      cfg = r.config;
+      showSaved(r.config);
       status = r.status;
-      nsText = r.config.namespaces.join(', ');
       toasts.success('Monitoring saved', r.config.enabled ? 'The collector picks the change up within 15 s.' : 'Monitoring is off for this cluster.');
       onsaved?.(r.config, r.status);
     } catch (e) {
@@ -216,8 +256,7 @@
       if (cfg) {
         const r = await k8sApi.monitorSave(id, cfg);
         if (id !== cluster.id || generation !== loadGeneration) return;
-        savedConfig = structuredClone(r.config);
-        cfg = r.config;
+        showSaved(r.config);
         status = r.status;
         onsaved?.(r.config, r.status);
       }
@@ -338,6 +377,12 @@
       </div>
       <div class="dim status">{collectorLine(status, cfg.enabled, rel)}</div>
       <div class="dim">The switch saves immediately. Use Save for changes to the settings below.</div>
+      {#if changedElsewhere}
+        <div class="row elsewhere" data-testid="k8s-monitor-changed-elsewhere">
+          <span class="dim" use:announceShown={'These settings were changed elsewhere.'}>These settings were changed elsewhere. Save replaces them with yours.</span>
+          <button class="btn small" onclick={() => { if (savedConfig) showSaved(structuredClone(savedConfig)); void focusAppContent(); }}>Load saved settings</button>
+        </div>
+      {/if}
       {#if errorCount}<p class="err field-error">{errors.probes ?? `Fix the ${plural(errorCount, 'highlighted field')} to save.`}</p>{/if}
       {#if toggleError}<p class="error">Couldn’t update monitoring: {toggleError} Try the switch again.</p>{/if}
       {#if rbacMessage(status?.metrics_server)}
@@ -686,6 +731,9 @@
     border-top: 1px solid var(--border);
     vertical-align: top;
     word-break: break-all;
+  }
+  .elsewhere {
+    flex-wrap: wrap;
   }
   .samples .num {
     text-align: end;

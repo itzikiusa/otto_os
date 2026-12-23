@@ -284,7 +284,6 @@ async fn fast_models(probe: &ModelProbe) -> HashMap<String, Vec<ProviderModelOpt
             "claude" => discover_claude_models(&home, &probe.claude_config_dirs).await,
             "codex" => discover_codex_models(&codex_home).await,
             "agy" => fallback_agy_models(),
-            "gemini" => fallback_gemini_models(),
             _ => continue,
         };
         by_family.insert(family.as_str(), models);
@@ -340,7 +339,6 @@ async fn discover_models_with_status(
                     let prog = resolve_cli_program(agy_program.filter(|_| signed_in)).await;
                     discover_agy_models_with_status(prog.as_deref()).await
                 }
-                "gemini" => (fallback_gemini_models(), false),
                 "grok" => {
                     let prog = resolve_cli_program(grok_program.filter(|_| signed_in)).await;
                     let m = discover_grok_models(prog.as_deref()).await;
@@ -990,26 +988,6 @@ fn fallback_agy_models() -> Vec<ProviderModelOption> {
             description: "Open-weights 120B model via Antigravity".into(),
             default_effort: Some("medium".into()),
             supported_efforts: vec!["medium".into()],
-        },
-    ]
-}
-
-fn fallback_gemini_models() -> Vec<ProviderModelOption> {
-    let efforts = vec!["low".into(), "medium".into(), "high".into()];
-    vec![
-        ProviderModelOption {
-            id: "gemini-2.5-pro".into(),
-            label: "Gemini 2.5 Pro".into(),
-            description: "Flagship Gemini reasoning and coding model".into(),
-            default_effort: Some("medium".into()),
-            supported_efforts: efforts.clone(),
-        },
-        ProviderModelOption {
-            id: "gemini-2.5-flash".into(),
-            label: "Gemini 2.5 Flash".into(),
-            description: "Fast multimodal Gemini model".into(),
-            default_effort: Some("medium".into()),
-            supported_efforts: efforts,
         },
     ]
 }

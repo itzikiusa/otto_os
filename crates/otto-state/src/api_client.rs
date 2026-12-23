@@ -13,12 +13,12 @@
 //! unscoped repo reads only the workspace a method is given.
 
 use crate::DbPool;
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use otto_core::domain::{
     ApiAutomation, ApiCollection, ApiEnvironment, ApiHistoryEntry, ApiHistorySourceSummary,
     ApiHistorySummary, ApiRequest,
 };
-use otto_core::{new_id, Id, Result};
+use otto_core::{new_id, Error, Id, Result};
 use sqlx::{QueryBuilder, Row, Sqlite};
 
 use crate::convert::{dberr, fmt, json, ts};
@@ -34,6 +34,15 @@ thread_local! {
 /// calling thread so far (a perf guard for tests on a current-thread runtime).
 pub fn list_requests_calls_on_this_thread() -> usize {
     LIST_REQUESTS_CALLS.with(|c| c.get())
+}
+
+/// The refusal of an edit whose request was saved again after it started. Says
+/// nothing about the newer row: the caller reads it like any other.
+pub fn stale_request() -> Error {
+    Error::Conflict(
+        "this request was saved elsewhere after this edit started; load the newer version first"
+            .into(),
+    )
 }
 
 #[derive(Clone)]
@@ -586,13 +595,29 @@ impl ApiClientRepo {
     /// builds the new state from the existing row + the patch body), its
     /// workspace included (a request moved into another workspace's collection).
     pub async fn update_request(&self, id: &Id, q: NewApiRequest) -> Result<ApiRequest> {
-        let now = fmt(Utc::now());
+        self.update_request_from(id, q, None).await
+    }
+
+    /// [`Self::update_request`] for an edit that started from the row as it was
+    /// at `expected` (its `updated_at`): a row saved since is left alone and
+    /// answers `Conflict`. The UPDATE itself checks it, so of two edits of the
+    /// same version only one is stored.
+    pub async fn update_request_from(
+        &self,
+        id: &Id,
+        q: NewApiRequest,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<ApiRequest> {
+        // Never the version it replaces, whatever the clock did in between.
+        let now = Utc::now();
+        let now = fmt(expected.map_or(now, |v| now.max(v + Duration::microseconds(1))));
+        let expected = expected.map(fmt);
         let r = sqlx::query(
             "UPDATE api_requests SET
                 workspace_id = ?, collection_id = ?, name = ?, method = ?, url = ?, headers_json = ?,
                 query_json = ?, body_mode = ?, body = ?, auth_json = ?, ssh_connection_id = ?,
                 extras_json = ?, updated_at = ?
-             WHERE id = ?
+             WHERE id = ? AND (? IS NULL OR replace(updated_at, 'Z', '+00:00') = ?)
              RETURNING *",
         )
         .bind(&q.workspace_id)
@@ -609,10 +634,19 @@ impl ApiClientRepo {
         .bind(q.extras.as_ref().map(|v| v.to_string()))
         .bind(&now)
         .bind(id)
-        .fetch_one(&self.pool)
+        .bind(&expected)
+        .bind(&expected)
+        .fetch_optional(&self.pool)
         .await
         .map_err(dberr("update api request"))?;
-        row_to_request(&r)
+        match r {
+            Some(r) => row_to_request(&r),
+            // Not stored: gone (NotFound, from this read) or saved since.
+            None => Err(self
+                .get_request(id)
+                .await
+                .map_or_else(|e| e, |_| stale_request())),
+        }
     }
 
     pub async fn delete_request(&self, id: &Id) -> Result<()> {
@@ -1555,6 +1589,63 @@ mod tests {
             .await
             .unwrap();
         assert!(cleared.extras.is_none());
+    }
+
+    /// Real connections racing on a file (the route's per-request lock is not
+    /// involved): edits that started from one version store exactly one of
+    /// them, and a gone request is NotFound, not a conflict.
+    #[tokio::test]
+    async fn edits_of_one_version_store_exactly_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::open(&dir.path().join("t.db")).await.unwrap();
+        let (_, ws) = setup().await;
+        sqlx::query(
+            "INSERT INTO workspaces (id, name, root_path, created_at) VALUES (?, 'ws', '/tmp', ?)",
+        )
+        .bind(&ws)
+        .bind(fmt(Utc::now()))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = ApiClientRepo::new(pool);
+        let edit = |url: String| NewApiRequest {
+            id: None,
+            workspace_id: ws.clone(),
+            collection_id: None,
+            name: "r".into(),
+            method: "GET".into(),
+            url,
+            headers: jval!([]),
+            query: jval!([]),
+            body_mode: "none".into(),
+            body: String::new(),
+            auth: jval!({"type":"none"}),
+            ssh_connection_id: None,
+            extras: None,
+            position: 0,
+        };
+        let v1 = repo.create_request(edit("v1".into())).await.unwrap();
+        let mut saves = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            let (repo, id, q) = (repo.clone(), v1.id.clone(), edit(format!("save {i}")));
+            saves.spawn(async move { repo.update_request_from(&id, q, Some(v1.updated_at)).await });
+        }
+        let mut stored = Vec::new();
+        while let Some(done) = saves.join_next().await {
+            match done.unwrap() {
+                Ok(r) => stored.push(r.url),
+                Err(e) => assert!(matches!(e, Error::Conflict(_)), "{e}"),
+            }
+        }
+        let now = repo.get_request(&v1.id).await.unwrap();
+        assert_eq!(stored, vec![now.url]);
+
+        repo.delete_request(&v1.id).await.unwrap();
+        let gone = repo
+            .update_request_from(&v1.id, edit("late".into()), Some(now.updated_at))
+            .await
+            .unwrap_err();
+        assert!(matches!(gone, Error::NotFound(_)), "{gone}");
     }
 
     #[tokio::test]

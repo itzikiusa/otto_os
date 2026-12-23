@@ -59,8 +59,9 @@ pub enum Phase {
 }
 
 /// Display status of one sub-agent / background task. Taken ONLY from the
-/// parent transcript — a child's own jsonl routinely ends `stop_reason:null`
-/// (or does not exist), so it is never a completion signal.
+/// parent transcript: a background command has no file of its own, and a new
+/// child's may not exist yet. A finished child's own jsonl does end properly;
+/// the live "Working" status reads those files (`otto_transcript::children`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubStatus {
     Running,

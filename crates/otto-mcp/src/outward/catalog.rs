@@ -1823,7 +1823,7 @@ fn thread_tool_specs() -> [Value; 10] {
         json!({"name":"otto.thread_open","mutating":false,"category":"Sessions",
             "description":"Delegate to a subagent (same folder, access mode). `prompt` = the whole task. Completion wakes you; don't poll. Returns its `id`.",
             "inputSchema":{"type":"object","required":["provider"],"properties":{
-                "provider":{"type":"string","description":"claude|codex|gemini|grok|opencode|pi|muse"},
+                "provider":{"type":"string","description":"claude|codex|grok|opencode|pi|muse"},
                 "prompt":{"type":"string"},"title":{"type":"string"},"model":{"type":"string"},
                 "effort":{"type":"string","description":"low|medium|high|xhigh|max"},
                 "session_id":{"type":"string","description":"caller (auto)"}}}}),

@@ -1115,8 +1115,13 @@ pub struct SessionManager {
     last_touch: Arc<DashMap<Id, std::time::Instant>>,
     /// Latest agent-hook turn boundary per session (`manager/status_classify.rs`).
     turn_marks: status_classify::TurnMarks,
-    /// Live agent screens showing an interactive decision. Never persisted.
-    prompts: Arc<dashmap::DashSet<Id>>,
+    /// Live agents that show an approval dialog or ended their turn with a
+    /// question (`manager/status_task.rs`). Never persisted.
+    waiting: Arc<DashMap<Id, crate::attention::Waiting>>,
+    /// Child agents working per live session (`manager/child_agents.rs`).
+    agents: child_agents::AgentsMap,
+    /// Which live OpenCode terminal runs a root session of OpenCode's.
+    opencode_roots: opencode_agents::OpencodeRoots,
     repo: SessionsRepo,
     networks: Arc<crate::network::SessionNetworks>,
     events: broadcast::Sender<Event>,
@@ -1261,7 +1266,9 @@ impl SessionManager {
             spawn_watches: Arc::new(DashMap::new()),
             last_touch: Arc::new(DashMap::new()),
             turn_marks: Default::default(),
-            prompts: Default::default(),
+            waiting: Default::default(),
+            agents: Default::default(),
+            opencode_roots: Default::default(),
             repo,
             networks,
             events,
@@ -2984,7 +2991,8 @@ impl SessionManager {
         self.suspend_hold.remove(id);
         self.passive_resume.remove(id);
         self.turn_marks.remove(id);
-        self.prompts.remove(id);
+        self.waiting.remove(id);
+        self.agents.remove(id);
     }
 
     /// Register an engine turn driver as a watcher of `id` for as long as the
@@ -3025,7 +3033,7 @@ impl SessionManager {
         else {
             return false;
         };
-        let engine_open = self.engine_turn_open(id);
+        let engine_open = self.engine_or_agents_busy(id);
         let Ok(session) = self.repo.get(id).await else {
             // Unreadable row: say busy — a caller only ever defers on it.
             return true;
@@ -3436,16 +3444,7 @@ impl SessionManager {
                 self.transcript_roots_for(&session),
             )
             .await;
-            let _ = self
-                .repo
-                .merge_meta(
-                    &id,
-                    &serde_json::json!({
-                        "nested_provider": provider,
-                        "nested_cwd": cwd,
-                        "nested_pid": proc.pid,
-                    }),
-                )
+            self.record_nested_agent(&id, provider, &cwd, proc.pid)
                 .await;
             captured += 1;
             tracing::info!(
@@ -3458,6 +3457,19 @@ impl SessionManager {
             );
         }
         captured
+    }
+
+    /// Note on the row which agent CLI runs inside this shell, and tell the
+    /// open lists: they name, badge and offer the chat from it.
+    async fn record_nested_agent(&self, id: &Id, provider: &str, cwd: &str, pid: u32) {
+        let patch = serde_json::json!({
+            "nested_provider": provider,
+            "nested_cwd": cwd,
+            "nested_pid": pid,
+        });
+        if self.repo.merge_meta(id, &patch).await.is_ok() {
+            self.announce_meta_of(id).await;
+        }
     }
 
     /// The per-session submit mutex (created lazily; see `submit_locks`). Any
@@ -4057,6 +4069,13 @@ impl SessionManager {
         });
     }
 
+    /// [`Self::announce_meta`] after a patch to the row's meta.
+    async fn announce_meta_of(&self, id: &Id) {
+        if let Ok(s) = self.repo.get(id).await {
+            self.announce_meta(&s);
+        }
+    }
+
     /// Kill the PTY (if live) and mark the session exited.
     pub async fn kill_session(&self, id: &Id) -> Result<()> {
         let lock = self.resume_lock(id);
@@ -4149,13 +4168,13 @@ impl SessionManager {
 
     /// Cheap idle guards shared by the sweep's suspend and reap; caller holds
     /// the session's resume lock. False when not live, recently loud, watched
-    /// by a viewer, or inside an engine turn.
+    /// by a viewer, inside an engine turn, or while its agents work.
     fn idle_guards_hold(&self, id: &Id, grace: Duration) -> bool {
         let quiet = self
             .live
             .get(id)
             .map(|h| h.value().last_output_at().elapsed() >= grace);
-        quiet == Some(true) && !self.engine_turn_open(id) && !self.is_watched(id)
+        quiet == Some(true) && !self.engine_or_agents_busy(id) && !self.is_watched(id)
     }
 
     /// `reason` is stamped as `meta.suspended = {reason, at}` (review A4) so
@@ -4438,8 +4457,8 @@ impl SessionManager {
             // chat keep-alive ping within VIEW_HOLD (an open conversation
             // view mounts no terminal; its 60 s touch is its attachment),
             // and no engine turn driver still consuming the turn.
-            if self.engine_turn_open(&id) {
-                self.note_hold(&id, "engine turn", "");
+            if self.engine_or_agents_busy(&id) {
+                self.note_hold(&id, "engine turn or working agents", "");
                 continue;
             }
             if self.is_watched(&id) {
@@ -6025,6 +6044,8 @@ fn missing_cwd_refusal_in(session: &Session, otto_data: &std::path::Path) -> Opt
 
 #[path = "manager/background_archive.rs"]
 mod background_archive;
+#[path = "manager/child_agents.rs"]
+mod child_agents;
 #[path = "manager/child_usage.rs"]
 mod child_usage;
 #[path = "manager/cli_flags.rs"]
@@ -6047,6 +6068,8 @@ mod input_timeout;
 use input_timeout::{input_write_timeout, INPUT_WRITE_TIMEOUT};
 #[path = "manager/mcp_sync.rs"]
 mod mcp_sync;
+#[path = "manager/opencode_agents.rs"]
+mod opencode_agents;
 #[path = "manager/otto_tools_env.rs"]
 mod otto_tools_env;
 #[path = "manager/proc_cpu.rs"]

@@ -16,6 +16,7 @@
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { rebasePublishedNote } from './operationState';
   import { planRowKey } from './gitopsPlan';
+  import { useSideLists } from './sideLists.svelte';
 
   let { repoId, initialMode = 'history', initialOnto, onclose, onresolve }: {
     repoId: string; initialMode?: RecoveryMode; initialOnto?: string;
@@ -126,6 +127,26 @@
     void loadRefs();
     void run(async () => { await refresh(); if (mode !== 'history') await loadHistory(true); });
   });
+
+  // HEAD, a branch or the bisect moved elsewhere: re-read the rows held (the
+  // daemon answers at most 200 per read) and the bisect state. The filter, the
+  // scroll position, a rebase plan and the revisions typed here stay.
+  useSideLists(() => id, async () => {
+    const base = `/repos/${encodeURIComponent(id)}`;
+    const held = Math.max(50, entries.filter((e) => !e.kept).length);
+    const rows: GitRecoveryEntry[] = [];
+    for (let skip = 0; skip < held; skip += 200) {
+      const page = await api.bg.get<GitRecoveryEntry[]>(`${base}/reflog?limit=${Math.min(200, held - skip)}&skip=${skip}`);
+      rows.push(...page);
+      if (page.filter((e) => !e.kept).length < Math.min(200, held - skip)) break;
+    }
+    const state = await api.bg.get<GitBisectState>(`${base}/bisect`);
+    if (!alive || busy) return;
+    if (JSON.stringify(rows) !== JSON.stringify(entries)) entries = rows;
+    more = rows.filter((e) => !e.kept).length >= held;
+    if (JSON.stringify(state) !== JSON.stringify(bisect)) bisect = state;
+    void loadRefs();
+  }, () => busy);
 
   async function recover(entry: GitRecoveryEntry): Promise<void> {
     if (!alive || busy) return;

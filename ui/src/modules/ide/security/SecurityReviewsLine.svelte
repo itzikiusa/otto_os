@@ -5,7 +5,9 @@
   import type { SecurityTarget, ThreadFlowRun } from '../../../lib/api/types';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { RUN_STATUS } from '../../../lib/flowRunStatus';
+  import { cueSource } from '../../../lib/liveCues';
   import { loadErrorText } from '../../../lib/loadError';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { openRunInFactory } from '../../../lib/factoryLinks';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { reviewsForRoots } from './securityReviews';
@@ -34,6 +36,29 @@
       .catch(cause => { if (!signal.aborted) error = loadErrorText(cause); });
     return () => controller.abort();
   });
+
+  // A review started or ended, or a target changed, anywhere: the line stays
+  // while it is read again. A run's steps send many events.
+  let rereads = 0;
+  useResourceSync({
+    kinds: ['security_target'],
+    workspaceId: () => workspaceId,
+    source: cueSource({ thread_flow_updated: (ev) => (ev.kind === 'run' ? 'security_target' : null) }),
+    debounceMs: 1000,
+    maxWaitMs: 5000,
+    refetch: () => reread(),
+  });
+  async function reread(): Promise<void> {
+    const wid = workspaceId;
+    if (!wid || (!history && !error)) return; // the first read is on its way
+    const n = ++rereads;
+    try {
+      const [targets, { runs }] = await Promise.all([listSecurityTargets(wid), listFlowRuns(wid, { limit })]);
+      if (n !== rereads || wid !== workspaceId) return;
+      history = { targets, runs };
+      error = null;
+    } catch { /* what is on screen stays */ }
+  }
 </script>
 
 {#if workspaceId}

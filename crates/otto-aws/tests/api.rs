@@ -648,6 +648,35 @@ async fn permissions_probe_classifies_and_caches() {
     assert_eq!(a2["permissions"]["services"]["ec2"], "denied");
 }
 
+/// Every window re-reads the account rows after a probe, so the row must say
+/// "sign in needed" too — while the next plain read still probes again.
+#[tokio::test]
+async fn an_expired_sign_in_is_on_the_account_row_and_is_never_served_from_cache() {
+    let ctx = TestCtx::new().await;
+    let root = seed_user(&ctx.pool, "root", true).await;
+    let (_, a, _) = call(
+        &ctx,
+        &root,
+        "POST",
+        "/aws/accounts",
+        Some(profile_req("exp2", "expired")),
+    )
+    .await;
+    let id = a["id"].as_str().unwrap();
+    let uri = format!("/aws/accounts/{id}/permissions");
+
+    let (st, p, _) = call(&ctx, &root, "GET", &uri, None).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["login_required"], true);
+
+    let (_, row, _) = call(&ctx, &root, "GET", &format!("/aws/accounts/{id}"), None).await;
+    assert_eq!(row["permissions"]["login_required"], true, "{row}");
+    assert_eq!(row["permissions"]["checked_at"], p["checked_at"]);
+
+    let (_, again, _) = call(&ctx, &root, "GET", &uri, None).await;
+    assert_ne!(again["checked_at"], p["checked_at"], "probed again");
+}
+
 #[tokio::test]
 async fn s3_list_and_streamed_download() {
     let ctx = TestCtx::new().await;

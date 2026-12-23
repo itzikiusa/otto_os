@@ -5,7 +5,7 @@ Use a network profile when a program run by an agent or shell needs a database/s
 ## Setup and walkthrough
 
 1. Save an **SSH connection** in Connections for the bastion. The system SSH client uses its host, port, optional username and identity file, along with your existing ssh-agent, SSH configuration and known hosts. The bastion must permit TCP forwarding. This feature uses unattended SSH authentication; it does not ask for passwords inside an agent terminal.
-2. In **New session**, open the network-profile controls and create a profile. Give it a name and select the SSH connection.
+2. In **New session**, open the network-profile controls and create a profile. Give it a name and select the SSH connection. An SSH connection added, renamed or removed elsewhere updates the choices while the form is open; what you typed stays.
 3. Add one or more endpoints. For a PostgreSQL service, for example, use name `database`, remote host `db.office.internal`, and remote port `5432`. These are resolved/reached from the bastion's network, not your laptop's DNS/network.
 4. Optionally map the endpoint to environment names your application already reads. For PostgreSQL tools choose host variable `PGHOST` and port variable `PGPORT`; an application may instead use `DB_HOST` and `DB_PORT`.
 5. Save, select the profile and launch your chosen agent or shell. Otto prepares every forward before starting the session. An authorization/SSH error fails that launch; it does not launch a direct-network replacement.

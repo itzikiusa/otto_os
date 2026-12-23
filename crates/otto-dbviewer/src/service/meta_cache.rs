@@ -454,6 +454,7 @@ pub(super) struct HistoryWriter {
     pool: otto_state::DbPool,
     pending: Arc<std::sync::atomic::AtomicUsize>,
     tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<HistoryMsg>>>,
+    changes: super::live::ChangeHook,
 }
 
 pub(super) struct HistoryRecord {
@@ -490,10 +491,15 @@ fn may_need_credential_redaction(statement: &str) -> bool {
 }
 
 impl HistoryWriter {
-    pub(super) fn new(repo: otto_state::DbExplorerRepo, pool: otto_state::DbPool) -> Self {
+    pub(super) fn new(
+        repo: otto_state::DbExplorerRepo,
+        pool: otto_state::DbPool,
+        changes: super::live::ChangeHook,
+    ) -> Self {
         Self {
             repo,
             pool,
+            changes,
             pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             tx: std::sync::Mutex::new(None),
         }
@@ -511,6 +517,7 @@ impl HistoryWriter {
         let repo = self.repo.clone();
         let pool = self.pool.clone();
         let pending = Arc::clone(&self.pending);
+        let changes = self.changes.clone();
         handle.spawn(async move {
             let mut inserts: u64 = 0;
             while let Some(msg) = rx.recv().await {
@@ -538,6 +545,8 @@ impl HistoryWriter {
                                     error = %e,
                                     "failed to record db query history"
                                 );
+                            } else {
+                                changes.fire(super::live::DbChange::History);
                             }
                         } else {
                             let id = otto_core::new_id();
@@ -565,6 +574,8 @@ impl HistoryWriter {
                                     error = %e,
                                     "failed to insert db query history"
                                 );
+                            } else {
+                                changes.fire(super::live::DbChange::History);
                             }
                         }
                         pending.fetch_sub(1, std::sync::atomic::Ordering::Release);

@@ -1738,13 +1738,16 @@ impl MediaService {
             voice_settings: None,
         };
         match self.synthesize_tts(req, user_id).await {
-            Ok(clip) => Outcome::Done(
-                ItemResult {
-                    clip_id: Some(clip.id),
-                    ..Default::default()
-                },
-                note,
-            ),
+            Ok(clip) => {
+                self.announce("media_clip", &clip.workspace_id, &clip.id);
+                Outcome::Done(
+                    ItemResult {
+                        clip_id: Some(clip.id),
+                        ..Default::default()
+                    },
+                    note,
+                )
+            }
             Err(e) => Outcome::Failed(plain(&e), None),
         }
     }
@@ -1948,13 +1951,16 @@ impl MediaService {
             file_name,
         };
         match self.store().insert_tts_clip(&rec).await {
-            Ok(_) => Outcome::Done(
-                ItemResult {
-                    clip_id: Some(clip_id),
-                    ..Default::default()
-                },
-                None,
-            ),
+            Ok(_) => {
+                self.announce("media_clip", &p.workspace_id, &clip_id);
+                Outcome::Done(
+                    ItemResult {
+                        clip_id: Some(clip_id),
+                        ..Default::default()
+                    },
+                    None,
+                )
+            }
             Err(e) => Outcome::Failed(plain(&e), None),
         }
     }

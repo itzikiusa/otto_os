@@ -235,6 +235,25 @@ test('a PTY prompt edge wins over an older idle list even if status never change
   assert.equal(ws.needsYou.s, undefined, 'a later reconnect snapshot repairs a missed close');
 });
 
+test('a list read restores a closing question, and a newer edge wins over an older list', async () => {
+  const { deferred } = await import('./sourceHarness.ts');
+  const waiting = { kind: 'question', text: 'Red or blue?' };
+  const asks = [{ ...row('s'), prompt_waiting: false, waiting }];
+  const reads: Promise<unknown>[] = [Promise.resolve(asks)];
+  const { ws } = fixture(async path => path.startsWith('/workspaces/w/sessions') ? reads.shift() ?? [] : []);
+  await ws.refreshSessions();
+  assert.equal(ws.needsYou.s, true);
+  assert.deepEqual(ws.sessions[0].waiting, waiting);
+  const d = deferred<unknown>();
+  reads.push(d.promise);
+  const read = ws.refreshSessions();
+  ws.applyEvent({ type: 'session_attention', session_id: 's', workspace_id: 'w', reason: 'question_closed' });
+  d.resolve(asks);
+  await read;
+  assert.equal(ws.needsYou.s, undefined);
+  assert.equal(ws.sessions[0].waiting, null);
+});
+
 test('an obsolete archive failure cannot replace the new workspace page or interrupt paging', async () => {
   let late!: (error: unknown) => void;
   const { ws } = fixture((path) => path.startsWith('/workspaces/w/sessions?archived=')
@@ -375,6 +394,31 @@ test('late launch response cannot undo a working event during prompt handoff', (
   ws.addSession(row('new'));
   assert.equal(ws.statusMap.new, 'working');
   assert.equal(ws.getSession('new').status, 'working');
+});
+
+test('a created, resumed or restored session keeps saying how its status is known', async () => {
+  // These answers and events carry the bare row, without the list's extras.
+  const { ws, api } = fixture(async () => []);
+  const agy = { ...row('s'), provider: 'agy' };
+  ws.applyEvent({type: 'session_created', session: agy});
+  assert.equal(ws.getSession('s').status_source, 'screen');
+  api.post = async () => ({ ...agy });
+  await ws.resumeSession('s');
+  assert.equal(ws.getSession('s').status_source, 'screen');
+  ws.applyEvent({type: 'session_archive_changed', session: { ...agy, status: 'reconnectable' }});
+  assert.equal(ws.getSession('s').status_source, 'screen');
+});
+
+test('a create answer that beats its event already says how its status is known', () => {
+  // A dialog that posts by itself hands addSession the bare row.
+  const { ws } = fixture(async () => []);
+  ws.navigateToSession = () => {};
+  const agy = { ...row('s'), provider: 'agy' };
+  ws.addSession(agy);
+  assert.equal(ws.getSession('s').status_source, 'screen');
+  ws.applyEvent({type: 'session_created', session: agy});
+  assert.equal(ws.getSession('s').status_source, 'screen');
+  assert.equal(ws.sessions.length, 1);
 });
 
 test('replayed creation respects each workspace and drops rows deleted during the same read', async () => {

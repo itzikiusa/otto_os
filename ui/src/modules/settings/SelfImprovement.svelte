@@ -13,6 +13,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import WorkspaceScope from './WorkspaceScope.svelte';
   import SettingToggle from './SettingToggle.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   // Self-Improvement settings page: per-workspace scheduled self-reflection.
@@ -32,6 +33,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { improvementBus } from '../../lib/events.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -66,6 +68,7 @@
   let savedKey = $state('');
   let cfgWs: string | null = null;
   let configRevision = 0;
+  let newer: SelfImprovementConfig | null = $state.raw(null); // saved in another window under unsaved edits
   function formKey(c: SelfImprovementConfig, allow: string): string {
     return JSON.stringify([
       c.enabled,
@@ -132,6 +135,8 @@
   const POLL_INTERVAL_MS = 30_000;
   const POLL_MAX_TICKS = 20; // stop polling after 10 minutes of inactivity
 
+  // Settings saved, or an edit decided, in another window.
+  useResourceSync({ kinds: ['self_improvement'], workspaceId: () => wsId, ignoreOwn: true, refetch: () => (wsId ? load(wsId) : undefined) });
 
   $effect(() => {
     // Subscribe to improvementBus: re-load whenever the bus fires.
@@ -164,6 +169,7 @@
     allowlistText = fresh.skill_allowlist.join('\n');
     savedKey = formKey(fresh, allowlistText);
     savedEnabled = fresh.enabled;
+    newer = null;
   }
 
   // Generation guard: a slow load for workspace A landing after a switch to B
@@ -207,7 +213,10 @@
       }
       const fresh = config.value;
       if (!cfg || cfgWs !== id || !dirty) adopt(id, fresh);
-      else cfg = { ...cfg, last_run_at: fresh.last_run_at, next_run_at: fresh.next_run_at };
+      else {
+        cfg = { ...cfg, last_run_at: fresh.last_run_at, next_run_at: fresh.next_run_at };
+        newer = formKey(fresh, fresh.skill_allowlist.join('\n')) === savedKey ? null : fresh;
+      }
       loadError = '';
     } finally {
       if (t.current) loading = false;
@@ -497,6 +506,7 @@
     {:else if dirty}
       <p class="form-note unsaved">Unsaved changes — Save to apply them.</p>
     {/if}
+    {#if newer}<SavedElsewhere what="Self-improvement" disabled={saving} onshow={() => { if (wsId && newer) adopt(wsId, newer); }} />{/if}
     <!-- Evolve result — shown after an Evolve now completes. -->
     {#if evolveResult !== null}
       <div class="evolve-badge" class:no-change={evolveResult.length === 0} use:announceShown={evolveResult.length === 0 ? 'Evolve finished — no skill changes this session.' : `Evolve finished — ${plural(evolveResult.length, 'skill')} updated.`}>

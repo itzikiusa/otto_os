@@ -79,7 +79,7 @@ test('only separately reported reasoning increases the token total', async () =>
     assert.equal(turnUsageText(turn, provider), '140 tokens');
     assert.equal(turnUsageBreakdown(usage, provider)[2].value, '40');
   }
-  for (const provider of ['gemini', 'opencode', 'agy']) {
+  for (const provider of ['opencode', 'agy']) {
     assert.equal(turnUsageText(turn, provider), '150 tokens');
     assert.equal(turnUsageBreakdown(usage, provider)[2].value, '50');
     assert.equal(threadTokenTotal([turn, turn], provider), 300);

@@ -16,6 +16,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import SlackAsMeDefaults from './SlackAsMeDefaults.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   import { copyWithToast } from '../../lib/clipboard';
   const scopes = [
@@ -39,22 +40,27 @@
   let destroyed = false;
   onDestroy(() => { destroyed = true; ++loadSeq; });
 
-  async function load(): Promise<void> {
+  /** `background`: no loading state, and a failed read keeps the list. */
+  async function load(background = false): Promise<void> {
+    const quiet = background && !loading;
     const seq = ++loadSeq;
-    loading = true;
-    loadError = '';
+    if (!quiet) { loading = true; loadError = ''; }
     try {
       const next = await api.get<SlackMeTeam[]>('/integrations/slack/me');
       if (destroyed || seq !== loadSeq) return;
-      teams = next;
+      // The defaults below start over when the list is replaced.
+      if (JSON.stringify(next) !== JSON.stringify(teams)) teams = next;
+      loadError = '';
     } catch (e) {
-      if (destroyed || seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq || quiet) return;
       loadError = loadErrorText(e);
     } finally {
       if (!destroyed && seq === loadSeq) loading = false;
     }
   }
   void load();
+  // Your own cue: tokens and defaults set in another window.
+  useResourceSync({ kinds: ['slack_identity'], refetch: () => load(true) });
 
   function openSheet(teamId: string): void {
     sheet = teamId;

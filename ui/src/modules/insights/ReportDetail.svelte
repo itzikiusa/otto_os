@@ -29,6 +29,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
   import { buildAutomationDraft, stageAutomationDraft } from './actionHandoff';
+  import { useLedgerRows } from './ledgerRows.svelte';
   // The right-hand pane of Insights → Reports: one report, rendered.
   //
   //   header   — period chip · date · generated-at, the one-line headline, and
@@ -192,18 +193,7 @@
   const regressed = $derived(parsed.actions.filter((a) => itemStatus(a, ledger) === 'regressed').length);
 
   // Action rows expand to show their ledger entries.
-  let expanded = $state<Set<number>>(new Set());
-  function toggle(i: number): void {
-    const next = new Set(expanded);
-    if (next.has(i)) next.delete(i);
-    else next.add(i);
-    expanded = next;
-  }
-  $effect(() => {
-    void report.html_path;
-    void report.period_end;
-    expanded = new Set();
-  });
+  const expanded = useLedgerRows(() => report);
 
   function ledgerFor(a: ActionItem): LedgerEntry[] {
     return a.ids.map((id) => ledger.get(id)).filter((x): x is LedgerEntry => !!x);
@@ -396,7 +386,7 @@
                     <div class="a-ids">
                       {#each a.ids as id (id)}<span class="mono a-id" title={ledger.has(id) ? 'In the action ledger' : 'Not found in the ledger'}>{id}</span>{/each}
                       {#if entries.length > 0}
-                        <button class="btn small ghost a-ledger-btn" aria-expanded={expanded.has(a.index)} onclick={() => toggle(a.index)}>
+                        <button class="btn small ghost a-ledger-btn" aria-expanded={expanded.has(a.index)} onclick={() => expanded.toggle(a.index)}>
                           <Icon name={expanded.has(a.index) ? 'chevronDown' : 'chevronRight'} size={12} /> Ledger
                         </button>
                       {/if}

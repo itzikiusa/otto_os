@@ -245,6 +245,14 @@ class AuthStore {
     return this.readMeta();
   }
 
+  /** Settings changed elsewhere: {@link refreshMeta} in the background, and an
+   *  answer that is still provisional goes on settling by itself. */
+  async followMeta(): Promise<boolean> {
+    const ok = await this.refreshMeta();
+    if (this.meta?.provider_models_provisional) this.scheduleProvisionalMetaRefresh();
+    return ok;
+  }
+
   private async readMeta(signal?: AbortSignal): Promise<boolean> {
     try {
       const meta = await api.get<MetaResp>('/meta', signal);

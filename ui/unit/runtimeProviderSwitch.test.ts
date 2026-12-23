@@ -22,8 +22,8 @@ import { formToProvider, inferredProviderFamily, providerToForm } from '../src/m
 const h = { from_provider: 'claude', to_provider: 'codex', turns: 3, omitted_turns: 0, images_omitted: 0, text: 'x' };
 
 test('the picker lists the thread’s provider first, then every other switchable one', () => {
-  const all = ['codex', 'claude', 'gemini', 'shell', 'pi'];
-  assert.deepEqual(switchTargets('claude', all, (p) => p !== 'shell' && p !== 'pi'), ['claude', 'codex', 'gemini']);
+  const all = ['codex', 'claude', 'muse', 'shell', 'pi'];
+  assert.deepEqual(switchTargets('claude', all, (p) => p !== 'shell' && p !== 'pi'), ['claude', 'codex', 'muse']);
   // A thread on a provider no longer listed keeps it at the top.
   assert.deepEqual(switchTargets('claudework', ['claude'], () => true), ['claudework', 'claude']);
 });
@@ -44,9 +44,9 @@ test('an accepted send disarms only the switch it carried', () => {
   acknowledgeDraft(current, sent);
   assert.equal(current.provider, null);
   // Re-armed onto another provider while the send ran: that one stays.
-  const later = { ...emptyDraft(), provider: 'gemini' };
+  const later = { ...emptyDraft(), provider: 'muse' };
   acknowledgeDraft(later, sent);
-  assert.equal(later.provider, 'gemini');
+  assert.equal(later.provider, 'muse');
 });
 
 test('the divider names both providers and what was handed over, in words', () => {

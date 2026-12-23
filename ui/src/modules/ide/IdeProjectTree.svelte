@@ -34,7 +34,7 @@
   import { newScratchFile, onScratches } from './shell/ideScratches.svelte';
   import { scratchMockupPath, showMockups } from './mockups/openMockup';
   import { ideTabRestore } from './shell/ideProjectHelpers';
-  import { IdeTreeLive, LEASE_HEARTBEAT_MS } from './store/ideTreeLive';
+  import { IdeTreeLive, LEASE_BEAT } from './store/ideTreeLive';
   import { treeScroll } from './store/ideProjectSwitch';
   import { pollWhileVisible } from '../../lib/poll'; import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   import { announceShown } from '../../lib/announce.svelte';
@@ -237,7 +237,7 @@
     const offChanged = appLive.on(['ide_fs_changed'], (ev) => treeLive.apply(String(ev.client_id), (ev.dirs as string[] | undefined) ?? []));
     const offResync = appLive.onResync(() => treeLive.onResync());
     // Paused while hidden: the lease then lapses and the return to the window re-posts it.
-    const beat = pollWhileVisible(() => treeLive.sync(true), { ms: LEASE_HEARTBEAT_MS, immediate: false });
+    const beat = pollWhileVisible(() => treeLive.sync(true), LEASE_BEAT);
     const stopBeatSync = syncPollerWithPageActive(beat, isPageActive);
     window.addEventListener('focus', catchUp);
     document.addEventListener('visibilitychange', catchUp);

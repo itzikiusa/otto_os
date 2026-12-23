@@ -66,6 +66,11 @@ exports of unchanged data are stable; capture timestamps do not manufacture diff
 Local edits to managed files are detected before replacement. Files unrelated to
 the manifest remain untouched.
 
+The branch line follows commits and branch switches made elsewhere. Commit and
+the remote actions work only on the commit and branch you last checked: when the
+repository moved since, the page says so and holds them until you choose **Check
+repository** again. If the chosen remote was removed, pick another one yourself.
+
 Remote actions are separate:
 
 - **Fetch** refreshes remote references.
@@ -240,7 +245,9 @@ single retention delete took 29 s. Nothing is deferred while
 Every hour the daemon runs `PRAGMA optimize` (planner statistics) and a
 `wal_checkpoint(TRUNCATE)` (PASSIVE when a reader still needs the log); the
 WAL is capped at 64 MiB (`journal_size_limit`). **Settings → Backup & restore
-→ Database storage** (root) shows the file size and reclaimable free space,
+→ Database storage** (root) shows the file size and reclaimable free space
+(read again every minute while on screen, and at once when a compaction is
+scheduled or withdrawn in another window),
 and offers two ways to run the one-time conversion to
 `auto_vacuum=INCREMENTAL`; nothing is deleted either way:
 

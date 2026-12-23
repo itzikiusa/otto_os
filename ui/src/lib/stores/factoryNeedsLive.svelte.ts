@@ -7,8 +7,9 @@
 //  - an earlier run's status is in `thread_flow_updated`: only one that starts
 //    or stops waiting reads the list.
 import { untrack } from 'svelte';
-import { listEarlierRuns, listFactoryItems } from '../api/factory';
+import { getFactoryItem, listEarlierRuns, listFactoryItems } from '../api/factory';
 import { EVENT_COMPLETE_SAFETY_MS, liveQuery } from '../live';
+import { mapLimit } from '../poll';
 import { auth } from './auth.svelte';
 import { factoryNeeds } from './factoryNeeds.svelte';
 import { ws } from './workspace.svelte';
@@ -18,6 +19,9 @@ const CADENCE = { fallbackMs: 60_000, safetyMs: EVENT_COMPLETE_SAFETY_MS, lane: 
 /** Follow one workspace; returns the stop. */
 export function followFactoryNeeds(workspaceId: string): () => void {
   let waiting = new Set<string>();
+  /** Working item → its flow run. The list does not name the run, so each item
+   *  is read once when it starts, and again after it stopped. */
+  let runOf = new Map<string, string>();
   const items = liveQuery({
     ...CADENCE,
     on: ['factory_item_updated'],
@@ -28,7 +32,17 @@ export function followFactoryNeeds(workspaceId: string): () => void {
       if (signal?.aborted) return;
       // One a restart or a limit paused waits for its person like any other question.
       factoryNeeds.items = list.items.filter((i) => i.state === 'needs_you' || (i.state === 'paused' && (i.paused_by === 'restart' || i.paused_by === 'limit'))).length;
-      factoryNeeds.working = list.items.filter((i) => i.state === 'running' || i.state === 'failing').length;
+      const working = list.items.filter((i) => i.state === 'running' || i.state === 'failing').map((i) => i.id);
+      const next = new Map<string, string>();
+      await mapLimit(working, 2, async (id) => {
+        // A failed read, or an item without its run yet: the next read asks again.
+        const run = runOf.get(id) ?? (await getFactoryItem(id, signal).catch(() => null))?.flow_run_id;
+        if (run) next.set(id, run);
+      });
+      if (signal?.aborted) return;
+      runOf = next;
+      factoryNeeds.working = working.length;
+      factoryNeeds.workingRuns = [...next.values()];
     },
   });
   const runs = liveQuery({
@@ -50,6 +64,7 @@ export function followFactoryNeeds(workspaceId: string): () => void {
     items.stop();
     runs.stop();
     factoryNeeds.items = factoryNeeds.runs = factoryNeeds.working = 0;
+    factoryNeeds.workingRuns = [];
   };
 }
 

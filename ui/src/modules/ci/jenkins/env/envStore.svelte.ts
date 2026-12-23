@@ -2,11 +2,12 @@
 // environment"): the connection's presets + links (one read per connection
 // per window, again after a save), and per job the environments, the source
 // repository's releases and a compare — read when a linked job's page or the
-// tab opens (only if the last read is older than FRESH_MS) or on Refresh. No
-// timer. The daemon answers from its saved copy at once (`refreshing: true`)
+// tab opens (only if the last read is older than FRESH_MS) or on Refresh; the
+// open tab also re-reads its rows in the background (`refreshEnvs`). The daemon answers from its saved copy at once (`refreshing: true`)
 // while it reads behind; one `fresh` ask then swaps that read's rows in.
 import { api } from '../../../../lib/api/client';
 import { loadErrorText } from '../../../../lib/loadError';
+import { keepIfSame } from '../../../../lib/quietRead';
 import { inputApi } from '../input/inputApi';
 import type {
   JenkinsAnsweredInput,
@@ -123,6 +124,23 @@ class EnvStore {
   }
   loadEnvs(controller: string, job: string, force = false): void {
     this.#run(this.envs, keyOf(controller, job), 'all', force, (fresh) => envApi.environments(controller, job, fresh));
+  }
+
+  /** The open tab's background re-read (git moves without Otto): no loading
+   *  state, a failure keeps the rows, and a read already under way wins. */
+  async refreshEnvs(controller: string, job: string): Promise<boolean> {
+    const key = keyOf(controller, job);
+    const was = this.envs[key];
+    if (was?.loading) return true;
+    try {
+      const data = await envApi.environments(controller, job, true);
+      if (this.envs[key] !== was) return true;
+      if (was?.data) data.rows = keepIfSame(was.data.rows, data.rows);
+      this.envs[key] = { data, error: null, loading: false, at: Date.now(), key: 'all' };
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   source(controller: string, job: string): Loaded<JenkinsEnvSources> {

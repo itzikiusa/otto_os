@@ -2,12 +2,18 @@
 // the Rail, the Navigator and the phone BottomNav so the three never disagree on
 // the count, the tone or the words a screen reader hears. A session waiting on
 // you outranks "working" for the same entry.
-import type { RunState } from './api/types';
+import type { ActiveWorkflowRun, RunState } from './api/types';
 import { factoryNeeds } from './stores/factoryNeeds.svelte';
 import { ws } from './stores/workspace.svelte';
 
 /** Run states that wait on a person (a held run blocked or out of budget too). */
 const RUN_NEEDS: ReadonlySet<RunState> = new Set(['needs_you', 'blocked', 'exhausted']);
+
+/** Does a workflow run wait on a person? (An older daemon sends no overview:
+ *  its approval flag.) */
+export function workflowWaits(r: Pick<ActiveWorkflowRun, 'overview' | 'waiting_approval'>): boolean {
+  return r.overview ? RUN_NEEDS.has(r.overview.state) : !!r.waiting_approval;
+}
 
 export interface NavBadge {
   count: number;
@@ -36,21 +42,12 @@ export function navBadge(id: string): NavBadge | null {
     if (factoryNeeds.count > 0) return badge(factoryNeeds.count, 'needs', 'waiting on you');
   } else if (id === 'workflows') {
     // Active runs: the ones waiting on you outrank the running ones; a paused
-    // run is neither (an older daemon sends no overview: its approval flag).
+    // run is neither.
     const runs = ws.activeWorkflowRuns;
-    const needs = runs.filter((r) => (r.overview ? RUN_NEEDS.has(r.overview.state) : !!r.waiting_approval)).length;
+    const needs = runs.filter(workflowWaits).length;
     if (needs > 0) return badge(needs, 'needs', 'waiting on you');
     const running = runs.filter((r) => r.overview?.state !== 'paused').length;
     if (running > 0) return badge(running, 'working', 'running');
   }
   return null;
-}
-
-/** Everything running right now that the badges count (agents, threads,
- *  workflow runs that aren't paused or waiting) — the Now block's head. */
-export function runningCount(): number {
-  const runs = ws.activeWorkflowRuns.filter(
-    (r) => r.overview?.state !== 'paused' && !(r.overview ? RUN_NEEDS.has(r.overview.state) : r.waiting_approval),
-  ).length;
-  return ws.workingCount + ws.threadsWorkingCount + runs;
 }

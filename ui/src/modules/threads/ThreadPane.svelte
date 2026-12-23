@@ -19,7 +19,7 @@
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import StatusDot from '../../lib/components/StatusDot.svelte';
   import ThreadSubagentsStrip from './ThreadSubagentsStrip.svelte';
-  import { factoryRunId } from './threadOrigins';
+  import { factoryRunId } from '../../lib/factoryRuns.ts';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { events } from '../../lib/events.svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
@@ -27,6 +27,7 @@
   import { resolveSessionThreadConfig, type InteractionMode } from '../../lib/providerModels';
   import { sessionState } from '../../lib/status';
   import { git } from '../../lib/stores/git.svelte';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
   import { transcript } from '../../lib/stores/transcript.svelte';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
   import { toastError } from '../../lib/toastError';
@@ -124,9 +125,7 @@
   // Branch for the composer meta row too: metadata / registered repo, else the
   // repo detected behind the thread's folder.
   const detectedRepo = $derived(session ? threadRepos.repoFor(session.cwd, session.workspace_id) : null);
-  $effect(() => {
-    if (detectedRepo) git.ensureStatus(detectedRepo.id);
-  });
+  useRepoStatuses(() => [detectedRepo?.id]);
   const detectedBranch = $derived.by((): string | null => {
     if (!detectedRepo) return null;
     return git.statusById[detectedRepo.id]?.branch || null;

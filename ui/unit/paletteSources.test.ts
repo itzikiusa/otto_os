@@ -25,3 +25,18 @@ test('App.svelte installs the sources once from onMount instead of registering t
   const sources = readFileSync(new URL('../src/shell/paletteSources.svelte.ts', import.meta.url), 'utf8');
   assert.match(sources, /loadConnectionCommands\(wsId\)/, 'connections come from modules/connections/paletteCommands.ts');
 });
+
+test('the saved-connection names, the Connections page and the workbench each own their commands', () => {
+  // One owner is one slot: two screens sharing it replace each other's set.
+  const owner = (file: string, register: RegExp): string => {
+    const found = register.exec(readFileSync(new URL(file, import.meta.url), 'utf8'))?.[1];
+    assert.ok(found, `${file} registers its connection commands`);
+    return found;
+  };
+  const owners = [
+    owner('../src/shell/paletteSources.svelte.ts', /loadConnectionCommands\(wsId\)[\s\S]*?registry\.register\('([^']+)'/),
+    owner('../src/modules/connections/ConnectionsPage.svelte', /registry\.register\('([^']+)', \[\s*\{ id: 'conn\.new'/),
+    owner('../src/modules/database/DatabasePage.svelte', /registry\.register\('([^']+)', \[\s*\{ id: 'conn\.list'/),
+  ];
+  assert.equal(new Set(owners).size, 3, `shared owner: ${owners.join(', ')}`);
+});

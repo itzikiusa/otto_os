@@ -530,6 +530,9 @@ fn connections_policy(p: &str, get: bool) -> PolicyDecision {
             || p.ends_with("/db/test");
         return Require(Database, if read { View } else { Edit });
     }
+    if p == "/connections/checks" || p == "/connections/{id}/opened" {
+        return Require(Connections, View);
+    }
     if matches!(
         p,
         "/connections/{id}/open"
@@ -861,9 +864,9 @@ fn personal_agents_policy(p: &str, get: bool) -> Option<PolicyDecision> {
         | "/personal-agents/{id}/chat-session"
         | "/agent-rooms/{id}/members"
         | "/agent-rooms/{id}/members/{agent_id}" => Some(Require(ScheduledTasks, Edit)),
-        "/personal-agents/{id}/runs" | "/personal-agents/runs/{run_id}/report" => {
-            Some(Require(ScheduledTasks, View))
-        }
+        "/personal-agents/{id}/runs"
+        | "/personal-agents/runs/active"
+        | "/personal-agents/runs/{run_id}/report" => Some(Require(ScheduledTasks, View)),
         _ => None,
     }
 }

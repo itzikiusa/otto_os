@@ -64,6 +64,9 @@ fn classifies_connection_library_writes() {
         (Method::DELETE, "/api/v1/connections/c1"),
         (Method::POST, "/api/v1/connections/c1/duplicate"),
         (Method::PATCH, "/api/v1/connections/c1/pin"),
+        // Both stamp `last_opened_at`: the Recent order and "opened … ago".
+        (Method::POST, "/api/v1/connections/c1/open"),
+        (Method::POST, "/api/v1/connections/c1/opened"),
         (Method::POST, "/api/v1/workspaces/w1/connection-sections"),
         (
             Method::POST,
@@ -82,7 +85,6 @@ fn classifies_connection_library_writes() {
             "/api/v1/workspaces/w1/connections/import/scan",
         ),
         (Method::POST, "/api/v1/connections/c1/test"),
-        (Method::POST, "/api/v1/connections/c1/open"),
         (Method::POST, "/api/v1/connections/unsaved/test"),
         (Method::POST, "/api/v1/connections/c1/db/query"),
         (Method::POST, "/api/v1/connections/c1/sftp/mkdir"),

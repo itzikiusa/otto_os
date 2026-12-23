@@ -69,7 +69,7 @@ A workflow is a graph of steps you build once and run many times. Each step is a
 
 **Running**
 - **Run…** opens a form built from the Start step's inputs (JSON is behind **Input as JSON**), shows what the run will post outside Otto and where the result goes. **Run again…** fills it from an earlier run.
-- **Runs** groups **Needs you**, **Running**, **Failed** and **Completed**. Search or filter the queue. On desktop, select a run to review it alongside the list. On a phone, tap the row to open the run.
+- **Runs** groups **Needs you**, **Running**, **Failed**, **Completed** and **Canceled**. Search or filter the queue. On desktop, select a run to review it alongside the list. On a phone, tap the row to open the run.
 - New workflow agent threads use **Full access** and can run commands and edit files without asking. Choose **Supervised** or **Auto-accept edits** in the step settings to restrict new threads. Continuing a thread keeps its permissions.
 - The run page: one sentence that says what is happening now, a ring of the steps, the facts (who, where, the PR or ticket, which version), the steps in the order they ran with parallel steps grouped and reviewers as named rows.
 - A step opens its read-only **Conversation**, **Output**, **Log** and **Files**; a review step its **Summary** (**Open review**) and **Summarizer**; a reviewer its **Findings**. Step conversations are kept for a day after a run succeeds (a week after it fails), then a summary stays.

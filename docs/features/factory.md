@@ -202,7 +202,12 @@ The routes are under `/api/v1`:
 
 See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 `factory_item_updated` on `/ws/events`
-([ws.md](../contracts/ws.md#factory-item-updates)).
+([ws.md](../contracts/ws.md#factory-item-updates)), for the queue and for an
+item opened by its link.
+
+The state of a pull request is read from its host when the Ship stage opens and
+every two minutes while it is on screen, until the request is merged or closed.
+A failed read keeps the last known state.
 
 ## The screens
 

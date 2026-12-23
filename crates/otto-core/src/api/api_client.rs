@@ -48,6 +48,11 @@ pub struct UpsertApiRequestReq {
     /// 256 KiB. See `ApiRequest::extras`.
     #[serde(default)]
     pub extras: Option<Value>,
+    /// PATCH only: the `updated_at` of the version the edit started from. When
+    /// the stored request is another version: 409, nothing written. Omitted:
+    /// saved whatever is stored.
+    #[serde(default)]
+    pub expected_updated_at: Option<DateTime<Utc>>,
 }
 
 /// `POST/PATCH /workspaces/{wid}/api-client/environments[/{id}]`

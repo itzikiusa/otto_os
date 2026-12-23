@@ -1165,7 +1165,7 @@ async fn structured_threads_are_granted_and_drive_like_sessions() {
         .create(otto_state::NewRuntimeSession {
             id: "thr1".into(),
             workspace_id: "ws1".into(),
-            provider: otto_core::agent_runtime::RuntimeProvider::Gemini,
+            provider: otto_core::agent_runtime::RuntimeProvider::Muse,
             title: "Query the orders".into(),
             cwd: "/tmp".into(),
             model: None,

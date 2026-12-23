@@ -7,6 +7,20 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.12
+
+- **"Working" means working.** A session stays **Working** while its own turn runs or any agent it started is still at work, in Claude, Codex, Antigravity, Grok and OpenCode. Its notice comes once, when the last of them ends. After Esc it stops saying Working within a few seconds.
+- **Otto sees when an agent needs you.** Permission dialogs, multiple choice questions and a plain question at the end of a reply now count as **Needs you** for all five, and the tooltip quotes the question. **Stop all** leaves an agent alone that only asked something.
+- **Honest about what it can't know.** Grok, OpenCode and Antigravity don't always say when they finish, so their sessions read **Quiet**, not **Idle**.
+- **Agents stay where they are.** Rows in the Agents list no longer jump when an agent starts, stops or asks. Each row shows its workspace when you view all of them, and the counts above the list filter it.
+- **Pages update by themselves.** A change made in another window, by an agent, over the API or on disk shows up without a reload, across Git, IDE, Vault, API, MCP, Connections, databases, Kafka, Kubernetes, AWS, containers, Jenkins, Threads, Workflows, Factory, Product, Design Hall, Insights, Usage and Settings.
+- **What you type is safe.** When something you are editing is saved elsewhere, your text stays and a notice says so. Before, a page could keep showing the old version or replace what you typed.
+- **API requests are no longer overwritten.** Saving a request that changed in another window or by an agent asks whether to keep your version or load the newer one. Before, Save wrote the old text over it.
+- **OpenAPI files in YAML.** The API page imports them as well as JSON.
+- **Gemini is no longer listed as a provider.** It is a model, and Antigravity still runs it. A default that named Gemini moves on to the next provider.
+- **Fixes across the app.** Remove a repository from its tab. The SQL, Devices and Macro panels in the IDE come back after a restart. Canceled workflow runs have their own filter. Threads says when a pin failed. Product's Questions tab opens again.
+- **Plugins.** Team Performance 0.10.1 and DORA Metrics 0.2.1 follow changes made elsewhere. Update installed copies to get this.
+
 #### 0.8.6-rc.11
 
 - **Factory works with any repository.** Otto offers the repositories it finds in your home folder and in every workspace, and you can add more folders to search. Search by any words of the name, paste a path, or use **Browse…** to pick a folder. A folder outside Git works too, and the page says what that means: agents change its files directly, with no branch and no pull request.

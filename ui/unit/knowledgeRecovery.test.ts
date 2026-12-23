@@ -42,7 +42,7 @@ test('a draft without a source revision becomes dirty after typing', () => {
 
 function snip(overrides: Record<string, unknown>) {
   return functions(snipFile, ['copyNow', 'drainPersistence', 'approveLeave'], {
-    img: {}, annos: [], savedHash: '[]', copyTimer: null, copyInFlight: null,
+    img: {}, annos: [], saved: { is() {} }, savedHash: '[]', copyTimer: null, copyInFlight: null,
     copyAgain: false, copyState: 'idle', snipId: 'snip', leavePending: null, allowClose: false, deleting: false,
     annosHash: JSON.stringify, uploadNeeded: (a: unknown, saved: string) => JSON.stringify(a) === saved ? null : JSON.stringify(a),
     flatten: async () => new Blob(), toasts: { error() {} }, toastError() {}, commitText() {},

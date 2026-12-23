@@ -411,7 +411,7 @@ wscat -s "otto-bearer, $OTTO_API_TOKEN" -c "ws://127.0.0.1:7700/ws/events"
 | `product_changed` | workspace | A product AI-run completed (analysis/rewrite/testcases/plan) |
 | `plan_run` | workspace | Multi-agent plan kickoff — live planning session ids |
 | `workflow_run_updated` | workspace | A workflow run/node transitioned |
-| `skill_eval_updated` | workspace | A skill evaluation reached a terminal state |
+| `skill_eval_updated` | workspace | A skill evaluation started, scored a round, ended or was deleted |
 | `usage_metrics_tick` | everyone | A new system-metrics sample was stored |
 | `insight_ready` | everyone | A scheduled insights run finished |
 | `budget_exceeded` | everyone | A spend cap was crossed (enforcement on) |

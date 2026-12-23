@@ -7,10 +7,12 @@
 //    the list once, trailing-debounced, so a burst costs one read;
 //  - a reconnect / lag resync / long-hidden window (`appLive.onResync`, fed
 //    by lib/events.svelte.ts) refetches too: cues sent while the socket was
-//    down are gone for good;
+//    down are gone for good. Every list hears it at the same instant, so each
+//    waits a random share of `resyncSpreadMs` first, as `liveQuery` does;
 //  - while the document (or its kept-alive page) is hidden nothing is
 //    fetched: the list is marked stale and read once when shown again, as it
 //    is after the window was hidden for `LONG_HIDDEN_MS`;
+//  - every read goes in the background lane, behind what the person clicks;
 //  - `ignoreOwn` skips the echo of this window's own write (`origin`), for a
 //    store that applies its own results;
 //  - a deleted open object calls `onOpenDeleted` (from the cue's id, or —
@@ -18,9 +20,10 @@
 //    view returns to its list with a calm inline notice instead of a 404.
 //
 // `unit/resourceSync.test.ts` fails on a kind in `LIVE_RESOURCE_KINDS` that no
-// source file passes to `syncResource`.
+// source file passes to `syncResource` (or to `cueMatches`, in a `liveQuery`).
 
 import { appLive, type LiveEvent, type LiveSource } from './live';
+import { inLane } from './api/lane';
 import { CLIENT_ORIGIN } from './api/origin';
 import type { LiveResourceKind } from './api/types';
 
@@ -29,6 +32,9 @@ export interface ResourceSyncOptions {
   kinds: readonly LiveResourceKind[];
   /** Re-read the list (errors are the caller's to show). */
   refetch: () => unknown;
+  /** A cue the next refetch is for, as it arrives (also while hidden); null:
+   *  some may have been missed. For a list that re-reads only what changed. */
+  onCue?: (cue: ResourceChangedCue | null) => void;
   /** The workspace the list belongs to; cues for another workspace are
    *  skipped. Omit for a global list. */
   workspaceId?: () => string | null | undefined;
@@ -44,6 +50,8 @@ export interface ResourceSyncOptions {
   /** Trailing debounce (default 250 ms), capped at `maxWaitMs` (2 s). */
   debounceMs?: number;
   maxWaitMs?: number;
+  /** Random spread of the read after a reconnect or a long hide (default 1.5 s). */
+  resyncSpreadMs?: number;
   /** Is the page showing? A kept-alive page that is not marks the list
    *  stale instead of fetching; call `resume()` when it shows again
    *  (`useResourceSync` in resourceSync.svelte.ts does both). */
@@ -87,6 +95,7 @@ export function syncResource(opts: ResourceSyncOptions): ResourceSync {
   const debounceMs = opts.debounceMs ?? 250;
   const maxWaitMs = opts.maxWaitMs ?? 2_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let missedTimer: ReturnType<typeof setTimeout> | undefined;
   let firstAt = 0;
   let stale = false;
   let stopped = false;
@@ -98,6 +107,9 @@ export function syncResource(opts: ResourceSyncOptions): ResourceSync {
   };
   const fire = (): void => {
     timer = undefined;
+    // This read covers a gap whose turn has not come yet.
+    if (missedTimer !== undefined) clearTimeout(missedTimer);
+    missedTimer = undefined;
     if (stopped) return;
     if (hidden()) {
       stale = true;
@@ -106,7 +118,7 @@ export function syncResource(opts: ResourceSyncOptions): ResourceSync {
     stale = false;
     let out: unknown;
     try {
-      out = opts.refetch();
+      out = inLane('bg', opts.refetch);
     } catch {
       return;
     }
@@ -136,10 +148,19 @@ export function syncResource(opts: ResourceSyncOptions): ResourceSync {
       // The open object is gone (the writer's own window already moved on).
       if (!own && cue.op === 'deleted' && cue.id && cue.id === opts.openId?.()) opts.onOpenDeleted?.(cue.id);
       if (own && opts.ignoreOwn) return;
+      opts.onCue?.(cue);
       schedule();
     }),
   );
-  offs.push(source.onResync(schedule));
+  const missed = (): void => {
+    opts.onCue?.(null);
+    if (stopped || missedTimer !== undefined) return;
+    missedTimer = setTimeout(() => {
+      missedTimer = undefined;
+      schedule();
+    }, Math.round(Math.random() * Math.max(0, opts.resyncSpreadMs ?? 1_500)));
+  };
+  offs.push(source.onResync(missed));
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     // Hidden a long while (sleep, a backgrounded webview the OS throttled):
     // cues may have been missed even with the socket up, so re-read once.
@@ -151,7 +172,8 @@ export function syncResource(opts: ResourceSyncOptions): ResourceSync {
       }
       const long = hiddenAt > 0 && Date.now() - hiddenAt >= LONG_HIDDEN_MS;
       hiddenAt = 0;
-      if (stale || long) schedule();
+      if (long) missed();
+      else if (stale) schedule();
     };
     document.addEventListener('visibilitychange', onShow);
     offs.push(() => document.removeEventListener('visibilitychange', onShow));
@@ -162,6 +184,7 @@ export function syncResource(opts: ResourceSyncOptions): ResourceSync {
       if (stopped) return;
       stopped = true;
       if (timer !== undefined) clearTimeout(timer);
+      if (missedTimer !== undefined) clearTimeout(missedTimer);
       for (const off of offs) off();
     },
     resume() {

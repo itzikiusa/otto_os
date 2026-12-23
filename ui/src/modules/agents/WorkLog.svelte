@@ -16,7 +16,7 @@
   import { sessionUsage } from '../../lib/stores/sessionUsage.svelte';
   import { transcript } from '../../lib/stores/transcript.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { checkpoint, stillCurrent, workEvidence, workState, workTarget, workerCounts, type WorkRow, type WorkRuntime } from './workEvidence';
+  import { checkpoint, stillCurrent, workEvidence, workState, workTarget, workWord, workerCounts, type WorkRow, type WorkRuntime } from './workEvidence';
   import type { EditReference } from './editReference';
 
   let { rows, runtime, usageAt, usageWs, refresh, refreshing, onback, onbusy, onopen, onclose }: {
@@ -200,7 +200,7 @@
             {#if entry.row.parentTitle}<span>Delegated by {entry.row.parentTitle}</span>{/if}
             {#if group}<span>{group}</span>{/if}
           </span>
-          <span class="state"><strong class:waiting={entry.state === 'Waiting'} class:failed={entry.state === 'Failed'}>{entry.state}</strong>
+          <span class="state"><strong class:waiting={entry.state === 'Waiting'} class:failed={entry.state === 'Failed'}>{workWord(entry.state, entry.row)}</strong>
             <span>{entry.next}</span>
           </span>
         </button>
@@ -214,7 +214,7 @@
     {@const e = picked}
     {@const group = workerLine(e.s.id)}
     <h3 dir="auto">{e.s.title}</h3>
-    <p>{e.row.workspace} · {e.s.provider} · {e.state} · {e.next}</p>
+    <p>{e.row.workspace} · {e.s.provider} · {workWord(e.state, e.row)} · {e.next}</p>
     {#if group}<p>{group}</p>{/if}
     <p>Last activity {when(e.s.last_active_at)}</p>
     <p>{totals && totals.events > 0 && Number.isFinite(totals.cost_usd) ? 'Session cost ' + money.format(totals.cost_usd) + ' · Last 30 days · Read ' + rel(usageAt!) : 'Session cost unavailable'}</p>

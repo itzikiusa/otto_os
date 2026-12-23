@@ -197,7 +197,9 @@ server version and installed add-ons. Neither changes the kubeconfig.
 | `kubectl api-resources --api-group=argoproj.io -o name` | `argo_rollouts` (`rollouts.argoproj.io` present), `argocd` (`applications.argoproj.io` present) |
 
 The result is cached in the row (`capabilities`) and reused until
-`?refresh=true`. It drives which resource kinds the left rail shows (Argo
+`?refresh=true`; a probe that could not reach the API server never replaces an
+earlier good one. The open console asks again every 5 minutes while Auto-refresh
+is on, so an add-on installed meanwhile appears. It drives which resource kinds the left rail shows (Argo
 Rollouts / ArgoCD Apps only when detected) and whether CPU/MEM columns are
 fetched. `kubectl auth can-i --list` is deliberately **not** run (too slow on
 large clusters); a denied verb simply comes back as a `403`.
@@ -261,7 +263,9 @@ sends it back as `If-None-Match` and an unchanged list is a body-less 304
 that leaves the table untouched; the Age column is computed in the browser
 from each row's `created_at`, so it keeps ticking. Auto-refresh runs every 10 s below 1,000
 rows and every `max(30 s, 3 × last load time)` above, and pauses while the
-k9s terminal covers the table (one refresh when it closes).
+k9s terminal covers the table (one refresh when it closes). It also re-reads
+the namespace list every minute, stops while another page or window is in front,
+and catches up at once when you return.
 
 `health` colours the status cell: `ok`, `warn`, `bad`, `progressing`. For
 pods: `Terminating` when `deletionTimestamp` is set; a container waiting /
@@ -321,6 +325,8 @@ fallback when the row is gone):
 
 Every drawer has a **Refresh** button in its header, and re-reads its detail
 quietly about 1.5 s after an action on the object (restart, scale, sync, …).
+With Auto-refresh on, the section on screen is also re-read every 30 s and as
+soon as the object's row changes; it waits while you have text selected in it.
 Pod and workload drawers also have a **Monitor** button (opens the workload
 in the Monitor, row expanded) and an **HTTP** tab (next section, *Pod HTTP
 actions*); the pod Metrics tab ends with a **History (Monitor)** section.

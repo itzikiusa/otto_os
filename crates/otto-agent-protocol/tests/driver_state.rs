@@ -37,7 +37,6 @@ fn all() -> Vec<(&'static str, Make)> {
     vec![
         ("claude", || Box::new(ClaudeDriver::new())),
         ("codex", || Box::new(CodexDriver::with_program("codex"))),
-        ("gemini", || Box::new(AcpDriver::gemini("gemini"))),
         ("agy", || Box::new(AcpDriver::agy("agy"))),
         ("grok", || Box::new(AcpDriver::grok())),
         ("opencode", || Box::new(AcpDriver::opencode())),

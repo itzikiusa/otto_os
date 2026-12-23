@@ -260,7 +260,7 @@ async function startDaemon() {
   const fakeBin = path.join(ctx.root, 'fake-agent-bin');
   for (const d of [ctx.dataDir, home, fakeBin, path.join(home, '.claude/projects'), path.join(home, '.codex/sessions')])
     fs.mkdirSync(d, { recursive: true });
-  for (const cli of ['codex', 'agy', 'gemini', 'grok']) {
+  for (const cli of ['codex', 'agy', 'grok']) {
     fs.writeFileSync(path.join(fakeBin, cli), `#!/bin/sh\necho "otto e2e: the real ${cli} CLI is disabled in tests"\nexec cat\n`, { mode: 0o755 });
   }
   fs.writeFileSync(path.join(fakeBin, 'claude'), `#!/bin/sh\nexec "${process.execPath}" "${path.join(HERE, 'fake-claude.mjs')}" "$@"\n`, { mode: 0o755 });

@@ -21,6 +21,8 @@ missed occurrence when it wakes after sleep.
 For legacy projects without an owner, scheduled scans run as the person who
 saved the schedule. Re-save any older schedule on an ownerless project to
 activate it under your account.
+Settings saved in another window show here too. If you are editing them, your
+edits stay and a line offers **Load saved version**; saving replaces the other one.
 
 Choose a saved scan in **Report**. The list puts higher priorities first.
 Select a priority or category to narrow the list. **Filters** includes grouping
@@ -544,6 +546,12 @@ picked targets opens **What will be sent where** instead of starting: a
 review of live targets starts only from **Start review**. A kept set-up
 without targets launches as kept (its checks, report only or fix).
 
+An open set-up follows targets and accounts saved, confirmed, tested or deleted
+in another window (`resource_changed`, kind `security_target`). Your picks and
+half-filled form stay: a notice says when the saved target or account changed
+and offers **Show saved version**; a picked target that was deleted leaves the
+set-up and is named.
+
 ### Targets, confirmation and production
 
 Targets belong to the workspace and are managed by a person: agents, MCP,
@@ -622,7 +630,7 @@ Markdown (the security section and its Coverage) or JSON
 (`GET /thread-flows/runs/{run_id}/security/report?format=`). A dismissed
 finding is exported to SARIF as a suppression. In the IDE, **Security** shows a
 **Security reviews** line that links to recent review runs whose targets map
-to the project's folders.
+to the project's folders; it follows runs and targets while the page is open.
 
 ### Limits
 

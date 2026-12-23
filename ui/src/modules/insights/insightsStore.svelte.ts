@@ -160,6 +160,8 @@ class InsightsStore {
   private reportsRequest = 0;
   private archiveRevision = 0;
   private archiveHead: string[] = [];
+  /** An older page on its way: a refresh behind the page lets it land first. */
+  private olderRead: Promise<void> | null = null;
   private restoreRequest = 0;
   private scheduleRequest = 0;
   private indexRequest = 0;
@@ -183,6 +185,16 @@ class InsightsStore {
     return `${r.created_at ?? ''}|${r.html_path ?? ''}|${r.summary ?? ''}`;
   }
 
+  /** A report that reads the same stays the same object, so a refresh behind
+   *  the page never resets what is open in it. */
+  private keepUnchanged(incoming: InsightReport[]): InsightReport[] {
+    const shown = new Map(this.reports.map((r) => [periodKey(r), r]));
+    return incoming.map((r) => {
+      const was = shown.get(periodKey(r));
+      return was && this.reportRevisionKey(was) === this.reportRevisionKey(r) ? was : r;
+    });
+  }
+
   private invalidateChangedSummaries(reports: InsightReport[]): void {
     let nextErrors: Record<string, string> | null = null;
     for (const r of reports) {
@@ -203,7 +215,8 @@ class InsightsStore {
     if (nextErrors) this.summaryError = nextErrors;
   }
 
-  async load(routeKey: string | null = null, forceSpinner = false, refreshSchedule = true): Promise<void> {
+  /** Resolves false when the reports couldn't be read. */
+  async load(routeKey: string | null = null, forceSpinner = false, refreshSchedule = true): Promise<boolean> {
     const request = ++this.reportsRequest;
     const background = !forceSpinner && this.loadedOnce;
     if (!background) {
@@ -218,14 +231,16 @@ class InsightsStore {
       );
     }
     try {
-      const next = await insightsApi.listReports();
-      if (request !== this.reportsRequest) return;
+      const listed = await insightsApi.listReports();
+      if (background) await this.olderRead;
+      if (request !== this.reportsRequest) return true;
+      const next = this.keepUnchanged(listed);
       this.loadError = null;
       // Page offsets and completed deep-link lookups belong to this
       // archive snapshot. A shortened or reordered first page resets the tail.
       this.archiveRevision++;
       this.loadingMore = false;
-      this.olderError = null;
+      if (!background) this.olderError = null;
       this.routeChecked.clear();
       this.routeLookupSeq++;
       this.routeLoadingKey = null;
@@ -233,6 +248,7 @@ class InsightsStore {
       // published reports at the front. Count them in the next offset.
       const keys = next.map(r => periodKey(r));
       const added = keys.indexOf(this.archiveHead[0]);
+      const before = this.reports;
       const keepTail = background && this.archiveOffset > this.archiveHead.length &&
         keys.length >= this.archiveHead.length && added >= 0 &&
         keys.slice(added).every((key, i) => key === this.archiveHead[i]);
@@ -245,21 +261,42 @@ class InsightsStore {
         this.archiveOffset = next.length;
         this.hasMoreReports = next.length === INSIGHTS_LIST_PAGE;
         this.listShown = INSIGHTS_LIST_PAGE;
+        // What is being read stays open: a linked report older than this page.
+        if (background && this.hasMoreReports) {
+          const oldest = next[next.length - 1].period_end;
+          const open = before.filter((r) => [routeKey, this.selectedKey].includes(periodKey(r)) && r.period_end < oldest);
+          if (open.length) this.reports = mergeReportsSorted(this.reports, open);
+        }
       }
       if (routeKey && !this.reports.some((r) => periodKey(r) === routeKey)) {
         // The archive succeeded. A separate linked report may need its own Retry.
         await this.ensureRouteReport(routeKey);
-        if (request !== this.reportsRequest) return;
+        if (request !== this.reportsRequest) return true;
       }
       this.invalidateChangedSummaries(this.reports);
       this.loadedOnce = true;
       void this.loadIndex();
+      return true;
     } catch (e) {
       // A failed refresh keeps the listed reports; the page says so above them, with Retry.
       if (request === this.reportsRequest) this.loadError = insightsReadError('reports', e);
+      return false;
     } finally {
       if (request === this.reportsRequest) this.loading = false;
     }
+  }
+
+  /** Something changed elsewhere (a run began or ended, a report was published,
+   *  the schedule was saved) or events were missed: read again behind the page.
+   *  No loading state; a failed read keeps what is shown and resolves false. */
+  async follow(routeKey: string | null): Promise<boolean> {
+    const schedule = ++this.scheduleRequest;
+    const config = insightsApi.getConfig().then(
+      (c) => { if (schedule === this.scheduleRequest) this.schedule = c; return true; },
+      () => false,
+    );
+    const [reports, saved] = await Promise.all([this.load(routeKey, false, false), config, this.pollRunId ? undefined : this.restoreActiveRun(true)]);
+    return reports && saved;
   }
 
   mount(routeKey: string | null): void {
@@ -279,6 +316,13 @@ class InsightsStore {
       this.listShown = windowEnd + INSIGHTS_LIST_PAGE;
       return;
     }
+    const read = this.readOlder(windowEnd);
+    this.olderRead = read;
+    await read;
+    if (this.olderRead === read) this.olderRead = null;
+  }
+
+  private async readOlder(windowEnd: number): Promise<void> {
     const revision = this.archiveRevision;
     const filter = this.filter;
     const shown = this.listShown;
@@ -287,9 +331,12 @@ class InsightsStore {
     try {
       const page = await insightsApi.listReports(this.archiveOffset);
       if (revision !== this.archiveRevision) return;
-      this.archiveOffset += page.length;
+      // Reports published since the list was read push known ones into this
+      // page: only the new ones move the offset (the refresh counts the rest).
+      const known = new Set(this.reports.map((r) => periodKey(r)));
+      this.archiveOffset += page.filter((r) => !known.has(periodKey(r))).length || page.length;
       this.hasMoreReports = page.length === INSIGHTS_LIST_PAGE;
-      this.reports = mergeReportsSorted(this.reports, page);
+      this.reports = mergeReportsSorted(this.reports, this.keepUnchanged(page));
       this.invalidateChangedSummaries(page);
       if (this.filter === filter && this.listShown === shown) this.listShown = windowEnd + INSIGHTS_LIST_PAGE;
     } catch (e) {
@@ -397,7 +444,11 @@ class InsightsStore {
 
   private pollGen = 0;
 
-  async restoreActiveRun(): Promise<void> {
+  /** The run shown was started elsewhere while this page was open: its report
+   *  joins the list, but never changes the selection, the filter or says so. */
+  private followed = false;
+
+  async restoreActiveRun(followed = false): Promise<void> {
     const gen = this.pollGen;
     const request = ++this.restoreRequest;
     try {
@@ -405,6 +456,7 @@ class InsightsStore {
       const r = runs[runs.length - 1];
       if (!r || this.pollRunId || this.running || gen !== this.pollGen || request !== this.restoreRequest) return;
       this.pollGen++;
+      this.followed = followed;
       this.pollRunId = r.run_id;
       this.runFailKind = null;
       this.runFailReason = this.endedRunId = this.pollError = null;
@@ -455,8 +507,14 @@ class InsightsStore {
     }
   }
 
+  /** No new run now: one is on its way, or no list was ever read (Retry comes
+   *  first). A failed refresh of a list that is shown locks nothing. */
+  get runLocked(): boolean {
+    return this.loading || (!!this.loadError && !this.loadedOnce) || this.running || !!this.pollRunId;
+  }
+
   async runNow(canRun: boolean, choice = this.runChoice): Promise<void> {
-    if (!canRun || this.loading || this.loadError || this.running || this.pollRunId) return;
+    if (!canRun || this.runLocked) return;
     const [p, o] = choice.split(':');
     this.running = true;
     this.runFailReason = null;
@@ -479,6 +537,7 @@ class InsightsStore {
       }
       if (resp.run_id) {
         this.pollGen++;
+        this.followed = false;
         this.pollRunId = resp.run_id;
         if (resp.attached) {
           void insightsApi
@@ -579,7 +638,7 @@ class InsightsStore {
         this.pollError = null;
         this.pollGoneTicks = 0;
         void this.load(null, false);
-        toasts.info('No activity in period', 'No agent sessions were found for this period.');
+        if (!this.followed) toasts.info('No activity in period', 'No agent sessions were found for this period.');
         return;
       }
       // A completed agent disappears from activeRuns too. Only a successful
@@ -599,9 +658,11 @@ class InsightsStore {
           this.pollRunId = null;
           this.pollGoneTicks = 0;
           this.pollError = null;
-          this.runFailKind = 'ended';
-          this.runFailReason =
-            'The insights run ended without publishing a report — it failed or was stopped. Its session shows what happened.';
+          if (!this.followed) {
+            this.runFailKind = 'ended';
+            this.runFailReason =
+              'The insights run ended without publishing a report — it failed or was stopped. Its session shows what happened.';
+          }
           void this.load(null, false);
           return;
         }
@@ -617,6 +678,11 @@ class InsightsStore {
         await this.load(null, false);
         if (gen !== this.pollGen) return;
         this.reports = mergeReportsSorted(this.reports, [ready]);
+        if (this.followed) {
+          this.invalidateChangedSummaries([ready]);
+          void this.loadIndex();
+          return;
+        }
         this.fullMdMap.clear();
         this.fullMd = {};
         this.summaryRevision.clear();

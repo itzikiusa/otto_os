@@ -3,7 +3,7 @@
   // row, then the tabs Resources (the resource tree as foldable rows with the
   // health of each node, a Rollout's steps above it), History (each sync, with
   // Roll back… on the earlier ones), Diff, Events, Logs and Manifest — the last
-  // four read when their tab opens (ArgoReads, its own chunk). On a phone a
+  // four read when their tab opens and quietly while it shows (ArgoReads, its own chunk). On a phone a
   // bottom bar holds Sync…, Refresh and Actions…. Presentational: the console
   // owns the reads, the kept state and the actions.
   import type {

@@ -64,6 +64,24 @@ pub trait DbViewerCtx: Send + Sync + 'static {
         None
     }
 
+    /// Edit counter of a connection, read before a test (see
+    /// [`Self::on_tested`]).
+    fn test_revision(&self, _conn: &Id) -> u64 {
+        0
+    }
+
+    /// A person tested a saved connection: the server remembers the result so
+    /// their other windows show it too. `revision` is [`Self::test_revision`]
+    /// from before the test: an edit since voids the result.
+    fn on_tested(
+        &self,
+        _user: &User,
+        _conn: &Id,
+        _revision: u64,
+        _result: &crate::types::TestResult,
+    ) {
+    }
+
     /// Live-activity hook fired when an agent session calls a DB tool
     /// (`otto_db_query`, `otto_query_db`, `otto_db_schema`, `otto_db_children`,
     /// `otto_db_object`). Async so `"started"` broadcasts strictly before
@@ -96,6 +114,12 @@ impl DbViewerCtx for Arc<dyn DbViewerCtx> {
     }
     fn drafter(&self) -> Option<std::sync::Arc<dyn crate::nl::SqlDrafter>> {
         (**self).drafter()
+    }
+    fn test_revision(&self, conn: &Id) -> u64 {
+        (**self).test_revision(conn)
+    }
+    fn on_tested(&self, user: &User, conn: &Id, revision: u64, result: &crate::types::TestResult) {
+        (**self).on_tested(user, conn, revision, result)
     }
     fn on_mcp_activity<'a>(
         &'a self,
@@ -399,6 +423,7 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
         .route("/connections/{id}/db/query", post(run_query))
         .route("/connections/{id}/db/query-plan", post(query_plan))
         .route("/connections/{id}/db/mcp-query", post(mcp_query))
+        .route("/connections/{id}/db/mcp-activity", get(mcp_activity))
         .route("/connections/{id}/db/export", post(export_query))
         .route("/connections/{id}/db/export-to-path", post(export_to_path))
         .route("/connections/{id}/db/cancel", post(cancel_query))
@@ -628,7 +653,10 @@ async fn test(
 ) -> ApiResult<Response> {
     let conn = ctx.db().get_connection(&id).await?;
     check_conn_role(&ctx, &user, &conn, WorkspaceRole::Editor).await?;
-    Ok(Json(ctx.db().test(&id, &user.id).await?).into_response())
+    let revision = ctx.test_revision(&id);
+    let result = ctx.db().test(&id, &user.id).await?;
+    ctx.on_tested(&user, &id, revision, &result);
+    Ok(Json(result).into_response())
 }
 
 /// Probe an UNSAVED connection config (form "Test" button). Nothing is
@@ -1410,6 +1438,42 @@ async fn mcp_query(
             Err(e.into())
         }
     }
+}
+
+/// `GET /connections/{id}/db/mcp-activity` — the latest state of the recent
+/// agent activities on this connection, as their `db_mcp_activity` frames: how
+/// a page whose event socket was down learns that a query it saw start ended.
+/// Same audience as the event: only activities of workspaces the caller views.
+async fn mcp_activity(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+) -> ApiResult<Response> {
+    let conn = ctx.db().get_connection(&id).await?;
+    check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer).await?;
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashMap<Id, bool> = std::collections::HashMap::new();
+    for ev in ctx.db().recent_activity(&id) {
+        let otto_core::event::Event::DbMcpActivity { workspace_id, .. } = &ev else {
+            continue;
+        };
+        let visible = match seen.get(workspace_id) {
+            Some(v) => *v,
+            None => {
+                let v = ctx
+                    .roles()
+                    .check(&user, workspace_id, WorkspaceRole::Viewer)
+                    .await
+                    .is_ok();
+                seen.insert(workspace_id.clone(), v);
+                v
+            }
+        };
+        if visible {
+            out.push(ev);
+        }
+    }
+    Ok(Json(out).into_response())
 }
 
 /// Cancel an in-flight query (server-side, engine-native). Gated at the SAME

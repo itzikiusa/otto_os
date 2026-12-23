@@ -289,12 +289,21 @@ panel at the end of the form with the full message, the hint and any key
 permission warning. Editing any field clears
 a stale result.
 
+**One result everywhere.** The daemon remembers the last test of each saved
+connection per person (`GET /connections/checks`, in memory only), so a test run
+in one window shows on the list in your other windows and devices, also after a
+reload. Nobody sees another person's results. Editing the connection or
+restarting the daemon forgets them.
+
 ### Pinning & recency
 
 Use **Pin** in the details pane or **⋯ → Pin connection** on a row.
 The profile stays in its section and also appears in **Pinned**. **Recent**
 sorts by last use by default. Returning from the workbench preserves your
 position. Reopening **Recent** refreshes the list and keeps your chosen sort.
+A connection opened anywhere (a terminal, or the Database page on another
+device) updates *opened … ago* on every open list and moves up in **Recent**, as
+soon as the pointer and the keyboard focus are off the list.
 
 A saved profile pin is shared with everyone who sees that connection. It uses
 `PATCH /connections/{id}/pin` with `{pinned: bool}` and requires edit access.
@@ -623,6 +632,11 @@ to select a supported export. Check the Keychain option if the file includes
 passwords. The preview offers **Create new**, **Update existing**, and **Skip** per row.
 Unique same-name/kind matches default to Skip; choose Update and its target explicitly
 to reconcile an existing profile while retaining its password and unimported settings.
+
+The SFTP browser reads the folder on screen again after a change made through
+Otto and every 45 s while the page shows (a server cannot announce changes), and
+keeps the selection, scroll position and any rename in progress. A failed
+background read leaves the last listing on screen.
 
 The SFTP browser shows byte progress, elapsed time, status and **Cancel** for each
 transfer. Copying has a default ten-minute timeout. Temporary partial files stay

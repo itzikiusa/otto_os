@@ -7,7 +7,7 @@
   // a caller-wide Revoke all (`POST /auth/shares/revoke-all`). The per-session
   // ShareModal only shows one session's links — without this page a forgotten
   // link on another session could only be found by opening each session.
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { api } from '../../lib/api/client';
   import type { MyShare } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -18,6 +18,8 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
 
   let shares = $state.raw<MyShare[]>([]);
   let loading = $state(true);
@@ -40,22 +42,29 @@
   let destroyed = false;
   onDestroy(() => { destroyed = true; ++loadSeq; });
 
-  async function load(): Promise<void> {
+  /** `background`: no loading state, and a failed read keeps the list. */
+  async function load(background = false): Promise<boolean> {
+    const quiet = background && !loading;
     const seq = ++loadSeq;
-    loading = true;
-    error = '';
+    if (!quiet) { loading = true; error = ''; }
     try {
       const next = await api.get<MyShare[]>('/auth/shares');
-      if (destroyed || seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq) return true;
       shares = next;
+      error = '';
+      return true;
     } catch (e) {
-      if (destroyed || seq !== loadSeq) return;
-      error = loadErrorText(e);
+      if (!destroyed && seq === loadSeq && !quiet) error = loadErrorText(e);
+      return false;
     } finally {
       if (!destroyed && seq === loadSeq) loading = false;
     }
   }
-  $effect(() => { void load(); });
+  $effect(() => { untrack(() => void load()); });
+  // Links made or revoked in another window. A link that runs out, a guest who
+  // extends one and an admin who revokes yours tell nobody: hence the read a minute.
+  useResourceSync({ kinds: ['share_link'], refetch: () => load(true) });
+  usePagePoll(() => load(true), 60_000);
 
   function name(s: MyShare): string {
     return s.session_title?.trim() || (s.session_title === null ? 'Deleted session' : 'Untitled session');

@@ -9,6 +9,8 @@ use std::{
 };
 pub const QUOTA: u64 = 512 * 1024 * 1024;
 pub struct Store {
+    /// Tells the owner's windows that a recap moved on (see [`Archive::announce`]).
+    cue: crate::OwnerCue,
     pub creation: tokio::sync::Mutex<()>,
     root: PathBuf,
     archives: Mutex<HashMap<String, Arc<Archive>>>,
@@ -24,6 +26,7 @@ struct ArchiveIo {
     index_builds: usize,
 }
 pub struct Archive {
+    cue: crate::OwnerCue,
     #[cfg(test)]
     io: Mutex<ArchiveIo>,
     pub control: std::sync::atomic::AtomicU64,
@@ -100,8 +103,11 @@ fn file_revision(path: &Path) -> Result<Option<String>> {
     }
 }
 impl Store {
-    #[allow(clippy::disallowed_methods)] // sync store: rooms::recap opens it via spawn_blocking
     pub fn open(root: PathBuf) -> Result<Self> {
+        Self::open_with(root, Arc::new(|_, _| {}))
+    }
+    #[allow(clippy::disallowed_methods)] // sync store: rooms::recap opens it via spawn_blocking
+    pub fn open_with(root: PathBuf, cue: crate::OwnerCue) -> Result<Self> {
         let existed = root.exists();
         fs::create_dir_all(&root).map_err(disk)?;
         if !existed {
@@ -109,6 +115,7 @@ impl Store {
         }
         regular(&root)?;
         let store = Self {
+            cue,
             creation: tokio::sync::Mutex::new(()),
             root,
             archives: Mutex::new(HashMap::new()),
@@ -182,6 +189,7 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let a = Arc::new(Archive {
+            cue: self.cue.clone(),
             #[cfg(test)]
             io: Mutex::new(ArchiveIo::default()),
             control: std::sync::atomic::AtomicU64::new(
@@ -284,6 +292,7 @@ impl Store {
         fs::create_dir(path.join("images")).map_err(disk)?;
         private_dir(&path.join("images"))?;
         let a = Arc::new(Archive {
+            cue: self.cue.clone(),
             #[cfg(test)]
             io: Mutex::new(ArchiveIo::default()),
             control: std::sync::atomic::AtomicU64::new(
@@ -491,6 +500,11 @@ impl Archive {
         }
         Ok(true)
     }
+    /// The recap's list row changed: its state, or its draft summary.
+    pub fn announce(&self) {
+        let owner = self.metadata().owner_id;
+        (self.cue)(&owner, "room_recap");
+    }
     pub fn transition(&self, view: &RecapCapture) -> Result<()> {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -507,6 +521,7 @@ impl Archive {
                 started_at: view.started_at.clone(),
             },
         );
+        self.announce();
         Ok(())
     }
     pub fn detail(&self, after: u64, limit: usize) -> Result<RecapDetail> {
@@ -750,6 +765,42 @@ mod tests {
         a.append(2, event()).unwrap();
         assert_eq!(store.get(&id, "alice").unwrap().metadata().last_seq, 1);
         assert_eq!(store.list("alice").len(), 1);
+    }
+    type Cues = Arc<Mutex<Vec<(String, &'static str)>>>;
+    fn recorded() -> (Cues, crate::OwnerCue) {
+        let cues = Cues::default();
+        let seen = cues.clone();
+        let cue: crate::OwnerCue =
+            Arc::new(move |owner, kind| seen.lock().unwrap().push((owner.to_owned(), kind)));
+        (cues, cue)
+    }
+    #[test]
+    fn a_state_change_is_announced_once_to_the_owner_and_never_when_it_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cues, cue) = recorded();
+        let store = Store::open_with(dir.path().join("archives"), cue).unwrap();
+        let a = store.create(metadata("alice")).unwrap();
+        let view = |state| RecapCapture {
+            pending_jobs: 0,
+            id: a.metadata().id,
+            state,
+            epoch: 2,
+            consented_member_ids: vec![],
+            reason: None,
+            started_at: None,
+        };
+        a.transition(&view(RecapState::Capturing)).unwrap();
+        assert_eq!(
+            *cues.lock().unwrap(),
+            [("alice".to_string(), "room_recap")],
+            "one cue, to the owner"
+        );
+        // Captured events are not a change of the list.
+        a.append(2, event()).unwrap();
+        assert_eq!(cues.lock().unwrap().len(), 1);
+        fs::remove_dir_all(&a.path).unwrap();
+        assert!(a.transition(&view(RecapState::Stopped)).is_err());
+        assert_eq!(cues.lock().unwrap().len(), 1, "nothing was saved");
     }
     fn event() -> RecapEventData {
         RecapEventData::Gap {

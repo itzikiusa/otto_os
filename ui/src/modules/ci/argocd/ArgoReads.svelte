@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { keyAt } from '../../../lib/eachKeys';
+  import { joinTail, keepIfSame, stableKeys } from '../../../lib/quietRead';
   import { safeJsonParseObject, safeJsonParseResult } from '../../../lib/safeJson';
   // The Argo CD application tabs read on demand (DESIGN §8 "Reads", §11 "Nothing
   // runs for a tab that is not shown"): Diff (live against desired, per
   // resource), Events, Logs (one pod's last lines) and Manifest (the desired
-  // manifests). Each reads when its tab opens and on Reload; nothing polls.
-  import { untrack } from 'svelte';
+  // manifests). Each reads when its tab opens and on Reload, and quietly again
+  // while it shows: the cluster and git change without Otto.
+  import { tick, untrack } from 'svelte';
   import type { ArgoCdDiffItem, ArgoCdEvent, ArgoCdLogs, ArgoCdManifests, ArgoCdNode } from '../../../lib/api/types';
   import { argocdApi, type ArgoAppRef } from '../../../lib/api/argocd';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -14,6 +15,8 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
   import { keepScroll } from './keepScroll';
 
   const DiffView = lazyComponent(() => import('../../../lib/components/DiffView.svelte'));
@@ -36,7 +39,16 @@
   let events = $state.raw<ArgoCdEvent[] | null>(null);
   let logs = $state.raw<ArgoCdLogs | null>(null);
   let manifests = $state.raw<ArgoCdManifests | null>(null);
-  let open = $state<Set<number>>(new Set());
+  /** Opened rows by resource, so a row added above opens nothing else. */
+  let open = $state<Set<string>>(new Set());
+  const keys = $derived(
+    stableKeys(
+      kind === 'diff' ? (diff ?? []).map((d) => `${d.group ?? ''}/${d.kind}/${d.namespace}/${d.name}`)
+        : kind === 'events' ? (events ?? []).map((e) => `${e.object.kind}/${e.object.name}/${e.reason}/${e.first_seen ?? ''}`)
+          : kind === 'manifest' ? (manifests?.manifests ?? []).map(title)
+            : [],
+    ),
+  );
 
   const podId = (n: ArgoCdNode) => `${n.namespace ?? ''}/${n.name}`;
   const logPod = $derived(pods.find((n) => podId(n) === pod) ?? pods[0] ?? null);
@@ -73,6 +85,51 @@
       if (seq === loadSeq) loading = false;
     }
   }
+  /** The background re-read: no loading state, a failure keeps what is shown. */
+  async function refresh(): Promise<boolean> {
+    if (loading) return true;
+    const seq = loadSeq;
+    const curPod = logPod;
+    const current = () => seq === loadSeq;
+    try {
+      if (kind === 'diff') {
+        const res = await argocdApi.diff(r);
+        if (current()) diff = keepIfSame(diff, res);
+      } else if (kind === 'events') {
+        const res = await argocdApi.events(r);
+        if (current()) events = keepIfSame(events, res);
+      } else if (kind === 'manifest') {
+        const res = await argocdApi.manifests(r);
+        if (current()) manifests = keepIfSame(manifests, res);
+      } else if (curPod) {
+        const res = await argocdApi.logs(r, curPod.name, curPod.namespace);
+        if (current()) await showTail(res);
+      }
+      if (current()) error = '';
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  /** New log lines go below the ones shown; a view at the end follows them. */
+  let logBody = $state<HTMLElement | null>(null);
+  async function showTail(next: ArgoCdLogs): Promise<void> {
+    const lines = joinTail(logs?.lines ?? [], next.lines);
+    if (lines === logs?.lines) return;
+    const list = logBody?.querySelector<HTMLElement>('.vlist');
+    const atEnd = !!list && list.scrollTop > 0 && list.scrollHeight - list.scrollTop - list.clientHeight < 36;
+    logs = { ...next, lines };
+    if (!atEnd || !list) return;
+    await tick();
+    list.scrollTop = list.scrollHeight;
+  }
+  const isPageActive = usePageActive();
+  $effect(() => {
+    const ms = kind === 'events' || kind === 'logs' ? 30_000 : 60_000;
+    const p = untrack(() => pagePollWhileVisible(refresh, { ms, immediate: false }, isPageActive));
+    return () => p.stop();
+  });
+
   // Once when the tab opens, again when the Logs tab's pod changes.
   $effect(() => {
     if (kind === 'logs') void logPodKey;
@@ -95,9 +152,9 @@
     const meta = o.metadata as { name?: string; namespace?: string } | undefined;
     return `${String(o.kind ?? '?')} ${meta?.namespace ? `${meta.namespace}/` : ''}${meta?.name ?? ''}`;
   }
-  const toggle = (i: number) => {
+  const toggle = (k: string) => {
     const next = new Set(open);
-    if (!next.delete(i)) next.add(i);
+    if (!next.delete(k)) next.add(k);
     open = next;
   };
   const empty = $derived(
@@ -132,7 +189,7 @@
     <LoadState what={NOUN[kind]} loading={loading && !loaded} {error} {empty} onretry={() => void load()}>
       {#snippet emptyView()}<p class="none">{NONE[kind]}</p>{/snippet}
       {#if kind === 'logs' && logs}
-        <div class="body" use:keepScroll={{ top: scroll, ready: true, onscroll, inner: '.vlist' }}>
+        <div class="body" bind:this={logBody} use:keepScroll={{ top: scroll, ready: true, onscroll, inner: '.vlist' }}>
           <VirtualList items={logs.lines} estimateHeight={18} class="argo-log" findText={(l) => l.text}>
             {#snippet row(l)}<div class="logline mono" dir="ltr">{#if l.time}<span class="dim">{l.time}{' '}</span>{/if}{l.text}</div>{/snippet}
           </VirtualList>
@@ -141,7 +198,7 @@
         <div class="body scroll" use:keepScroll={{ top: scroll, ready: !!loaded, onscroll }}>
           {#if kind === 'events' && events}
             <ul class="list">
-              {#each events as ev, i (i)}
+              {#each events as ev, i (keys[i])}
                 <li class="ev-row">
                   <Icon name={ev.type === 'Warning' ? 'warning' : 'info'} size={12} />
                   <div class="col">
@@ -153,16 +210,17 @@
             </ul>
           {:else if kind === 'diff' && diff}
             <ul class="list">
-              {#each diff as d, i (keyAt(`${d.group ?? ''}/${d.kind}/${d.namespace}/${d.name}`, i))}
+              {#each diff as d, i (keys[i])}
+                {@const k = keys[i]}
                 <li class="item">
-                  <button type="button" class="ihead" aria-expanded={open.has(i)} onclick={() => toggle(i)}>
-                    <Icon name={open.has(i) ? 'chevronDown' : 'chevronRight'} size={12} />
+                  <button type="button" class="ihead" aria-expanded={open.has(k)} onclick={() => toggle(k)}>
+                    <Icon name={open.has(k) ? 'chevronDown' : 'chevronRight'} size={12} />
                     <span class="kind">{d.kind}</span>
                     <span class="mono name" dir="ltr">{d.namespace ? `${d.namespace}/` : ''}{d.name}</span>
                     <span class="grow"></span>
                     {#if !d.live}<span class="chip">only in git</span>{:else if !d.desired}<span class="chip">only in the cluster</span>{:else if d.modified}<span class="chip differs">differs</span>{:else}<span class="dim">same</span>{/if}
                   </button>
-                  {#if open.has(i)}
+                  {#if open.has(k)}
                     {#if DiffView.component}
                       <div class="ibody"><DiffView.component before={pretty(d.live)} after={pretty(d.desired)} contextLines={3} /></div>
                     {:else}
@@ -174,13 +232,14 @@
             </ul>
           {:else if kind === 'manifest' && manifests}
             <ul class="list">
-              {#each manifests.manifests as m, i (i)}
+              {#each manifests.manifests as m, i (keys[i])}
+                {@const k = keys[i]}
                 <li class="item">
-                  <button type="button" class="ihead" aria-expanded={open.has(i)} onclick={() => toggle(i)}>
-                    <Icon name={open.has(i) ? 'chevronDown' : 'chevronRight'} size={12} />
+                  <button type="button" class="ihead" aria-expanded={open.has(k)} onclick={() => toggle(k)}>
+                    <Icon name={open.has(k) ? 'chevronDown' : 'chevronRight'} size={12} />
                     <span class="mono name" dir="ltr">{title(m)}</span>
                   </button>
-                  {#if open.has(i)}<pre class="ibody mono" dir="ltr">{pretty(m)}</pre>{/if}
+                  {#if open.has(k)}<pre class="ibody mono" dir="ltr">{pretty(m)}</pre>{/if}
                 </li>
               {/each}
             </ul>

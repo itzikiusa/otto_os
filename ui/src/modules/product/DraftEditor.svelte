@@ -13,6 +13,7 @@
   import { router } from '../../lib/router.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { reseedDraft, type DraftSeed } from './draftSeed';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
   import AttachmentsPanel from './AttachmentsPanel.svelte';
   import StoryTranscripts from './StoryTranscripts.svelte';
   import type { ProductAttachment, ProductStory, ProductStoryVersion } from './types';
@@ -76,7 +77,7 @@
     if (allowed) { draftTitle = story?.title ?? ''; draftBody = source?.body_md ?? ''; }
     return allowed;
   }
-  $effect(() => product.registerDraftLeave(approveDraftLeave));
+  $effect(() => product.registerDraftLeave(approveDraftLeave, () => draftDirty));
   $effect(() => router.guard(approveDraftLeave));
   let draftSaving = $state(false);
 
@@ -92,6 +93,7 @@
   // user's unsaved draft and collapsed the transcripts. Plain (non-reactive)
   // bookkeeping: the story id + the values last seeded into each field.
   let seeded: DraftSeed = { id: null, title: '', body: '' };
+  let changedElsewhere = $state(false);
   function seedForm(): void {
     const s = story;
     const src = source;
@@ -105,6 +107,12 @@
       const next: DraftSeed = { id, title: s.title, body: src?.body_md ?? '' };
       // Even a return to the old seed is a new edit after Save was pressed.
       if (draftSaving && seeded.id === id) { seeded = next; return; }
+      // The saved draft moved on while this form holds other text.
+      if (seeded.id !== id) changedElsewhere = false;
+      else if (next.title !== seeded.title || next.body !== seeded.body) {
+        changedElsewhere = (draftTitle !== seeded.title && draftTitle !== next.title && next.title !== seeded.title) ||
+          (draftBody !== seeded.body && draftBody !== next.body && next.body !== seeded.body);
+      }
       const form = reseedDraft(seeded, { title: draftTitle, body: draftBody }, next);
       draftTitle = form.title;
       draftBody = form.body;
@@ -118,6 +126,7 @@
     draftSaving = true;
     try {
       await product.updateDraft({ title: draftTitle, body_md: draftBody });
+      changedElsewhere = false;
       await tick(); // Let the acknowledged detail reseed while the snapshot is protected.
       toasts.success('Draft saved');
       return true;
@@ -214,6 +223,7 @@
         ></textarea>
       </div>
 
+      {#if changedElsewhere && draftDirty}<ChangedElsewhere change="changed" noun="draft" />{/if}
       <div class="draft-save-row">
         <span class="ellipsis" title={draftTitle}>{draftTitle || 'Untitled'}</span>
         <button

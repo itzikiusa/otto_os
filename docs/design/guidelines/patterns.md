@@ -368,7 +368,10 @@ row's end (a sidebar row keeps them in the long-press menu only).
 ("Pinned"), or a fold line ("Working 3 ›", "History 12 ›") when it has
 `ontoggle`; a calm heading may carry an `actions` snippet (a section's ⋯). Order every list the same way: needs you first, then Failed,
 then finished unread (Done), then most recent; running and finished items go
-to Working / History folds.
+to Working / History folds. **Exception: the Agents list.** Its rows keep their
+place (newest created first) while agents start, stop and ask. Counts above the
+list filter it by "needs you" and "working", and status order is a choice in its
+filter menu. A row outside a workspace heading names its workspace.
 
 **Don't:** a one-line row with a bare dot; a row that is several small
 buttons; a per-row request to fill line 3 (read it from the list you have).

@@ -132,3 +132,57 @@ async fn unknown_workspace_and_db_errors_surface_instead_of_falling_back() {
         "claude"
     );
 }
+
+/// Gemini was a provider once. What an older build stored with it stays
+/// readable, and a default that names it falls through to the next one.
+#[tokio::test]
+async fn a_stored_gemini_provider_falls_back_and_breaks_no_list() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = mem_pool().await;
+    let ctx = ServerCtx::for_tests(&pool, tmp.path()).await;
+    seed_ws(
+        &pool,
+        "ws-gemini",
+        json!({ "default_provider": "gemini", "context": { "thread_context_providers": ["gemini", "muse"] } }),
+    )
+    .await;
+    let ws = ctx.workspaces.get(&Id::from("ws-gemini")).await.unwrap();
+    let settings = SettingsRepo::new(pool.clone());
+    settings
+        .put(DEFAULT_PROVIDER_KEY, &json!("gemini"))
+        .await
+        .unwrap();
+    assert_eq!(
+        ctx.resolve_provider(Some(&ws), None).await.unwrap(),
+        "claude"
+    );
+    settings
+        .put(DEFAULT_PROVIDER_KEY, &json!("agy"))
+        .await
+        .unwrap();
+    assert_eq!(ctx.resolve_provider(Some(&ws), None).await.unwrap(), "agy");
+
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, display_name, is_root, created_at) \
+         VALUES ('u1', 'u', 'x', 'U', 0, '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (id, provider) in [("s-agy", "agy"), ("s-gemini", "gemini")] {
+        sqlx::query(
+            "INSERT INTO sessions (id, workspace_id, kind, provider, title, status, cwd, created_by, created_at, last_active_at) \
+             VALUES (?, 'ws-gemini', 'agent', ?, 'T', 'exited', '/tmp', 'u1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(provider)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let listed = otto_state::SessionsRepo::new(pool.clone())
+        .list_by_workspace(&ws.id)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2, "history stays listed");
+}

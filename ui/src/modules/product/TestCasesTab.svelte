@@ -26,6 +26,10 @@
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
+  import { savedChange } from '../../lib/heldRow';
+  import TestcaseStepsView from './TestcaseStepsView.svelte';
+  import { untrack } from 'svelte';
   import { loadErrorText } from '../../lib/loadError';
   import {
     CATEGORIES,
@@ -88,7 +92,9 @@
   // fight with store refreshes until the user drops.
   const order = new CaseOrder({ run: () => activeRun, save: (runId, ids) => product.reorderTestcases(runId, ids) });
   $effect(() => {
-    order.ids = activeCases.map((c) => c.id);
+    const ids = activeCases.map((c) => c.id);
+    // Never reorder under a drag, nor undo a move whose save is on its way.
+    untrack(() => { if (!order.dragSrcId && !order.saving) order.ids = ids; });
   });
 
   // Which test-case run we're viewing (most recent by default).
@@ -136,7 +142,9 @@
       await product.loadTestcases();
       pollFailures = 0;
       lastPollError = null;
-      if (product.testcaseRuns.length > runsCountAtStart) {
+      // A review form open on this run keeps it on screen; the new run is in the list.
+      const reviewing = Object.values(caseActions).some((a) => a.mode !== 'idle');
+      if (product.testcaseRuns.length > runsCountAtStart && (polling || !reviewing)) {
         clearPoll();
         // Auto-select the newest run.
         if (product.testcaseRuns.length > 0) {
@@ -163,6 +171,16 @@
     // a 15 s safety net while events flow, POLL_INTERVAL_MS while they cannot.
     pollTimer = pageLiveQuery({ run: () => pollTestcases(), on: [], fallbackMs: POLL_INTERVAL_MS, safetyMs: 15_000, jitter: 0 }, isPageActive);
   }
+
+  $effect(() => product.onSync(() => (pollTimer !== null ? pollTestcases() : product.loadTestcases(true))));
+
+  // A story deleted elsewhere stays open while a case form holds text.
+  $effect(() => product.registerDraftLeave(async () => true, () => Object.values(caseActions).some((a) => a.mode !== 'idle')));
+
+  /** Each case as it was when its form opened. */
+  let formBase = $state.raw<Record<string, ProductTestcase>>({});
+  const caseText = (c: ProductTestcase) => JSON.stringify([c.title, c.category, c.priority, c.steps_json, c.review_note ?? '', c.status]);
+  const caseChange = (c: ProductTestcase) => savedChange([c], formBase[c.id] ?? null, caseText);
 
   /** A failed load — inline with Retry, never as "No test cases yet". */
   let loadError = $state<string | null>(null);
@@ -254,6 +272,7 @@
 
   function openEdit(tc: ProductTestcase): void {
     const steps = parseSteps(tc.steps_json);
+    formBase = { ...formBase, [tc.id]: tc };
     setAction(tc.id, {
       mode: 'edit',
       editTitle: tc.title,
@@ -267,6 +286,7 @@
   }
 
   function openChanges(tc: ProductTestcase): void {
+    formBase = { ...formBase, [tc.id]: tc };
     setAction(tc.id, {
       mode: 'changes',
       reviewNote: tc.review_note ?? '',
@@ -742,34 +762,7 @@
                   <!-- Steps (display, idle mode) -->
                   {#if action.mode === 'idle'}
                     <div class="steps-section">
-                      {#if steps.preconditions.length > 0}
-                        <div class="steps-group">
-                          <div class="steps-label">Preconditions</div>
-                          <ul class="steps-list">
-                            {#each steps.preconditions as pre}
-                              <li>{pre}</li>
-                            {/each}
-                          </ul>
-                        </div>
-                      {/if}
-
-                      {#if steps.steps.length > 0}
-                        <div class="steps-group">
-                          <div class="steps-label">Steps</div>
-                          <ol class="steps-list">
-                            {#each steps.steps as step}
-                              <li>{step}</li>
-                            {/each}
-                          </ol>
-                        </div>
-                      {/if}
-
-                      {#if steps.expected}
-                        <div class="steps-group">
-                          <div class="steps-label">Expected result</div>
-                          <div class="expected-body">{steps.expected}</div>
-                        </div>
-                      {/if}
+                      <TestcaseStepsView {steps} />
                     </div>
                   {/if}
 
@@ -788,6 +781,7 @@
                         oninput={() => { if (action.noteError) setAction(tc.id, { noteError: undefined }); }}
                       ></textarea>
                       {#if action.noteError}<p class="field-error" id="rc-note-err-{tc.id}">{action.noteError}</p>{/if}
+                      {#if !action.busy}<ChangedElsewhere change={caseChange(tc)} noun="test case" />{/if}
                       <div class="if-actions">
                         <button
                           class="btn small primary"
@@ -894,6 +888,7 @@
                           />
                         </div>
                       </div>
+                      {#if !action.busy}<ChangedElsewhere change={caseChange(tc)} noun="test case" />{/if}
                       <div class="if-actions">
                         <button
                           class="btn small primary"
@@ -1285,39 +1280,6 @@
     gap: 8px;
     border-top: 1px solid var(--border);
     padding-top: 10px;
-  }
-  .steps-group {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .steps-label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--text-dim);
-  }
-  .steps-list {
-    margin: 0;
-    padding-inline-start: 20px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .steps-list li {
-    font-size: var(--fs-s);
-    line-height: 1.5;
-    color: var(--text);
-  }
-  .expected-body {
-    font-size: var(--fs-s);
-    line-height: 1.5;
-    color: var(--text);
-    background: color-mix(in srgb, var(--status-working) 6%, transparent);
-    border-inline-start: 3px solid var(--status-working);
-    padding: 6px 10px;
-    border-radius: 0 var(--radius-s) var(--radius-s) 0;
   }
 
   /* ── Inline forms ────────────────────────────────────────────── */

@@ -27,6 +27,7 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { changeCount, stateWords } from '../../lib/gitNextStep';
   import { toastStashDropped } from './stashUndo';
+  import { useSideLists } from './sideLists.svelte';
   import { refNameProblem } from '../../lib/gitRefName';
   import { gitRepoCommands } from './gitCommands';
   import { claimVerb, gitBusy } from '../../lib/stores/gitBusy.svelte';
@@ -141,6 +142,8 @@
       }).catch(() => {}));
     }
   });
+  // A stash made, popped or dropped elsewhere: Pop and its count follow.
+  useSideLists(() => repoId, (id) => (variant !== 'sync' && gitBridge.stashCount[id] !== undefined ? loadStashes(id) : undefined));
   /** The stash browser is open (files + patch, Apply / Pop / Drop). */
   let stashesOpen = $state(false);
   function browseStashes(): void {

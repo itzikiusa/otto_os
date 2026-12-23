@@ -48,6 +48,31 @@ export interface Session {
   /** Transient (list/get only): a live PTY shows an interactive decision.
    *  Updated by session_attention prompt_open / prompt_closed. */
   prompt_waiting?: boolean;
+  /** Transient (list/get only): what a live agent waits on its owner for, or
+   *  null. A `question` ended the agent's turn: the session takes messages as
+   *  usual, so only an `approval` also sets `prompt_waiting`. Updated by
+   *  session_attention prompt_* / question_*. */
+  waiting?: SessionWaiting | null;
+  /** Transient (list/get only): how an agent's working / idle is known.
+   *  `turns` = it reports them; `screen` = estimated from terminal output, so
+   *  an idle one reads "Quiet". Absent for shells and connections, and from an
+   *  older daemon. */
+  status_source?: 'turns' | 'screen';
+  /** Transient (list/get only): the child agents (background agents,
+   *  teammates, the agents those started) that keep a `working` session
+   *  working after its own turn ended. Absent when there are none, and on an
+   *  older daemon. Updated by `session_agents`. */
+  working_agents?: number;
+  /** Transient (list/get only): the turn of a `working` Antigravity session is
+   *  over, and it goes on by itself when its own background command ends.
+   *  Absent when false. Updated by `session_agents`. */
+  waits_for_command?: boolean;
+}
+
+/** `text` is the question; null for an approval dialog. */
+export interface SessionWaiting {
+  kind: 'approval' | 'question';
+  text: string | null;
 }
 
 /** Query for `GET /workspaces/{id}/sessions` (#17) and the cross-workspace

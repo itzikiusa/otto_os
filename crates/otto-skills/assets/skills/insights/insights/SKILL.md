@@ -1,7 +1,7 @@
 ---
-description: Generate an action-first coding-agent usage report across ALL providers Otto uses (Claude, Codex, agy/Gemini) for a chosen period (day/week/month or explicit range), compare it to the previous comparable period for trends, and emit a self-contained HTML report where every finding — even the good ones — carries Evidence/threshold → Action → Expected effect. Use when the user wants a usage/productivity insights report, a weekly/daily/monthly review, or trend tracking of how they work with AI agents.
+description: Generate an action-first coding-agent usage report across ALL providers Otto uses (Claude, Codex, Antigravity (agy)) for a chosen period (day/week/month or explicit range), compare it to the previous comparable period for trends, and emit a self-contained HTML report where every finding — even the good ones — carries Evidence/threshold → Action → Expected effect. Use when the user wants a usage/productivity insights report, a weekly/daily/monthly review, or trend tracking of how they work with AI agents.
 category: insights
-version: 5
+version: 6
 ---
 
 # Insights
@@ -14,7 +14,7 @@ Two principles drive everything:
 
 1. **Action-first.** Every observation — including *what's working* — must end in a concrete
    action with a number attached. A bare note is a bug. See `references/actionability-contract.md`.
-2. **Multi-provider, honest about depth.** You report across Claude, Codex, and agy/Gemini.
+2. **Multi-provider, honest about depth.** You report across Claude, Codex, and Antigravity (`agy`).
    Claude has rich facets (goals/friction/outcomes); Codex and agy do **not** — their
    insights are quantitative/behavioral only, and you must say so rather than fabricate
    narrative for them.

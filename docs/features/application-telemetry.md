@@ -49,6 +49,10 @@ heap APIs differ by webview; unsupported metrics are not invented.
 
 ## Retention and daily analysis
 
+An open Diagnostics page follows collection turned on or off, and settings saved,
+in another window (`resource_changed`, kind `telemetry_config`). Unsaved edits
+stay, with **Show saved version**.
+
 Defaults: traces **1 day**, logs **2 days**, metrics **7 days**. Retention settings
 apply to raw tables and their minute rollups; queries use bounded time windows.
 ClickHouse applies physical expiry asynchronously during merges.

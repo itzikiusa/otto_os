@@ -12,10 +12,11 @@ import { safeJsonParse } from '../safeJson.ts';
 // just because it rendered.
 
 import { api } from '../api/client';
-import type { Connection, ConnectionSection, Id } from '../api/types';
+import type { Connection, ConnectionCheck, ConnectionSection, Id } from '../api/types';
 import { ws } from './workspace.svelte';
 import type { ReadIssue } from '../readIssue';
 import { appLive, type LiveEvent } from '../live';
+import { syncResource } from '../resourceSync';
 import { lsGet, lsSet } from '../storage';
 import { rememberWork } from '../rememberWork';
 
@@ -42,6 +43,9 @@ export interface ConnCheck {
   /** Epoch ms of the observation. */
   at: number;
 }
+
+/** Opening the same connection again within this long is not told twice. */
+const OPENED_AGAIN_MS = 60_000;
 
 const CHECKS_KEY = 'otto.connections.checks';
 const OPENED_KEY = 'otto.connections.opened';
@@ -168,6 +172,7 @@ class ConnectionListStore {
       if (sections) this.sections = sections;
       this.loadIssue = null;
       this.notify();
+      if (!this.loaded) void this.loadChecks();
     } catch (e) {
       if (seq !== this.seq) return;
       // A disconnected client may be unable to fetch the explanations too.
@@ -237,6 +242,31 @@ class ConnectionListStore {
     lsSet(CHECKS_KEY, JSON.stringify(this.checks));
   }
 
+  /** Take over the tests I ran in another window or on another device: a newer
+   *  result than the one known here wins, one from before an edit does not. */
+  async loadChecks(): Promise<void> {
+    const before = new Map(this.revisions);
+    let found: ConnectionCheck[];
+    try {
+      found = await api.get<ConnectionCheck[]>('/connections/checks', undefined, { noDedupe: true });
+    } catch {
+      return; // what is known here stays
+    }
+    if (!Array.isArray(found)) return;
+    const next = { ...this.checks };
+    let changed = false;
+    for (const c of found) {
+      const at = Date.parse(c.checked_at);
+      if (!Number.isFinite(at) || at <= (next[c.connection_id]?.at ?? 0)) continue;
+      if (before.get(c.connection_id) !== this.revisions.get(c.connection_id)) continue;
+      next[c.connection_id] = { ok: c.ok, message: c.message, latencyMs: c.latency_ms ?? null, serverVersion: c.server_version ?? null, at };
+      changed = true;
+    }
+    if (!changed) return;
+    this.checks = next;
+    lsSet(CHECKS_KEY, JSON.stringify(next));
+  }
+
   /** A workbench status change (ready / failed) as a check. */
   recordStatus(id: Id, s: { phase: string; error?: string; latencyMs?: number; serverVersion?: string }): void {
     if (s.phase === 'ready') this.recordCheck(id, { ok: true, latencyMs: s.latencyMs ?? null, serverVersion: s.serverVersion ?? null });
@@ -245,10 +275,15 @@ class ConnectionListStore {
 
   /** The connection was opened just now (keeps "opened 2 min ago" honest
    *  across refreshes and reloads even when a DB opens via /db/schema rather
-   *  than POST /connections/{id}/open). */
+   *  than POST /connections/{id}/open), and told to the daemon, so Recent
+   *  agrees in every window and on every device. */
   stampOpened(id: Id): void {
     const row = this.rows.find(r => r.id === id);
     if (row) rememberWork({ kind: 'connection', id, label: row.name }, row.workspace_id);
+    const last = Date.parse(this.openedAt[id] ?? '');
+    if (row && !(Date.now() - last < OPENED_AGAIN_MS)) {
+      void api.post(`/connections/${encodeURIComponent(id)}/opened`).catch(() => {});
+    }
     const now = new Date().toISOString();
     this.openedAt = { ...this.openedAt, [id]: now };
     lsSet(OPENED_KEY, JSON.stringify(this.openedAt));
@@ -270,4 +305,10 @@ if (typeof window !== 'undefined') {
     if (changesConnectionList(ev)) connectionList.invalidate(true);
   });
   appLive.onResync(() => connectionList.invalidate());
+  // A test I ran in another window or on another device.
+  syncResource({
+    kinds: ['connection_check'],
+    refetch: () => (connectionList.loaded ? connectionList.loadChecks() : undefined),
+    ignoreOwn: true,
+  });
 }

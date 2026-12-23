@@ -14,6 +14,7 @@
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { ide, ideBasename, ideTargetKey, type IdeRunConfig } from '../ideStore.svelte';
   import { findContainingRoot } from '../shell/ideProjectHelpers';
+  import { useDebugSessionSync } from '../store/ideLiveSync.svelte';
   import { debugService, restartDebugSession, selectDebugSession, serviceDebugSessions, stopDebugSession } from './ideServiceDebug';
   import { ideServicesLive } from './ideServicesLive.svelte';
   import { loadServicesView, saveServicesView, serviceItems, serviceRows, stateLabel, type ServiceRow } from './ideServicesModel';
@@ -47,9 +48,11 @@
     if (!on) return;
     // After a reload the debug sessions are followed from here too, so their rows say Debugging.
     const ctl = new AbortController();
-    untrack(() => { ideServicesLive.connect(ide.targetQuery()); void ide.debugHub.followLive(ctl.signal); });
-    return () => { ctl.abort(); ideServicesLive.disconnect(); };
+    const unfollow = untrack(() => ideServicesLive.follow(ide.targetQuery()));
+    untrack(() => void ide.debugHub.followLive(ctl.signal));
+    return () => { ctl.abort(); unfollow(); };
   });
+  useDebugSessionSync(() => (dockVisible?.() ?? true) && !ide.collabIsGuest);
   // The detected configurations come with the full environment load: once per project
   // (a failed one shows Retry instead of trying again by itself).
   let envAskedFor = '';

@@ -34,7 +34,7 @@
     const words = [...kids.map(({ word }) => word), ...native.tasks.map(({ word }) => word)];
     const totals = new Map<string, number>();
     for (const word of words) totals.set(word, (totals.get(word) ?? 0) + 1);
-    return ['Needs you', 'Failed', 'Limited', 'Working', 'Starting', 'Queued', 'Stopped', 'Done']
+    return ['Needs you', 'Failed', 'Limited', 'Working', 'Starting', 'Queued', 'Stopped', 'Quiet', 'Done']
       .filter((word) => totals.has(word))
       .map((word) => `${totals.get(word)} ${word.toLowerCase()}`).join(' · ');
   });
@@ -43,7 +43,7 @@
     const state = threadRowState(child);
     const cls = threadClass(child, false, state);
     if (cls !== 'needs' && runtimeThreads.get(child.id)?.status === 'starting') return 'Starting';
-    return subagentWord(cls === 'needs' ? 'needs-you' : state.key, { limited: state.label === 'Limited' });
+    return subagentWord(cls === 'needs' ? 'needs-you' : state.key, { limited: state.label === 'Limited', quiet: state.label === 'Quiet' });
   }
 
   function move(e: KeyboardEvent): void {

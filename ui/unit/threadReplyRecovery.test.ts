@@ -323,16 +323,16 @@ test('a refused provider switch cannot replace a newer choice and pair it with t
   const { state } = composer();
   Object.assign(state.draft, { provider: 'codex', model: 'first-model' });
   state.submit();
-  Object.assign(state.draft, { provider: 'gemini', model: 'second-model' });
+  Object.assign(state.draft, { provider: 'muse', model: 'second-model' });
   await flush();
-  assert.equal(state.draft.provider, 'gemini');
+  assert.equal(state.draft.provider, 'muse');
   assert.equal(state.draft.model, 'second-model');
   assert.equal(state.draft.text, 'hello');
 });
 
 test('a refused handoff never joins a newer provider to the previous login or vice versa', async () => {
   for (const choice of [
-    { provider: 'gemini', accountId: null },
+    { provider: 'muse', accountId: null },
     { provider: null, accountId: 'work' },
     { provider: null, accountId: '' },
   ]) {

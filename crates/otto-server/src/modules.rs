@@ -33,7 +33,7 @@ use serde_json::Value;
 
 use crate::auth::{CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
-use crate::fast_routing::{delete, get, patch, post, FastRouter};
+use crate::fast_routing::{get, patch, post, FastRouter};
 use crate::state::ServerCtx;
 use otto_core::cancel::{CancelGuard, CancelRegistryExt};
 // The review engine's pure core lives in otto-review. The four items other
@@ -156,15 +156,9 @@ async fn orchestrator_context(
         .map_err(ApiError)?;
     // Effective default agent for this workspace: per-workspace setting, else
     // the global default, else "claude". Steers spawn_sessions in the planner.
-    let global_default = otto_state::SettingsRepo::new(ctx.pool.clone())
-        .get("default_provider")
-        .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
+    let default_provider = ctx
+        .resolve_provider_or_fallback(Some(&ws), None, "orchestrate")
+        .await;
     Ok(OrchestratorContext {
         sessions,
         connections,
@@ -546,7 +540,7 @@ pub fn db_explorer_routes() -> Router<ServerCtx> {
         )
         .route(
             "/connections/{id}/db/assist/{aid}",
-            delete(crate::db_assist::close),
+            get(crate::db_assist::current).delete(crate::db_assist::close),
         )
         .into_router()
 }
@@ -579,15 +573,9 @@ async fn db_explain_with_agent(
     crate::auth::require_ws_role(&ctx, &user, &ws_id, WorkspaceRole::Editor).await?;
     let ws = ctx.workspaces.get(&ws_id).await.map_err(ApiError)?;
 
-    let global_default = otto_state::SettingsRepo::new(ctx.pool.clone())
-        .get("default_provider")
-        .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
+    let default_provider = ctx
+        .resolve_provider_or_fallback(Some(&ws), None, "db_explain")
+        .await;
     otto_sessions::trust::ensure_trusted(&default_provider, &ws.root_path);
 
     let question = body
@@ -674,15 +662,9 @@ async fn inject_session(
 
     // Resolve default provider (workspace → global → "claude"), mirroring analyze.
     let ws = ctx.workspaces.get(&ws_id).await.map_err(ApiError)?;
-    let global_default = otto_state::SettingsRepo::new(ctx.pool.clone())
-        .get("default_provider")
-        .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
+    let default_provider = ctx
+        .resolve_provider_or_fallback(Some(&ws), None, "product_inject")
+        .await;
     let provider = req.provider.clone().unwrap_or(default_provider);
 
     // Resolve cwd: req → story.cwd → temp dir.

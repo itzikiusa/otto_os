@@ -1,5 +1,5 @@
 //! Usage of structured-runtime (Threads) turns whose CLI leaves no transcript
-//! the tailer reads — gemini, opencode, pi (review I-03).
+//! the tailer reads — opencode, pi (review I-03).
 //!
 //! The runtime settles each turn with the agent's own token counts
 //! (`ProviderTurn.turn_token_usage`: the prompt response's `usage`, pi's
@@ -47,7 +47,7 @@ pub struct RuntimeTurnUsage {
     /// The runtime thread's id (what the Threads page and the usage rows key on).
     pub session_id: String,
     pub workspace_id: String,
-    /// `RuntimeProvider::as_str` (`gemini`, `opencode`, `pi`, …).
+    /// `RuntimeProvider::as_str` (`opencode`, `pi`, …).
     pub provider: String,
     /// The model the turn ran on (empty = the provider's unreported default).
     pub model: String,
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn runtime_usage_row_splits_cache_adds_thinking_and_keys_by_turn() {
-        let (id, ev) = runtime_turn_event(&turn("gemini")).unwrap();
+        let (id, ev) = runtime_turn_event(&turn("opencode")).unwrap();
         assert_eq!(id, "runtime-turn:thread-1:turn-1");
         assert_eq!(
             (
@@ -223,7 +223,7 @@ mod tests {
             (
                 "thread-1",
                 "w1",
-                "gemini",
+                "opencode",
                 "gemini-2.5-pro",
                 RUNTIME_TURN_ORIGIN,
                 "completion"
@@ -238,7 +238,7 @@ mod tests {
         for p in TRANSCRIPT_TAILED_PROVIDERS {
             assert!(runtime_turn_event(&turn(p)).is_none(), "{p}");
         }
-        for p in ["gemini", "opencode", "pi"] {
+        for p in ["opencode", "pi"] {
             assert!(runtime_turn_event(&turn(p)).is_some(), "{p}");
         }
         let mut empty = turn("pi");
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn runtime_usage_preserves_cache_writes_and_free_turns() {
-        for provider in ["pi", "opencode", "gemini"] {
+        for provider in ["pi", "opencode"] {
             let mut t = turn(provider);
             t.usage.input_tokens = 11;
             t.usage.cache_write_tokens = Some(4);

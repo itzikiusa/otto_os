@@ -11,7 +11,7 @@ import ts from 'typescript';
 import { compileModule } from 'svelte/compiler';
 
 const SVELTE = new URL('../node_modules/svelte/src/', import.meta.url);
-const CLIENT: Record<string, string> = {
+export const CLIENT: Record<string, string> = {
   svelte: new URL('index-client.js', SVELTE).href,
   'svelte/internal/client': new URL('internal/client/index.js', SVELTE).href,
   'svelte/internal/disclose-version': new URL('internal/disclose-version.js', SVELTE).href,

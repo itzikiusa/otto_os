@@ -161,8 +161,9 @@ test('workspace groups fit the phone list and fold on tap', async ({ page }) => 
 
   await page.goto('/#/agents');
   await expect(page.getByTestId('agents-inbox')).toBeVisible({ timeout: 20_000 });
-  await page.getByTestId('agents-sort-toggle').tap();
-  await page.getByRole('menuitemcheckbox', { name: 'All workspaces' }).tap();
+  const all = page.getByTestId('agents-scope').getByRole('button', { name: 'All workspaces', exact: true });
+  await expectFingerSized(all, page.getByTestId('agents-count-needs'), page.getByTestId('agents-count-working'));
+  await all.tap();
   const group = page.getByRole('region', { name, exact: true })
     .filter({ has: page.getByTestId(`agents-workspace-${other}`) });
   const fold = group.getByRole('button', { name: `${name} 1` });

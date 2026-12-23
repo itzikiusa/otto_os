@@ -28,12 +28,14 @@
   import RelTime from '../../lib/components/RelTime.svelte';
   import { pollWhileVisible, type Poller } from '../../lib/poll';
   import { latestOnly } from '../../lib/latest';
-  import type { Tone } from '../../lib/status';
   import AllowedIdsEditor from './AllowedIdsEditor.svelte';
   import SlackActAsMe from './SlackActAsMe.svelte';
   import { pendingRejected, senderLabel, withAllowed } from './channelAllow';
   import { channelAccess } from './channelAccess';
+  import { channelHealth } from './channelHealth';
   import WorkspaceScope from './WorkspaceScope.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   // ---------------------------------------------------------------------------
   // State
@@ -249,12 +251,34 @@
     }
   }
 
+  /** The channel being edited was saved elsewhere since the form opened. */
+  let editNewer = $state(false);
+  /** Channels changed elsewhere: read the cards again with no loading state.
+   *  An open form keeps its fields and says its channel changed. */
+  async function refresh(): Promise<void> {
+    const id = wsId;
+    if (!id || loading || integrationsFor !== id) return;
+    const before = integrations;
+    const t = loads.begin();
+    let rows: Integration[];
+    try { rows = await api.get<Integration[]>(`/workspaces/${encodeURIComponent(id)}/integrations`); }
+    catch { return; }
+    // A save here meanwhile knows better.
+    if (!t.current || wsId !== id || integrations !== before || editBusy) return;
+    const edited = (list: Integration[]) => JSON.stringify(list.find((i) => i.channel === editChannel) ?? null);
+    if (editOpen && edited(rows) !== edited(before)) editNewer = true;
+    integrations = rows;
+    loadError = '';
+  }
+  useResourceSync({ kinds: ['channel'], workspaceId: () => wsId, refetch: refresh });
+
   // ---------------------------------------------------------------------------
   // Open edit modal
   // ---------------------------------------------------------------------------
 
   function openEdit(channel: Channel): void {
     editChannel = channel;
+    editNewer = false;
     const existing = integrations.find((i) => i.channel === channel);
     fEnabled = existing?.enabled ?? false;
     fBotToken = '';
@@ -483,42 +507,7 @@
   // Status line helpers
   // ---------------------------------------------------------------------------
 
-  interface Health {
-    tone: Tone;
-    label: string;
-    /** Why — shown under the card for anything that needs attention. */
-    detail?: string;
-    since?: string;
-    lastEvent?: string;
-  }
-
-  /** The listener-health badge for an ENABLED Slack/Telegram card (webhooks
-   *  have no listener; a disabled card shows nothing). */
-  function health(intg: Integration | null, channel: Channel): Health | null {
-    if (!intg?.enabled || !intg.has_bot_token || channel === 'webhook') return null;
-    const st = statuses.find((x) => x.channel === channel);
-    if (!st) {
-      return statusError && !statusLoaded
-        ? { tone: 'warning', label: 'Status unavailable', detail: statusError }
-        : { tone: 'neutral', label: 'Starting…' };
-    }
-    const base = { since: st.since, lastEvent: st.last_event_at };
-    if (statusError) return { ...base, tone: 'warning', label: 'Status stale', detail: statusError };
-    switch (st.state) {
-      case 'connected': return { ...base, tone: 'success', label: 'Connected' };
-      case 'busy': return { ...base, tone: 'warning', label: 'Busy, retrying messages', detail: st.detail };
-      case 'connecting':
-        return { ...base, tone: 'info', label: 'Connecting…' };
-      case 'reconnecting':
-        return { ...base, tone: 'warning', label: 'Reconnecting', detail: st.detail ?? st.last_error };
-      case 'failing':
-        return { ...base, tone: 'danger', label: 'Not connected', detail: st.detail ?? st.last_error };
-      case 'waiting_for_token':
-        return { ...base, tone: 'warning', label: 'Waiting for token', detail: st.detail };
-      case 'conflict':
-        return { ...base, tone: 'danger', label: 'Token in use', detail: st.detail };
-    }
-  }
+  const health = (intg: Integration | null, channel: Channel) => channelHealth(intg, channel, statuses, statusError, statusLoaded);
 
   /** Blank allowed users under the explicit opt-in = anyone who can message
    *  the bot drives an agent on this Mac. Webhooks are key-protected, so a
@@ -690,6 +679,7 @@
     width={500}
     onclose={() => (editOpen = false)}
   >
+    {#if editNewer}<SavedElsewhere what="This channel" disabled={editBusy} onshow={() => openEdit(editChannel)} />{/if}
     <SettingToggle id="ch-enabled" label="Enabled" checked={fEnabled} onchange={(value) => { fEnabled = value; }} />
 
     {#if editChannel === 'webhook'}

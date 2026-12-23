@@ -3,9 +3,11 @@
   // edits: Compare (disk vs your buffer), Reload from disk (confirmed: it discards edits),
   // Keep mine (dismiss; the next save overwrites the disk copy knowingly). It also runs the
   // dirty-tab disk watcher (see store/ideDiskChange.svelte.ts) while the editor area is up.
+  import { untrack } from 'svelte';
   import { toastError } from '../../../lib/toastError';
   import { idePreferences } from '../../../lib/idePreferences.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
+  import { appLive } from '../../../lib/live';
   import { confirmer } from '../../../lib/confirm.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../../lib/loadError';
@@ -13,6 +15,7 @@
   import { usePageActive } from '../../../lib/pageActive.svelte';
   import { ide, type IdeOpenTab } from '../ideStore.svelte';
   import { subscribeIdeDiskConflict, subscribeIdeFileSaved } from '../store/ideBufferPerf';
+  import { IdeCleanTabWatch } from '../store/ideCleanTabWatch';
   import { ideDiskChange, type ConflictSet } from '../store/ideDiskChange.svelte';
 
   let { tab, watch = true }: { tab: IdeOpenTab; watch?: boolean } = $props();
@@ -30,6 +33,23 @@
     // The refused save is proof: read the file, whatever a (cached) folder listing says.
     const unsubConflict = subscribeIdeDiskConflict(() => void ideDiskChange.check(ide, conflicts(), undefined, { force: true }));
     return () => { stop(); unsubSaved(); unsubConflict(); };
+  });
+
+  // Unedited files on screen follow the disk. A tab brought to the front is checked at once.
+  $effect(() => {
+    if (!watch || !isPageActive()) return;
+    const cleanTabs = new IdeCleanTabWatch();
+    const poller = untrack(() => cleanTabs.start(ide, async (path) => {
+      const { ideGit } = await import('../git/ideGitController.svelte');
+      await ideGit.reloadIdeTabIfOpen(path, { onlyIfChangedOnDisk: true, onlyIfClean: true, quiet: true });
+    }));
+    const onFocus = (): void => poller.now({ background: true });
+    const offChanged = appLive.on(['ide_fs_changed'], (ev) => { if (ev.client_id === cleanTabs.clientId) onFocus(); });
+    const offResync = appLive.onResync(() => poller.resync());
+    window.addEventListener('focus', onFocus);
+    let was = '';
+    $effect(() => { const now = cleanTabs.key(ide); if (now !== was) { was = now; onFocus(); } });
+    return () => { poller.stop(); offChanged(); offResync(); window.removeEventListener('focus', onFocus); };
   });
 
   // A repo watcher bump (an agent or the CLI wrote files) re-checks dirty tabs soon after.

@@ -26,7 +26,8 @@
   import type { Poller } from '../../lib/poll';
   import { liveQuery, EVENT_COMPLETE_SAFETY_MS, type LiveSource } from '../../lib/live';
   import { TopicSocket } from '../../lib/topicSocket';
-  import type { McpApproval, Notice, Session, WorkspaceWithRole } from '../../lib/api/types';
+  import type { McpApproval, Notice, RuntimeSession, Session, WorkspaceWithRole } from '../../lib/api/types';
+  import { runtimeWorks } from '../../lib/runtimeAgents';
   import { auth } from '../../lib/stores/auth.svelte';
   import { hiddenFromAgents, isForeground, SCRATCH_WORKSPACE_ID, visibleOnThisDevice } from '../../lib/stores/workspace.svelte';
   import {
@@ -164,8 +165,10 @@
   }
 
   interface RunningRow {
-    session: Session;
+    id: string;
+    title: string;
     workspace: string;
+    route: string;
   }
   interface NeedsRow {
     id: string;
@@ -196,6 +199,7 @@
   const workingDot = $derived(sessionState(null, 'working', false, { stale: !sockUp }));
   let workspaces: WorkspaceWithRole[] | null = $state(null);
   let working: Session[] | null = $state(null);
+  let threads: RuntimeSession[] | null = $state(null);
   let approvals: McpApproval[] | null = $state(null);
   let notices: Notice[] | null = $state(null);
   let errors: Record<string, string> = $state.raw({});
@@ -247,10 +251,16 @@
     if (!working) return [];
     const names = new Map((workspaces ?? []).map((w) => [w.id, w.name]));
     names.set(SCRATCH_WORKSPACE_ID, 'No workspace');
-    return working
-      .filter(visibleOnThisDevice)
-      .filter((s) => !s.archived && s.status === 'working' && isForeground(s) && !hiddenFromAgents(s))
-      .map((s) => ({ session: s, workspace: names.get(s.workspace_id) ?? '' }));
+    const row = (s: { id: string; title: string; workspace_id: string }, page: string): RunningRow =>
+      ({ id: s.id, title: s.title, workspace: names.get(s.workspace_id) ?? '', route: `${page}/${s.id}` });
+    return [
+      ...working
+        .filter(visibleOnThisDevice)
+        // Its agents may work on while it asks: then it is under Needs you.
+        .filter((s) => !s.archived && s.status === 'working' && !s.waiting && !s.prompt_waiting && isForeground(s) && !hiddenFromAgents(s))
+        .map((s) => row(s, 'agents')),
+      ...(threads ?? []).filter(runtimeWorks).map((t) => row(t, 'threads')),
+    ];
   });
 
   const list = $derived(trayNotices<Notice>(notices ?? []));
@@ -376,6 +386,9 @@
         ['session_status', 'session_created', 'session_removed'],
         part<Session[]>('working', '/sessions?archived=false&status=working', (v) => (working = v)),
       ),
+      // Structured threads have no topic of their own (their events stream every
+      // token): read at the plain cadence while the popover is open.
+      q([], part<RuntimeSession[]>('threads', '/runtime-sessions', (v) => (threads = v)), POLL_MS),
       // Every approval write emits the event: no 5-minute re-read while the
       // socket is up.
       q(['mcp_approval_changed'], part<McpApproval[]>('approvals', '/mcp/approvals?status=pending', (v) => (approvals = v)), EVENT_COMPLETE_SAFETY_MS),
@@ -389,7 +402,7 @@
       sock.stop();
       // A decision may have been taken elsewhere, or a different user
       // may open the tray next. Revalidate before rendering any old rows.
-      working = workspaces = notices = approvals = null;
+      working = threads = workspaces = notices = approvals = null;
       errors = {};
       sockUp = false;
       if (pollers === ps) pollers = [];
@@ -520,9 +533,9 @@
 
       <section aria-labelledby="tray-running">
         <h2 id="tray-running">Running{running.length ? ` · ${running.length}` : ''}</h2>
-        {#each running as r, i (r.session.id)}
-          {@const label = preview(r.session.title, 'Running session', i, running.length)}
-          <button class="tray-row" onclick={() => open(`agents/${r.session.id}`)} title={label}>
+        {#each running as r, i (r.id)}
+          {@const label = preview(r.title, 'Running session', i, running.length)}
+          <button class="tray-row" onclick={() => open(r.route)} title={label}>
             <span class="row-icon"><StatusDot state={workingDot} size={7} /></span>
             <span class="row-text">
               <span class="row-title">{label}</span>

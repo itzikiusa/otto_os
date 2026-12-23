@@ -333,6 +333,17 @@ test('hidden boot loads initial metadata but explicit refresh retires pending ca
   assert.equal(timers.pending.size, 0);
 });
 
+test('following a settings change elsewhere keeps an unfinished catalog warm-up going', async () => {
+  const { auth, timers, reads } = catalog(n => n < 3 ? provisional : settled);
+  await auth.boot();
+  assert.equal(await auth.followMeta(), true);
+  assert.equal(reads(), 2);
+  assert.deepEqual(timers.fire(), [3500]);
+  await flush();
+  assert.equal(auth.meta.provider_models_provisional, false);
+  assert.equal(timers.pending.size, 0);
+});
+
 test('a late catalog warm-up cannot supersede an explicit refresh or restart the timer', async () => {
   const pending = deferred<typeof provisional>();
   const { auth, doc, timers, reads } = catalog(n => n === 1 ? provisional : n === 2 ? pending.promise : settled);

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte'; import { getNumberFormat } from '../../lib/intlCache';
-  import { plural } from '../../lib/plural';
+  import { plural } from '../../lib/plural'; import { keepIfSame } from '../../lib/quietRead';
   import { toastError } from '../../lib/toastError';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
@@ -13,11 +13,11 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { followGroups, mergeCatalog, showDetailError } from './groupsLive';
   import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { TableWindow } from '../../lib/tableWindow.svelte';
-  import type { BrokerCluster, GroupDetail, GroupOffset, GroupSummary } from '../../lib/api/types';
+  import type { BrokerCluster, GroupDetail, GroupSummary } from '../../lib/api/types';
   import type { DryRunResp, GroupCatalogResp, GroupLagDeltasResp, TopicJumpTarget } from './types';
   import ResetWarning, { resetWarning } from './ResetWarning.svelte';
   import GroupLagBadge from './GroupLagBadge.svelte'; import { nextLagPoll } from './brokerFigures';
@@ -27,7 +27,9 @@
     computeTopicSubtotals,
     filterGroupList,
     groupStateClass as stateClass,
+    resetSummary,
     resetTargetText as formatResetTarget,
+    sortOffsets,
     validateResetInput,
   } from './groupsUtil';
 
@@ -58,6 +60,7 @@
   let detailLoading = $state(false);
   let detailSession = 0;
   let detailFetchSeq = 0;
+  let detailFails = 0; // failed reads of the open group in a row
   let listRequest = 0;
   let catalogGen = 0;
   let lagSeq = 0;
@@ -112,12 +115,15 @@
     };
   });
 
-  // 5s auto-refresh for the open group's lag when toggled on (never interrupts reset draft/confirm).
+  // The list and the open group follow the cluster (5 s for the open group when toggled on); never interrupts reset draft/confirm.
   $effect(() => {
-    if (!isPageActive() || !autoRefresh || !selected) return;
-    const gid = selected;
-    const poller = pollWhileVisible(async () => { if (!detailLoading && !resetting && selected === gid) refreshDetail(gid); }, { ms: 5000, immediate: false });
-    return () => poller.stop();
+    void cluster.id;
+    const gid = selected, fast = autoRefresh;
+    return untrack(() => followGroups({
+      active: isPageActive, fast,
+      list: { ready: () => !loading && !accessDenied, read: () => loadGroups(0, true) },
+      detail: { ready: () => !!gid && !detailLoading && !resetting && selected === gid, read: () => refreshDetail(gid!, true) },
+    }));
   });
 
   function scheduleLagPoll(poll: number, current: () => boolean): void {
@@ -130,13 +136,13 @@
       loadGroups(poll + 1);
     }, wait);
   }
-  function loadGroups(poll = 0): void {
+  function loadGroups(poll = 0, quiet = false): Promise<boolean> | void {
     clearLagTimer();
     const request = ++listRequest;
     const clusterId = cluster.id;
     const current = () => request === listRequest && cluster.id === clusterId;
-    if (poll === 0) loading = true;
-    accessDenied = false;
+    if (poll === 0 && !quiet) loading = true;
+    if (!quiet) accessDenied = false;
     if (poll > 0 && catalogGen > 0) {
       api.bg
         .get<GroupLagDeltasResp>(`/brokers/clusters/${clusterId}/groups?since=${lagSeq}&generation=${catalogGen}`)
@@ -152,38 +158,47 @@
         .finally(() => { if (current()) loading = false; });
       return;
     }
-    api
+    return api
       .get<GroupCatalogResp>(`/brokers/clusters/${clusterId}/groups?view=catalog`)
       .then((resp) => {
-        if (!current()) return;
+        if (!current()) return true;
         catalogGen = resp.generation;
         lagSeq = resp.seq;
-        groups = resp.groups;
+        groups = quiet ? mergeCatalog(groups, resp.groups) : resp.groups;
         accessDenied = false;
         loadError = null;
         if (!selected && resp.groups.length > 0) open(resp.groups[0].group_id);
         scheduleLagPoll(poll, current);
+        return true;
       })
       .catch((e) => {
-        if (!current()) return;
+        if (!current()) return true;
         if (e instanceof ApiError && e.status === 403 && /consumer-group access/i.test(e.message)) {
           accessDenied = true; accessMsg = e.message; groups = [];
-        } else if (poll === 0) loadError = loadErrorText(e);
+        } else if (poll === 0 && !quiet) loadError = loadErrorText(e);
+        return false;
       })
       .finally(() => { if (current()) loading = false; });
   }
 
-  function refreshDetail(id: string) {
+  function refreshDetail(id: string, quiet = false): Promise<boolean> {
     const fetchSeq = ++detailFetchSeq;
     const session = detailSession;
     const clusterId = cluster.id;
     const current = () => fetchSeq === detailFetchSeq && session === detailSession && cluster.id === clusterId && selected === id;
-    detailError = null;
-    detailLoading = true;
-    api
+    if (!quiet) { detailError = null; detailLoading = true; }
+    return api
       .get<GroupDetail>(`/brokers/clusters/${clusterId}/groups/${encodeURIComponent(id)}`)
-      .then((d) => { if (current()) detail = d; })
-      .catch((e) => { if (current()) detailError = loadErrorText(e); })
+      .then((d) => {
+        if (current()) { detail = quiet ? keepIfSame(detail, d) : d; detailError = null; detailFails = 0; }
+        return true;
+      })
+      .catch((e) => {
+        if (!current()) return true;
+        detailFails++;
+        if (!quiet || showDetailError(detailFails, autoRefresh)) detailError = loadErrorText(e);
+        return false;
+      })
       .finally(() => { if (fetchSeq === detailFetchSeq && cluster.id === clusterId) detailLoading = false; });
   }
 
@@ -202,12 +217,7 @@
   const filteredGroups = $derived(filterGroupList(groups, groupQuery, onlyWithLag));
   const sortedTopicSubtotals = $derived(computeTopicSubtotals(detail?.offsets));
 
-  const sortedOffsets = $derived.by(() => {
-    if (!detail) return [] as GroupOffset[];
-    const offsets = [...detail.offsets];
-    if (sortByLag) offsets.sort((a, b) => b.lag - a.lag);
-    return offsets;
-  });
+  const sortedOffsets = $derived(sortOffsets(detail?.offsets, sortByLag));
 
   // Max lag scales the per-row bars (a loop: `Math.max(...)` on 12k partitions blows the arg limit).
   const maxLag = $derived(sortedOffsets.reduce((m, o) => (o.lag > m ? o.lag : m), 1));
@@ -266,7 +276,7 @@
   );
   // A new group (or a re-sort) starts the tables at the top.
   $effect(() => {
-    void detail;
+    void detail?.group_id; // not every background read of the same group
     void sortByLag;
     offsetsTw.reset(offsetsEl);
     membersTw.reset(membersEl);
@@ -277,14 +287,10 @@
   });
 
   // Guarded/prod clusters require a dry-run preview before resetting offsets.
-  const needsPreview = $derived(
-    guarded && !(dryRunResult && dryRunResult.group === selected),
-  );
+  const needsPreview = $derived(guarded && !(dryRunResult && dryRunResult.group === selected));
 
   // Unique topics in the current group (for the topic filter dropdown).
-  const groupTopics = $derived(
-    [...new Set(detail?.offsets.map((o) => o.topic) ?? [])].sort(),
-  );
+  const groupTopics = $derived([...new Set(detail?.offsets.map((o) => o.topic) ?? [])].sort());
 
   const resetError = $derived(validateResetInput(resetMode, resetOffset, resetTs));
 
@@ -338,12 +344,7 @@
       verb: 'Reset offsets',
       title: `Reset offsets for "${groupId}"`,
       where: `Consumer group ${groupId} · ${resetTopic ? `topic ${resetTopic}` : 'all topics'} · cluster ${cluster.name}`,
-      what: [
-        `Reset ${resetTargetText()}`,
-        preview
-          ? `${plural(preview.partitions.length, 'partition')} · lag ${INT_FMT.format(preview.total_lag_before)} → ${INT_FMT.format(preview.total_lag_after)}`
-          : 'Not previewed — use Preview to see the per-partition change first.',
-      ].join(' · '),
+      what: resetSummary(resetTargetText(), preview),
       typed: groupId,
       danger: true,
     });
@@ -364,8 +365,7 @@
       resetting = false;
     }
   }
-  // Spoken at the state edge through the shell's always-mounted announcer: a
-  // live region inserted together with its text is not read (WebKit/VoiceOver).
+  // Spoken through the shell's announcer: a live region inserted with its text is not read.
   $effect(() => { if (resetError) announce(resetError, { assertive: true }); });
 </script>
 

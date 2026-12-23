@@ -21,7 +21,8 @@
   import { copyWithToast } from '../../../lib/clipboard';
   import { openExternal } from '../../../lib/external';
   import { announce, announceShown } from '../../../lib/announce.svelte';
-  import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import type { Poller } from '../../../lib/poll';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { usePageActive } from '../../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { viewport } from '../../../lib/stores/viewport.svelte';
@@ -33,9 +34,9 @@
   import { primeJenkinsLog } from './log/logModel.svelte';
   import { JenkinsPane } from './jenkinsPane.svelte';
   import { runAbort, runRebuild, runRepoScan, runStartBuild, whereText } from './jenkinsActions';
-  import { startBuildCorrelate, startQueueFollow, TimerBag, type ScopedQueue } from './jenkinsFollowers';
+  import { startBuildCorrelate, startConsoleLive, startQueueFollow, TimerBag, type ScopedQueue } from './jenkinsFollowers';
   import BuildPage from './BuildPage.svelte';
-  import { hasEnvironments, loadLinkEditor } from './env';
+  import { hasEnvironments, loadLinkEditor, reloadEnvConfig } from './env';
   import JobsPane from './JobsPane.svelte';
   import ParamsModal from './ParamsModal.svelte';
   import QueuePopover from './QueuePopover.svelte';
@@ -214,7 +215,7 @@
       void treeStore.loadAncestors(id, selected, isCtrl(id));
       return;
     }
-    void reopenFolders(id);
+    void treeStore.reopen(id, isCtrl(id));
     const saved = getJenkinsViewState(id);
     if (saved?.job) {
       void selectJob(saved.job, saved.number ?? findJob(loaded, saved.job)?.last_build?.number, {
@@ -227,16 +228,6 @@
     if (!mounted || ctrl.id !== id || selected || handedOff) return;
     const full = landingJob(loaded, pane.waiting.map((e) => e.job), [...pane.pinnedHere], recallSelection(`jenkins.job.${id}`), pane.landing);
     if (full) void selectJob(full, pane.waiting.find((e) => e.job === full)?.number ?? findJob(loaded, full)?.last_build?.number);
-  }
-
-  /** After a reload the kept open folders are open but not read: read them,
-   *  parents first (a deeper one appears once its parent is read). */
-  async function reopenFolders(id: string): Promise<void> {
-    for (const f of [...treeStore.open].sort((a, b) => a.length - b.length)) {
-      const node = findJob(treeStore.tree, f);
-      if (!isCtrl(id)()) return;
-      if (node && isContainer(node) && !node.children) await treeStore.loadFolder(id, node, isCtrl(id));
-    }
   }
 
   async function selectJob(
@@ -330,19 +321,24 @@
     if (d && isBuild(id, full, n)()) pane.touch({ job: full, number: d.number, result: d.result ?? null, building: d.building });
   }
 
-  async function loadJobBuilds(): Promise<void> {
+  /** False when the read failed (the last good list stays). `quiet` asks Jenkins itself, not the saved copy, and retries a build that did not open. */
+  async function loadJobBuilds(quiet = false): Promise<boolean> {
+    if (quiet && !jobView && jobError) { await loadJob(); if (jobError) return false; } // the first read failed
+    // In the background: never over a job still opening or a parameters form.
+    if (quiet && (!jobView || paramsOpen || (buildStore.number === null && jobView.builds.length))) return true;
     const id = ctrl.id, full = selected, seq = ++jobSeq;
-    if (!full) return;
+    if (!full) return true;
     try {
-      const v = await jenkinsExtApi.job(id, full, freshJob(id, full));
-      if (mounted && seq === jobSeq && ctrl.id === id && selected === full) {
+      const v = await jenkinsExtApi.job(id, full, quiet ? undefined : freshJob(id, full));
+      if (mounted && seq === jobSeq && ctrl.id === id && selected === full && !(quiet && paramsOpen)) {
         jobView = v;
+        jobError = '';
+        if (quiet && buildStore.number === null && v.builds[0]) void openBuild(v.builds[0].number, false); // the job's first build
         keepJob(mem, full, v);
         void historyStore.open(id, full, () => isCtrl(id)() && selected === full, false);
       }
-    } catch {
-      /* keep last good build list */
-    }
+    } catch { return false; }
+    return !quiet || buildStore.number === null || buildStore.retryFailed(id, full, buildTab, isBuild(id, full, buildStore.number), onBuildFinished);
   }
 
   $effect(() => { const v = buildStore.view; if (v && selected) untrack(() => keepBuild(mem, selected!, v)); });
@@ -362,14 +358,22 @@
     return () => clearTimeout(t);
   });
 
-  // Strip every 15 s while visible (counts; details with the popover open); pinned facts every 4th tick.
+  // While visible: the strip (details with the popover open), the open job's builds, the tree and the pins.
   $effect(() => {
-    if (!isPageActive()) return;
     const id = ctrlKey;
-    let tick = 0;
-    const p = pollWhileVisible((signal) => Promise.all([statusStore.load(id, !!popAnchor, isCtrl(id), signal), pane.pins.length && ++tick % 4 === 0 ? pane.loadPins(true) : null]).then(() => true), { ms: 15_000, immediate: false });
+    const p = startConsoleLive(
+      {
+        strip: (signal) => statusStore.load(id, !!popAnchor, isCtrl(id), signal).then(() => !statusStore.error),
+        pins: () => pane.loadPins(true),
+        builds: () => loadJobBuilds(true),
+        tree: () => treeStore.refresh(id, isCtrl(id), selected),
+      },
+      isPageActive,
+    );
     return () => p.stop();
   });
+  useResourceSync({ kinds: ['jenkins_pin'], refetch: () => pane.loadPins() });
+  useResourceSync({ kinds: ['jenkins_controller'], refetch: () => reloadEnvConfig(ctrl.id), ignoreOwn: true });
 
   function startBuild(): void {
     if (!selected || !jobView) return;

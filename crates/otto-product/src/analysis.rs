@@ -93,15 +93,10 @@ pub async fn analyze(
     // Resolve default provider (workspace → global → "claude"), mirroring the
     // `orchestrate` handler exactly.
     let ws = ctx.workspaces().get(&ws_id).await.map_err(ApiError)?;
-    let global_default = otto_state::SettingsRepo::new(ctx.pool().clone())
-        .get("default_provider")
+    let default_provider = ctx
+        .resolve_provider(Some(&ws), None)
         .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
+        .map_err(ApiError)?;
 
     // Build the flat AgentSpec list: one entry per (lens × provider). Each lens
     // can be analyzed by multiple providers (claude/codex/agy), each as its own
@@ -322,18 +317,12 @@ pub async fn rewrite(
         }
     }
 
-    // Resolve default provider (workspace → global → "claude"), mirroring analyze.
+    // Resolve the provider: request → workspace → global → "claude".
     let ws = ctx.workspaces().get(&ws_id).await.map_err(ApiError)?;
-    let global_default = otto_state::SettingsRepo::new(ctx.pool().clone())
-        .get("default_provider")
+    let provider = ctx
+        .resolve_provider(Some(&ws), req.provider.as_deref())
         .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
-    let provider = req.provider.clone().unwrap_or(default_provider);
+        .map_err(ApiError)?;
 
     // Resolve cwd: req → story.cwd → temp dir, validated (S4-13).
     let cwd = resolve_agent_cwd(&ctx, &ws_id, req.cwd.clone(), story.cwd.clone()).await?;
@@ -387,18 +376,12 @@ pub async fn generate_tests(
         }
     }
 
-    // Resolve default provider (workspace → global → "claude"), mirroring rewrite.
+    // Resolve the provider: request → workspace → global → "claude".
     let ws = ctx.workspaces().get(&ws_id).await.map_err(ApiError)?;
-    let global_default = otto_state::SettingsRepo::new(ctx.pool().clone())
-        .get("default_provider")
+    let provider = ctx
+        .resolve_provider(Some(&ws), req.provider.as_deref())
         .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
-    let provider = req.provider.clone().unwrap_or(default_provider);
+        .map_err(ApiError)?;
 
     // Resolve cwd: req → story.cwd → temp dir, validated (S4-13).
     let cwd = resolve_agent_cwd(&ctx, &ws_id, req.cwd.clone(), story.cwd.clone()).await?;
@@ -455,15 +438,10 @@ pub async fn generate_plan(
 
     // Resolve default provider (workspace → global → "claude"), mirroring rewrite.
     let ws = ctx.workspaces().get(&ws_id).await.map_err(ApiError)?;
-    let global_default = otto_state::SettingsRepo::new(ctx.pool().clone())
-        .get("default_provider")
+    let default_provider = ctx
+        .resolve_provider(Some(&ws), None)
         .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
+        .map_err(ApiError)?;
 
     // Resolve the planning provider list (multi-agent). Prefer `providers`
     // (non-empty); else the single back-compat `provider`; else the default.

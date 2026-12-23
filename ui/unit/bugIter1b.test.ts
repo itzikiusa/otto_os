@@ -181,6 +181,7 @@ test('SoundCreate stops active poller on stopPoller/workspace switch and drops s
     starting: false,
     job: null,
     clips: [],
+    kept: { sound: [], music: [] },
     clipsSeq: 0,
     activePoller: null,
     destroyed: false,
@@ -652,6 +653,7 @@ test('secretRequests.load never resurrects settled requests or overwrites newer 
         post: async () => ({}),
       },
     },
+    '../live': { appLive: { onResync: () => () => {} } },
   });
   const store = mod.secretRequests;
   const loadP = store.load();

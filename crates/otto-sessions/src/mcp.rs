@@ -158,37 +158,10 @@ fn mcp_path(workspace_root: &str) -> PathBuf {
     Path::new(workspace_root).join(".mcp.json")
 }
 
-/// agy (Antigravity CLI)'s workspace MCP config. agy ignores `.mcp.json`; it
-/// discovers `.agents/` walking up from its cwd to the repo root and loads that
-/// `mcp_config.json` — same `mcpServers` shape, unknown top-level keys (our
-/// marker) tolerated, and the agy process env is inherited by stdio children.
-/// Gemini CLI's project settings (it reads no `.mcp.json`): its `mcpServers`
-/// map takes the same entries, and `env` values expand `${NAME:-}` from
-/// Gemini's own env (its stdio children get a sanitized env otherwise).
-fn gemini_settings_path(workspace_root: &str) -> PathBuf {
-    Path::new(workspace_root)
-        .join(".gemini")
-        .join("settings.json")
-}
-
-/// The managed set reconciled into Gemini's `.gemini/settings.json` (terminal
-/// Gemini). Its `otto` entry forwards the bridge env by name, as `.mcp.json`'s.
-pub fn reconcile_managed_servers_gemini(
-    workspace_root: &str,
-    cfg: &ManagedMcpConfig,
-) -> Result<Vec<String>, String> {
-    reconcile_json_launcher(
-        workspace_root,
-        &gemini_settings_path(workspace_root),
-        cfg,
-        true,
-    )
-}
-
 /// Otto's entries out of a terminal session's project MCP file for `family`,
 /// leaving what the person added there. A Threads session of that CLI gets
 /// Otto's servers over ACP with their credential; the file's copy would start
-/// a second, tokenless `otto` (agy, gemini, grok: Otto's own entries go) or
+/// a second, tokenless `otto` (agy, grok: Otto's own entries go) or
 /// make the CLI refuse the session over the clashing names (Muse and opencode
 /// read the shared `.mcp.json`: every managed entry goes; the next terminal
 /// spawn there reconciles them back).
@@ -204,7 +177,6 @@ pub fn strip_otto_entries(family: &str, workspace_root: &str) -> Result<(), Stri
             mcp_path(workspace_root)
         }
         "agy" => agy_mcp_path(workspace_root),
-        "gemini" => gemini_settings_path(workspace_root),
         "grok" => {
             let lock = cwd_lock(workspace_root);
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,6 +200,10 @@ pub fn strip_otto_entries(family: &str, workspace_root: &str) -> Result<(), Stri
     reconcile_json_launcher(workspace_root, &json_file, &cfg, false).map(drop)
 }
 
+/// agy (Antigravity CLI)'s workspace MCP config. agy ignores `.mcp.json`; it
+/// discovers `.agents/` walking up from its cwd to the repo root and loads that
+/// `mcp_config.json` — same `mcpServers` shape, unknown top-level keys (our
+/// marker) tolerated, and the agy process env is inherited by stdio children.
 fn agy_mcp_path(workspace_root: &str) -> PathBuf {
     Path::new(workspace_root)
         .join(".agents")
@@ -1906,15 +1882,14 @@ mod tests {
         );
     }
 
-    /// Gemini reads its project `.gemini/settings.json`: the managed set lands
-    /// there with the bridge env forwarded by name (Gemini sanitizes its
-    /// children's env), the person's other settings and servers stay, and a
-    /// Threads spawn strips Otto's own entries again (no tokenless `otto`).
+    /// A Threads spawn strips Otto's own entries from the project file its CLI
+    /// reads (no tokenless `otto`); the person's other settings and servers stay.
     #[test]
-    fn gemini_settings_get_the_managed_set_and_a_thread_strips_ottos_own() {
+    fn a_thread_strips_ottos_own_entries_from_the_project_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_str().unwrap();
-        let path = gemini_settings_path(root);
+        // agy's own file: only `otto` goes.
+        let path = agy_mcp_path(root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -1927,20 +1902,20 @@ mod tests {
             otto_tools: Some(otto_tools()),
         };
         assert_eq!(
-            reconcile_managed_servers_gemini(root, &cfg).unwrap(),
+            reconcile_managed_servers_agy(root, &cfg).unwrap(),
             vec!["otto", "jira"]
         );
-        assert!(!mcp_path(root).exists(), "gemini reconcile wrote .mcp.json");
+        assert!(!mcp_path(root).exists(), "agy reconcile wrote .mcp.json");
         let doc = read_doc(&path).unwrap();
         assert_eq!(doc["theme"], json!("Dracula"));
-        let otto = &doc["mcpServers"]["otto"];
-        assert_eq!(otto["env"]["OTTO_MCP_TOKEN"], json!("${OTTO_MCP_TOKEN:-}"));
+        assert!(doc["mcpServers"]["otto"].is_object());
 
-        strip_otto_entries("gemini", root).unwrap();
+        strip_otto_entries("agy", root).unwrap();
         let doc = read_doc(&path).unwrap();
         let servers = doc["mcpServers"].as_object().unwrap();
         assert!(!servers.contains_key("otto"));
         assert!(servers.contains_key("jira") && servers.contains_key("mine"));
+        std::fs::remove_file(&path).unwrap();
         // Muse / opencode: every managed .mcp.json entry goes, hand-added stay.
         std::fs::write(
             mcp_path(root),

@@ -23,6 +23,11 @@ import { installPaletteSources, type PaletteDeps } from './paletteSources.svelte
 import { keyContext } from '../lib/keys';
 import { selectAllInScope } from '../lib/selectall';
 import { installFieldHistoryGuard } from '../lib/fieldHistory';
+import { liveQuery } from '../lib/live';
+import { agentRunsWorking } from '../lib/stores/agentRunsWorking.svelte';
+import { runtimeWorking } from '../lib/stores/runtimeWorking.svelte';
+import { workingNow } from '../lib/workingNow';
+import { reloadAgentRuns, reloadThreadWork } from '../lib/stores/workResync';
 import { registerBrowserView } from '../lib/browserPort';
 import { registerSqlResults } from '../lib/sqlResultsPort';
 import {
@@ -71,6 +76,27 @@ export function installShell(deps: PaletteDeps): () => void {
     $effect(() => badge.set(ws.needsYouCount));
     return () => badge.flush(0);
   });
+  const stopThreads = $effect.root(() => {
+    // The structured threads behind "N working" and "waiting on you", and the
+    // personal agents' runs: one background read each, again after a
+    // reconnect; the event routes keep them (lib/events/routes/shell.ts).
+    $effect(() => {
+      if (auth.phase !== 'ready' || !auth.me?.id) return;
+      const q = liveQuery({ run: reloadThreadWork, on: [], fallbackMs: 60_000, hidden: 'pause' });
+      return () => {
+        q.stop();
+        runtimeWorking.reset();
+      };
+    });
+    $effect(() => {
+      if (auth.phase !== 'ready' || !auth.me?.id || !auth.can('scheduled_tasks', 'view')) return;
+      const q = liveQuery({ run: reloadAgentRuns, on: [], fallbackMs: 60_000, hidden: 'pause' });
+      return () => {
+        q.stop();
+        agentRunsWorking.reset();
+      };
+    });
+  });
   const stopTrayStatus = $effect.root(() => {
     // Menu-bar glyph & tooltip: driven from the primary app window so the
     // tray popover WebView stays unbuilt until first click. Unmount → (0, 0).
@@ -79,7 +105,7 @@ export function installShell(deps: PaletteDeps): () => void {
     $effect(() => {
       if (auth.phase !== 'ready') return;
       const counts = trayStatusCounts({
-        running: ws.workingCount + ws.threadsWorkingCount,
+        running: workingNow().listed,
         notices: notifications.displayed,
         approvalsCount: triage.activeApprovals.length,
       });
@@ -139,6 +165,7 @@ export function installShell(deps: PaletteDeps): () => void {
     stopLight();
     stopKnown();
     stopTrayStatus();
+    stopThreads();
     stopBadge();
     disposed = true;
     stopWork?.();

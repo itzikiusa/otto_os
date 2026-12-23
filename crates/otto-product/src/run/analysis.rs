@@ -519,14 +519,6 @@ async fn persist_analysis(
     {
         warn!("product_run: set_analysis_status: {e}");
     }
-    // Notify subscribed UI tabs so they can refresh without waiting for the next poll.
-    let _ = ctx.events().send(otto_core::event::Event::ProductChanged {
-        workspace_id: ws_id.clone(),
-        story_id: story.id.clone(),
-        section: "analysis".into(),
-        status: final_status.into(),
-    });
-
     if let Err(e) = ctx
         .product_repo()
         .update_story(
@@ -557,6 +549,15 @@ async fn persist_analysis(
     {
         warn!("product_run: add_event: {e}");
     }
+
+    // Last, so a window that reads the story now sees its new stage, its
+    // questions and its history too.
+    let _ = ctx.events().send(otto_core::event::Event::ProductChanged {
+        workspace_id: ws_id.clone(),
+        story_id: story.id.clone(),
+        section: "analysis".into(),
+        status: final_status.into(),
+    });
 }
 
 /// Create the consolidated questions the story does not already have (case-

@@ -20,6 +20,40 @@ pub enum ResourceOp {
     Deleted,
 }
 
+impl Event {
+    /// The cue for a listed object the daemon itself wrote (a job that ended,
+    /// a change a watcher brought in): the workspace's viewers re-read it.
+    /// A write through the API needs none — its route sends one.
+    pub fn resource_updated(kind: &str, workspace_id: &Id, id: &Id) -> Self {
+        Self::resource_cue(kind, Some(workspace_id.clone()), Some(id.clone()))
+    }
+
+    /// [`Event::resource_updated`] for a change that has no id to name, or no
+    /// workspace either: then it reaches everyone and must name neither.
+    pub fn resource_cue(kind: &str, workspace_id: Option<Id>, id: Option<Id>) -> Self {
+        Event::ResourceChanged {
+            kind: kind.into(),
+            op: ResourceOp::Updated,
+            workspace_id,
+            id,
+            user_id: None,
+            origin: None,
+        }
+    }
+
+    /// The same cue for one person's windows only.
+    pub fn resource_cue_for(kind: &str, owner: Id) -> Self {
+        Event::ResourceChanged {
+            kind: kind.into(),
+            op: ResourceOp::Updated,
+            workspace_id: None,
+            id: None,
+            user_id: Some(owner),
+            origin: None,
+        }
+    }
+}
+
 /// Daemon-wide event. Serialized as JSON with a `type` tag, one per WS message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -59,15 +93,32 @@ pub enum Event {
         #[serde(default)]
         owner_id: Id,
     },
+    /// How many child agents keep a session Working after its own turn ended
+    /// (background agents, teammates and the agents those started). Sent when
+    /// the number changes; `0` when they are done, or when the session works or
+    /// waits for its own reasons. `waits_for_command`: the same for a command
+    /// of its own, which an Antigravity session goes on after.
+    SessionAgents {
+        session_id: Id,
+        workspace_id: Id,
+        working_agents: usize,
+        #[serde(default)]
+        waits_for_command: bool,
+    },
     /// An agent changed its attention state: `"turn_end"` (confirmed idle),
-    /// `"prompt"` (a permission / question notice), or `"prompt_open"` /
-    /// `"prompt_closed"` (state of a visible PTY dialog). Sent whatever the
-    /// notification settings say: it drives the SPA's "needs you" flag, while
-    /// the `session_events` setting only gates the persisted notice.
+    /// `"prompt"` (a permission / question notice), `"prompt_open"` /
+    /// `"prompt_closed"` (state of a visible PTY dialog), or
+    /// `"question_open"` / `"question_closed"` (the agent ended its turn with
+    /// a question). Sent whatever the notification settings say: it drives the
+    /// SPA's "needs you" flag, while the `session_events` setting only gates
+    /// the persisted notice.
     SessionAttention {
         session_id: Id,
         workspace_id: Id,
         reason: String,
+        /// The question (`"question_open"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// Free-form notice surfaced as a toast/notification.
     /// `level` is one of "info" | "warn" | "error".
@@ -752,11 +803,14 @@ pub enum Event {
     /// window has expanded (`POST /ide/fs/watch`, `otto-ide` `fs_watch.rs`):
     /// a terminal, an agent, git or any other program changed the project on
     /// disk. `dirs` are absolute, spelled as that window registered them; the
-    /// window `client_id` re-lists them. Debounced per project root; owner-only.
+    /// window `client_id` re-lists them. `files` are the files that window
+    /// shows whose content changed. Debounced per project root; owner-only.
     IdeFsChanged {
         user_id: Id,
         client_id: String,
         dirs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
     },
     /// A DB Watch (`otto-ide` `db_watch/watch.rs`) took checkpoint `seq`
     /// (`reason`: start / stop / run_end / session_end / manual). A cue only:
@@ -795,6 +849,16 @@ pub enum Event {
 }
 
 impl Event {
+    /// A [`Event::SessionAttention`] that carries no question.
+    pub fn attention(session_id: &Id, workspace_id: &Id, reason: &str) -> Self {
+        Event::SessionAttention {
+            session_id: session_id.clone(),
+            workspace_id: workspace_id.clone(),
+            reason: reason.to_string(),
+            text: None,
+        }
+    }
+
     /// High-rate variants only WebSocket clients consume (perf2/03 N6):
     /// producers publish them with `otto_server::ws_fanout::publish_stream`,
     /// which skips the internal bus and its ~13 subscribers.
@@ -818,6 +882,7 @@ impl Event {
             Event::SessionMetaUpdated { .. } => "session_meta_updated",
             Event::SessionRenamed { .. } => "session_renamed",
             Event::SessionRemoved { .. } => "session_removed",
+            Event::SessionAgents { .. } => "session_agents",
             Event::SessionAttention { .. } => "session_attention",
             Event::Notice { .. } => "notice",
             Event::Notification { .. } => "notification",
@@ -979,10 +1044,17 @@ mod tests {
                 workspace_id: "w".into(),
                 owner_id: "u".into(),
             },
+            Event::SessionAgents {
+                session_id: "s".into(),
+                workspace_id: "w".into(),
+                working_agents: 2,
+                waits_for_command: false,
+            },
             Event::SessionAttention {
                 session_id: "s".into(),
                 workspace_id: "w".into(),
                 reason: "prompt".into(),
+                text: None,
             },
             Event::Notice {
                 level: "info".into(),
@@ -1033,6 +1105,7 @@ mod tests {
                 user_id: "u".into(),
                 client_id: "c".into(),
                 dirs: vec!["/p/src".into()],
+                files: vec![],
             },
             Event::IdeDbWatchCheckpoint {
                 user_id: "u".into(),

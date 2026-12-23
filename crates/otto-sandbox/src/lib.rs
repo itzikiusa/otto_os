@@ -180,14 +180,14 @@ const PROVIDER_ROOT_DENY_WRITE_LITERAL: &[&str] = &[
     "AGENTS.override.md",
     "GEMINI.md",
     "instructions.md",
-    // `mcpServers` every later gemini/agy starts.
+    // `mcpServers` every later agy starts.
     "mcp_config.json",
     "config/mcp_config.json",
     "antigravity/mcp_config.json",
 ];
 const PROVIDER_ROOT_DENY_WRITE_SUBPATH: &[&str] = &[
     // Code every later session runs: claude's staged installer binaries,
-    // codex's standalone packages / Computer Use bundle, gemini extensions
+    // codex's standalone packages / Computer Use bundle, agy extensions
     // (their `mcpServers`) and policies — the default homes' allowlist never
     // opens these either.
     "downloads",
@@ -1914,7 +1914,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// S11-04: `~/.claude.json` (user-scope `mcpServers`) and gemini's
+    /// S11-04: `~/.claude.json` (user-scope `mcpServers`) and agy's
     /// settings are write-denied; `~/.config` is no longer granted wholesale.
     #[test]
     fn for_agent_denies_mcp_configs_and_narrows_dot_config() {

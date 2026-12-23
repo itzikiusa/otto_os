@@ -4,12 +4,21 @@
   // number, title and state linking out. An item finished
   // without one says where its work is and how to bring it into the checkout.
   // Otto never merges.
+  //
+  // Merged or closed on the Git host: nobody tells Otto, so while this view is
+  // showing it asks the host on open and every two minutes, until the pull
+  // request is merged or closed. A failed read keeps the last known state.
+  import { untrack } from 'svelte';
   import { shortenHomePath } from '../../lib/homePath';
   import Icon from '../../lib/components/Icon.svelte';
   import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { openExternal } from '../../lib/external';
-  import type { FactoryItemDetail, FlowRunSnapshot } from '../../lib/api/types';
+  import { gitApi } from '../../lib/api/git';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import type { FactoryItemDetail, FactoryPrRef, FlowRunSnapshot } from '../../lib/api/types';
+  import { prStateOnHost } from './factoryModel';
   import { bringHome } from './factoryRun';
 
   interface Props {
@@ -18,6 +27,23 @@
     canEdit: boolean;
   }
   let { item, run = null, canEdit }: Props = $props();
+  const isPageActive = usePageActive();
+  let onHost = $state.raw<{ url: string; state: FactoryPrRef['state'] } | null>(null);
+  const prState = $derived(item.pr && onHost?.url === item.pr.url ? onHost.state : item.pr?.state);
+  const following = $derived(item.pr && prState !== 'merged' && prState !== 'closed' ? item.pr.url : null);
+  $effect(() => {
+    if (!following) return;
+    const poll = untrack(() => pagePollWhileVisible(() => readHost(), { ms: 120_000 }, isPageActive));
+    return () => poll.stop();
+  });
+  async function readHost(): Promise<boolean> {
+    const { pr, repo_id } = item;
+    if (!pr) return true;
+    const host = repo_id ? await gitApi.prs.get(repo_id, pr.number).catch(() => null) : null;
+    if (!host) return false;
+    onHost = { url: pr.url, state: prStateOnHost(pr, host) };
+    return true;
+  }
   const STATE = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' } as const;
   const gated = $derived(item.gates.some((g) => g.status === 'open' && g.kind === 'open_pr'));
   const reviewed = $derived(item.stages.find((s) => s.stage === 'review')?.status === 'done' || gated);
@@ -43,10 +69,10 @@
     <p class="dim">Agents change the files in <code class="mono" dir="ltr">{shortenHomePath(item.folder)}</code> directly, so what they did is already there.</p>
   {:else if item.pr}
     <div class="pr-card">
-      <StatusGlyph status={item.pr.state === 'merged' ? 'success' : item.pr.state === 'closed' ? 'idle' : 'running'} size={16} />
+      <StatusGlyph status={prState === 'merged' ? 'success' : prState === 'closed' ? 'idle' : 'running'} size={16} />
       <div class="pr-text">
         <button type="button" class="link" onclick={() => item.pr && void openExternal(item.pr.url)}>#{item.pr.number} {item.pr.title}</button>
-        <span class="dim">{STATE[item.pr.state]}</span>
+        <span class="dim">{STATE[prState ?? item.pr.state]}</span>
       </div>
     </div>
     <p class="dim">Otto does not merge. Merge it in your Git host or the Git page.</p>

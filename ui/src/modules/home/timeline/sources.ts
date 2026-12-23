@@ -44,6 +44,8 @@ export interface TimelineSnapshots {
   reviews: TimelineReviewRaw[];
   receipts: Receipt[];
   sources: TimelineSourceStatus[];
+  /** The repositories couldn't be listed, so no pull request host was asked. */
+  prsUnasked?: boolean;
 }
 
 export function emptyTimelineSnapshots(): TimelineSnapshots {
@@ -62,13 +64,22 @@ export function featureAllowed(feature: Feature): boolean {
   return true;
 }
 
-export async function fetchTimelineData(wsId: string, signal: AbortSignal): Promise<TimelineSnapshots> {
+/** `prev`: what is on screen, kept for any part that can't be read now.
+ *  `keepPrs`: take the pull requests from it too, without asking their host.
+ *  `watch`: have the daemon watch the repositories for changes on disk. */
+export async function fetchTimelineData(
+  wsId: string,
+  signal: AbortSignal,
+  prev: TimelineSnapshots = emptyTimelineSnapshots(),
+  keepPrs = false,
+  watch = true,
+): Promise<TimelineSnapshots> {
   const out = emptyTimelineSnapshots();
   if (!wsId) return out;
 
   const rScope = receiptScope();
   const receiptsTask = rScope
-    ? loadReceipts(rScope).then((r) => ({ rows: r.rows, error: undefined }), (err: unknown) => ({ rows: [] as Receipt[], error: loadErrorText(err) }))
+    ? loadReceipts(rScope).then((r) => ({ rows: r.rows, error: undefined }), (err: unknown) => ({ rows: prev.receipts, error: loadErrorText(err) }))
     : Promise.resolve({ rows: [] as Receipt[], error: undefined });
 
   const workflowsTask = featureAllowed('workflows')
@@ -87,6 +98,9 @@ export async function fetchTimelineData(wsId: string, signal: AbortSignal): Prom
         const scoped = repos.filter((r) => r.workspace_id === wsId);
         const bounded = scoped.slice(0, MAX_REPOS);
         const candidates = prCandidateRepos(scoped, accounts).slice(0, MAX_REPOS);
+        // A status read makes the daemon watch the repository for 15 minutes, so
+        // a commit made in a terminal is announced (ws.md § repo_status_changed).
+        if (watch) void mapLimit(bounded, 2, (repo) => api.bg.get(`/repos/${encodeURIComponent(repo.id)}/status`, signal).catch(() => undefined));
         let commitErrors = 0;
         let prErrors = 0;
         const [commitsList, prsList, reviewsList] = await Promise.all([
@@ -96,16 +110,16 @@ export async function fetchTimelineData(wsId: string, signal: AbortSignal): Prom
               return rows.map((commit) => ({ repo, commit }));
             } catch {
               if (!signal.aborted) commitErrors++;
-              return [];
+              return prev.commits.filter((row) => row.repo.id === repo.id);
             }
           }),
-          mapLimit(candidates, 2, async (repo): Promise<TimelinePrRaw[]> => {
+          keepPrs ? [prev.prs] : mapLimit(candidates, 2, async (repo): Promise<TimelinePrRaw[]> => {
             try {
               const page = await api.bg.get<PrListResp>(`/repos/${encodeURIComponent(repo.id)}/prs?state=all&page=1&per_page=${PR_LIMIT}`, signal);
               return page.items.map((pr) => ({ repo, pr }));
             } catch {
               if (!signal.aborted) prErrors++;
-              return [];
+              return prev.prs.filter((row) => row.repo.id === repo.id);
             }
           }),
           mapLimit(bounded, 2, async (repo): Promise<TimelineReviewRaw[]> => {
@@ -114,7 +128,7 @@ export async function fetchTimelineData(wsId: string, signal: AbortSignal): Prom
               return rows.filter((r) => r.status !== 'cancelled').slice(0, 5).map((review) => ({ repo, review }));
             } catch (e) {
               if (e instanceof ApiError && e.status === 404) return [];
-              return [];
+              return prev.reviews.filter((row) => row.repo.id === repo.id);
             }
           }),
         ]);
@@ -139,36 +153,43 @@ export async function fetchTimelineData(wsId: string, signal: AbortSignal): Prom
           reviews: reviewsList.flat(),
           commitDetail,
           prDetail,
+          commitErrors,
+          prErrors,
         };
       })().catch((err: unknown) => ({ status: 'error' as const, detail: loadErrorText(err) }))
     : Promise.resolve({ status: 'disabled' as const });
 
   const [receipts, wfRes, gitRes] = await Promise.all([receiptsTask, workflowsTask, gitTask]);
   out.receipts = receipts.rows;
-  if (receipts.error) out.sources.push({ id: 'receipts', label: 'Action receipts', status: 'error', detail: receipts.error });
+  out.sources.push({ id: 'receipts', label: 'Action receipts', status: receipts.error ? 'error' : 'ok', detail: receipts.error, failed: !!receipts.error });
 
   out.sources.push({ id: 'sessions', label: 'Sessions & threads', status: featureAllowed('agents') ? 'ok' : 'disabled' });
   if (wfRes.status === 'ok') {
     out.workflows = wfRes.value.filter((w) => w.workspace_id === wsId);
     out.sources.push({ id: 'workflows', label: 'Workflows', status: 'ok' });
   } else {
-    out.sources.push({ id: 'workflows', label: 'Workflows', status: wfRes.status, detail: wfRes.status === 'error' ? wfRes.detail : undefined });
+    if (wfRes.status === 'error') out.workflows = prev.workflows;
+    out.sources.push({ id: 'workflows', label: 'Workflows', status: wfRes.status, detail: wfRes.status === 'error' ? wfRes.detail : undefined, failed: wfRes.status === 'error' });
   }
 
+  const keptPrs = keepPrs ? prev.sources.find((s) => s.id === 'prs') : undefined;
   if (gitRes.status === 'ok') {
     out.repos = gitRes.repos;
     out.commits = gitRes.commits;
     out.prs = gitRes.prs;
     out.reviews = gitRes.reviews;
-    out.sources.push({ id: 'git', label: 'Git history', status: gitRes.commitDetail ? 'error' : 'ok', detail: gitRes.commitDetail });
-    out.sources.push({ id: 'prs', label: 'Pull requests', status: gitRes.prDetail ? 'error' : 'ok', detail: gitRes.prDetail });
+    out.sources.push({ id: 'git', label: 'Git history', status: gitRes.commitDetail ? 'error' : 'ok', detail: gitRes.commitDetail, failed: gitRes.commitErrors > 0 });
+    out.sources.push(keptPrs ?? { id: 'prs', label: 'Pull requests', status: gitRes.prDetail ? 'error' : 'ok', detail: gitRes.prDetail, failed: gitRes.prErrors > 0 });
   } else {
+    if (gitRes.status === 'error') ({ repos: out.repos, commits: out.commits, prs: out.prs, reviews: out.reviews } = prev);
     const detail = gitRes.status === 'error' ? gitRes.detail : undefined;
-    out.sources.push({ id: 'git', label: 'Git history', status: gitRes.status, detail });
-    out.sources.push({ id: 'prs', label: 'Pull requests', status: gitRes.status, detail });
+    const failed = gitRes.status === 'error';
+    out.prsUnasked = failed && !keepPrs;
+    out.sources.push({ id: 'git', label: 'Git history', status: gitRes.status, detail, failed });
+    out.sources.push(keptPrs ?? { id: 'prs', label: 'Pull requests', status: gitRes.status, detail, failed });
   }
 
-  out.sources.push({ id: 'notices', label: 'Work updates', status: notifications.error ? 'error' : 'ok', detail: notifications.error ?? undefined });
+  out.sources.push({ id: 'notices', label: 'Work updates', status: notifications.error ? 'error' : 'ok', detail: notifications.error ?? undefined, failed: !!notifications.error });
   return out;
 }
 

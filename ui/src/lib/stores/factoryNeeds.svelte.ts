@@ -5,8 +5,10 @@
 class FactoryNeeds {
   items = $state(0);
   runs = $state(0);
-  /** Work items whose agents are working now: part of the status bar's "N working". */
+  /** Work items whose agents are working now: the Factory part of "N working". */
   working = $state(0);
+  /** The flow runs behind them: their threads are that same work (workingNow.ts). */
+  workingRuns: readonly string[] = $state.raw([]);
 
   get count(): number {
     return this.items + this.runs;

@@ -90,6 +90,7 @@
   // per object (tracks `detail`); the user can still collapse it afterwards.
   $effect(() => {
     const d = detail;
+    if (d && d === database.objects?.quietDetail) return; // the same object, read again in the background
     ddlOpen = !!d?.ddl && (d.kind === 'procedure' || d.kind === 'function' || d.columns.length === 0);
     openIdxDef = null;
     colQuery = '';
@@ -129,13 +130,7 @@
   }
 
   async function copyDdl(): Promise<void> {
-    if (!detail?.ddl) return;
-    try {
-      await copyTextOrThrow(detail.ddl);
-      toasts.success('Copied DDL');
-    } catch {
-      toasts.error('Couldn’t copy', 'Select the text and copy it manually.');
-    }
+    if (detail?.ddl) await copyNotify(detail.ddl, 'DDL');
   }
 
   function explain(): void {

@@ -36,10 +36,6 @@ const ACTION: &str = "action";
 const LIVE: &str = "live state";
 /// Public, agent-only or ingest endpoint (outside the protected router).
 const PUBLIC: &str = "public/agent";
-/// A listed resource NOT converted yet: other clients stay stale until a
-/// reload/refocus. Every entry here is a known gap — convert it by adding a
-/// rule + a UI `syncResource`, then delete the line.
-const GAP: &str = "UNCONVERTED";
 
 /// Route-prefix classification for writes that do not emit
 /// `resource_changed`. `{}` matches any param; first match wins; a route a
@@ -61,10 +57,8 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/agent-rooms/{}/messages", OWN),  // agent_room_message
     ("/workspaces/{}/api-client", OWN), // api_client_changed + execute
     ("/api-client", ACTION),
-    ("/design/projects", GAP),
-    ("/design/3d/providers", GAP),
     ("/design", OWN),  // design_artifact_updated / design_link_updated / jobs
-    ("/product", OWN), // product_changed
+    ("/product", OWN), // product_changed (+ tests, previews, exports)
     ("/workspaces/{}/product", OWN),
     ("/sessions", OWN), // session_* events
     ("/workspaces/{}/sessions", OWN),
@@ -85,119 +79,95 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workflows/{}/triggers/preview", ACTION),
     ("/workflows/{}/webhook", PUBLIC),
     ("/workspaces/{}/workflows/generate", ACTION),
-    ("/reviews", OWN),  // review_changed
-    ("/findings", OWN), // finding_updated
-    ("/pr-review-comments", OWN),
+    ("/reviews", OWN),           // review_changed
+    ("/findings", OWN),          // finding_updated
     ("/skill-evaluations", OWN), // skill_eval_updated
     ("/workspaces/{}/skill-evaluations", OWN),
     ("/skill-reviews", OWN), // skill_review_updated
     ("/workspaces/{}/skill-reviews", OWN),
     ("/notifications", OWN), // notifications_changed
     ("/access/{}/{}/preview", ACTION),
-    ("/access/groups", GAP), // resource_access_changed, but no list consumer
-    ("/access/roles", GAP),
-    ("/access", OWN), // resource_access_changed
+    ("/access", OWN), // resource_access_changed (groups and presets too)
     ("/users/{}/grants", OWN),
     ("/users/{}/plugin-grants", OWN),
-    ("/mcp/approvals", OWN), // mcp_approval_changed
-    ("/improvement", OWN),   // improvement_*
-    ("/self-improvement", GAP),
-    ("/workspaces/{}/self-improvement/run", OWN),
-    ("/workspaces/{}/self-improvement", GAP),
+    ("/mcp/approvals", OWN),                      // mcp_approval_changed
+    ("/workspaces/{}/self-improvement/run", OWN), // improvement_*
     ("/browser", OWN), // browser_tab_updated / browser_live_session_updated
     ("/workspaces/{}/browser", OWN),
     ("/repos", OWN), // repo_status_changed (git operations on a repo)
-    ("/workspaces/{}/repos/detect", ACTION),
+    // `resource_changed` (repo) from the handler, only for a new row.
+    ("/workspaces/{}/repos/detect", OWN),
     ("/vault/docs-agents", OWN), // run progress (liveQuery)
     ("/workspaces/{}/vault/vaults/{}/docs-agents", OWN),
     ("/workspaces/{}/vault/vaults/{}/search", ACTION),
     ("/workspaces/{}/vault/vaults/{}/okf/validate", ACTION),
-    ("/workspaces/{}/vault/vaults/{}", GAP), // notes/files inside a vault
+    // Notes, files and folders: the open vault asks its index for its
+    // generation every 5 s and re-reads the tree, the open note or file, tags,
+    // links, search and the trash when it moved (a disk edit moves it too).
+    ("/workspaces/{}/vault/vaults/{}", OWN),
     // Actions and remote side effects.
-    ("/brokers/clusters/{}/lag-alerts", GAP),
-    ("/brokers", ACTION), // Kafka topics/groups/produce/consume/test
-    ("/jenkins/pins", GAP),
+    ("/brokers", ACTION),      // Kafka topics/groups/produce/consume/test
     ("/jenkins", ACTION),      // builds, input, replay, lint, logs, test
     ("/argocd", ACTION),       // sync, rollback, refresh, test
     ("/gha", ACTION),          // dispatch/re-run/cancel, downloads, test
     ("/git/accounts", ACTION), // …/test
     ("/issue", ACTION),        // Jira/Confluence writes (remote)
     ("/mcp/otto-server/search", ACTION),
-    ("/mcp/otto-server", GAP),    // Otto's own MCP server settings
-    ("/mcp", ACTION),             // invoke, discover, health, oauth start, evaluate
+    ("/mcp", ACTION),             // invoke, oauth start, evaluate
     ("/scheduled-tasks", ACTION), // preview / run / cancel (run events)
     ("/plugin-admin/preview", ACTION),
     ("/plugin-host", ACTION),
     ("/plugins", ACTION),
     ("/db-assist", ACTION),
     ("/db", ACTION), // multi-run, widget run
-    ("/database-changes", GAP),
+    // The one page that lists them (Database › Changes) re-reads the list and
+    // the open change every 5 s while it shows: approvals run in the background.
+    ("/database-changes", OWN),
     ("/canvas/assist", ACTION),
     ("/canvas/scenes/{}/assist", OWN), // canvas_updated
-    ("/canvas", GAP),                  // design_source_changed has no scene-list consumer
-    ("/workspaces/{}/canvas", GAP),
+    ("/canvas", OWN),                  // design_source_changed
+    ("/workspaces/{}/canvas", OWN),
     ("/workspaces/{}/memory/recall", ACTION),
     ("/workspaces/{}/memory/search", ACTION),
-    ("/workspaces/{}/memory", GAP),
-    ("/workspaces/{}/memories", GAP),
-    ("/workspaces/{}/goals", GAP),
-    ("/goal-loops", GAP),
     ("/golden-tasks/{}/run", ACTION),
-    ("/golden-tasks", GAP),
-    ("/workspaces/{}/golden-tasks", GAP),
-    ("/eval-matrices", ACTION),
-    ("/workspaces/{}/eval-matrices", ACTION),
     ("/workspaces/{}/integrations/{}/test", ACTION),
     ("/workspaces/{}/integrations/slack", ACTION),
-    ("/workspaces/{}/integrations/seed-from-loom", ACTION),
-    ("/workspaces/{}/integrations", GAP),
-    ("/integrations", GAP), // the person's own Slack identities
+    ("/integrations/slack/me/{}/test", ACTION),
     ("/workspaces/{}/context/preview", ACTION),
     ("/workspaces/{}/context/materialize", ACTION),
-    ("/workspaces/{}/context", GAP),
-    ("/workspaces/{}/projects", GAP),
-    ("/projects", GAP),
-    ("/workspaces/{}/security-targets", GAP),
-    ("/security-targets/{}/confirm", ACTION),
+    // Registry projects are API-only (agents, scripts): no page lists them. The
+    // IDE's, Design Hall's and Jira's projects have routes of their own.
+    ("/workspaces/{}/projects", ACTION),
+    ("/projects", ACTION),
     ("/security-targets/{}/resolve", ACTION),
-    ("/security-targets", GAP),
-    ("/security-profiles/{}/test", ACTION),
-    ("/security-profiles", GAP),
-    ("/rooms", GAP),
+    ("/rooms", ACTION),    // …/invites
     ("/room-recaps", OWN), // the room's own socket
-    ("/room-recap-settings", GAP),
-    ("/room-settings", GAP),
     ("/room-join", PUBLIC),
     ("/room-paste", PUBLIC),
     ("/room-prompt", PUBLIC),
     ("/phone/pair", PUBLIC),
-    ("/phone/serve", ACTION),
-    ("/phone", GAP), // paired devices / pairings
-    ("/snips", GAP),
-    ("/repo-rules", GAP),
+    ("/phone/pairings", ACTION), // a new phone is announced by its poll
+    // Capture, upload, copy: no page lists snips.
+    ("/snips", ACTION),
     ("/scratches", LIVE),
     ("/ide", LIVE), // per-window IDE state (ide_fs_changed, LSP, DAP…)
     ("/workspaces/{}/lsp", ACTION),
     ("/simulators", LIVE), // device state, own streams
     ("/containers", LIVE), // Docker state lives in the engine
     ("/state", ACTION),    // archive / git export / restore
-    ("/telemetry/config", GAP),
     ("/telemetry", ACTION),
-    ("/usage/budgets", GAP),
-    ("/usage/config", GAP),
-    ("/usage/limits", GAP),
-    ("/usage", ACTION),
-    ("/insights/config", GAP),
-    ("/insights", ACTION),
-    ("/admin/storage/{}/retention", GAP),
-    ("/admin", ACTION), // compact, impersonate, secrets, storage clean
+    ("/usage", ACTION),    // forecast, ccusage check: answers, nothing is kept
+    ("/insights", ACTION), // run (its start and end are announced by otto-insights)
+    // Named one by one: a new list write under these prefixes must not pass.
+    ("/admin/impersonate/{}", ACTION),
+    ("/admin/impersonate/stop", ACTION),
+    ("/admin/secrets/secure", ACTION),
+    ("/admin/secrets/reset-store", ACTION),
+    ("/admin/storage/{}/clean", ACTION), // announces itself
     ("/auth/provider-accounts/{}/login", ACTION),
-    ("/auth/provider-accounts", GAP),
-    ("/auth/shares", GAP),
-    ("/auth", ACTION), // login / logout
-    ("/email-sender/verify", ACTION),
-    ("/email-sender", GAP),
-    ("/workspaces/{}/mcp", ACTION), // context-packet, session-attach
+    ("/auth/login", ACTION),
+    ("/auth/logout", ACTION),
+    ("/workspaces/{}/mcp/context-packet", ACTION),
     ("/workspaces/{}/broadcast", ACTION),
     ("/workspaces/{}/relay", ACTION),
     ("/workspaces/{}/orchestrate", ACTION),
@@ -214,7 +184,6 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/upload", ACTION),
     ("/fs", ACTION),
     ("/api/v1/mcp", PUBLIC), // ottod's remote MCP endpoint
-    ("/api/v1/workspaces/{}/memory", GAP),
 ];
 
 fn seg_match(pattern: &str, path: &str) -> bool {
@@ -324,10 +293,10 @@ fn kinds_match_the_ui_list_and_the_contract() {
 
 // ---- delivery through the real router and `/ws/events` -------------------
 
-type Socket =
+pub(super) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn subscribe(addr: std::net::SocketAddr, bearer: &str) -> Socket {
+pub(super) async fn subscribe(addr: std::net::SocketAddr, bearer: &str) -> Socket {
     let mut req = format!("ws://{addr}/ws/events")
         .into_client_request()
         .unwrap();
@@ -353,7 +322,7 @@ async fn subscribe(addr: std::net::SocketAddr, bearer: &str) -> Socket {
 }
 
 /// The `resource_changed` frames a socket receives within `wait`.
-async fn drain(socket: &mut Socket, wait: Duration) -> Vec<Value> {
+pub(super) async fn drain(socket: &mut Socket, wait: Duration) -> Vec<Value> {
     let mut out = Vec::new();
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(wait, socket.next()).await {
         if let Ok(v) = serde_json::from_str::<Value>(msg.to_text().unwrap_or("")) {
@@ -363,6 +332,127 @@ async fn drain(socket: &mut Socket, wait: Duration) -> Vec<Value> {
         }
     }
     out
+}
+
+/// Deletes used to be the silent half of a list: the handler sent an event for
+/// every write but this one. The event goes out once the row is gone, and a
+/// refused delete sends nothing.
+#[tokio::test]
+async fn a_deleted_run_or_review_is_announced_after_the_row_is_gone() {
+    use otto_core::event::Event;
+    let temp = tempfile::tempdir().unwrap();
+    let pool = otto_state::open(&temp.path().join("otto.db"))
+        .await
+        .unwrap();
+    let ctx = otto_server::ServerCtx::for_tests(&pool, temp.path()).await;
+    let users = otto_state::UsersRepo::new(pool.clone());
+    let root = users.create("root", "unused", "Root", true).await.unwrap();
+    let viewer = users
+        .create("viewer", "unused", "Viewer", false)
+        .await
+        .unwrap();
+    let ws = ctx
+        .workspaces
+        .create("Shared", temp.path().to_str().unwrap(), &root.id)
+        .await
+        .unwrap();
+    ctx.workspaces
+        .set_member(&ws.id, &viewer.id, WorkspaceRole::Viewer)
+        .await
+        .unwrap();
+    let auth = otto_rbac::AuthRepo::new(pool.clone());
+    let root_tok = auth.issue(&root.id).await.unwrap();
+    let viewer_tok = auth.issue(&viewer.id).await.unwrap();
+    let review = ctx
+        .skill_reviews_store
+        .create(&ws.id, "demo", "library", "static", "", None)
+        .await
+        .unwrap();
+    let eval = ctx
+        .skill_evals_store
+        .create_eval(&ws.id, "demo", "task", "claude", 1, &json!({}))
+        .await
+        .unwrap();
+    let mut events = ctx.events.subscribe();
+    let (reviews, evals) = (
+        ctx.skill_reviews_store.clone(),
+        ctx.skill_evals_store.clone(),
+    );
+
+    let (api, extra) = otto_server::modules::module_routers(&ctx);
+    let app = otto_server::build_router(ctx, api, extra);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let del = |path: String, tok: &str| {
+        http.delete(format!("http://{addr}/api/v1{path}"))
+            .bearer_auth(tok)
+            .send()
+    };
+    let deleted = |events: &mut tokio::sync::broadcast::Receiver<Event>| {
+        let mut out = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                Event::SkillReviewUpdated {
+                    workspace_id,
+                    review_id,
+                    status,
+                } if status == "deleted" => out.push((workspace_id, review_id)),
+                Event::SkillEvalUpdated {
+                    workspace_id,
+                    run_id,
+                    status,
+                } if status == "deleted" => out.push((workspace_id, run_id)),
+                _ => {}
+            }
+        }
+        out
+    };
+    // A run canceled with no worker behind it (a restart) is announced too, once.
+    let canceled = http
+        .post(format!(
+            "http://{addr}/api/v1/skill-evaluations/{}/cancel",
+            eval.id
+        ))
+        .bearer_auth(&root_tok)
+        .send()
+        .await
+        .unwrap();
+    assert!(canceled.status().is_success(), "{}", canceled.status());
+    let mut statuses = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let Event::SkillEvalUpdated { run_id, status, .. } = ev {
+            assert_eq!(run_id, eval.id);
+            statuses.push(status);
+        }
+    }
+    assert_eq!(statuses, ["cancelled"]);
+    for path in [
+        format!("/skill-reviews/{}", review.id),
+        format!("/skill-evaluations/{}", eval.id),
+    ] {
+        let refused = del(path, &viewer_tok).await.unwrap();
+        assert!(!refused.status().is_success());
+    }
+    assert!(
+        deleted(&mut events).is_empty(),
+        "a refused delete is silent"
+    );
+
+    let gone = del(format!("/skill-reviews/{}", review.id), &root_tok)
+        .await
+        .unwrap();
+    assert!(gone.status().is_success(), "{}", gone.status());
+    assert_eq!(deleted(&mut events), [(ws.id.clone(), review.id.clone())]);
+    assert!(reviews.get(&review.id).await.is_err());
+    let gone = del(format!("/skill-evaluations/{}", eval.id), &root_tok)
+        .await
+        .unwrap();
+    assert!(gone.status().is_success(), "{}", gone.status());
+    assert_eq!(deleted(&mut events), [(ws.id.clone(), eval.id.clone())]);
+    assert!(evals.get_eval(&eval.id).await.is_err());
+    server.abort();
 }
 
 #[tokio::test]
@@ -402,6 +492,7 @@ async fn writes_reach_other_clients_with_access_only() {
     let member_tok = auth.issue(&member.id).await.unwrap();
     let outsider_tok = auth.issue(&outsider.id).await.unwrap();
 
+    let tell_owner = otto_rooms::RoomsCtx::owner_cue(&ctx);
     let (api, extra) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx, api, extra);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -444,6 +535,8 @@ async fn writes_reach_other_clients_with_access_only() {
         .await
         .unwrap();
     assert!(token.status().is_success(), "token: {}", token.status());
+    // A room of the member's that the daemon itself changed.
+    tell_owner(&member.id, "room");
     // A failed write (a member may not create here → not 2xx) sends nothing.
     let failed = http
         .post(format!("{base}/workspaces/{}/db/dashboards", ws.id))
@@ -472,10 +565,15 @@ async fn writes_reach_other_clients_with_access_only() {
             .collect()
     };
     // The member sees the shared workspace's change (with id + origin) and
-    // the global user cue — not the private workspace's, not root's token.
+    // the global user cue — not the private workspace's, not root's token —
+    // and is the only one told about their room (root is not).
     assert_eq!(
         kinds(&member_got),
-        vec![format!("db_dashboard@{}", ws.id), "user@-".to_string()],
+        vec![
+            format!("db_dashboard@{}", ws.id),
+            "user@-".to_string(),
+            "room@-".to_string(),
+        ],
         "{member_got:?}"
     );
     let shared_ev = &member_got[0];
@@ -505,5 +603,122 @@ async fn writes_reach_other_clients_with_access_only() {
         "{root_got:?}"
     );
     assert_eq!(root_got[3]["user_id"], root.id.as_str());
+    server.abort();
+}
+
+/// The Settings pages: a workspace's own settings reach its members, a
+/// person's own settings reach that person alone, a daemon-wide one is a bare
+/// cue, and a refused write says nothing.
+#[tokio::test]
+async fn settings_writes_reach_the_right_people() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = otto_state::open(&temp.path().join("otto.db"))
+        .await
+        .unwrap();
+    let ctx = otto_server::ServerCtx::for_tests(&pool, temp.path()).await;
+    let users = otto_state::UsersRepo::new(pool.clone());
+    let root = users.create("root", "unused", "Root", true).await.unwrap();
+    let member = users
+        .create("member", "unused", "Member", false)
+        .await
+        .unwrap();
+    let outsider = users
+        .create("outsider", "unused", "Outsider", false)
+        .await
+        .unwrap();
+    let ws = ctx
+        .workspaces
+        .create("Shared", temp.path().to_str().unwrap(), &root.id)
+        .await
+        .unwrap();
+    ctx.workspaces
+        .set_member(&ws.id, &member.id, WorkspaceRole::Viewer)
+        .await
+        .unwrap();
+    let auth = otto_rbac::AuthRepo::new(pool.clone());
+    let root_tok = auth.issue(&root.id).await.unwrap();
+    let member_tok = auth.issue(&member.id).await.unwrap();
+    let outsider_tok = auth.issue(&outsider.id).await.unwrap();
+
+    let (api, extra) = otto_server::modules::module_routers(&ctx);
+    let app = otto_server::build_router(ctx, api, extra);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut root_ws = subscribe(addr, &root_tok).await;
+    let mut member_ws = subscribe(addr, &member_tok).await;
+    let mut outsider_ws = subscribe(addr, &outsider_tok).await;
+
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+    let send = |method: Method, path: String, tok: String, body: Value| {
+        let req = http
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(tok)
+            .json(&body);
+        async move { req.send().await.unwrap() }
+    };
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("/workspaces/{}/context", ws.id),
+            json!({ "context_version": 0, "goal_md": "Use British spelling." }),
+        ),
+        (
+            Method::POST,
+            format!("/workspaces/{}/memories", ws.id),
+            json!({ "scope": "workspace", "kind": "fact", "title": "t", "body": "b", "source_kind": "manual" }),
+        ),
+        (
+            Method::PUT,
+            "/admin/storage/logs/retention".to_string(),
+            json!({ "days": 30 }),
+        ),
+        (
+            Method::POST,
+            "/auth/provider-accounts".to_string(),
+            json!({ "provider": "claude", "label": "Work" }),
+        ),
+    ] {
+        let r = send(method, path.clone(), root_tok.clone(), body).await;
+        let status = r.status();
+        assert!(status.is_success(), "{path}: {status} {:?}", r.text().await);
+    }
+    // Refused: a viewer may not edit the workspace's context.
+    let refused = send(
+        Method::PUT,
+        format!("/workspaces/{}/context", ws.id),
+        member_tok.clone(),
+        json!({ "context_version": 0, "goal_md": "no" }),
+    )
+    .await;
+    assert!(!refused.status().is_success(), "{}", refused.status());
+
+    let wait = Duration::from_millis(600);
+    let kinds = |v: Vec<Value>| -> Vec<String> {
+        v.iter()
+            .map(|e| {
+                let ws = e["workspace_id"].as_str().unwrap_or("-");
+                format!("{}@{ws}", e["kind"].as_str().unwrap())
+            })
+            .collect()
+    };
+    let context = format!("workspace_context@{}", ws.id);
+    let memory = format!("memory@{}", ws.id);
+    assert_eq!(
+        kinds(drain(&mut member_ws, wait).await),
+        [context.as_str(), memory.as_str(), "storage@-"]
+    );
+    assert_eq!(kinds(drain(&mut outsider_ws, wait).await), ["storage@-"]);
+    assert_eq!(
+        kinds(drain(&mut root_ws, wait).await),
+        [
+            context.as_str(),
+            memory.as_str(),
+            "storage@-",
+            "provider_account@-"
+        ]
+    );
     server.abort();
 }

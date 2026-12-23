@@ -11,7 +11,6 @@ import { safeJsonParse } from '../safeJson';
 
 import { latestOnly } from '../latest';
 import { auth } from './auth.svelte';
-import { pollWhileVisible, type Poller } from '../poll';
 import { resourceAccess, type ResourceAccessChange } from './resource-access.svelte';
 import { ApiError } from '../api/client';
 import { providerErrorText } from '../loadError';
@@ -19,7 +18,8 @@ import { nodeToRow } from '../k8s/kinds';
 import { k8sApi } from '../api/k8s';
 export { nodeToRow } from '../k8s/kinds';
 import { ClusterReads, targetKey } from '../k8s/clusterReads';
-import { resourcesPollMs, resourcesValidator } from '../k8s/resourcePoll';
+import { resourcesValidator } from '../k8s/resourcePoll';
+import { followCluster } from '../k8s/clusterFollow';
 import { TickCoalescer, browserTickEnv } from '../k8s/monitor/tickCoalescer';
 import { parseClusterUi, type K8sClusterUi, type K8sDrawerTab, type K8sMonitorUi } from '../k8s/viewState';
 import { matchesLabelSelector } from '../k8s/labelSelector';
@@ -197,13 +197,15 @@ class K8sStore {
   }
 
   private rowsAbort: AbortController | null = null;
-  private refreshTimer: Poller | null = null;
+  private refreshTimer: { stop(): void } | null = null;
+  /** A workspace is on screen or parked: `resume` picks its reads up again. */
+  private following = false;
   /** LRU of recent row sets by `currentKey` (insertion order = recency).
    *  Plain field — the table reads `rows`, never this. */
   private rowsCache = new Map<string, { rows: K8sRow[]; hasMetrics: boolean; loadedAt: number; validator: string | null }>();
   /** perf K8s: how long the last resources load took (ms) — with the row
    *  count it sets the auto-refresh cadence ({@link resourcesPollMs}). */
-  private lastLoadMs = 0;
+  lastLoadMs = 0;
   /** Per-cluster view state (K-1), mirrored to localStorage. Plain field. */
   private uiCache = new Map<string, K8sClusterUi>();
   private uiSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -290,7 +292,7 @@ class K8sStore {
       }
       // Seed capability chips from the cached probe on each row.
       const seeded = { ...this.capabilities };
-      for (const c of list) if (c.capabilities && !seeded[c.id]) seeded[c.id] = c.capabilities;
+      for (const c of list) if (c.capabilities && !(seeded[c.id]?.checked_at >= c.capabilities.checked_at)) seeded[c.id] = c.capabilities;
       this.capabilities = seeded;
     } catch (e) {
       if (!signal.aborted && revision === this.accessRevision) this.clustersError = providerErrorText(e);
@@ -299,17 +301,19 @@ class K8sStore {
     }
   }
 
-  async loadCapabilities(id: string, refresh = false): Promise<K8sCapabilities | null> {
+  /** `quiet`: a background probe; one that reached no API server changes nothing. */
+  async loadCapabilities(id: string, refresh = false, quiet = false): Promise<K8sCapabilities | null> {
     const revision = this.accessRevision;
     const signal = this.clusterReads.beginProbe(id, refresh);
     if (!signal) return this.capabilities[id] ?? null;
     try {
       const caps = await k8sApi.capabilities(id, refresh, signal);
       if (signal.aborted || revision !== this.accessRevision) return null;
+      if (quiet && !caps.server_version) return null; // not reached: keep the last good one
       this.capabilities = { ...this.capabilities, [id]: caps };
       return caps;
     } catch {
-      return this.capabilities[id] ?? null;
+      return quiet ? null : (this.capabilities[id] ?? null);
     } finally { this.clusterReads.endProbe(id, signal); }
   }
 
@@ -385,6 +389,7 @@ class K8sStore {
     this.rowsKey = '';
     this.rowsError = '';
     this.namespaces = [];
+    this.namespacesReadAt = 0;
     this.namespacesError = '';
     this.namespacesPartial = false;
     this.k9sSession = null;
@@ -566,24 +571,31 @@ class K8sStore {
     return intent;
   }
 
-  async loadNamespaces(): Promise<void> {
+  /** When the cluster last answered the namespace list (0 = not yet). */
+  namespacesReadAt = 0;
+  /** `quiet`: a background read; a failure keeps the list shown. */
+  async loadNamespaces(quiet = false): Promise<boolean> {
     const revision = this.accessRevision;
     const id = this.clusterId;
-    if (!id) return;
+    if (!id) return true;
     const signal = this.clusterReads.signal(id);
     try {
       const r = await k8sApi.namespaces(id, signal);
-      if (signal.aborted || this.clusterId !== id || revision !== this.accessRevision) return;
+      if (signal.aborted || this.clusterId !== id || revision !== this.accessRevision) return true;
+      this.namespacesReadAt = Date.now();
       this.namespaces = this.mergeKnown(id, r.namespaces);
       this.namespacesError = '';
       this.namespacesPartial = r.partial === true;
+      return true;
     } catch (e) {
-      if (signal.aborted || this.clusterId !== id || revision !== this.accessRevision) return;
+      if (signal.aborted || this.clusterId !== id || revision !== this.accessRevision) return true;
+      if (quiet) return false;
       // RBAC-limited user: fall back to the namespaces we know work here so
       // the picker still has real entries to switch between.
       this.namespaces = this.mergeKnown(id, []);
       this.namespacesError = providerErrorText(e);
       this.namespacesPartial = false;
+      return false;
     }
   }
 
@@ -697,38 +709,28 @@ class K8sStore {
 
   startAutoRefresh(): void {
     this.stopAutoRefresh();
+    this.following = true;
     if (!this.autoRefresh) return;
-    // Shared chain (lib/poll): never overlaps a slow kubectl list, paused
-    // while hidden, backs off while the cluster fails; `/k8s/*` rides the
-    // long lane (api/client.ts), off the interactive socket pool.
-    // perf K8s: the cadence adapts to the list (`ms` is re-read per schedule):
-    // 10 s under 1000 rows, else max(30 s, 3 × the last load). No poll while
-    // the k9s terminal covers the table — nobody can see the rows.
-    const rowsNow = (): number => this.rows.length;
-    const loadMs = (): number => this.lastLoadMs;
-    this.refreshTimer = pollWhileVisible(
-      async () => {
-        if (!this.clusterId || this.rowsLoading || this.k9sSessionId) return;
-        await this.loadResources(true);
-      },
-      {
-        get ms() {
-          return resourcesPollMs(rowsNow(), loadMs());
-        },
-        immediate: false,
-      },
-    );
+    this.refreshTimer = followCluster(this);
   }
 
   stopAutoRefresh(): void {
     this.refreshTimer?.stop();
     this.refreshTimer = null;
+    this.following = false;
+  }
+
+  /** The page is back: `suspend` stopped the reads of a kept-alive workspace. */
+  resume(): void {
+    if (this.following && !this.refreshTimer) this.startAutoRefresh();
   }
 
   /** Leaving the module: stop timers + cancel loads (state is kept so coming
    *  back is instant). */
   suspend(): void {
+    const following = this.following;
     this.stopAutoRefresh();
+    this.following = following;
     this.rowsAbort?.abort();
     this.rowsAbort = null;
     this.rowsLoading = false;

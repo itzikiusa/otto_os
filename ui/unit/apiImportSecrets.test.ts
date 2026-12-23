@@ -18,8 +18,8 @@ const env = {
   ],
 };
 
-test('postman secret and credential-named variables import as Keychain secrets', () => {
-  const parsed = importers.detectAndParse(JSON.stringify(env), 'prod.postman_environment.json');
+test('postman secret and credential-named variables import as Keychain secrets', async () => {
+  const parsed = await importers.detectAndParse(JSON.stringify(env), 'prod.postman_environment.json');
   assert.equal(parsed.format, 'postman-env');
   assert.deepEqual([...parsed.secretKeys], ['signing', 'api_token']);
   const req = importers.environmentUpsertFor(parsed);
@@ -36,7 +36,7 @@ test('an environment without secrets sends no secret values', () => {
   assert.deepEqual([...req.secret_keys], []);
 });
 
-test('postman urlencoded and formdata skip disabled fields on import (UX #74)', () => {
+test('postman urlencoded and formdata skip disabled fields on import (UX #74)', async () => {
   const col = {
     info: { name: 'Forms' },
     item: [
@@ -71,7 +71,7 @@ test('postman urlencoded and formdata skip disabled fields on import (UX #74)', 
       },
     ],
   };
-  const parsed = importers.detectAndParse(JSON.stringify(col), 'forms.postman_collection.json');
+  const parsed = await importers.detectAndParse(JSON.stringify(col), 'forms.postman_collection.json');
   assert.equal(parsed.format, 'postman');
   assert.equal(parsed.requests[0].body_mode, 'form');
   assert.equal(parsed.requests[0].body, 'active=yes');

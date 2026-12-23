@@ -132,9 +132,12 @@ export function loadSource(
           './api/lane': { inLane() { throw new Error('Unexpected lane call'); }, tagSignal() {} },
         }, globals);
       }
+      if (!(name in imports) && name === './productHelpers') {
+        return loadSource(new URL('../src/lib/stores/productHelpers.ts', import.meta.url), {}, globals);
+      }
       // Pure, dependency-free shared helpers (load-error copy, the HTML
       // escaper, the byte formatter, the git auto-fetch policy, Intl/RegExp/JSON/download helpers) run for real unless a test overrides them.
-      const pure = /(?:^|\/)(daemonReads|loadError|html|metric-format|plural|gitAutoFetchConfig|gitNextStep|personalAgentBadges|providerRegistry|freshRestart|fileUri|goBuildTags|intlCache|safeJson|regexCache|downloadBlob)(?:\.ts)?$/.exec(name);
+      const pure = /(?:^|\/)(daemonReads|loadError|html|metric-format|plural|gitAutoFetchConfig|gitNextStep|personalAgentBadges|providerRegistry|runtimeAgents|factoryRuns|quietRefresh|freshRestart|fileUri|goBuildTags|intlCache|safeJson|regexCache|downloadBlob|heldRow|quietRead)(?:\.ts)?$/.exec(name);
       if (!(name in imports) && pure) {
         return loadSource(new URL(`../src/lib/${pure[1]}.ts`, import.meta.url), {}, globals);
       }
@@ -143,6 +146,11 @@ export function loadSource(
         const key = file && srcKey(file);
         if (key && key in imports) return imports[key];
         if (file) return loadSource(file, imports, globals, options, cache);
+      }
+      // The working structured threads (stores/runtimeWorking): none, unless a
+      // test stubs or loads the store itself.
+      if (!(name in imports) && /(?:^|\/)runtimeWorking\.svelte$/.test(name)) {
+        return { runtimeWorking: { list: () => [], count: () => 0, applyEvent() {} } };
       }
       // Cross-client list sync (lib/resourceSync.ts) registers at module load:
       // a store under test gets an inert registration unless a test stubs it.

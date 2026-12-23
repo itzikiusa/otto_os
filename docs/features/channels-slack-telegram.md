@@ -52,7 +52,9 @@ and shows a badge on each enabled Slack/Telegram card — so a bot that is
 silently reconnecting, or whose `xapp-` token was revoked, is visible without
 reading the daemon log. The Socket Mode dial is bounded (20 s) and every
 failure retries with 3 s → 60 s backoff; a rejected app token goes straight to
-the 60 s ceiling.
+the 60 s ceiling. Channels and Slack sign-ins saved in another window show on the
+open page at once; an edit form keeps what you typed and says when the saved
+version changed.
 
 Both feed a shared `Bridge` (`crates/otto-channels/src/bridge.rs`), which maps
 the conversation to an agent session and pastes the message into its PTY. A

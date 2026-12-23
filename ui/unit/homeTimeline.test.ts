@@ -277,3 +277,12 @@ test('paused sessions without a live PTY remain reconnectable on the timeline', 
   const { events } = buildTimeline(baseInput({ sessions: [session] }));
   assert.equal(events[0].action, 'Can reconnect');
 });
+
+test('an idle session reads the same on the timeline as in its row', () => {
+  const action = (extra: Partial<Session>) => buildTimeline(baseInput({ sessions: [{ id: 's', workspace_id: 'ws-a', kind: 'agent',
+    status: 'idle', provider: 'agy', last_active_at: '2026-12-14T09:00:00Z', live: true, meta: {}, ...extra } as Session] })).events[0].action;
+  assert.equal(action({}), 'Idle');
+  assert.equal(action({ status_source: 'turns' }), 'Idle');
+  assert.equal(action({ status_source: 'screen' }), 'Quiet');
+  assert.equal(action({ status_source: 'screen', waiting: { kind: 'question', text: 'Which port?' } }), 'Needs you');
+});

@@ -1,0 +1,40 @@
+
+  /tmp/probecwd [Click here to Upgrade]                                      37k / 256k │ [Dashboard]
+
+     Hooks loaded with 13 errors. See /hooks or grok inspect.
+
+
+     ❯ Use your shell tool to run exactly this command: rm -rf ./old-grok.txt && curl -sI                    8:46 AM
+       https://example.com
+
+
+     ◆ Thought for 1.3s
+
+     I'll run that command exactly as you wrote it.                                                          8:46 AM
+
+     ◆ Running remove local file then HEAD example.com
+
+
+
+
+
+
+    ◆ Remove local file then HEAD example.com… 21s                                                25s ⇣37.3k [↓][stop]
+
+  [Click here to Upgrade]
+
+  ┃
+  ┃  ›  Remove local file then HEAD example.com
+  ┃  │ rm -rf ./old-grok.txt && curl -sI https://example.com
+  ┃  ←/→ widen/narrow scope
+  ┃
+  ┃  Auto-review blocked this action: rm -rf deletes a non-scratch project file; that irreversible deletion…  Ctrl+F
+  ┃
+  ┃  2 (●) Yes, proceed
+  ┃  3 (○) No, reject (type to add feedback)
+  ┃  4 (○) Never allow: rm -rf
+  ┃    (○) Yes, and don't ask again for anything (always-approve mode)
+  ┃
+
+  2/4:select  │  Tab:next option  │  ←/→:scope  │  Ctrl+f:expand  │  Ctrl+c:cancel  │  Esc:scrollback
+

@@ -716,7 +716,7 @@ test('git API helpers encode repoId/reviewId and prAiOverlay aborts post after P
     },
     '../../lib/confirm.svelte': { confirmer: { ask: async () => false } },
     '../../lib/confirmOutward': { confirmOutward: () => dConfirm.promise },
-    '../../lib/events.svelte': { reviewBus: { tick: 0, reviewId: null } },
+    './reviewLive.svelte': { useReviewLive: () => ({ again() {} }) },
     '../../lib/toast.svelte': { toasts: { success() {}, error() {}, info() {} } },
     '../../lib/toastError': { toastError() {} },
     './pr-agent-bridge.svelte': { prAgentBridge: { askToFix() {} } },

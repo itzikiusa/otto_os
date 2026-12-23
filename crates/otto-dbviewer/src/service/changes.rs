@@ -245,14 +245,14 @@ impl DbViewerService {
         loop {
             tokio::select! {
                 result = &mut execution => {
-                    if crate::sql_class::changes_schema(r.config.engine, &attempt.script) {
-                        self.drop_cached_metadata(&r, &attempt.connection_id).await;
-                    }
+                    self.note_schema_change(&r, &attempt.connection_id, &attempt.script).await;
                     return result;
                 }
                 _ = interval.tick() => {
                     if !matches!(self.approved_attempt(change_id, attempt_id, user_id).await, Ok(ref current) if current == &attempt) {
                         if let Some(handle) = token.handle() { let _ = r.driver.cancel(&r.config, &handle).await; }
+                        // The statements before the cancelled one stand.
+                        self.note_schema_change(&r, &attempt.connection_id, &attempt.script).await;
                         return Err(Error::Forbidden("change attempt revoked during execution; cancellation was attempted, outcome requires reconciliation".into()));
                     }
                 }

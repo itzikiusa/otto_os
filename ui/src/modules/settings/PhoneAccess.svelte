@@ -25,6 +25,8 @@
   import { setToken } from '../../lib/api/client';
   import { plural } from '../../lib/plural';
   import { copyWithToast } from '../../lib/clipboard';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
 
   let status = $state<PhoneAccessStatus | null>(null);
   let loading = $state(true);
@@ -97,6 +99,23 @@
   $effect(() => {
     void load();
   });
+
+  /** Read both again in the background: no loading state, a failed read keeps
+   *  what is shown, and a change made here meanwhile wins. */
+  async function refresh(): Promise<boolean> {
+    if (loading || devicesLoading || switching || revokingAll || busy.size) return true;
+    if (phoneDevice.isPairedPhone) return phoneDevice.refresh(); // all a phone may see here
+    const [s, d] = [loadSeq, devicesSeq];
+    const [nextStatus, nextDevices] = await Promise.allSettled([phoneApi.status(), phoneApi.devices()]);
+    if (destroyed) return true;
+    if (nextStatus.status === 'fulfilled' && s === loadSeq && !switching) { status = nextStatus.value; loadError = ''; }
+    if (nextDevices.status === 'fulfilled' && d === devicesSeq) { devices = nextDevices.value; devicesError = ''; }
+    return nextStatus.status === 'fulfilled' && nextDevices.status === 'fulfilled';
+  }
+  // A phone paired, renamed or revoked elsewhere is an event. Tailscale going
+  // up or down is not: the daemon answers from its cached `tailscale status`.
+  useResourceSync({ kinds: ['phone'], refetch: refresh });
+  usePagePoll(refresh, 30_000);
 
   async function setServing(enabled: boolean): Promise<void> {
     if (switching || !status || (typeof destroyed === 'boolean' && destroyed)) return;

@@ -30,7 +30,7 @@ const native = (id: string, turn: string, status = 'running'): TurnItem =>
   ({ ...base, id, turn_id: turn, status, type: 'subagent', tool_name: 'Task', description: 'Explore', tool_uses: 0 }) as unknown as TurnItem;
 
 test('a turn’s subagents from every source are one row at the first of them', () => {
-  const items = [open('a', 't1', K1, 'codex'), notice('n', 't1', [K2]), native('s', 't1'), open('b', 't2', K3, 'gemini')];
+  const items = [open('a', 't1', K1, 'codex'), notice('n', 't1', [K2]), native('s', 't1'), open('b', 't2', K3, 'muse')];
   const { groups, skip } = ct.turnSubagents(items);
   assert.deepEqual([...groups.keys()], ['a', 'b']);
   assert.deepEqual(groups.get('a')!.map(ct.kidKey), [K1, K2, 's']);
@@ -107,7 +107,7 @@ test('a 2,000-token answer streaming in recomputes the subagent rows once, not p
   }
   assert.equal(before, 2000);
   assert.equal(memo.runs(), 1, 'the subagent rows are built once while the answer streams');
-  memo.get([...items, open('b', 't1', K3, 'gemini')]);
+  memo.get([...items, open('b', 't1', K3, 'muse')]);
   assert.equal(memo.runs(), 2, 'a new subagent rebuilds them');
 });
 

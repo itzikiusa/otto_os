@@ -32,8 +32,8 @@ const cmd = (id: string, turnId: string, input: string): TurnItem =>
   ({ id, turn_id: turnId, ordinal: 1, status: 'running', title: null, started_at: at(1), completed_at: null, updated_at: at(1), type: 'command_execution', input }) as TurnItem;
 
 test('the daemon’s notice marker names the children and what happened', () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(ct.threadNoticeOf('You asked Codex, Gemini: Why? [otto-thread:a1,b2:started]'))), {
-    text: 'You asked Codex, Gemini: Why?',
+  assert.deepEqual(JSON.parse(JSON.stringify(ct.threadNoticeOf('You asked Codex, Muse: Why? [otto-thread:a1,b2:started]'))), {
+    text: 'You asked Codex, Muse: Why?',
     ids: ['a1', 'b2'],
     event: 'started',
   });
@@ -127,7 +127,7 @@ test('picked agents: no duplicates, at most four', () => {
   let list = aa.addTarget([], { provider: 'codex' });
   list = aa.addTarget(list, { provider: 'codex' });
   assert.equal(list.length, 1);
-  for (const p of ['claude', 'gemini', 'grok', 'pi'] as const) list = aa.addTarget(list, { provider: p });
+  for (const p of ['claude', 'muse', 'grok', 'pi'] as const) list = aa.addTarget(list, { provider: p });
   assert.equal(list.length, aa.ASK_MAX_TARGETS);
 });
 

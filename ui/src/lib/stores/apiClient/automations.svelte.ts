@@ -28,6 +28,10 @@ const RUN_DELTA_MIN_MS = 250;
  *  failed run. */
 const RUN_POLL_RETRY_MS = 500;
 const RUN_POLL_MAX_FAILURES = 5;
+/** Gap between reads of the run list for runs followed from elsewhere. */
+const RUNS_REFRESH_MS = 1000;
+/** Rows of one run-list page (the daemon's page size). */
+const RUNS_PAGE = 50;
 
 export interface AutomationsHost {
   /** `/workspaces/{wid}/api-client`, or null with no workspace. */
@@ -76,14 +80,17 @@ export class ApiAutomations {
   }
 
 
-  async loadAutomations(opts: { force?: boolean } = {}): Promise<void> {
+  /** `quiet`: the list changed elsewhere — no loading state, and a failed read
+   *  keeps the rows. */
+  async loadAutomations(opts: { force?: boolean; quiet?: boolean } = {}): Promise<void> {
     const current = this.host.workspaceOwner();
     const base = this.host.base();
     if (!base) return;
     const last = this.automationsLoadedAt;
     if (!opts.force && last?.base === base && Date.now() - last.at < RELOAD_FRESH_MS) return;
+    const quiet = !!opts.quiet && !this.automationsLoading;
     const generation = ++this.listGeneration, before = this.automations;
-    this.automationsLoading = true;
+    if (!quiet) this.automationsLoading = true;
     try {
       const rows = await api.get<ApiAutomation[]>(`${base}/automations`, undefined, { noDedupe: !!opts.force });
       if (!current() || generation !== this.listGeneration || before !== this.automations) return;
@@ -92,7 +99,8 @@ export class ApiAutomations {
       this.automationsLoadedAt = { base, at: Date.now() };
     } catch (e) {
       if (!current() || generation !== this.listGeneration || before !== this.automations) return;
-      this.automationsError = loadErrorText(e);
+      if (quiet) this.automationsLoadedAt = null; // read again when next opened
+      else this.automationsError = loadErrorText(e);
     } finally {
       if (current() && generation === this.listGeneration) this.automationsLoading = false;
     }
@@ -161,8 +169,10 @@ export class ApiAutomations {
 
   /** `api_run_progress` for run `runId`: wake the running view's delta fetch
    *  (or latch it for the loop's next wait). `status` other than `running`
-   *  skips the loop's minimum gap. */
-  noteRunProgress(runId: Id, status?: string): void {
+   *  skips the loop's minimum gap. A run started elsewhere moves the run list
+   *  on screen instead (`automationId` is the one it belongs to). */
+  noteRunProgress(runId: Id, status?: string, automationId?: Id): void {
+    if (automationId && automationId === this.runsFor && this.currentRun?.id !== runId) this.runsChanged();
     const final = !!status && status !== 'running';
     if (this.runWake?.runId === runId) this.runWake.wake(final);
     else if (this.running) {
@@ -248,6 +258,43 @@ export class ApiAutomations {
       else this.runsError = loadErrorText(e);
     } finally {
       if (!before && current()) this.runsLoading = false;
+    }
+  }
+
+  private runsTimer: ReturnType<typeof setTimeout> | null = null;
+  /** An event came during a read that may have begun before it. */
+  private runsBehind = false;
+  /** The run list on screen may be behind: read its first page again, at most
+   *  about once a second (a run reports every step), never two at a time. */
+  runsChanged(): void {
+    if (!this.runsFor) return;
+    if (this.runsTimer !== null) { this.runsBehind = true; return; }
+    this.runsTimer = setTimeout(() => {
+      this.runsBehind = false;
+      void this.refreshRunsQuietly().finally(() => {
+        this.runsTimer = null;
+        if (this.runsBehind) this.runsChanged();
+      });
+    }, RUNS_REFRESH_MS);
+  }
+
+  /** The newest runs over the rows shown: older pages stay, there is no
+   *  loading state, and a failed read keeps the list. */
+  private async refreshRunsQuietly(): Promise<void> {
+    const base = this.host.base(), automationId = this.runsFor;
+    if (!base || !automationId) return;
+    if (this.runsLoading) { this.runsBehind = true; return; }
+    const ownsWorkspace = this.host.workspaceOwner(), generation = this.runsGeneration;
+    try {
+      const page = await api.get<ApiAutomationRun[]>(`${base}/automation-runs?${new URLSearchParams({ automation_id: automationId })}`, undefined, { noDedupe: true });
+      if (!ownsWorkspace() || generation !== this.runsGeneration || this.runsFor !== automationId) return;
+      const ids = new Set(page.map((r) => r.id));
+      const last = this.automationRuns.findLastIndex((r) => ids.has(r.id));
+      const older = last >= 0 && page.length >= RUNS_PAGE ? this.automationRuns.slice(last + 1) : [];
+      this.automationRuns = [...page, ...older];
+      this.runsError = null;
+    } catch {
+      /* the next progress event or reconnect reads again */
     }
   }
 

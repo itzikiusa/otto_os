@@ -6,6 +6,7 @@
   import AgentChip from '../../lib/components/AgentChip.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import { isComposerSubmitKey } from './gitUiHelpers';
   import { renderPrMarkdown } from './prMarkdown';
   import {
@@ -18,10 +19,20 @@
   interface Props extends DiffAiOverlayActions {
     item: AiOverlayItem;
   }
-  let { item, onEditComment, onPostComment, onDismissItem, onFixItem }: Props = $props();
+  let { item, onEditComment, onEditing, editNotice, onPostComment, onDismissItem, onFixItem }: Props = $props();
 
   let editing = $state(false);
   let draftBody = $state('');
+  /** The saved text when the edit began, to notice a change elsewhere. */
+  let editFrom = $state('');
+  const editingId = $derived(editing && item.kind === 'comment' ? item.comment.id : null);
+  $effect(() => {
+    const id = editingId;
+    if (!id) return;
+    onEditing?.(id, true);
+    return () => onEditing?.(id, false);
+  });
+  const notice = $derived(editingId ? (editNotice?.(editingId) ?? null) : null);
   let busy = $state<'edit' | 'post' | 'dismiss' | 'fix' | null>(null);
 
   const tone = $derived(aiOverlaySeverityTone(item.severity));
@@ -31,7 +42,7 @@
 
   function startEdit(): void {
     if (item.kind !== 'comment') return;
-    draftBody = item.comment.body;
+    draftBody = editFrom = item.comment.body;
     editing = true;
   }
 
@@ -41,7 +52,7 @@
   }
 
   async function saveEdit(): Promise<void> {
-    if (item.kind !== 'comment' || !onEditComment || busy) return;
+    if (item.kind !== 'comment' || !onEditComment || busy || notice === 'closed') return;
     const trimmed = draftBody.trim();
     if (!trimmed) return;
     if (trimmed === item.comment.body.trim()) {
@@ -129,12 +140,20 @@
         disabled={busy === 'edit'}
         onkeydown={onEditKey}
       ></textarea>
+      {#if notice === 'closed'}
+        <p class="afc-meta" use:announceShown={'This comment is no longer a draft'}>This comment is no longer a draft, so your text can’t be saved here.</p>
+      {:else if item.kind === 'comment' && item.comment.body !== editFrom && busy === null}
+        <p class="afc-meta" use:announceShown={'This comment was changed elsewhere'}>This comment was changed elsewhere. Saving replaces that with your text.</p>
+      {/if}
+      {#if notice === 'newer'}
+        <p class="afc-meta" use:announceShown={'A newer review is ready'}>A newer review is ready. Its comments open here when you save or cancel your edit.</p>
+      {/if}
       <div class="afc-actions">
         <button type="button" class="btn small" disabled={busy !== null} onclick={cancelEdit}>Cancel</button>
         <button
           type="button"
           class="btn small primary"
-          disabled={busy !== null || draftBody.trim() === ''}
+          disabled={busy !== null || notice === 'closed' || draftBody.trim() === ''}
           title="Save edit (⌘↵)"
           onclick={() => void saveEdit()}
         >

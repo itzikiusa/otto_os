@@ -54,16 +54,14 @@ pub fn cli_signed_in_here(cli: &str, home: &std::path::Path) -> bool {
 
 /// The agent CLIs the structured runtime can drive (distinct from the PTY
 /// provider registry): `claude` over the Agent SDK's stream-json control
-/// protocol, `codex` over `codex app-server`, `gemini` (`gemini --acp`) and
-/// `grok` (`grok agent stdio`), `opencode` (`opencode acp`) and `muse`
-/// (Meta's Muse Code, `muse acp`) over ACP, `agy` (Antigravity) over its own
-/// ACP server, `pi` over its RPC mode.
+/// protocol, `codex` over `codex app-server`, `grok` (`grok agent stdio`),
+/// `opencode` (`opencode acp`) and `muse` (Meta's Muse Code, `muse acp`) over
+/// ACP, `agy` (Antigravity) over its own ACP server, `pi` over its RPC mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeProvider {
     Claude,
     Codex,
-    Gemini,
     Grok,
     Agy,
     Opencode,
@@ -72,10 +70,9 @@ pub enum RuntimeProvider {
 }
 
 impl RuntimeProvider {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Claude,
         Self::Codex,
-        Self::Gemini,
         Self::Grok,
         Self::Agy,
         Self::Opencode,
@@ -87,7 +84,6 @@ impl RuntimeProvider {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Gemini => "gemini",
             Self::Grok => "grok",
             Self::Agy => "agy",
             Self::Opencode => "opencode",
@@ -100,7 +96,6 @@ impl RuntimeProvider {
         match s {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
-            "gemini" => Some(Self::Gemini),
             "grok" => Some(Self::Grok),
             "agy" => Some(Self::Agy),
             "opencode" => Some(Self::Opencode),
@@ -109,6 +104,34 @@ impl RuntimeProvider {
             _ => None,
         }
     }
+}
+
+// A stored entity can name a provider this build no longer has (`gemini` was
+// one). Only that detail is dropped: the turn or session itself still loads.
+
+fn known_provider<'de, D>(d: D) -> Result<Option<RuntimeProvider>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(d)?
+        .as_deref()
+        .and_then(RuntimeProvider::parse))
+}
+
+fn known_turn_input<'de, D>(d: D) -> Result<Option<TurnInput>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(input) = Option::<serde_json::Value>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let provider = input.get("provider").and_then(serde_json::Value::as_str);
+    if provider.is_some_and(|p| RuntimeProvider::parse(p).is_none()) {
+        return Ok(None);
+    }
+    serde_json::from_value(input)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 // ---- entities (T3 Code `OrchestrationV2*`) ---------------------------------
@@ -155,7 +178,11 @@ pub struct ProviderSession {
     /// The provider the thread runs on now (`RuntimeSession::provider`) and,
     /// for a named account, its slug (`meta.provider_slug`): a provider
     /// switch changes them in every client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_provider"
+    )]
     pub provider: Option<RuntimeProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_slug: Option<String>,
@@ -368,7 +395,11 @@ pub struct ProviderTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Absent for older records and turns where the original input is unknown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_turn_input"
+    )]
     pub input: Option<TurnInput>,
 }
 
@@ -1334,13 +1365,6 @@ impl RuntimeCapabilities {
                 files: true,
                 efforts: levels(&["minimal", "low", "medium", "high", "xhigh", "max"]),
                 plan: true,
-            },
-            RuntimeProvider::Gemini => Self {
-                steer: false,
-                images: true,
-                files: true,
-                efforts: Vec::new(),
-                plan: false,
             },
         }
     }
@@ -2605,6 +2629,41 @@ mod tests {
                 assert!(EFFORT_RANK.contains(&level.as_str()), "{family:?}: {level}");
             }
         }
+    }
+
+    /// Gemini is a model Antigravity runs, not a provider. A turn or provider
+    /// session stored when it was one still loads, without that detail.
+    #[test]
+    fn gemini_is_no_provider_and_entities_stored_with_it_still_load() {
+        assert_eq!(RuntimeProvider::parse("gemini"), None);
+        assert_eq!(RuntimeProvider::parse("agy"), Some(RuntimeProvider::Agy));
+        assert!(RuntimeProvider::ALL.iter().all(|p| p.as_str() != "gemini"));
+
+        let turn = |provider: &str| {
+            serde_json::from_value::<ProviderTurn>(json!({
+                "id": "t1", "ordinal": 4, "status": "completed",
+                "started_at": ts(), "completed_at": ts(),
+                "input": {"provider": provider, "access_mode": "full-access"}
+            }))
+            .unwrap()
+        };
+        assert_eq!(turn("gemini").ordinal, 4);
+        assert_eq!(turn("gemini").input, None);
+        assert_eq!(
+            turn("agy").input.map(|i| i.provider),
+            Some(RuntimeProvider::Agy)
+        );
+
+        let session = |provider: &str| {
+            serde_json::from_value::<ProviderSession>(json!({
+                "status": "stopped", "cwd": "/tmp", "model": null, "updated_at": ts(),
+                "last_error": null, "provider": provider, "title": "Kept"
+            }))
+            .unwrap()
+        };
+        assert_eq!(session("gemini").title.as_deref(), Some("Kept"));
+        assert_eq!(session("gemini").provider, None);
+        assert_eq!(session("agy").provider, Some(RuntimeProvider::Agy));
     }
 
     #[test]

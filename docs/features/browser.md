@@ -143,8 +143,16 @@ fetch)" for the full request/response table. Summary:
 | `POST /workspaces/{wid}/browser/ask` | `{session_id,url,text,annotation_ids?,page_text?}` → 200 — the ask bar's turn: page + marks + question, see below |
 | `POST /workspaces/{wid}/browser/login` | `{domain}` → `{logged_in,engine}` — governed agent sign-in, see below |
 
-WS events: `browser_tab_updated{tab}`, `browser_annotation_added{annotation}` (see
-`docs/contracts/ws.md`).
+WS events: `browser_tab_updated{tab}`, `browser_annotation_added{annotation}` and
+`resource_changed` with the kinds `browser_tab`, `browser_annotation`,
+`browser_credential` and `browser_settings` (see `docs/contracts/ws.md`).
+
+**Other windows follow.** Tabs opened or closed, marks edited or deleted, saved
+sign-ins and live-view settings show in every open Browser page of the
+workspace, and are read again after a lost connection. The page you are reading
+is not reloaded. Bookmarks are kept in the browser itself, so they follow only
+in windows of the same browser. While the Simulators panel is open it checks
+the device list every 10 seconds, because Xcode and Android Studio send nothing.
 
 ## Agent MCP tools
 

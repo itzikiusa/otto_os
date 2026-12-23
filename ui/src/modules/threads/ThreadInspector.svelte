@@ -385,7 +385,7 @@
       {#if visited.includes('pr')}
         <div class="ti-surface" hidden={active !== 'pr'} role="tabpanel" id="threads-insp-panel-pr" aria-labelledby="threads-insp-tab-pr">
           {#key checkoutKey}
-            <LazyMount lazy={PrSurfaceView} what="the pull request" variant="panel" props={{ repo, branch, threadId: contextThreadId, oncontext: addContext }} />
+            <LazyMount lazy={PrSurfaceView} what="the pull request" variant="panel" props={{ repo, branch, threadId: contextThreadId, oncontext: addContext, visible: active === 'pr' && threads.inspectorVisible }} />
           {/key}
         </div>
       {/if}

@@ -391,14 +391,14 @@ test('FindingActions submitJira aborts if finding switches while loading account
   assert.equal(c.jiraConfirming, false);
 });
 
-// 14. modules/git/GitLanding.svelte — encodes r.id and prevents duplicate removeRepo
-test('GitLanding setRepoAccount and removeRepo encode r.id and block concurrent deletes', async () => {
+// 14. modules/git/repoMenu.ts — encodes r.id and prevents duplicate removeRepo
+test('repoMenu setRepoAccount and removeRepo encode r.id and block concurrent deletes', async () => {
   const ask = deferred<boolean>();
   const urls: string[] = [];
   const removingIds = new Set<string>();
-  const c = componentFunctions(src('modules/git/GitLanding.svelte'), ['setRepoAccount', 'removeRepo'], {
+  const c = componentFunctions(src('modules/git/repoMenu.ts'), ['setRepoAccount', 'removeRepo'], {
     removingIds,
-    destroyed: false,
+    router: { parts: ['git'] },
     api: {
       patch: async (u: string) => { urls.push(`PATCH ${u}`); return { git_account_id: 'a1' }; },
       del: async (u: string) => { urls.push(`DEL ${u}`); },

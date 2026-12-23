@@ -237,6 +237,8 @@ pub struct ConnectionsService {
     pub(crate) transfers: crate::transfers::Transfers,
     pub(crate) sftp_pool: Arc<crate::sftp_pool::SftpPool>,
     credentials_lock: tokio::sync::Mutex<()>,
+    /// Each person's last test results (see [`crate::checks`]).
+    pub checks: crate::checks::ConnectionChecks,
 }
 
 impl ConnectionsService {
@@ -252,6 +254,7 @@ impl ConnectionsService {
             transfers: crate::transfers::Transfers::default(),
             sftp_pool: Arc::new(crate::sftp_pool::SftpPool::default()),
             credentials_lock: tokio::sync::Mutex::new(()),
+            checks: crate::checks::ConnectionChecks::default(),
         }
     }
 
@@ -850,6 +853,9 @@ impl ConnectionsService {
                 tracing::warn!(connection = %id, %error, "failed to reclaim obsolete connection credential");
             }
         }
+        if result.is_ok() {
+            self.checks.forget(id);
+        }
         result
     }
 
@@ -881,6 +887,7 @@ impl ConnectionsService {
         let _guard = self.credentials_lock.lock().await;
         let conn = self.repo.get(id).await?;
         self.repo.delete(id).await?;
+        self.checks.forget(id);
         if let Some(secret_ref) = &conn.secret_ref {
             if let Err(e) = otto_core::secrets::delete_async(&self.secrets, secret_ref).await {
                 tracing::warn!(connection = %id, "failed to delete secret: {e}");
@@ -928,6 +935,14 @@ impl ConnectionsService {
         // Best-effort recency stamp — ignored if the column doesn't exist yet.
         self.repo.stamp_opened(&conn.id).await;
         Ok(session)
+    }
+
+    /// Record that a person opened the connection somewhere other than a
+    /// terminal (the DB Explorer): "opened 2 min ago" on every device.
+    pub async fn stamp_opened(&self, id: &Id, user_id: &Id) -> Result<()> {
+        self.authorize(id, user_id, "discover").await?;
+        self.repo.stamp_opened(id).await;
+        Ok(())
     }
 
     /// Toggle the pinned status for a connection.

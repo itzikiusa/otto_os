@@ -30,11 +30,12 @@
   import Icon from '../../lib/components/Icon.svelte';
   import RequestFields from './RequestFields.svelte';
   import { environmentLabel } from './environmentLabels.svelte';
-  import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
+  import CookieJarDialog from './CookieJarDialog.svelte';
   import SaveRequestDialog from './SaveRequestDialog.svelte';
+  import NewerSavedNotice from './NewerSavedNotice.svelte';
   import ImportDialog from './LazyImport.svelte';
   import VarChipsBar from './VarChipsBar.svelte';
   import { composeDisplayUrl, syncUrlToParams } from './urlParams';
@@ -156,14 +157,11 @@
   // ── Bidirectional URL <-> Params + {{variables}} ───────────────────────────
   let editingUrl = $state<string | null>(null);
   let urlHighlightEl = $state<HTMLDivElement | null>(null);
-  let lastUrlTabId: string | undefined = undefined;
-  let lastUrlReqId: string | null = null;
+  let lastUrlOwner = '';
   $effect(() => {
-    const tid = draft.tabId;
-    const rid = draft.requestId;
-    if (tid !== lastUrlTabId || rid !== lastUrlReqId) {
-      lastUrlTabId = tid;
-      lastUrlReqId = rid;
+    const owner = JSON.stringify([draft.tabId, draft.requestId, apiClient.tabSet.loads]);
+    if (owner !== lastUrlOwner) {
+      lastUrlOwner = owner;
       untrack(() => { editingUrl = null; });
     }
   });
@@ -704,10 +702,6 @@
   }
 
   let cookiesOpen = $state(false);
-  function openCookies(): void {
-    cookiesOpen = true;
-    void apiClient.loadCookies();
-  }
   /** Turning this on relaxes the guard for every API request, so ask first. */
   async function setAllowLocal(on: boolean): Promise<void> {
     const workspaceId = apiClient.wsId();
@@ -721,10 +715,6 @@
     } catch (e) {
       toasts.error('Couldn’t change the setting', loadErrorText(e) || 'Only an admin can change it.');
     }
-  }
-  async function clearCookies(): Promise<void> {
-    if (!(await confirmer.ask('Delete every cookie Otto has collected for the API client? Later requests won’t send them.', { title: 'Clear cookies', confirmLabel: 'Clear cookies' }))) return;
-    await apiClient.clearCookies();
   }
 
   let codeOpen = $state(false);
@@ -784,7 +774,7 @@
       { label: 'Import from curl…', icon: 'download', action: () => (importOpen = true) },
       { separator: true },
       { label: 'Session variables…', icon: 'key', action: () => (varsOpen = true) },
-      { label: 'Cookie jar…', icon: 'archive', action: openCookies },
+      { label: 'Cookie jar…', icon: 'archive', action: () => { cookiesOpen = true; } },
     ];
     if (saved && canEdit) items.push({ separator: true }, { label: 'Delete request…', icon: 'trash', danger: true, action: () => void deleteSaved() });
     ctxMenu.show(e, items);
@@ -844,6 +834,8 @@
       {/if}
     </div>
   {/if}
+
+  <NewerSavedNotice />
 
   {#if envMismatch}
     <div class="env-mismatch" role="note">
@@ -1296,35 +1288,7 @@
   </Modal>
 {/if}
 
-{#if cookiesOpen}
-  <Modal title="Cookie jar" width={620} onclose={() => (cookiesOpen = false)}>
-    <p class="tab-help">Cookies that responses set. Otto sends them back on later requests to the same site, like a browser. They’re kept in memory until the daemon restarts.</p>
-    <LoadState
-      what="cookies"
-      variant="compact"
-      loading={apiClient.cookiesLoading}
-      error={apiClient.cookiesError}
-      empty={apiClient.cookies.length === 0}
-      onretry={() => void apiClient.loadCookies()}
-    >
-      {#snippet emptyView()}<p class="dim-text">No cookies yet.</p>{/snippet}
-      <table class="cookie-table">
-        <thead><tr><th>Site</th><th>Name</th><th>Value</th></tr></thead>
-        <tbody>
-          {#each apiClient.cookies as c (`${c.domain}|${c.path}|${c.name}`)}
-            <tr><td class="mono">{c.domain}</td><td class="mono">{c.name}</td><td class="mono cookie-val" title={c.value}>{c.value}</td></tr>
-          {/each}
-        </tbody>
-      </table>
-    </LoadState>
-    {#snippet footer()}
-      <button class="btn danger" onclick={clearCookies} disabled={apiClient.cookies.length === 0}>Clear cookies…</button>
-      <span class="grow"></span>
-      <button class="btn" onclick={() => void apiClient.loadCookies()}>Refresh</button>
-      <button class="btn primary" onclick={() => (cookiesOpen = false)}>Done</button>
-    {/snippet}
-  </Modal>
-{/if}
+{#if cookiesOpen}<CookieJarDialog onclose={() => (cookiesOpen = false)} />{/if}
 
 {#if varsOpen}
   <Modal title="Session variables" width={560} onclose={() => (varsOpen = false)}>
@@ -1448,9 +1412,6 @@
   .code-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 8px; }
   .code-head .tab-help { flex: 1; }
   .code-snippet { margin: 0; max-height: 360px; overflow: auto; white-space: pre; line-height: 1.5; padding: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); user-select: text; }
-  .cookie-table { width: 100%; border-collapse: collapse; font-size: var(--fs-s); margin-top: 8px; }
-  .cookie-table th { text-align: start; color: var(--text-dim); font-weight: 600; font-size: var(--fs-xs); padding: 4px 6px; border-bottom: 1px solid var(--border); }
-  .cookie-table td { padding: 4px 6px; border-bottom: 1px solid var(--border); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @container (max-width: 560px) {
     .kv-key, .kv-val { flex: 1 1 0; min-width: 0; }
     .kv-head > span:not(.kv-type-h):not(.kv-x-h) { flex: 1 1 0; min-width: 0; }

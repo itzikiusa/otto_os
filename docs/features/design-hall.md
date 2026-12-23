@@ -500,6 +500,11 @@ in every design turn's brief and prompt ("Applied your team rules: …"),
 together with matching memories from the `otto-memory` `design` collection.
 Set the workspace setting `design_learning` to `"off"` to stop proposals.
 
+**Live.** Suggestions and memory from a background learning run, new or renamed
+projects, sound and voice clips, 3D and voice providers, and jobs started in
+another window appear on the open page by themselves. A filled-in form keeps
+what you typed.
+
 ### 5.4 MCP tools
 
 Four read-only tools let agents find and cite earlier work:

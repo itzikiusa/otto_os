@@ -55,21 +55,28 @@ export class DbHistoryStore {
     return `/connections/${id}/db`;
   }
 
-  async loadHistory(connId?: Id): Promise<void> {
+  /** `quiet`: a query ran in another window, for another person or for an
+   *  agent. The list follows without a loading state, and a failed read keeps
+   *  the rows shown. */
+  async loadHistory(connId?: Id, quiet = false): Promise<void> {
     const accessEpoch = this.host.accessEpoch();
     const id = connId ?? this.host.selectedConnId();
     // A background query may finish after its connection is no longer visible.
     // Its history is refreshed when the connection is reopened.
     if (!id || id !== this.host.selectedConnId()) return;
+    // Never the answer of a read that began before the query ran.
+    const noDedupe = quiet;
+    // This read replaces one a person is waiting for: then it reports for it.
+    if (this.historyLoading) quiet = false;
     const request = ++this.historyRequest;
     const current = () =>
       request === this.historyRequest && this.host.selectedConnId() === id && accessEpoch === this.host.accessEpoch();
-    this.historyLoading = true;
+    if (!quiet) this.historyLoading = true;
     try {
-      const rows = await api.get<DbHistoryEntry[]>(`${this.connBase(id)}/history?limit=${this.historyLimit}`);
+      const rows = await api.get<DbHistoryEntry[]>(`${this.connBase(id)}/history?limit=${this.historyLimit}`, undefined, { noDedupe });
       if (current()) { this.history = rows; this.historyError = null; }
     } catch (e) {
-      if (current()) this.historyError = loadErrorText(e);
+      if (current() && !quiet) this.historyError = loadErrorText(e);
     } finally {
       if (request === this.historyRequest) this.historyLoading = this.historyLoadingMore = false;
     }

@@ -297,9 +297,9 @@ test('sidebar: drag a row onto another switches to manual and persists', async (
   await expect(rows).toHaveCount(3, { timeout: 20_000 });
   await expect.poll(() => rows.locator('.tr-title').allInnerTexts()).toEqual(expected);
 
-  // …and "Reset to recent" hands the list back to the daemon's order.
+  // …and "Reset to newest first" hands the list back to the default order.
   await sort.click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Reset to recent' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Reset to newest first' }).click();
   await expect.poll(() => rows.locator('.tr-title').allInnerTexts()).toEqual(before);
 });
 

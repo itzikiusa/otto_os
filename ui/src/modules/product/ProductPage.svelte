@@ -10,7 +10,8 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
-  import { router } from '../../lib/router.svelte'; import { usePageActive } from '../../lib/pageActive.svelte';
+  import { router } from '../../lib/router.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { product, buildTree, type TreeNode } from '../../lib/stores/product.svelte';
@@ -18,6 +19,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { canonicalProductTab } from './chatActions';
   import { nextStoryAfterDelete } from './storySelection';
+  import ProductSync from './ProductSync.svelte';
   import { productRouteFor, shouldResetProductTab, syncProductWorkspace } from './productPageState';
   import {
     TABS_HIDDEN_FOR_DOC as tabsHiddenForDoc,
@@ -60,7 +62,8 @@
   const MockupsTabLazy = lazyComponent(() => import('./MockupsTab.svelte'));
   const ChatTabLazy = lazyComponent(() => import('./ChatTab.svelte'));
 
-  let importOpen = $state(false); const isPageActive = usePageActive();
+  const isPageActive = usePageActive();
+  let importOpen = $state(false);
   let draftCreating = $state(false);
   /** A failed story-list load (the store's `error`) — shown inline with Retry. */
   const storiesError = $derived(product.error);
@@ -68,12 +71,9 @@
    *  in the content pane with Retry. */
   const detailError = $derived(product.detailError);
 
+  /** A failure is in product.error, rendered inline. */
   async function loadStories(): Promise<void> {
-    try {
-      await product.loadStories();
-    } catch {
-      /* in product.error — rendered inline */
-    }
+    await product.loadStories().catch(() => {});
   }
   /** Open a story; a failed detail load is shown inline (Retry), not swallowed. */
   async function openStory(id: string): Promise<void> {
@@ -419,16 +419,15 @@
     try {
       await product.deleteStory(s.id);
     } catch (e) {
-      toastError(`Couldn’t delete “${s.title}”`, e);
-      return;
+      toastError(`Couldn’t delete “${s.title}”`, e); return;
     }
-    if (wasOpen && !product.selectedId && next && product.stories.some((x) => x.id === next.id)) {
-      product.tab = 'overview';
-      rememberSelection('product', next.id);
-      void openStory(next.id);
-    }
+    if (wasOpen && !product.selectedId && next && product.stories.some((x) => x.id === next.id)) openNext(next);
   }
-
+  function openNext(next: ProductStory): void {
+    product.tab = 'overview';
+    rememberSelection('product', next.id);
+    void openStory(next.id);
+  }
   /** Header title: the open story (Stories view), else the module. The parent
    *  epic is the one crumb, so a child reads `Epic / Child`. */
   const headerTitle = $derived(
@@ -577,6 +576,7 @@
   {/snippet}
 </PageHeader>
 {#if product.selectedId && !routePending && ReportLink.component}<ReportLink.component />{/if}
+<ProductSync order={visibleOrder} onopen={openNext} />
 <PageBody fill padded={false}>
 <!-- .product-page and its m-*-open markers are kept for the specs that read them. -->
 <div class="product-page" class:m-list-open={mobileSection === 'list'} class:m-content-open={mobileSection === 'content'}>

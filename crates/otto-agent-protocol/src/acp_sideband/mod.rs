@@ -1,5 +1,5 @@
 //! Unified live sideband session tailer + replayed-burst deduplicator across
-//! all ACP agents (`agy`, `grok`, `gemini`, `opencode`, and custom ACP servers
+//! all ACP agents (`agy`, `grok`, `opencode`, and custom ACP servers
 //! via `OTTO_ACP_SIDEBAND_FILE`).
 //!
 //! When an ACP server buffers `session/update` notifications between
@@ -11,7 +11,6 @@
 pub(crate) mod agy;
 pub(crate) mod burst;
 pub(crate) mod confinement;
-mod gemini;
 pub(crate) mod grok;
 pub(crate) mod io;
 mod opencode;
@@ -28,7 +27,6 @@ use serde_json::Value;
 pub(crate) use self::agy::default_agy_brain_dir;
 use self::agy::AgyState;
 use self::burst::{consume_budget, insert_bounded_set, now_ms, BurstFilter, MirroredCounts};
-use self::gemini::{default_gemini_home, GeminiState};
 use self::grok::{default_grok_home, GrokState};
 use self::opencode::{default_opencode_data_dir, OpencodeState};
 use crate::driver::{SidebandPayload, SidebandPoll, SidebandResumeSeed, SidebandSource};
@@ -197,8 +195,6 @@ pub(crate) struct AcpSideband {
     #[serde(default)]
     grok: GrokState,
     #[serde(default)]
-    gemini: GeminiState,
-    #[serde(default)]
     opencode: OpencodeState,
 }
 
@@ -233,7 +229,6 @@ impl AcpSideband {
         let provider_vars: &[&str] = match provider {
             RuntimeProvider::Agy => &["OTTO_AGY_BRAIN_DIR"],
             RuntimeProvider::Grok => &["OTTO_GROK_HOME", "GROK_HOME"],
-            RuntimeProvider::Gemini => &["OTTO_GEMINI_HOME", "GEMINI_CLI_HOME"],
             RuntimeProvider::Opencode => &["OTTO_OPENCODE_DATA_DIR"],
             _ => &[],
         };
@@ -326,8 +321,8 @@ impl AcpSideband {
         };
         if !allow_dir_scan
             && self.custom_file.is_none()
-            && ((provider == RuntimeProvider::Gemini && self.gemini.resolved_path.is_none())
-                || (provider == RuntimeProvider::Grok && self.grok.resolved_path.is_none()))
+            && provider == RuntimeProvider::Grok
+            && self.grok.resolved_path.is_none()
         {
             interval = interval.max(Duration::from_millis(
                 self.unresolved_until_ms.saturating_sub(now),
@@ -365,7 +360,6 @@ impl AcpSideband {
         match provider {
             RuntimeProvider::Agy => self.agy.source(root, sid),
             RuntimeProvider::Grok => self.grok.source_for_grok(root, cwd, sid, allow_dir_scan),
-            RuntimeProvider::Gemini => self.gemini.source(root, cwd, sid, allow_dir_scan),
             RuntimeProvider::Opencode => self.opencode.source(root, sid, self.idle_since_ms),
             _ => None,
         }
@@ -407,10 +401,7 @@ impl AcpSideband {
     }
 
     pub fn is_awaiting_followup(&self) -> bool {
-        self.agy.is_awaiting()
-            || self.grok.is_awaiting()
-            || self.gemini.is_awaiting()
-            || self.opencode.is_awaiting()
+        self.agy.is_awaiting() || self.grok.is_awaiting() || self.opencode.is_awaiting()
     }
 
     /// Settle one autonomous (`auto-N`) turn while remaining in the between-prompt
@@ -419,7 +410,6 @@ impl AcpSideband {
     pub fn on_turn_settled(&mut self) {
         self.agy.on_turn_settled();
         self.grok.on_turn_settled();
-        self.gemini.on_turn_settled();
         self.opencode.on_turn_settled();
     }
 
@@ -443,7 +433,6 @@ impl AcpSideband {
     fn reset_for_prompt(&mut self) {
         self.agy.reset_for_prompt();
         self.grok.reset_for_prompt();
-        self.gemini.reset_for_prompt();
         self.opencode.reset_for_prompt();
     }
 
@@ -513,16 +502,12 @@ impl AcpSideband {
         &mut self,
         provider: RuntimeProvider,
         session_id: Option<&str>,
-        include_child_subcalls: bool,
         in_prompted_turn: bool,
         payload: SidebandPayload,
     ) -> Vec<SidebandAction> {
         let agy_metadata_only = in_prompted_turn || self.native_autonomous_seen;
         let actions = match payload {
             SidebandPayload::Unresolved => {
-                if provider == RuntimeProvider::Gemini {
-                    self.gemini.resolved_path = None;
-                }
                 self.unresolved_until_ms = now_ms().saturating_add(UNRESOLVED_BACKOFF_MS);
                 return Vec::new();
             }
@@ -553,22 +538,6 @@ impl AcpSideband {
                     )
                 }
             }
-            SidebandPayload::GeminiJson {
-                resolved_path,
-                stamp,
-                doc,
-            } => {
-                self.unresolved_until_ms = 0;
-                self.gemini.parse_snapshot(
-                    resolved_path,
-                    stamp,
-                    &doc,
-                    session_id,
-                    self.idle_since_ms,
-                    include_child_subcalls,
-                    &mut self.mirrored,
-                )
-            }
             SidebandPayload::OpencodeSqlite {
                 stamp,
                 rows_jsonl,
@@ -586,13 +555,7 @@ impl AcpSideband {
             }
             SidebandPayload::Batch { primary, .. } => match primary {
                 Some(inner) => {
-                    return self.on_payload(
-                        provider,
-                        session_id,
-                        include_child_subcalls,
-                        in_prompted_turn,
-                        *inner,
-                    )
+                    return self.on_payload(provider, session_id, in_prompted_turn, *inner)
                 }
                 None => Vec::new(),
             },
@@ -608,7 +571,6 @@ fn default_root_for(provider: RuntimeProvider) -> Option<String> {
     match provider {
         RuntimeProvider::Agy => default_agy_brain_dir(),
         RuntimeProvider::Grok => default_grok_home(),
-        RuntimeProvider::Gemini => default_gemini_home(),
         RuntimeProvider::Opencode => default_opencode_data_dir(),
         _ => None,
     }

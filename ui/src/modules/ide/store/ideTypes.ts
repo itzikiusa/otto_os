@@ -55,7 +55,12 @@ export type {
 
 export type IdeTargetKind = 'local' | 'ssh';
 export type IdeKeymapPreset = 'jetbrains' | 'standard' | 'vim';
-export type IdeBottomTab = 'debug' | 'run' | 'services' | 'git' | 'problems' | 'usages' | 'find' | 'terminal' | 'dbwatch' | 'devices' | 'console' | 'sql' | 'macro' | 'goopt';
+export const IDE_BOTTOM_TABS = ['debug', 'run', 'services', 'git', 'problems', 'usages', 'find', 'terminal', 'dbwatch', 'devices', 'console', 'sql', 'macro', 'goopt'] as const;
+export type IdeBottomTab = (typeof IDE_BOTTOM_TABS)[number];
+/** The dock tab saved by an earlier session; Run when there is none or this build has no such tab. */
+export function restoreBottomTab(saved: string | null): IdeBottomTab {
+  return IDE_BOTTOM_TABS.find((tab) => tab === saved) ?? 'run';
+}
 export type BottomTab = IdeBottomTab;
 export type IdeSearchMode = 'files' | 'text' | 'symbols' | 'all';
 export type IdeCollabRole = 'viewer' | 'editor';

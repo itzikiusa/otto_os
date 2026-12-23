@@ -19,8 +19,10 @@
   // Everything sent, from every workspace, newest first: method + path, host,
   // status and when. Opening a row loads its request into a tab (it is NOT
   // re-sent; masked credentials are never sent back — see loadHistoryIntoDraft).
-  import type { Snippet } from 'svelte';
+  import { onDestroy, type Snippet } from 'svelte';
   import { apiPageState as pageState } from './apiPageState.svelte';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -213,6 +215,18 @@
   $effect(() => {
     if (homeWs) void apiClient.loadStorage();
   });
+  // Sends from any window or agent grow it: read again while the list shows. The
+  // daemon sums the tables and keeps the answer for 10 s after the first send of
+  // a burst, so an earlier read would only repeat the old figure.
+  const gaugeLive = pageLiveQuery({
+    run: () => apiClient.refreshStorage(),
+    on: ['api_history_appended'],
+    fallbackMs: 60_000,
+    debounceMs: 11_000,
+    maxWaitMs: 15_000,
+    immediate: false,
+  }, usePageActive());
+  onDestroy(() => gaugeLive.stop());
   const gauge = $derived(apiClient.storage);
   const dismissKey = $derived(`otto_api_storage_banner_dismissed:${homeWs ?? ''}`);
   let dismissed = $state(false);

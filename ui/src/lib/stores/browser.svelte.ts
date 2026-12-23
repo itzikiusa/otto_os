@@ -10,6 +10,7 @@ import { browserLive } from './browserLive.svelte';
 import type { BrowserAnnotation, BrowserAskReq, BrowserPage, BrowserTab, OttoEvent } from '../api/types';
 import { announceModule } from '../lazyModule';
 import { loadErrorText } from '../loadError';
+import { keepIfSame } from '../quietRead';
 
 /** localStorage key for the agent session the Browser page's dock is attached
  *  to — per workspace, so switching workspaces re-attaches to that
@@ -126,7 +127,15 @@ class BrowserStore {
     return this.tabs.find((t) => t.id === this.activeId) ?? null;
   }
 
-  async loadTabs(workspaceId: string): Promise<void> {
+  /** Tabs or marks changed elsewhere, or events were missed: read both again
+   *  without a loading state. A failed read keeps what is shown. */
+  async sync(): Promise<void> {
+    if (!this.wsId) return;
+    await this.loadTabs(this.wsId, true);
+    if (this.activeTab) await this.loadAnnotations(this.activeTab.url, true);
+  }
+
+  async loadTabs(workspaceId: string, quiet = false): Promise<void> {
     if (this.wsId !== workspaceId) {
       this.wsId = workspaceId;
       this.workspaceGeneration++;
@@ -149,25 +158,27 @@ class BrowserStore {
     }
     const generation = this.workspaceGeneration, sequence = ++this.tabsSequence;
     const current = () => generation === this.workspaceGeneration && sequence === this.tabsSequence;
-    this.loadingTabs = true;
-    this.tabsError = '';
+    if (!quiet) { this.loadingTabs = true; this.tabsError = ''; }
     const before = this.tabs;
     const selection = this.selectionSeq;
     try {
       const tabs = await browserApi.listTabs(workspaceId);
       if (!current()) return;
+      this.tabsError = '';
       const previous = this.activeTab;
+      const at = this.tabs.findIndex(t => t.id === this.activeId);
       const local = new Map(this.tabs.map(t => [t.id, t]));
       this.tabs = reconcileRead(before, this.tabs, tabs.filter(t => !this.closedTabs.has(t.id))
-        .map(t => this.mergeLive(local.get(t.id), t)));
+        .map(t => keepIfSame(local.get(t.id) ?? t, this.mergeLive(local.get(t.id), t))));
       // Keep an explicit New Tab / local file selection across refresh.
       if (!this.activeId && (before.length || selection !== this.selectionSeq)) return;
       if (!this.activeTab) {
-        if (this.tabs.length) this.select(this.tabs[0].id);
+        // Closed elsewhere: the tab that slid into its place, as in closeTab.
+        if (this.tabs.length) this.select(this.tabs[Math.min(Math.max(at, 0), this.tabs.length - 1)].id);
         else this.deselect();
       } else this.syncActivePage(previous);
     } catch (e) {
-      if (current()) this.tabsError = loadErrorText(e);
+      if (current() && !(quiet && before.length)) this.tabsError = loadErrorText(e);
     } finally {
       if (current()) this.loadingTabs = false;
     }
@@ -514,19 +525,19 @@ class BrowserStore {
     }
   }
 
-  async loadAnnotations(url: string): Promise<void> {
+  async loadAnnotations(url: string, quiet = false): Promise<void> {
     const ws = this.wsId, tab = this.activeId, page = this.pageSeq;
     const request = ++this.annotationSeq;
     const before = this.annotations;
     try {
       const next = await browserApi.listAnnotations(ws, url);
       if (ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) {
-        this.annotations = this.annotationsMatch(ws, url) ? reconcileRead(before, this.annotations, next) : next;
+        this.annotations = this.annotationsMatch(ws, url) ? keepIfSame(this.annotations, reconcileRead(before, this.annotations, next)) : next;
         this.annotationsOwner = { wsId: ws, url };
         this.annotationsError = '';
       }
     } catch (e) {
-      if (ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) {
+      if (!quiet && ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) {
         if (!this.annotationsMatch(ws, url)) {
           this.annotations = [];
           this.annotationsOwner = null;

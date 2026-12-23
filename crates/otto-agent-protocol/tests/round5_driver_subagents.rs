@@ -212,10 +212,10 @@ fn claude_codex_and_pi_emit_subagent_child_parent_ids_completed_at_and_settlemen
 }
 
 #[test]
-fn agy_gemini_opencode_and_grok_emit_subagent_children_timers_and_prehandshake_checks() {
-    // 4. AcpDriver::gemini pre-handshake image prompt + codebase_investigator subagent
-    let mut gemini = AcpDriver::gemini("gemini");
-    gemini.start(&launch_ctx("/w"));
+fn agy_muse_opencode_and_grok_emit_subagent_children_timers_and_prehandshake_checks() {
+    // 4. AcpDriver::muse pre-handshake image prompt + subagent
+    let mut muse = AcpDriver::muse("muse");
+    muse.start(&launch_ctx("/w"));
     let mut img_req = RuntimePromptReq::of("look");
     img_req.images.push(PromptImage {
         mime: "image/png".into(),
@@ -224,40 +224,40 @@ fn agy_gemini_opencode_and_grok_emit_subagent_children_timers_and_prehandshake_c
     });
     // Capabilities are unknown until `initialize` answers (a slow handshake
     // outlives `start_wait`), so the image prompt queues instead of failing.
-    assert!(gemini.prompt("t0", &img_req).is_ok());
+    assert!(muse.prompt("t0", &img_req).is_ok());
 
-    let mut gemini = AcpDriver::gemini("gemini");
-    acp_handshake_and_prompt(&mut gemini, "/w", "gem-12345678");
-    let g_sub = gemini.on_line(
+    let mut muse = AcpDriver::muse("muse");
+    acp_handshake_and_prompt(&mut muse, "/w", "muse-12345678");
+    let started = muse.on_line(
         &json!({
             "jsonrpc":"2.0","method":"session/update",
-            "params":{"sessionId":"gem-12345678","update":{"sessionUpdate":"tool_call","toolCallId":"g_inv","title":"codebase_investigator","status":"in_progress","rawInput":{"objective":"Trace auth"}}}
+            "params":{"sessionId":"muse-12345678","update":{"sessionUpdate":"tool_call","toolCallId":"muse_sub","title":"subagent","status":"in_progress","rawInput":{"objective":"Trace auth"}}}
         })
         .to_string(),
     );
-    assert!(collect_items(&g_sub.events)
+    assert!(collect_items(&started.events)
         .iter()
-        .any(|i| i.id == "t1:tool:g_inv" && matches!(i.kind, TurnItemKind::Subagent { .. })));
-    let g_child = gemini.on_line(
+        .any(|i| i.id == "t1:tool:muse_sub" && matches!(i.kind, TurnItemKind::Subagent { .. })));
+    let child = muse.on_line(
         &json!({
             "jsonrpc":"2.0","method":"session/update",
-            "params":{"sessionId":"gem-12345678","update":{"sessionUpdate":"tool_call","toolCallId":"g_read","title":"read_file","kind":"read","status":"completed","_meta":{"parentToolCallId":"g_inv"}}}
+            "params":{"sessionId":"muse-12345678","update":{"sessionUpdate":"tool_call","toolCallId":"muse_read","title":"read_file","kind":"read","status":"completed","_meta":{"parentToolCallId":"muse_sub"}}}
         })
         .to_string(),
     );
-    assert!(collect_items(&g_child.events)
+    assert!(collect_items(&child.events)
         .iter()
-        .any(|i| i.parent_item_id.as_deref() == Some("t1:tool:g_inv")));
-    let g_done = gemini.on_line(
+        .any(|i| i.parent_item_id.as_deref() == Some("t1:tool:muse_sub")));
+    let done = muse.on_line(
         &json!({
             "jsonrpc":"2.0","method":"session/update",
-            "params":{"sessionId":"gem-12345678","update":{"sessionUpdate":"tool_call_update","toolCallId":"g_inv","status":"completed","rawOutput":"Traced"}}
+            "params":{"sessionId":"muse-12345678","update":{"sessionUpdate":"tool_call_update","toolCallId":"muse_sub","status":"completed","rawOutput":"Traced"}}
         })
         .to_string(),
     );
-    assert!(collect_items(&g_done.events)
+    assert!(collect_items(&done.events)
         .iter()
-        .any(|i| i.id == "t1:tool:g_inv" && i.completed_at.is_some()));
+        .any(|i| i.id == "t1:tool:muse_sub" && i.completed_at.is_some()));
 
     // 5. AcpDriver::agy subagent + schedule due_at + unrelated sender guard
     let mut agy = AcpDriver::agy("agy");
@@ -408,7 +408,7 @@ fn agy_gemini_opencode_and_grok_emit_subagent_children_timers_and_prehandshake_c
 }
 
 #[test]
-fn round6_pi_duration_clamp_ambiguous_parents_gemini_baseline_and_opencode_pagination() {
+fn round6_pi_duration_clamp_ambiguous_parents_and_opencode_pagination() {
     // 1. PiDriver: `DurationSeconds = i64::MAX` clamps without panic, `CronExpression`
     //    omits `due_at`, and >1 concurrent foreground subagents do not guess-attribute children.
     let mut pi = PiDriver::with_program("pi");
@@ -458,46 +458,7 @@ fn round6_pi_duration_clamp_ambiguous_parents_gemini_baseline_and_opencode_pagin
         .iter()
         .any(|i| i.id == "t1:tool:child_untagged" && i.parent_item_id.is_none()));
 
-    // 2. AcpDriver::gemini: baseline message (`timestamp` older than `idle_since_ms`)
-    //    still surfaces child `subCalls` / `parentCallId` under an open subagent.
-    let mut gemini = AcpDriver::gemini("gemini");
-    acp_handshake_and_prompt(&mut gemini, "/w", "gem-r6-12345678");
-    gemini.on_line(
-        &json!({
-            "jsonrpc":"2.0","method":"session/update",
-            "params":{"sessionId":"gem-r6-12345678","update":{"sessionUpdate":"tool_call","toolCallId":"g_inv","title":"codebase_investigator","status":"in_progress","rawInput":{"objective":"Trace"}}}
-        })
-        .to_string(),
-    );
-    let old_ts = (Utc::now() - ChronoDuration::minutes(10)).to_rfc3339();
-    let gem_sb = gemini.on_sideband(SidebandPayload::GeminiJson {
-        resolved_path: std::path::PathBuf::from("/tmp/session-gem-r6-12345678.json"),
-        stamp: (100, 512),
-        doc: json!({
-            "sessionId": "gem-r6-12345678",
-            "messages": [
-                {
-                    "id": "m_base",
-                    "type": "gemini",
-                    "timestamp": old_ts,
-                    "toolCalls": [
-                        {
-                            "id": "g_child_base",
-                            "parentCallId": "g_inv",
-                            "name": "read_file",
-                            "status": "success",
-                            "args": {"path": "/w/src/lib.rs"}
-                        }
-                    ]
-                }
-            ]
-        }),
-    });
-    assert!(collect_items(&gem_sb.events)
-        .iter()
-        .any(|i| i.parent_item_id.as_deref() == Some("t1:tool:g_inv")));
-
-    // 3. AcpDriver::opencode: `has_more: true` (>256 rows) does NOT cache `last_stamp`,
+    // 2. AcpDriver::opencode: `has_more: true` (>256 rows) does NOT cache `last_stamp`,
     //    allowing subsequent pages at the same SQLite file stamp to deliver rows >256.
     let mut opencode = AcpDriver::opencode();
     acp_handshake_and_prompt(&mut opencode, "/w", "ses_oc_r6");

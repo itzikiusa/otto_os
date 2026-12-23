@@ -4,10 +4,9 @@
   import { rowMenu } from '../../lib/rowMenu';
   import { NO_WORKSPACE } from '../../lib/labels';
   import { toastError } from '../../lib/toastError';
-  // DB workbench (`#/database/<connection>`): open connections as tabs over a
-  // schema / saved / history sidebar and the active view (Query / Builder /
-  // Structure / Diagram / Dashboards). The connection list itself is its own
-  // page (modules/connections/ConnectionsPage.svelte, `#/connections`).
+  // DB workbench (`#/database/<connection>`): open connections as tabs over a schema / saved /
+  // history sidebar and the active view (Query / Builder / Structure / Diagram / Dashboards).
+  // The connection list itself is its own page (modules/connections/ConnectionsPage.svelte).
   import { tick, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ConnectionWorkspace from '../../lib/components/ConnectionWorkspace.svelte';
@@ -44,6 +43,7 @@
   import { buildDbCliSnippet, cliLabelForKind } from '../../lib/database/cliSnippet';
   import { copyWithToast } from '../../lib/clipboard';
   import { databaseAccessChild } from '../../lib/access-options';
+  import { followDatabase } from './followDatabase.svelte';
   import { database, engineGlyph, type DbMainTab, type DbSideTab, type SshTab } from '../../lib/stores/database.svelte';
   import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
@@ -246,7 +246,7 @@
     editingConn = c; connFormOpen = true;
   }
   const isPageActive = usePageActive();
-  $effect(() => !isPageActive() ? undefined : registry.register('connections', [
+  $effect(() => !isPageActive() ? undefined : registry.register('database-workbench', [
       { id: 'conn.list', title: 'Show the connection list', group: 'Connections', keywords: 'picker sidebar profiles', run: showConnections },
       { id: 'conn.sidebar', title: 'Hide or show the tables', group: 'Connections', shortcut: '⌘B', keywords: 'toggle collapse tree schema sidebar', run: () => pageNav.toggle?.() },
       ...(!comparePin.value ? [{ id: 'db.compare-results', title: 'Compare results', group: 'Database', keywords: 'compare connection query results side by side', run: toggleCompare }] : []),
@@ -362,7 +362,7 @@
     dashboardsFor = wid;
     void database.loadDashboards();
   });
-  $effect(() => { if (database.selectedConnId && database.sideTab === 'history') database.conn.ensureHistoryLoaded(database.selectedConnId); });
+  followDatabase(isPageActive);
   /** The first connection load + workbench restore has finished, so "no tab
    *  open" is real, not "not restored yet". */
   let connsSettled = $state(false);

@@ -36,7 +36,7 @@ class Daemon {
     mkdirSync(fake, { recursive: true });
     const home = join(this.dir, 'home');
     mkdirSync(home, { recursive: true });
-    for (const cli of ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'muse', 'pi']) {
+    for (const cli of ['claude', 'codex', 'agy', 'grok', 'opencode', 'muse', 'pi']) {
       writeFileSync(join(fake, cli), '#!/bin/sh\necho "otto e2e: agent CLIs are disabled here"\nexec cat\n');
       chmodSync(join(fake, cli), 0o755);
     }

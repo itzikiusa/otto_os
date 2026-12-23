@@ -16,6 +16,11 @@ pub struct Authority {
     pub epoch: u64,
 }
 
+/// Tells a person's own windows that one of their lists changed: the owner's
+/// user id and the `resource_changed` kind (`room`, `room_recap`) — never a
+/// name, a member or any content.
+pub type OwnerCue = Arc<dyn Fn(&str, &'static str) + Send + Sync>;
+
 /// One audit row. Membership/permission decisions only — never chat, SDP,
 /// media or credentials.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +63,12 @@ pub trait RoomsCtx: Send + Sync + 'static {
     ) -> BoxFut<'a, Result<()>>;
     /// Best-effort audit insert (a failure is logged by the host, not raised).
     fn audit(&self, entry: RoomAudit) -> BoxFut<'_, ()>;
+    /// Where the daemon's own changes to a person's rooms and recaps are
+    /// announced (a room that ended by itself, a member who joined, a finished
+    /// recap). The REST writes are announced by the host's own table.
+    fn owner_cue(&self) -> OwnerCue {
+        Arc::new(|_, _| {})
+    }
 
     // -- the session manager's room authority ------------------------------
     /// The session's live process, if any.
@@ -122,6 +133,9 @@ impl RoomsCtx for Arc<dyn RoomsCtx> {
     }
     fn audit(&self, entry: RoomAudit) -> BoxFut<'_, ()> {
         self.as_ref().audit(entry)
+    }
+    fn owner_cue(&self) -> OwnerCue {
+        self.as_ref().owner_cue()
     }
     fn live_handle(&self, session: &str) -> Option<Arc<otto_pty::PtyHandle>> {
         self.as_ref().live_handle(session)

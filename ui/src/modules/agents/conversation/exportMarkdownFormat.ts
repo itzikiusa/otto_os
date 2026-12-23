@@ -24,7 +24,6 @@ const PROVIDER_LABELS: Record<string, string> = {
   claude: 'Claude',
   codex: 'Codex',
   agy: 'Antigravity',
-  gemini: 'Gemini',
 };
 
 function speakerLabel(provider?: string | null): string {

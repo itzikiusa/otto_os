@@ -109,7 +109,7 @@ test('a council is a group of threads: nested rows, side by side, synthesize and
   }, [
     { id: 'rt_s1', title: 'Cache plan · claude', provider: 'claude', last_active_at: at(9), meta: council(1) },
     { id: 'rt_s2', title: 'Cache plan · codex', provider: 'codex', parent_id: 'rt_s1', last_active_at: at(8), meta: council(2) },
-    { id: 'rt_s3', title: 'Cache plan · gemini', provider: 'gemini', parent_id: 'rt_s1', last_active_at: at(7), status: 'working', meta: council(3) },
+    { id: 'rt_s3', title: 'Cache plan · muse', provider: 'muse', parent_id: 'rt_s1', last_active_at: at(7), status: 'working', meta: council(3) },
   ]);
   await hook(page, 'say', 'rt_s1', ['Use Redis.']);
   await hook(page, 'say', 'rt_s2', ['Use Memcached.']);

@@ -1,24 +1,20 @@
 <script lang="ts">
   // The Git landing (no repository open): one list of repositories as inbox
   // rows (lib InboxRow) — the open ones first, each saying where it stands in
-  // words ("Clean", "3 files changed · ↑2 not pushed") from the status the
-  // page already holds (no request per row), the rest after. A row opens the
+  // words ("Clean", "3 files changed · ↑2 not pushed"), the rest after. Only
+  // the rows on screen ask for their status, and those stay live. A row opens the
   // repository; its ⋯ (and long-press) holds Pull requests, the hosting
-  // account, Copy path and Remove. The accounts are read on the first ⋯.
-  import { api } from '../../lib/api/client';
-  import type { GitAccount, Repo } from '../../lib/api/types';
-  import { confirmer } from '../../lib/confirm.svelte';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import { copyWithToast } from '../../lib/clipboard';
+  // account, Copy path and Remove (repoMenu.ts, shared with the tabs).
+  import type { Repo } from '../../lib/api/types';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { changeCount, changeNoun, forgeLabel, stateWords } from '../../lib/gitNextStep';
   import { git } from '../../lib/stores/git.svelte';
-  import { toasts } from '../../lib/toast.svelte';
-  import { toastError } from '../../lib/toastError';
   import Icon from '../../lib/components/Icon.svelte';
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
-  import { graphCache } from './graph-cache';
+  import { openRepoMenu } from './repoMenu';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
 
   interface Props {
     onopen: (repoId: string, sub?: string) => void;
@@ -36,7 +32,32 @@
   const openRows = $derived(shown.filter((r) => openSet.has(r.id)));
   const restRows = $derived(shown.filter((r) => !openSet.has(r.id)));
 
-  /** The row's word, from a status the page already read (else none). */
+  let onScreen = $state.raw<ReadonlySet<string>>(new Set());
+  const seen = new IntersectionObserver((entries) => {
+    const next = new Set(onScreen);
+    for (const e of entries) {
+      const id = (e.target.parentElement as HTMLElement | null)?.dataset.repo;
+      if (id) next[e.isIntersecting ? 'add' : 'delete'](id);
+    }
+    onScreen = next;
+  });
+  /** Watch the row inside this (box-less) wrapper. */
+  function watchRow(node: HTMLElement): { destroy(): void } {
+    const el = node.firstElementChild;
+    if (el) seen.observe(el);
+    return {
+      destroy() {
+        if (el) seen.unobserve(el);
+        const id = node.dataset.repo;
+        if (id && onScreen.has(id)) onScreen = new Set([...onScreen].filter((x) => x !== id));
+      },
+    };
+  }
+  $effect(() => () => seen.disconnect());
+  // Open repositories first: they are what the page is about.
+  useRepoStatuses(() => [...openRows, ...restRows].filter((r) => onScreen.has(r.id)).map((r) => r.id));
+
+  /** The row's word, once its status is known (else none). */
   function wordOf(r: Repo): string | null {
     const s = git.statusById[r.id];
     if (!s) return null;
@@ -44,106 +65,18 @@
     return stateWords({ changes: changeCount(s), noun: changeNoun(s), ahead: s.ahead, behind: s.behind, upstream: s.upstream, branch });
   }
 
-  let accounts: GitAccount[] | null = null;
-  let accountsPromise: Promise<GitAccount[] | null> | null = null;
-  function loadAccounts(): Promise<GitAccount[] | null> {
-    if (accounts !== null) return Promise.resolve(accounts);
-    if (!accountsPromise) {
-      accountsPromise = api
-        .get<GitAccount[]>('/git/accounts')
-        .then((list) => {
-          accounts = list;
-          return list;
-        })
-        .catch(() => null)
-        .finally(() => {
-          accountsPromise = null;
-        });
-    }
-    return accountsPromise;
-  }
-
-  const removingIds = new Set<string>();
-  let destroyed = false;
-  $effect(() => () => {
-    destroyed = true;
-  });
-
-  /** (Re)bind a repo to a hosting account. Registration resolves the account
-   *  once, so a repo added before its account existed needs this — otherwise
-   *  every provider call fails with "repo has no git account". */
-  async function setRepoAccount(r: Repo, accountId: string | null): Promise<void> {
-    if (typeof destroyed === 'boolean' && destroyed) return;
-    try {
-      const updated = await api.patch<Repo>(`/repos/${encodeURIComponent(r.id)}`, { git_account_id: accountId });
-      await git.loadAllRepos(true);
-      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.success(updated.git_account_id ? 'Account linked' : 'Account unlinked', r.name);
-    } catch (e) {
-      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t link account', e);
-    }
-  }
-
-  async function removeRepo(r: Repo): Promise<void> {
-    if ((typeof removingIds !== 'undefined' && removingIds.has(r.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
-    if (!(await confirmer.ask(`Remove “${r.name}” from Otto? Its tab closes and its saved review findings are deleted. The folder and its git history on disk are not touched, so you can add it again later.`, { title: 'Remove repository', confirmLabel: 'Remove', danger: true }))) return;
-    if ((typeof removingIds !== 'undefined' && removingIds.has(r.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
-    if (typeof removingIds !== 'undefined') removingIds.add(r.id);
-    try {
-      await api.del(`/repos/${encodeURIComponent(r.id)}`);
-      git.closeRepoTab(r.id);
-      graphCache.drop(r.id);
-      await git.loadAllRepos(true);
-      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.info('Repository removed', r.name);
-    } catch (e) {
-      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t remove the repository', e);
-    } finally {
-      if (typeof removingIds !== 'undefined') removingIds.delete(r.id);
-    }
-  }
-
-  function buildRowMenuItems(r: Repo, accs: GitAccount[] | null): MenuItem[] {
-    const forge = forgeLabel(r);
-    const matching = r.provider && accs ? accs.filter((a) => a.provider === r.provider) : [];
-    return [
-      { label: 'Open', icon: 'branch', action: () => onopen(r.id) },
-      { label: 'Open pull requests', icon: 'pr', disabled: !forge, title: forge ? undefined : 'This repository has no supported remote', action: () => onopen(r.id, 'prs') },
-      ...(r.provider
-        ? [{
-            label: r.git_account_id ? 'Hosting account' : `Link a ${forge ?? r.provider} account`,
-            icon: 'key',
-            children: [
-              { label: 'No account', checked: !r.git_account_id, action: () => void setRepoAccount(r, null) },
-              ...(accs === null
-                ? [{ label: 'Loading accounts…', disabled: true, action: () => {} } satisfies MenuItem]
-                : matching.map((a): MenuItem => ({ label: a.label, checked: r.git_account_id === a.id, action: () => void setRepoAccount(r, a.id) }))),
-            ],
-          } satisfies MenuItem]
-        : []),
-      { label: 'Copy path', icon: 'copy', action: () => void copyWithToast(r.path, 'Path') },
-      { separator: true },
-      { label: 'Remove from Otto…', icon: 'trash', danger: true, action: () => void removeRepo(r) },
-    ];
-  }
-
   function rowMenu(e: MouseEvent, r: Repo): void {
     e.preventDefault();
     const target = e.currentTarget as HTMLElement;
-    const show = (accs: GitAccount[] | null) => {
-      const items = buildRowMenuItems(r, accs);
+    openRepoMenu(r, onopen, (items) => {
       if (target?.isConnected) ctxMenu.showAt(target, items, { align: 'end' });
       else ctxMenu.show(e, items);
-    };
-    // Open immediately so slow or failing `/git/accounts` never blocks the menu.
-    show(accounts);
-    if (r.provider && accounts === null) {
-      void loadAccounts().then((loaded) => {
-        if (loaded && ctxMenu.open && target?.isConnected) show(loaded);
-      });
-    }
+    });
   }
 </script>
 
 {#snippet row(r: Repo)}
+  <div class="gl-row" data-repo={r.id} use:watchRow>
   <InboxRow
     title={r.name}
     word={wordOf(r)}
@@ -167,6 +100,7 @@
       </button>
     {/snippet}
   </InboxRow>
+  </div>
 {/snippet}
 
 <div class="gl list-col">
@@ -196,6 +130,9 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+  }
+  .gl-row {
+    display: contents;
   }
   .gl-search {
     display: flex;

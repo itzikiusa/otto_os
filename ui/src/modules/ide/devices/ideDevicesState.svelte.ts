@@ -136,13 +136,7 @@ class IdeDevicesStore {
         this.devices = resp.devices ?? [];
         this.status = resp.status ?? null;
         this.loadedOnce = true;
-        // Keep selection valid; prefer a booted device if nothing is selected yet.
-        if (this.#selectedDeviceId && !this.devices.some((d) => d.id === this.#selectedDeviceId)) {
-          this.selectedDeviceId = this.bootedDevices[0]?.id ?? this.sortedDevices[0]?.id ?? null;
-        } else if (!this.#selectedDeviceId && this.bootedDevices[0]) {
-          this.selectedDeviceId = this.bootedDevices[0].id;
-        }
-        this.syncRunTarget();
+        this.settleSelection();
       } catch (e) {
         if (seq !== this.#refreshSeq) return;
         this.error = loadErrorText(e);
@@ -155,6 +149,37 @@ class IdeDevicesStore {
     })();
     this.#refreshInflight = task;
     return task;
+  }
+
+  /** Keep selection valid; prefer a booted device if nothing is selected yet. */
+  private settleSelection(): void {
+    if (this.#selectedDeviceId && !this.devices.some((d) => d.id === this.#selectedDeviceId)) {
+      this.selectedDeviceId = this.bootedDevices[0]?.id ?? this.sortedDevices[0]?.id ?? null;
+    } else if (!this.#selectedDeviceId && this.bootedDevices[0]) {
+      this.selectedDeviceId = this.bootedDevices[0].id;
+    }
+    this.syncRunTarget();
+  }
+
+  /** Read the devices again behind the list (one booted from Xcode or a terminal). A refresh
+   *  or an action in progress owns the list; a failed read keeps it and resolves false. */
+  async refreshQuietly(): Promise<boolean> {
+    const busy = (): boolean => this.loading || Object.keys(this.busyById).length > 0;
+    if (busy()) return true;
+    const before = this.devices, seq = this.#refreshSeq;
+    try {
+      const resp = await simulatorsApi.devices({ refresh: false });
+      if (busy() || seq !== this.#refreshSeq || this.devices !== before) return true;
+      // A platform whose listing failed is missing from the answer, not gone.
+      const next = [...(resp.devices ?? []), ...before.filter((d) => (d.platform === 'ios' ? resp.ios_error : resp.android_error))];
+      if (JSON.stringify(next) !== JSON.stringify(before)) { this.devices = next; this.settleSelection(); }
+      if (JSON.stringify(resp.status ?? null) !== JSON.stringify(this.status)) this.status = resp.status ?? null;
+      this.loadedOnce = true;
+      this.error = null;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async ensureLoaded(): Promise<void> {

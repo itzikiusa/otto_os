@@ -45,6 +45,7 @@ import type {
   IdeRunConfig, IdeRunState, IdeSearchItem, IdeSearchMode, IdeShellEnvResp, IdeSymbolNode, IdeTargetSpec,
   IdeTextEdit, IdeVariable,
 } from './store/ideTypes';
+import { restoreBottomTab } from './store/ideTypes';
 
 import { newPickerDraft } from './shell/pickerDraft';
 
@@ -127,9 +128,7 @@ class IdeStore {
   keepTestcontainersAlive = $state(false);
   pendingTerminalCwd = $state<{ cwd: string; seq: number } | null>(null);
   bottomDockOpen = $state(lsGet(DOCK_OPEN_KEY) === '1');
-  activeBottomTab = $state<IdeBottomTab>(
-    (['debug', 'run', 'services', 'git', 'problems', 'usages', 'find', 'terminal', 'dbwatch', 'console', 'goopt'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
-  );
+  activeBottomTab = $state<IdeBottomTab>(restoreBottomTab(lsGet(DOCK_TAB_KEY)));
 
   // Delegated sub-store accessors (single source of truth on `envState` / `debugState` / `collabState`)
   get toolchains() { return this.envState.toolchains; } set toolchains(v) { this.envState.toolchains = v; }
@@ -242,11 +241,7 @@ class IdeStore {
 
   private lspTabsMod: typeof import('../../lib/components/cm-ide-lsp') | null = null;
   private syncOpenTabsToLsp(): void {
-    const root = this.target.root;
-    const paths = this.tabs.map((t) => t.path);
-    if (this.lspTabsMod) {
-      this.lspTabsMod.setIdeOpenTabPaths(root, paths);
-    }
+    this.lspTabsMod?.setIdeOpenTabPaths(this.target.root, this.tabs.map((t) => t.path));
   }
   private preloadEditorChunksForFile(filePath: string): void {
     if (typeof window === 'undefined' || !filePath) return;
@@ -391,8 +386,8 @@ class IdeStore {
   setBuildSkipTests(v: boolean): void { this.buildSkipTests = v; this.persistBuildToolPrefs(); }
   setBuildOffline(v: boolean): void { this.buildOffline = v; this.persistBuildToolPrefs(); }
 
-  syncAdditionalRootsFromEnv(envRoots: string[]): void {
-    syncAdditionalRootsFromEnvState(this, envRoots, () => void loadProjMod().then((m) => m.syncCurrentProjectFolders(this)));
+  syncAdditionalRootsFromEnv(envRoots: string[], gone?: string[]): void {
+    syncAdditionalRootsFromEnvState(this, envRoots, () => void loadProjMod().then((m) => m.syncCurrentProjectFolders(this)), gone);
   }
 
   get bottomTab(): IdeBottomTab { return this.activeBottomTab; }
@@ -634,14 +629,14 @@ class IdeStore {
   }
   replaceInWorkspace(query: string, replacement: string, dryRun: boolean, opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; fileGlob?: string; scopePath?: string | null; paths?: string[] } = {}): Promise<IdeReplaceResp | null> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runReplaceInWorkspace(this, this.bufPerf, query, replacement, dryRun, opts) : null); }
 
-  async loadToolchains(opts: { includeCatalog?: boolean } = {}): Promise<void> {
+  async loadToolchains(opts: { includeCatalog?: boolean; quiet?: boolean } = {}): Promise<void> {
     if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchToolchains(this, () => this.ensureJobsPoller(), opts);
   }
   private ensureJobsPoller(): void { void loadDebugEnvMod().then((m) => { this.jobsPoller = m.startJobsPoller(this, this.jobsPoller, () => void this.loadToolchains({ includeCatalog: this.toolchainsOpen })); }); }
   addLocalToolchain(ecosystem: string, sdkPath: string): Promise<IdeInstalledSdk | null> { return loadDebugEnvMod().then((m) => m.registerLocalToolchain(this, ecosystem, sdkPath)); }
   async loadShellEnv(reload = false): Promise<IdeShellEnvResp | null> { return this.collabIsGuest ? null : (await loadDebugEnvMod()).fetchShellEnv(this, reload); }
   reloadShellEnv(): Promise<IdeShellEnvResp | null> { return this.loadShellEnv(true); }
-  async loadEnvironments(opts: { mode?: 'fast' | 'full' } = {}): Promise<void> { if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchEnvironments(this, opts); }
+  async loadEnvironments(opts: { mode?: 'fast' | 'full'; quiet?: boolean } = {}): Promise<void> { if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchEnvironments(this, opts); }
   saveEnvironment(patch: Partial<IdeProjectEnvironment> & { env_vars?: IdeEnvVar[]; confirm_prod_targets?: boolean }): Promise<boolean> { const target = this.target; return loadDebugEnvMod().then((m) => target === this.target && m.persistEnvironment(this, patch)); }
   getRepoGoBuildTags(pathOrRoot?: string | null): string[] {
     const repo = resolveRepoRootForPath(this.target.root, this.projectRoots, pathOrRoot ?? this._activePath);
@@ -723,8 +718,11 @@ class IdeStore {
   applyDebugSnapshot(raw: IdeDebugSessionSnapshot, opts: { launched?: boolean; background?: boolean } = {}): void { this.debugHub.apply(raw, opts); }
 
   async debugCommand(action: 'continue' | 'pause' | 'step_over' | 'step_into' | 'step_out' | 'run_to_cursor' | 'select_frame' | 'restart' | 'stop' | 'kill' | 'skip_step', extra: { thread_id?: number; frame_id?: number; path?: string; line?: number } = {}): Promise<void> {
-    const id = this.activeDebug?.id, controller = await loadDebugEnvMod();
-    if (id && id === this.activeDebug?.id) await controller.sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
+    const id = this.activeDebug?.id;
+    const controller = await loadDebugEnvMod();
+    if (!id || id !== this.activeDebug?.id) return;
+    await this.debugHub.adopt(id); // a session from another window first gets this window's breakpoints
+    if (id === this.activeDebug?.id) await controller.sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
   }
   stepOver = () => this.debugCommand('step_over');
   stepInto = () => this.debugCommand('step_into');
@@ -776,7 +774,7 @@ class IdeStore {
   followPeer(peerId: string | null): void { void loadCollabMod().then((m) => m.followCollabPeer(this, peerId)); }
   sendCursorUpdate(path: string, selections: { anchor: number; head: number }[], activeLine: number): Promise<void> { return loadLspMod().then((m) => m.runSendCursorUpdate(this, path, selections, activeLine)); }
   sendCollabEdit(path: string, content: string, save = false): Promise<boolean> { const owner = this.collabPeerId; return loadLspMod().then((m) => owner === this.collabPeerId ? m.runSendCollabEdit(this, this.bufPerf, path, content, save) : false); }
-  async loadPlugins(): Promise<void> { await (await loadCollabMod()).loadIdePlugins(this); }
+  async loadPlugins(quiet = false): Promise<void> { await (await loadCollabMod()).loadIdePlugins(this, quiet); }
   installPlugin(source: string): Promise<boolean> { return loadCollabMod().then((m) => m.installIdePlugin(this, source)); }
   togglePlugin(slug: string, enabled: boolean): Promise<boolean> { return loadLspMod().then((m) => m.runTogglePlugin(this, slug, enabled)); }
   removePlugin(slug: string): Promise<boolean> { return loadLspMod().then((m) => m.runRemovePlugin(this, slug)); }

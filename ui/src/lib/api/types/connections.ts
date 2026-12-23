@@ -88,6 +88,17 @@ export interface TestConnectionResp {
   detail?: string | null;
 }
 
+/** One row of `GET /connections/checks`: my own last test of a connection,
+ *  from whichever window or device I ran it. */
+export interface ConnectionCheck {
+  connection_id: Id;
+  ok: boolean;
+  message: string;
+  latency_ms?: number;
+  server_version?: string;
+  checked_at: string;
+}
+
 /** `POST /connections/unsaved/test` — SSH test-before-save (root only); probes
  *  the form's current values, persists nothing. Database kinds use
  *  `/connections/unsaved/db/test`. Responds with `TestConnectionResp`. */

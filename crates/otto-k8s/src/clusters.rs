@@ -1099,6 +1099,11 @@ impl<'a> Clusters<'a> {
         }
         let k = kubectl_for(self.ctx, cluster).await?;
         let caps = probe_capabilities(&k).await?;
+        // An open workspace re-probes every few minutes: a probe that reached
+        // no API server must not wipe what the last good one found.
+        if caps.server_version.is_none() && reached_before(cluster) {
+            return Ok(caps);
+        }
         self.repo
             .cache_probe(cluster, &serde_json::to_value(&caps).unwrap_or(Value::Null))
             .await?;
@@ -1119,6 +1124,15 @@ impl<'a> Clusters<'a> {
             },
         }
     }
+}
+
+/// Did an earlier probe of this cluster reach its API server?
+fn reached_before(cluster: &K8sCluster) -> bool {
+    cluster
+        .capabilities
+        .as_ref()
+        .and_then(|v| v.get("server_version"))
+        .is_some_and(|v| v.is_string())
 }
 
 /// Run the three capability probes concurrently (contract §1).
@@ -1555,6 +1569,35 @@ mod tests {
         let home = dirs::home_dir().unwrap();
         assert_eq!(expand_tilde("~/.kube/config"), home.join(".kube/config"));
         assert_eq!(expand_tilde("/abs/x"), PathBuf::from("/abs/x"));
+    }
+
+    #[test]
+    fn an_unreachable_probe_keeps_the_last_good_one() {
+        // `reached_before` decides whether a probe without a server version
+        // may replace the cached one.
+        let mut c = K8sCluster {
+            id: "01".into(),
+            name: "c".into(),
+            source: K8sClusterSource::Kubeconfig,
+            kubeconfig_path: None,
+            context_name: "dev".into(),
+            default_namespace: None,
+            aws_account_id: None,
+            environment: Environment::Dev,
+            color: None,
+            known_namespaces: Vec::new(),
+            params: json!({}),
+            capabilities: None,
+            created_by: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_used_at: None,
+        };
+        assert!(!reached_before(&c), "never probed: store what we have");
+        c.capabilities = Some(json!({ "metrics_server": false }));
+        assert!(!reached_before(&c), "the earlier probe reached nothing");
+        c.capabilities = Some(json!({ "server_version": "v1.30.2", "metrics_server": true }));
+        assert!(reached_before(&c));
     }
 
     #[test]

@@ -81,6 +81,8 @@ test('asThreadSession: idle + background work maps to `running`, a turn to `work
   const bg = [{ id: 'b1', kind: 'command', label: 'npm run dev', started_at: 'x' }];
   assert.equal(asThreadSession({ ...base, background_tasks: bg }).status, 'running');
   assert.equal(asThreadSession({ ...base, status: 'working', background_tasks: bg }).status, 'working');
+  // An agent it started is its work (childAgentsWorking.test.ts).
+  assert.equal(asThreadSession({ ...base, background_tasks: [...bg, { ...bg[0], id: 'b2', kind: 'agent' }] }).status, 'working');
   assert.equal(asThreadSession({ ...base, status: 'closed', background_tasks: bg }).status, 'idle');
   // A turn waiting on an approval is in flight, not Idle (A2).
   assert.equal(asThreadSession({ ...base, status: 'awaiting_permission' }).status, 'working');
@@ -94,9 +96,11 @@ test('asThreadSession preserves delegation links and prefers the actual opener o
   assert.equal(asThreadSession({ ...row, meta: { delegated_by: 'legacy-parent' } }).meta.delegated_by, 'legacy-parent');
 });
 
-test('a child busy only on background work says so (its Stop stops that work)', () => {
-  const row = { id: 'k', status: 'idle', background_tasks: [{ id: 'b', kind: 'command', label: 'x', started_at: 'x' }] } as never;
-  const st = ct.childState(row, null);
+test('a child whose agents work says so (its Stop stops them); a command is no work', () => {
+  const row = (kind: string) => ({ id: 'k', status: 'idle', last_turn_status: 'completed', background_tasks: [{ id: 'b', kind, label: 'x', started_at: 'x' }] }) as never;
+  for (const kind of ['command', 'timer']) assert.equal(ct.childState(row(kind), null).tone, 'done', kind);
+  assert.equal(ct.childState(row('swarm'), null).tone, 'background');
+  const st = ct.childState(row('agent'), null);
   assert.equal(st.tone, 'background');
   assert.equal(st.label, 'Working', 'one vocabulary for subagents');
   assert.equal(ct.rowTone('background'), 'live');
@@ -114,7 +118,7 @@ test('background rows carry the task id to stop and the daemon’s stop fields',
 });
 
 test('Ask another agent never carries an effort the new provider refuses', () => {
-  assert.equal(aa.clampEffort('max', []), null, 'Gemini takes none');
+  assert.equal(aa.clampEffort('max', []), null, 'a provider with no levels');
   assert.equal(aa.clampEffort('max', ['minimal', 'low', 'medium', 'high', 'xhigh']), null, 'Codex has no max');
   assert.equal(aa.clampEffort('high', ['low', 'high']), 'high');
   assert.equal(aa.clampEffort(null, ['low']), null);

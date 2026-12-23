@@ -331,6 +331,10 @@ drives the throughput chart and broker CPU/RAM:
   (`prometheus_available` is `false` when none is set). It understands Redpanda
   (`redpanda_*`), JVM (`jvm_memory_bytes_*`), and `process_*` metric names.
 
+The Overview re-reads the cluster every 30 s, so a broker that joins or leaves
+appears by itself. The Topics list and the Consumer Groups list do the same, and
+the Schema Registry list every minute; filters, page and selection stay.
+
 ### Topics tab
 
 `GET /brokers/clusters/{id}/topics` returns the topic list as a **metadata-only**
@@ -474,8 +478,11 @@ offset per the mode, and writes them back.
 The **Lag Alerts** tab manages per-cluster `{topic, group, threshold}` alerts
 (`GET`/`POST /brokers/clusters/{id}/lag-alerts`,
 `DELETE …/lag-alerts/{alert_id}`). A breach (`breach_lag`) is surfaced when the
-most-recently-evaluated lag for that group+topic exceeds the threshold. Stored in
-the broker-ops tables (migration `0055`).
+most-recently-evaluated lag for that group+topic exceeds the threshold. Lag is
+evaluated when the list is read: every minute while the tab is open. Nothing
+checks it in the background and nobody is notified. An alert added or removed in
+another window appears at once (`resource_changed`, kind `broker_lag_alert`).
+Stored in the broker-ops tables (migration `0055`).
 
 ---
 

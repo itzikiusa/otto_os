@@ -45,6 +45,25 @@ pub(crate) async fn retry_analysis_agent_owned(
     agent_id: Id,
     _owner: tokio::sync::OwnedMutexGuard<()>,
 ) {
+    let ws_id = ws.id.clone();
+    rerun_agent(&ctx, ws, user_id, &analysis_id, agent_id).await;
+    // The lens settled long after the request that started it answered.
+    if let Ok(analysis) = ctx.product_repo().get_analysis(&analysis_id).await {
+        let _ = ctx.events().send(otto_core::event::Event::resource_updated(
+            "product_story",
+            &ws_id,
+            &analysis.story_id,
+        ));
+    }
+}
+
+async fn rerun_agent(
+    ctx: &Arc<dyn ProductRunHost>,
+    ws: otto_core::domain::Workspace,
+    user_id: Id,
+    analysis_id: &Id,
+    agent_id: Id,
+) {
     // 1. Load the agent row.
     let agent = match ctx.product_repo().get_analysis_agent(&agent_id).await {
         Ok(a) => a,
@@ -55,13 +74,13 @@ pub(crate) async fn retry_analysis_agent_owned(
     };
 
     // 2. Verify the agent belongs to the requested analysis.
-    if agent.analysis_id != analysis_id {
+    if agent.analysis_id != *analysis_id {
         warn!("product_run(retry): agent {agent_id} does not belong to analysis {analysis_id}");
         return;
     }
 
     // 3. Load the analysis → story (for context_path + cwd).
-    let analysis = match ctx.product_repo().get_analysis(&analysis_id).await {
+    let analysis = match ctx.product_repo().get_analysis(analysis_id).await {
         Ok(a) => a,
         Err(e) => {
             warn!("product_run(retry): get_analysis {analysis_id}: {e}");
@@ -146,7 +165,7 @@ pub(crate) async fn retry_analysis_agent_owned(
         return;
     }
     let context_md = story_context_md(
-        &ctx,
+        ctx,
         &analysis.story_id,
         &story.title,
         None,
@@ -171,7 +190,7 @@ pub(crate) async fn retry_analysis_agent_owned(
         });
 
     // 7. Resolve skill body.
-    let skill_body = skill_body(&ctx, &agent.skill);
+    let skill_body = skill_body(ctx, &agent.skill);
 
     // 8. Build prompt + unique out_path (use agent_id for uniqueness). Same
     // route-param confinement as the context file above.

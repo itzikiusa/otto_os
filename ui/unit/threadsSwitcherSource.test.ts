@@ -15,7 +15,7 @@ register('data:text/javascript,' + encodeURIComponent(hook));
 const inbox = await import('../src/modules/threads/threadInbox.ts');
 const switcher = await import('../src/modules/threads/threadSwitcher.ts');
 
-function rows(unreadById: Record<string, boolean>) {
+function rows(unreadById: Record<string, boolean>, label = 'Idle') {
   const row = { id: 'a', title: 'A', cwd: '/w/p', last_active_at: '2026-11-23T10:00:00Z', meta: {} };
   const { threadSwitcherSource } = loadSource(new URL('../src/modules/threads/threadSwitcherSource.svelte.ts', import.meta.url), {
     '../../lib/paletteThreads.svelte': { paletteThreads: { install: () => () => {} } },
@@ -25,7 +25,7 @@ function rows(unreadById: Record<string, boolean>) {
     './threadInbox': inbox,
     './threadInbox.svelte': { inboxLive: { kindsOf: () => [], since: {}, ensure: () => {}, mount: () => () => {} } },
     './threadOrigins': { threadOrigin: () => 'main' },
-    './threadNav.svelte': { threadNav: { order: ['a'] }, threadRowState: () => ({ key: 'idle', label: 'Idle' }) },
+    './threadNav.svelte': { threadNav: { order: ['a'] }, threadRowState: () => ({ key: 'idle', label }) },
     './threadSwitcher': switcher,
     './threadsHelpers': { isThreadSession: () => true, projectName: () => 'p' },
     './threadMeta.svelte': { threadMeta: { unread: (id: string) => unreadById[id] === true } },
@@ -37,4 +37,9 @@ function rows(unreadById: Record<string, boolean>) {
 test('"Done" follows thread_seen_at, like the sidebar', () => {
   assert.equal(rows({ a: true })[0].word, 'Done');
   assert.equal(rows({ a: false })[0].word, '1h');
+});
+
+test('a finished-unread thread whose agent only went quiet says Quiet', () => {
+  assert.equal(rows({ a: true }, 'Quiet')[0].word, 'Quiet');
+  assert.equal(rows({ a: false }, 'Quiet')[0].word, '1h');
 });

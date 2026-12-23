@@ -250,7 +250,7 @@
     return value;
   });
   /** The header tallies like the timeline row, most urgent first ("1 needs you · 1 working"). */
-  const WORD_TONE: Record<SubagentWord, ChildTone> = { Queued: 'starting', Working: 'working', 'Needs you': 'needs-you', Done: 'done', Failed: 'failed', Limited: 'failed', Stopped: 'stopped' };
+  const WORD_TONE: Record<SubagentWord, ChildTone> = { Queued: 'starting', Working: 'working', 'Needs you': 'needs-you', Done: 'done', Quiet: 'stopped', Failed: 'failed', Limited: 'failed', Stopped: 'stopped' };
   /** "Subagents · 1 needs you · 1 working"; compared threads are counted as
    *  models, not subagents ("Compared with 2 models"). */
   function subagentsCap(s: { running: SubagentRow[]; previous: SubagentRow[] }): string {

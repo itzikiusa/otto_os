@@ -538,7 +538,7 @@ function loadIdeStore(overrides: Record<string, unknown> = {}) {
         './ideLazyModules': overrides['./store/ideLazyModules'] ?? {},
         '../../../lib/idePreferences.svelte': overrides['../../lib/idePreferences.svelte'] ?? {},
       }),
-      './store/ideTypes': { ideBasename: (p: string) => p, ideTargetKey: () => '' },
+      './store/ideTypes': { ideBasename: (p: string) => p, ideTargetKey: () => '', restoreBottomTab: () => 'run' },
       '../../lib/api/client': { api: { get: async () => ({}), post: async () => ({}) }, ApiError: class extends Error {} },
       '../../lib/fileUri': { fileUriToPath: (p: string) => p },
       '../../lib/idePreferences.svelte': { idePreferences: { current: { ...DEFAULT_IDE_PREFERENCES }, update: () => {} } },

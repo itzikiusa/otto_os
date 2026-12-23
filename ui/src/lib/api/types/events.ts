@@ -37,29 +37,7 @@ import type {
   RunOverview,
 } from './workflows';
 
-/** Per-connection `/ws/events` frame (ws.md "Lag resync frame"): the daemon
- *  dropped `skipped` events for this socket — refetch event-fed state. Never an
- *  `OttoEvent` variant. */
-export interface EventsResyncFrame {
-  type: 'resync';
-  skipped: number;
-}
-
-/** Client → `/ws/events` (any socket, ws.md "Topic subscription"): deliver
- *  only these event types (an empty list clears the filter). ≤ 64 topics of
- *  ≤ 64 chars; `resync` frames are always delivered. */
-export interface EventsSubscribeFrame {
-  type: 'subscribe';
-  topics: string[];
-}
-
-/** Server → that socket: the active filter (`null` = everything) and the
- *  daemon's boot id (a different id than before = the daemon restarted). */
-export interface EventsSubscribeAckFrame {
-  type: 'subscribe_ack';
-  topics: string[] | null;
-  boot_id: string;
-}
+export * from './events-frames';
 
 export type OttoEvent =
   | { type: 'session_status'; session_id: Id; workspace_id: Id; status: SessionStatus }
@@ -75,10 +53,12 @@ export type OttoEvent =
   /** `owner_id` is the removed session's `created_by` (the row is gone, so the
    *  daemon's event filter reads the owner from the event itself). */
   | { type: 'session_removed'; session_id: Id; workspace_id: Id; owner_id: Id }
+  /** The session row's `working_agents` changed; 0 = none. */
+  | { type: 'session_agents'; session_id: Id; workspace_id: Id; working_agents: number; waits_for_command?: boolean }
   /** Confirmed turn end, prompt notice or a change in a visible PTY
    *  prompt (independent of notices). Sent whatever the notification
    *  settings say — it drives the session list's "needs you" flag. */
-  | { type: 'session_attention'; session_id: Id; workspace_id: Id; reason: 'turn_end' | 'prompt' | 'prompt_open' | 'prompt_closed' }
+  | { type: 'session_attention'; session_id: Id; workspace_id: Id; reason: 'turn_end' | 'prompt' | 'prompt_open' | 'prompt_closed' | 'question_open' | 'question_closed'; text?: string }
   | { type: 'notice'; level: 'info' | 'warn' | 'error'; title: string; body: string }
   | { type: 'notification'; notice: Notice; user_id?: string | null }
   // Self-improvement engine (otto-improve) — see docs/contracts/ws.md.
@@ -196,12 +176,12 @@ export type OttoEvent =
       /** The run's computed overview (≤ 4 KiB); absent from emitters that do not compute it. */
       overview?: RunOverview | null;
     }
-  /** A skill-evaluation run reached a terminal state (done/error/cancelled).
-   *  Lets the Skill-Eval UI replace its 2s×600 fixed poll with event-driven
+  /** A skill-evaluation run started or scored a round (`running`), reached a
+   *  terminal state (done/error/cancelled) or was removed (`deleted`). Lets the Skill-Eval UI replace its 2s×600 fixed poll with event-driven
    *  refresh. A11 — Workflows cluster. */
   | { type: 'skill_eval_updated'; workspace_id: Id; run_id: Id; status: string }
-  /** A Skills Lab review advanced (running|done|error|cancelled). The Review
-   *  panel re-fetches the matching review on the tick. */
+  /** A Skills Lab review advanced (running|done|error|cancelled) or was
+   *  removed (`deleted`). The Review panel re-reads its list and open review. */
   | { type: 'skill_review_updated'; workspace_id: Id; review_id: Id; status: string }
   /** An insights report became available for a cadence period.
    *  `period` is a human label ("daily 2026-06-20", "weekly 2026-W25").
@@ -647,11 +627,13 @@ export type OttoEvent =
   | {
       /** Entries were created, removed or renamed inside folders the IDE tree
        *  `client_id` shows (`POST /ide/fs/watch`) — owner-only; that tree
-       *  re-lists `dirs` (absolute, spelled as it registered them). */
+       *  re-lists `dirs` (absolute, spelled as it registered them). `files`:
+       *  files it named whose content changed. */
       type: 'ide_fs_changed';
       user_id: Id;
       client_id: string;
       dirs: string[];
+      files?: string[];
     }
   | {
       /** A DB Watch took a checkpoint (or one failed) — owner-only; the IDE
@@ -721,23 +703,43 @@ export type ResourceOp = 'created' | 'updated' | 'deleted';
 export const LIVE_RESOURCE_KINDS = [
   'workspace',
   'repo',
+  'review_comment',
+  'review_config',
   'git_account',
   'issue_account',
   'broker_cluster',
+  'broker_lag_alert',
   'jenkins_controller',
+  'jenkins_pin',
   'argocd_connection',
   'gha_connection',
   'mcp_server',
   'mcp_profile',
   'mcp_policy',
   'mcp_auto_approve',
+  'mcp_otto_server',
+  'mcp_audit',
   'mcp_token',
   'workflow',
   'workflow_trigger',
+  'goal_loop',
+  'insights_config',
+  'insight_report',
+  'self_improvement',
+  'room',
+  'room_recap',
+  'room_settings',
   'scheduled_task',
   'agent_room',
   'skill',
   'vault',
+  'vault_docs_run',
+  'ide_run_config',
+  'ide_toolchain',
+  'ide_plugin',
+  'ide_security',
+  'security_target',
+  'ide_debug_session',
   'thread_flow_preset',
   'factory_settings',
   'plugin',
@@ -746,7 +748,37 @@ export const LIVE_RESOURCE_KINDS = [
   'settings',
   'db_saved_query',
   'db_dashboard',
+  'db_history',
+  'db_schema',
+  'connection_check',
+  'api_cookie',
+  'snip',
   'network_profile',
   'name_theme',
+  'channel',
+  'slack_identity',
+  'workspace_context',
+  'memory',
+  'provider_account',
+  'share_link',
+  'email_sender',
+  'phone',
+  'storage',
+  'database_storage',
+  'telemetry_config',
+  'usage_settings',
+  'usage_limits',
+  'product_story',
+  'product_learning',
+  'design_project',
+  'media_provider',
+  'media_clip',
+  'media_job',
+  'golden_task',
+  'eval_matrix',
+  'browser_tab',
+  'browser_annotation',
+  'browser_credential',
+  'browser_settings',
 ] as const;
 export type LiveResourceKind = (typeof LIVE_RESOURCE_KINDS)[number];

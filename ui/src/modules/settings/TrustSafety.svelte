@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { getDateTimeFormat } from '../../lib/intlCache';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { latestOnly } from '../../lib/latest';
@@ -26,6 +27,8 @@
   import SecurityPostureCard from './SecurityPostureCard.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import { daemonStatus } from './daemonStatus.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
 
   const PAGE_SIZE = 100;
   const auditWin = new ListWindow('tbody tr:not(.tw-spacer)', { min: 200, rowH: 34, overscan: 15 });
@@ -79,8 +82,7 @@
   let usernames: Record<string, string> = $state.raw({});
 
   $effect(() => {
-    void loadPosture();
-    void loadUsers();
+    untrack(() => { void loadPosture(); void loadUsers(); });
   });
 
   // Re-fetch the log whenever a filter or the page changes.
@@ -90,22 +92,27 @@
     void fromDate;
     void toDate;
     void offset;
-    void loadLog();
+    untrack(() => void loadLog());
   });
 
   let postureReqId = 0;
-  async function loadPosture(): Promise<void> {
+  // `background` (here and in loadLog): no loading state, and a failed read
+  // keeps what is shown.
+  async function loadPosture(background = false): Promise<boolean> {
+    const quiet = background && !postureLoading;
     const reqId = ++postureReqId;
-    postureLoading = true;
+    if (!quiet) postureLoading = true;
     try {
       const next = await api.get<SecurityPostureResp>('/security-posture');
-      if (reqId !== postureReqId) return;
+      if (reqId !== postureReqId) return true;
       posture = next;
       daemonStatus.posture = posture; // the status bar's listener indicator
       postureError = '';
+      return true;
     } catch (e) {
       // Inline, with Retry — a toast vanished and left an empty strip.
-      if (reqId === postureReqId) postureError = loadErrorText(e);
+      if (reqId === postureReqId && !quiet) postureError = loadErrorText(e);
+      return false;
     } finally {
       if (reqId === postureReqId) postureLoading = false;
     }
@@ -139,10 +146,10 @@
   // Filters change faster than the log answers: only the latest filter's
   // response may land (an older one showed entries that didn't match it).
   const logSeq = latestOnly();
-  async function loadLog(): Promise<void> {
+  async function loadLog(background = false): Promise<boolean> {
+    const quiet = background && !logLoading;
     const t = logSeq.begin();
-    logLoading = true;
-    logError = '';
+    if (!quiet) { logLoading = true; logError = ''; }
     try {
       const params = new URLSearchParams();
       params.set('limit', String(PAGE_SIZE));
@@ -153,16 +160,27 @@
       if (from) params.set('from', from);
       if (to) params.set('to', to);
       const resp = await api.get<AuditLogResp>(`/audit-log?${params.toString()}`, t.signal);
-      if (!t.current) return;
+      if (!t.current) return true;
       entries = resp.entries;
       total = resp.total;
+      logError = '';
+      return true;
     } catch (e) {
-      if (!t.current) return;
-      logError = loadErrorText(e);
+      if (t.current && !quiet) logError = loadErrorText(e);
+      return false;
     } finally {
       if (t.current) logLoading = false;
     }
   }
+
+  // Entries are written all over the daemon and name people, so there is no
+  // event for them: two small local reads while this page is on screen.
+  usePagePoll(async () => {
+    if (logLoading || postureLoading) return true;
+    const [log, summary] = await Promise.all([loadLog(true), loadPosture(true)]);
+    return log && summary;
+  }, 15_000);
+  useResourceSync({ kinds: ['user'], refetch: loadUsers });
 
   function resetFilters(): void {
     action = '';

@@ -70,7 +70,7 @@ CONTRACT_FILES = [
     "run-brief.md", "repos.json", "prs.json", "instructions.md", "prompt.md",
     "previous-review.md", "final-output.md",
 ]
-PROVIDERS = ["claude", "codex", "agy", "gemini", "grok", "opencode", "muse", "pi", "shell"]
+PROVIDERS = ["claude", "codex", "agy", "grok", "opencode", "muse", "pi", "shell"]
 REVIEW_MODES = ["fan_out", "orchestrator"]
 KIND_WORD = {
     "manual_trigger": "Start", "prepare_context": "Prepare", "agent_prompt": "Agent step",

@@ -78,6 +78,14 @@ export function computeRegression(
   return { fixed, introduced };
 }
 
+/** `set` with `key` flipped: what is open in the report. */
+export function toggle(set: Set<string>, key: string): Set<string> {
+  const next = new Set(set);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  return next;
+}
+
 export function skillContent(it: EvalIteration, source: 'tested' | 'improved'): string {
   return source === 'improved' ? (it.skill_after ?? '') : it.skill_before;
 }

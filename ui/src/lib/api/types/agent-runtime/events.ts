@@ -4,7 +4,7 @@
 import type { Id } from '../core';
 import type { ThreadMetaPatch, PromptFile, PromptImage, RuntimeAccessMode, ToolOutputImage } from './sessions';
 
-export type RuntimeProvider = 'claude' | 'codex' | 'gemini' | 'grok' | 'agy' | 'opencode' | 'pi' | 'muse';
+export type RuntimeProvider = 'claude' | 'codex' | 'grok' | 'agy' | 'opencode' | 'pi' | 'muse';
 
 /** Built-in `RuntimeProvider` id or a custom `ProviderRegistry` slug (e.g. `'claudework'`). */
 export type RuntimeProviderOrSlug = RuntimeProvider | (string & {});
@@ -196,7 +196,7 @@ export type ProviderTurnStatus = 'pending' | 'running' | 'completed' | 'interrup
 export interface TurnTokenUsage {
   /** Includes cache reads and writes. */
   input_tokens: number;
-  /** Add reasoning for Gemini, OpenCode and Antigravity only. */
+  /** Add reasoning for OpenCode and Antigravity only. */
   output_tokens: number;
   /** Input or output omitted by the provider. Numeric fields stay
    *  backward-compatible and may contain partial counts. */
@@ -223,7 +223,7 @@ export interface TurnInput {
   plan?: boolean;
   delegation_instructions?: boolean;
   history_handoff?: boolean;
-  /** Only the separately prepared Gemini / Muse ACP background block. */
+  /** Only the separately prepared Muse ACP background block. */
   workspace_text?: boolean;
 }
 

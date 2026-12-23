@@ -126,6 +126,15 @@ pub struct McpService {
     /// repeat of the same call within the approval TTL may execute; it uses
     /// the preview up. In memory: a restart just asks for a fresh preview.
     previews: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Who to tell when the audit log or a server's health changed (the
+    /// daemon's event bus). Set once at boot; shared by every clone.
+    live: Arc<std::sync::OnceLock<McpLiveHooks>>,
+}
+
+/// See [`McpService::set_live_hooks`].
+struct McpLiveHooks {
+    audit: otto_state::McpWriteHook,
+    health: otto_state::McpWriteHook,
 }
 
 /// The save-time rule for an MCP server's env keys (plain and secret): a POSIX
@@ -186,7 +195,19 @@ impl McpService {
             last_use: Arc::new(Mutex::new(HashMap::new())),
             secret_locks: Arc::new(otto_core::keyed_lock::KeyedLocks::new()),
             previews: Arc::new(Mutex::new(HashMap::new())),
+            live: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Install the listeners open pages depend on (first call wins): `audit`
+    /// after every audit row written or finalized, `health` after a server's
+    /// health status or error changed.
+    pub fn set_live_hooks(
+        &self,
+        audit: otto_state::McpWriteHook,
+        health: otto_state::McpWriteHook,
+    ) {
+        let _ = self.live.set(McpLiveHooks { audit, health });
     }
 
     /// Hold `id`'s secret-blob lock: every writer of `mcp-{id}` takes it before
@@ -449,6 +470,7 @@ impl McpService {
 
     pub fn registry(&self) -> McpRegistryRepo {
         McpRegistryRepo::new(self.pool.clone())
+            .on_health_flip(self.live.get().map(|l| l.health.clone()))
     }
     pub fn tools(&self) -> McpToolsRepo {
         McpToolsRepo::new(self.pool.clone())
@@ -460,7 +482,7 @@ impl McpService {
         McpPolicyRepo::new(self.pool.clone())
     }
     pub fn call_log(&self) -> McpCallLogRepo {
-        McpCallLogRepo::new(self.pool.clone())
+        McpCallLogRepo::new(self.pool.clone()).on_write(self.live.get().map(|l| l.audit.clone()))
     }
     pub fn approvals(&self) -> McpApprovalRepo {
         McpApprovalRepo::new(self.pool.clone())

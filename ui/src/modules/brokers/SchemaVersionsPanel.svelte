@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { safeJsonParseResult } from '../../lib/safeJson';
   // Schema version history + version diff panel. Shown inside SchemaTab when a
   // subject is selected. Fetches all registered versions and lets the operator
@@ -18,8 +19,10 @@
   interface Props {
     cluster: BrokerCluster;
     subject: string;
+    /** The subject's newest version: a new one is added to the list in place. */
+    latest?: number;
   }
-  let { cluster, subject }: Props = $props();
+  let { cluster, subject, latest }: Props = $props();
 
   let versions = $state.raw<SchemaVersion[]>([]);
   let loading = $state(true);
@@ -88,6 +91,20 @@
     void subject;
     loadVersions();
     return cancelLoads;
+  });
+
+  // The compared pair, the diff and a schema being typed all stay.
+  let seen = untrack(() => `${subject}\n${latest}`);
+  $effect(() => {
+    const now = `${subject}\n${latest}`;
+    const moved = now !== seen && seen.startsWith(`${subject}\n`);
+    seen = now;
+    if (!moved || untrack(() => loading)) return;
+    const gen = generation;
+    void api.get<SchemaVersion[]>(versionBase()).then(
+      (v) => { if (gen === generation && v.length) versions = v; },
+      () => {},
+    );
   });
 
   function loadVersions(): void {

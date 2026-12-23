@@ -22,6 +22,9 @@
   import { toasts } from '../../lib/toast.svelte';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import SceneList from './SceneList.svelte';
   import ExcalidrawCanvas from './ExcalidrawCanvas.svelte';
   import MermaidCanvas from './MermaidCanvas.svelte';
@@ -57,6 +60,21 @@
   // lands in `canvas.listError` and renders inline with Retry.
   $effect(() => {
     void canvas.loadScenes().catch(() => {});
+  });
+
+  // Scenes created, drawn on, renamed or deleted in another window or by an
+  // agent. Quiet: unsaved drawing stays, and so does the list on a failed read.
+  const isPageActive = usePageActive();
+  $effect(() => {
+    const live = pageLiveQuery({
+      run: () => canvas.syncElsewhere(),
+      on: ['design_source_changed'],
+      match: (ev) => ev.kind === 'canvas_scene',
+      fallbackMs: 30_000,
+      debounceMs: 500,
+      immediate: false,
+    }, isPageActive);
+    return () => live.stop();
   });
 
   // List/detail: with scenes, open on one (the remembered scene, else the
@@ -196,6 +214,14 @@
     <button class="btn small" onclick={() => void canvas.retryDoc(id).catch(() => {})}>Retry save</button><!-- ui-guards: allow — retries a failed draft save, not a list load -->
   </div>
 {/each}
+{#if canvas.deletedElsewhere}
+  <Notice
+    title={`“${canvas.deletedElsewhere}” was deleted in another window.`}
+    testid="canvas-scene-deleted"
+    ondismiss={() => (canvas.deletedElsewhere = null)}
+    dismissLabel="Dismiss the deleted scene notice"
+  />
+{/if}
 {#if canvas.conflict}
   {@const conflictTitle = canvas.scenes.find(scene => scene.id === canvas.conflict?.id)?.title ?? 'This scene'}
   <div class="save-error" data-testid="canvas-conflict" use:announceShown={{ text: `${conflictTitle} changed elsewhere; choose which board to keep`, assertive: true }}>

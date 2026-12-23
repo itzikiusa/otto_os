@@ -180,8 +180,8 @@ export const gitApi = {
     api.post<RepoStatusResp>(`${repo(repoId)}/${stage ? 'stage' : 'unstage'}`, { paths }),
   pull: (repoId: string, body?: PullReq): Promise<PullResp> => api.post<PullResp>(`${repo(repoId)}/pull`, body),
   prs: {
-    list: (repoId: string, state: PrState | 'all', page: number, perPage: number): Promise<PrListResp> =>
-      api.get<PrListResp>(`${repo(repoId)}/prs?state=${encodeURIComponent(state)}&page=${page}&per_page=${perPage}`),
+    list: (repoId: string, state: PrState | 'all', page: number, perPage: number, signal?: AbortSignal): Promise<PrListResp> =>
+      api.get<PrListResp>(`${repo(repoId)}/prs?state=${encodeURIComponent(state)}&page=${page}&per_page=${perPage}`, signal),
     get: (repoId: string, number: number): Promise<PrDetail> => api.get<PrDetail>(`${repo(repoId)}/prs/${number}`),
     create: (repoId: string, body: Record<string, unknown>): Promise<PrSummary> =>
       api.post<PrSummary>(`${repo(repoId)}/prs`, body),

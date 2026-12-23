@@ -4,7 +4,7 @@ import { expectFullyInViewport } from './helpers';
 import { apiCtx, seedWorkspace } from './seed';
 
 // The Agents inbox (spec A1): every session in one list beside the canvas —
-// status words, needs you first, multi-select → Tile, and the app navigator
+// status words, rows that keep their place, multi-select → Tile, and the app navigator
 // folded to its icon rail while Agents is open (one click expands it back).
 
 let ctx: APIRequestContext;
@@ -47,8 +47,11 @@ async function scheme(page: Page, s: 'light' | 'dark'): Promise<void> {
 }
 
 const rows = (page: Page) => page.locator(`[data-testid="agents-list"] .ai-row[data-workspace="${wsId}"]`);
+/** The switch above the list: every workspace, or only this one. */
+const showAll = (page: Page) => page.getByTestId('agents-scope').getByRole('button', { name: 'All workspaces', exact: true });
+const showThis = (page: Page) => page.getByTestId('agents-scope').getByRole('button').last();
 
-test('one list with words; needs you first; the navigator folds to its rail and comes back', async ({ page }) => {
+test('one list with words; a waiting row stays put; the navigator folds to its rail and comes back', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
@@ -59,18 +62,20 @@ test('one list with words; needs you first; the navigator folds to its rail and 
   await expect(page.locator('.navigator')).toBeHidden();
   await expect(page.locator('.sidebar-slot:has(.navigator)')).toHaveAttribute('inert', '');
   await expect(page.locator('nav.rail')).toBeVisible();
-  // The picker already scopes the list to this workspace: no row repeats it (review 2, N1).
-  await expect(rows(page).locator('.tr-proj')).toHaveCount(0);
+  // No workspace heading above these rows: each one names its workspace.
+  const name = await page.getByTestId('agents-current-ws').innerText();
+  await expect(rows(page).locator('.tr-proj')).toHaveText([name, name, name]);
 
-  // A session that needs you rises to the top and says so (not the one on
-  // screen: arrival opened the latest, and a raise you are watching is seen).
+  // Newest first. A session that needs you says so and keeps its place (not the
+  // one on screen: arrival opened the latest, and a raise you are watching is seen).
+  await expect(rows(page).locator('.tr-title')).toHaveText(['Inzaghi', 'Seedorf', 'Pirlo']);
   await page.evaluate(async (id) => {
     const path = '/src/lib/stores/workspace.svelte.ts';
     const { ws } = await import(/* @vite-ignore */ path);
     ws.markNeedsYou(id);
   }, ids.Pirlo);
-  await expect(rows(page).first()).toContainText('Pirlo');
   await expect(page.getByTestId(`agents-status-${ids.Pirlo}`)).toHaveText('Needs you');
+  await expect(rows(page).last()).toContainText('Pirlo');
 
   for (const s of ['light', 'dark'] as const) {
     await scheme(page, s);
@@ -93,10 +98,7 @@ test('All workspaces groups sessions by default and remembers the view', async (
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
   const show = page.getByTestId('agents-sort-toggle');
-  async function allWorkspaces() {
-    await show.click();
-    await page.getByRole('menuitemcheckbox', { name: 'All workspaces' }).click();
-  }
+  const allWorkspaces = () => showAll(page).click();
   async function groupBy(label: string) {
     await show.click();
     await page.getByRole('menuitemcheckbox', { name: `Group by ${label}` }).click();
@@ -478,7 +480,7 @@ test('a thread waiting on an approval or an MCP card needs you, and "Only what n
 
 // With every session working the live sessions ARE the list: no "Working"
 // fold with its own scroll under an empty list (design review B1).
-test('working sessions stay in the one list, needs you first', async ({ page }) => {
+test('working sessions stay in the one list, and by recent activity the waiting one leads', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
@@ -495,7 +497,189 @@ test('working sessions stay in the one list, needs you first', async ({ page }) 
     const { ws } = await import(/* @vite-ignore */ path);
     ws.markNeedsYou(id);
   }, ids.Pirlo);
+  await expect(page.getByTestId(`agents-status-${ids.Pirlo}`)).toHaveText('Needs you');
+  await expect(rows(page).last()).toContainText('Pirlo');
+  // "Recent activity" is the order that follows status; a reload keeps the choice.
+  await page.getByTestId('agents-sort-toggle').click();
+  await page.getByRole('menuitemcheckbox', { name: 'Sort: Recent activity' }).click();
   await expect(rows(page).first()).toContainText('Pirlo');
+  await page.reload();
+  await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
+  await expect(page.getByTestId('agents-sort-toggle')).toHaveAttribute('title', /Recent activity$/);
+});
+
+test('rows keep their place while an agent works and waits, in both scopes', async ({ page }) => {
+  const other = await seedWorkspace(ctx, base, 'Second row workspace');
+  for (const [workspace, title] of [[other, 'Other session'], ['scratch', 'Scratch shell']] as const) {
+    const r = await ctx.post(`${base}/api/v1/workspaces/${workspace}/sessions`, {
+      data: { kind: 'agent', provider: 'shell', title, cwd: '/tmp', meta: { origin: 'e2e' } },
+    });
+    expect(r.ok(), await r.text()).toBeTruthy();
+    ids[title] = (await r.json()).id as string;
+  }
+  // Only this test's events reach the page: a shell's own never race them.
+  const sockets: { send(frame: string): void }[] = [];
+  await page.routeWebSocket('**/ws/events*', socket => { sockets.push(socket); });
+  const send = (id: string, event: Record<string, string>) => {
+    for (const socket of sockets) socket.send(JSON.stringify({ session_id: id, workspace_id: wsId, ...event }));
+  };
+  const place = () => page.locator('[data-testid="agents-list"] .ai-row').evaluateAll(els => els.map(el =>
+    [el.querySelector<HTMLElement>('[data-testid^="agents-row-"]')!.dataset.testid, Math.round(el.getBoundingClientRect().top)]));
+  const order = () => rows(page).locator('.tr-title').allInnerTexts();
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`/#/agents/${ids.Inzaghi}`);
+    await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
+    await expect.poll(() => sockets.length).toBeGreaterThan(0);
+    const name = await page.getByTestId('agents-current-ws').innerText();
+    // The oldest session: any order by status or activity would lift it.
+    const target = page.getByTestId(`agents-row-${ids.Pirlo}`);
+    const status = page.getByTestId(`agents-status-${ids.Pirlo}`);
+    const needs = page.getByTestId('agents-count-needs');
+    const working = page.getByTestId('agents-count-working');
+    const pane = page.locator(`[data-pane-key][data-session="${ids.Inzaghi}"]`).first().getByTestId('pane-workspace');
+    const seen: string[][] = [];
+
+    for (const all of [false, true]) {
+      await (all ? showAll(page) : showThis(page)).click();
+      await expect(all ? showAll(page) : showThis(page)).toHaveAttribute('aria-pressed', 'true');
+      if (all) await expect(page.getByTestId(`agents-row-${ids['Other session']}`)).toBeAttached();
+      else await expect(page.getByTestId(`agents-row-${ids['Other session']}`)).toHaveCount(0);
+      send(ids.Pirlo, { type: 'session_attention', reason: 'prompt_closed' });
+      send(ids.Pirlo, { type: 'session_status', status: 'idle' });
+      await expect(status).toHaveText('Idle');
+      await expect(needs).toHaveText('0 needs you');
+      await expect(working).toHaveText('0 working');
+      await target.scrollIntoViewIfNeeded();
+      const before = await place();
+
+      send(ids.Pirlo, { type: 'session_status', status: 'working' });
+      await expect(status).toHaveText(/^Working/);
+      await expect(working).toHaveText('1 working');
+      expect(await place()).toEqual(before);
+      // The working row's workspace is on screen: its heading, or its own line.
+      const where = all ? page.getByTestId(`agents-workspace-${wsId}`) : target.locator('.tr-proj');
+      await expect(where).toBeInViewport();
+      await expect(where).toContainText(name);
+      if (all) await expect(pane).toHaveText(new RegExp(`${name}$`));
+      else {
+        await expect(pane).toHaveCount(0);
+        await expect(page.getByTestId(`agents-row-${ids['Scratch shell']}`).locator('.tr-proj')).toHaveText('No workspace');
+      }
+
+      send(ids.Pirlo, { type: 'session_status', status: 'idle' });
+      send(ids.Pirlo, { type: 'session_attention', reason: 'prompt_open' });
+      await expect(status).toHaveText('Needs you');
+      await expect(needs).toHaveText('1 needs you');
+      await expect(working).toHaveText('0 working');
+      expect(await place()).toEqual(before);
+      seen.push(await order());
+      if (SHOTS) for (const s of ['light', 'dark'] as const) { await scheme(page, s); await page.screenshot({ path: `${SHOTS}/agents-rows-${all ? 'all' : 'one'}-1440-${s}.png`, animations: 'disabled' }); }
+
+      // A count filters the list, and a second press brings every row back in place.
+      await needs.click();
+      await expect(needs).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.locator('[data-testid="agents-list"] .ai-row')).toHaveCount(1);
+      await working.click();
+      await expect(needs).toHaveAttribute('aria-pressed', 'false');
+      await expect(page.locator('[data-testid="agents-list"] .ai-row')).toHaveCount(0);
+      await expect(page.getByTestId('agents-match-count')).toHaveText(/^Only working · 0 of \d+ sessions$/);
+      await working.click();
+      await target.scrollIntoViewIfNeeded();
+      await expect.poll(place).toEqual(before);
+    }
+    expect(seen[1]).toEqual(seen[0]);
+    expect(seen[0]).toEqual(['Inzaghi', 'Seedorf', 'Pirlo']);
+  } finally {
+    await ctx.delete(`${base}/api/v1/sessions/${ids['Scratch shell']}`);
+  }
+});
+
+test('in Manual order a thread keeps its place when it works', async ({ page }) => {
+  const threads: string[] = [];
+  for (const title of ['Older chat', 'Newer chat']) {
+    const t = await ctx.post(`${base}/api/v1/workspaces/${wsId}/runtime-sessions`, { data: { provider: 'codex', cwd: '/tmp', title } });
+    expect(t.ok(), await t.text()).toBeTruthy();
+    threads.push((await t.json()).id as string);
+  }
+  const titles = () => rows(page).locator('.tr-title').allInnerTexts();
+  const manual = ['Inzaghi', 'Seedorf', 'Pirlo', 'Newer chat', 'Older chat'];
+  try {
+    await page.goto(`/#/agents/${ids.Inzaghi}`);
+    await expect(rows(page)).toHaveCount(5, { timeout: 20_000 });
+    await page.getByTestId('agents-sort-toggle').click();
+    await page.getByRole('menuitemcheckbox', { name: /^Sort: Manual order/ }).click();
+    await expect.poll(titles).toEqual(manual);
+
+    const active = async () => ((await (await ctx.get(`${base}/api/v1/workspaces/${wsId}/runtime-sessions`)).json()) as { id: string; last_active_at: string }[])
+      .sort((a, b) => (a.last_active_at < b.last_active_at ? 1 : -1))[0].id;
+    const p = await ctx.post(`${base}/api/v1/runtime-sessions/${threads[0]}/prompt`, { data: { text: 'hello' } });
+    expect(p.ok(), await p.text()).toBeTruthy();
+    await expect.poll(active).toBe(threads[0]);
+    await page.reload();
+    await expect(rows(page)).toHaveCount(5, { timeout: 20_000 });
+    expect(await titles()).toEqual(manual);
+  } finally {
+    for (const id of threads) await ctx.post(`${base}/api/v1/runtime-sessions/${id}/close`).catch(() => {});
+  }
+});
+
+test('a waiting Telegram session is counted, and its count shows it', async ({ page }) => {
+  const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/sessions`, {
+    data: { kind: 'agent', provider: 'shell', title: 'Telegram ticket', cwd: '/tmp', meta: { origin: 'e2e', source: 'channel', channel: 'telegram' } },
+  });
+  expect(r.ok(), await r.text()).toBeTruthy();
+  const ticket = (await r.json()).id as string;
+  const sockets: { send(frame: string): void }[] = [];
+  await page.routeWebSocket('**/ws/events*', socket => { sockets.push(socket); });
+  await page.goto(`/#/agents/${ids.Inzaghi}`);
+  await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
+  await expect(page.getByRole('region', { name: 'Telegram' })).toBeVisible();
+  await expect.poll(() => sockets.length).toBeGreaterThan(0);
+  const needs = page.getByTestId('agents-count-needs');
+  await expect(needs).toHaveText('0 needs you');
+  for (const socket of sockets) socket.send(JSON.stringify({ type: 'session_attention', session_id: ticket, workspace_id: wsId, reason: 'prompt_open' }));
+  await expect(needs).toHaveText('1 needs you');
+  // Its folded section opens while the filter is on: the row is what was counted.
+  await needs.click();
+  await expect(page.getByTestId(`agents-row-${ticket}`)).toBeVisible();
+  await expect(page.getByTestId('agents-match-count')).toHaveText('Only what needs you · 1 of 4 sessions');
+  await expect(page.getByText('No sessions match')).toHaveCount(0);
+  await needs.click();
+  await expect(page.getByTestId(`agents-row-${ticket}`)).toHaveCount(0);
+  await expect(rows(page)).toHaveCount(3);
+});
+
+test('a very narrow pane and a worker from another workspace still name their workspace', async ({ page }) => {
+  const other = await seedWorkspace(ctx, base, 'Worker workspace');
+  const workers: string[] = [];
+  for (const workspace of [wsId, other]) {
+    const r = await ctx.post(`${base}/api/v1/workspaces/${workspace}/sessions`, {
+      data: { kind: 'agent', provider: 'shell', title: 'Worker', cwd: '/tmp', meta: { origin: 'e2e', parent_session_id: ids.Pirlo } },
+    });
+    expect(r.ok(), await r.text()).toBeTruthy();
+    workers.push((await r.json()).id as string);
+  }
+  await page.goto(`/#/agents/${ids.Inzaghi}`);
+  await expect(rows(page)).toHaveCount(4, { timeout: 20_000 });
+  const name = await page.getByTestId('agents-current-ws').innerText();
+  const pane = page.locator(`[data-pane-key][data-session="${ids.Inzaghi}"]`).first();
+  const title = pane.locator('.pane-title');
+  await expect(title).not.toHaveAttribute('title', /Workspace:/);
+  await showAll(page).click();
+  await expect(pane.getByTestId('pane-workspace')).toBeVisible();
+  await pane.evaluate(el => { el.style.flex = 'none'; el.style.width = '190px'; });
+  await expect(pane.getByTestId('pane-workspace')).toBeHidden();
+  await expect(title).toHaveAttribute('title', new RegExp(`Workspace: ${name}`));
+
+  // Nested rows name a workspace only when it is not their parent's.
+  await page.getByTestId('agents-sort-toggle').click();
+  await page.getByRole('menuitemcheckbox', { name: 'Group by None' }).click();
+  await expect(page.getByTestId(`agents-row-${workers[1]}`)).toContainText('Worker workspace');
+  await expect(page.getByTestId(`agents-row-${workers[1]}`)).toHaveClass(/child/);
+  await expect(page.getByTestId(`agents-row-${workers[0]}`)).toHaveClass(/child/);
+  await expect(page.getByTestId(`agents-row-${workers[0]}`)).not.toContainText(name);
+  if (SHOTS) for (const s of ['light', 'dark'] as const) { await scheme(page, s); await page.getByTestId('agents-inbox').screenshot({ path: `${SHOTS}/agents-worker-workspace-${s}.png`, animations: 'disabled' }); }
 });
 
 test('a live prompt stays visible on the selected agent and clears when dismissed', async ({ page }) => {
@@ -560,8 +744,7 @@ test('a thread in another workspace opens as an Agents pane, with a shortcut to 
   const id = (await created.json()).id as string;
   try {
     await page.goto('/#/agents');
-    await page.getByTestId('agents-sort-toggle').click();
-    await page.getByRole('menuitemcheckbox', { name: 'All workspaces' }).click();
+    await showAll(page).click();
     const row = page.getByTestId(`agents-row-${id}`);
     await row.click();
     await expect(page.getByTestId(`thread-pane-${id}`)).toBeVisible();
@@ -1072,7 +1255,7 @@ test('inbox keyboard follows visible groups and scrolls to both ends of a long l
     await page.getByTestId('agents-sort-toggle').press('Enter');
     await page.getByRole('menuitemcheckbox', { name, exact: true }).press('Enter');
   };
-  await toggle('All workspaces');
+  await showAll(page).press('Enter');
   const fold = page.getByTestId(`agents-workspace-${wsId}`);
   await fold.press('ArrowLeft');
   await expect(rows(page)).toHaveCount(0);

@@ -8,10 +8,10 @@ function tab(getAnalysis: (id:string)=>Promise<unknown>) {
   const product = {selectedId:'S', getAnalysis, captureSelection:()=>()=>true,
     analyze:async()=>({id:'new'}), loadAnalyses:async()=>{}, analyses:[{id:'old'}]};
   return componentFunctions(new URL('../src/modules/product/AnalysisTab.svelte',import.meta.url),
-    ['pollOnce','clearPoll','isTerminal','selectHistory','selectRun','startPolling','runAnalysis','loadHistory'], {
-      activeId:'old',activeDetail:detail('old','done'),detailLoading:false,detailError:null,viewGeneration:0,
+    ['pollOnce','clearPoll','isTerminal','selectRun','startPolling','runAnalysis','loadHistory'], {
+      activeId:'old',picked:false,newerId:null,activeDetail:detail('old','done'),detailLoading:false,detailError:null,viewGeneration:0,
       readSequence:0, pollTimer:null,polling:false,pollStartedAt:0,pollFailures:0,lastPollError:null,pollStopped:null,
-      POLL_INTERVAL_MS:3000,POLL_MAX_MS:300000, liveQuery(){return {stop(){}};}, pageLiveQuery(){return {stop(){}};}, isPageActive:()=>true,
+      newestRun:(rows:unknown[])=>rows[0], POLL_INTERVAL_MS:3000,POLL_MAX_MS:300000, liveQuery(){return {stop(){}};}, pageLiveQuery(){return {stop(){}};}, isPageActive:()=>true,
       running:false,canRun:true,lenses:[],focusText:'',summarizerProvider:'model', product, loadErrorText:String,
       historyLoaded:false,loadingHistory:false,historyError:null,toastError:(_:string,e:unknown)=>{throw e;},
     });

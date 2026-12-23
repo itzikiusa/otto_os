@@ -64,6 +64,8 @@ mod k8s_backfill_budget;
 mod k8s_monitor_clickhouse;
 #[path = "live_resources.rs"]
 mod live_resources;
+#[path = "live_work.rs"]
+mod live_work;
 #[path = "mcp_auto_approve.rs"]
 mod mcp_auto_approve;
 #[path = "mcp_db_execute.rs"]

@@ -405,6 +405,13 @@
     openId: () => (vault.current ? String(vault.current.id) : null),
     onOpenDeleted: () => { goneVault = vault.current?.name ?? ''; },
   });
+  // A docs or refine run started, stopped or cleared elsewhere (another window,
+  // MCP): the header chip and the runs list. The store polls an active run itself.
+  useResourceSync({
+    kinds: ['vault_docs_run'],
+    workspaceId: () => ws.current?.id,
+    refetch: () => vault.refreshDocsRuns(),
+  });
   $effect(() => {
     const parts = router.parts;
     if (vault.vaults.length && parseVaultDeepLink(parts)) untrack(() => {

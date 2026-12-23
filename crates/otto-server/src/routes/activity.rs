@@ -231,7 +231,7 @@ pub async fn claude_ingest(
         .unwrap_or("")
         .to_string();
     // Turn boundaries feed the sidebar's working / idle (status_classify).
-    ctx.manager.note_claude_hook(&sid, &event_name);
+    ctx.manager.note_claude_hook(&sid, &payload);
     let norm = normalize_claude(&payload);
     if norm.tasks.is_none() && norm.task_op.is_none() && norm.trail.is_none() {
         return StatusCode::NO_CONTENT;

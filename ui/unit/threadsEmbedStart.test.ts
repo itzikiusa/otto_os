@@ -117,13 +117,13 @@ test('findByOrigin: this origin only, never a linked thread, an open one before 
 test('start composer: an embed offers only installed agents that run a thread, and starts on the default', () => {
   const sc = loadSource(new URL('../src/modules/threads/startComposer.ts', import.meta.url), {});
   const runtime = (p: string) => p !== 'shell' && p !== 'aider';
-  const ready = (p: string) => p !== 'gemini';
-  const all = ['claude', 'claudework', 'codex', 'gemini', 'aider', 'shell'];
+  const ready = (p: string) => p !== 'muse';
+  const all = ['claude', 'claudework', 'codex', 'muse', 'aider', 'shell'];
   assert.deepEqual(sc.startHarnesses(all, true, runtime, ready), ['claude', 'claudework', 'codex']);
   assert.deepEqual(Array.from(sc.startHarnesses(all, false, runtime, ready)), all); // Threads: every harness
   assert.equal(sc.initialProvider(['claude', 'claudework'], 'claudework', ready), 'claudework'); // a custom default is kept
-  assert.equal(sc.initialProvider(['claude', 'codex'], 'gemini', ready), 'claude'); // not offered: first ready
-  assert.equal(sc.initialProvider(['gemini', 'codex'], 'gemini', ready), 'codex'); // offered but not installed
+  assert.equal(sc.initialProvider(['claude', 'codex'], 'muse', ready), 'claude'); // not offered: first ready
+  assert.equal(sc.initialProvider(['muse', 'codex'], 'muse', ready), 'codex'); // offered but not installed
   assert.equal(sc.initialProvider([], 'claude', ready), ''); // none: the embed says what to set up
   // Every access mode has words, and they rank from supervised to full.
   assert.deepEqual(Object.keys(sc.ACCESS_HINT).sort(), ['approval-required', 'auto-accept-edits', 'full-access']);
@@ -135,7 +135,7 @@ test('the start composer remembers the last agent per scope, only while it is st
   const sc = loadSource(new URL('../src/lib/startPick.ts', import.meta.url), {});
   const mem = new Map<string, string>();
   const store = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v) };
-  const ready = (p: string) => p !== 'gemini';
+  const ready = (p: string) => p !== 'muse';
   sc.writeStartPick(store, 'threads:w1', { provider: 'codex', model: 'gpt-5', effort: 'high' });
   sc.writeStartPick(store, 'embed:pr-agent', { provider: 'claudework', model: null, effort: null });
   assert.deepEqual({ ...sc.readStartPick(store, 'threads:w1', ['claude', 'codex'], ready) }, { provider: 'codex', model: 'gpt-5', effort: 'high' });
@@ -144,8 +144,8 @@ test('the start composer remembers the last agent per scope, only while it is st
   assert.equal(sc.readStartPick(store, 'embed:pr-agent', ['claude', 'claudework'], ready).provider, 'claudework');
   // No longer offered or installed: the default applies.
   assert.equal(sc.readStartPick(store, 'threads:w1', ['claude'], ready), null);
-  sc.writeStartPick(store, 'threads:w3', { provider: 'gemini', model: null, effort: null });
-  assert.equal(sc.readStartPick(store, 'threads:w3', ['gemini'], ready), null);
+  sc.writeStartPick(store, 'threads:w3', { provider: 'muse', model: null, effort: null });
+  assert.equal(sc.readStartPick(store, 'threads:w3', ['muse'], ready), null);
   // Garbage, blocked storage: no pick, never a throw. Access is never part of it.
   mem.set(sc.startPickKey('threads:w4'), '{not json');
   assert.equal(sc.readStartPick(store, 'threads:w4', ['codex'], ready), null);

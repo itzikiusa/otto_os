@@ -15,6 +15,8 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const LoopCards = lazyComponent(() => import('./LoopCards.svelte'));
   const LoopDetailLazy = lazyComponent(() => import('./LoopDetail.svelte'));
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { untrack } from 'svelte';
   import { router } from '../../lib/router.svelte';
 
@@ -36,10 +38,12 @@
     const was = viewWs;
     viewWs = id;
     if (was === null) return;
-    untrack(() => {
-      if (selectedId) back();
-    });
+    untrack(switched);
   });
+  function switched(): void {
+    gone = false;
+    if (selectedId) back();
+  }
 
   const list = $derived(loops.list);
 
@@ -47,6 +51,7 @@
     // LoopDetail owns loading its own detail so opening a loop never fires a
     // duplicate GET /goal-loops/{id} (Codex UX #141).
     selectedId = id;
+    gone = false;
   }
   // The history is read-only and Delete already drops the row locally: no refetch.
   function back(loopId = selectedId): void {
@@ -55,6 +60,23 @@
     selectedId = null;
     loops.closeDetail();
   }
+
+  // A history deleted or continued in another window: the list follows, and the
+  // open loop, once it is gone, returns to the list with a notice.
+  let gone = $state(false);
+  function deletedElsewhere(): void {
+    back();
+    gone = true;
+  }
+  useResourceSync({
+    kinds: ['goal_loop'],
+    workspaceId: () => ws.currentId,
+    refetch: () => (ws.currentId ? Promise.all([loops.refreshList(ws.currentId), loops.refreshDetail()]) : undefined),
+    openId: () => selectedId,
+    // Only this workspace's list can say its loop is gone (a pasted link may open another's).
+    has: (id) => loops.listWs !== ws.currentId || loops.detail?.loop.id !== id || loops.detail.loop.workspace_id !== ws.currentId || loops.list.some((l) => l.id === id),
+    onOpenDeleted: deletedElsewhere,
+  });
 
   // Agent UI control (lib/uiCommands/loops.ts) opens a loop's detail here.
   $effect(() => loopsPagePort.bind({ open, selectedId: () => selectedId }));
@@ -95,6 +117,9 @@
       {/snippet}
     </PageHeader>
     <PageBody>
+    {#if gone}
+      <Notice title="History deleted" ondismiss={() => (gone = false)} dismissLabel="Dismiss the deleted-history notice">The goal loop you had open was deleted from another window or device, so it was closed.</Notice>
+    {/if}
     {#if !ws.currentId}
       <EmptyState variant="page" icon="refresh" title="No workspace" body="Older goal loops belong to a workspace." />
     {:else}

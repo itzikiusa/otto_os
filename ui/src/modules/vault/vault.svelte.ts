@@ -26,7 +26,8 @@ import {
   listVaults, okfIndexes, okfValidate, patchVault, renameVaultPath, rescanVault,
   vaultBacklinks, vaultDir, vaultNote, vaultSearch, vaultStatus, vaultSwitcher, vaultTags, writeVaultNote,
 } from '../../lib/api/vault';
-import { ApiError, authedBlobUrl, authedResponse } from '../../lib/api/client';
+import { ApiError } from '../../lib/api/client';
+import { dropFileUpdate, readVaultFile, showFileRead, takeFileRead, type VaultFileRead } from './vaultFileRead';
 import type {
   OkfReport, Vault, VaultBacklink, VaultDirEntry, VaultDocsRun, VaultNote,
   VaultSearchHit, VaultStatus, VaultSwitchHit, VaultTagCount,
@@ -49,11 +50,6 @@ export interface VaultTab {
   path: string;
 }
 
-/** Text files bigger than this lose the rich views (pretty JSON, OpenAPI,
- * syntax highlight) and render in the virtualized plain-text viewer instead. */
-export const RICH_TEXT_MAX = 2_000_000;
-/** Absolute ceiling for loading a text file into the webview at all (10 MB). */
-const MAX_TEXT_FILE = 10_000_000;
 const SEARCH_PAGE_SIZE = 50;
 
 /** A row of the flattened, lazily-loaded file tree. */
@@ -140,6 +136,7 @@ class VaultStore {
   fileSize = $state(0);
   fileLoading = $state(false);
   fileError = $state('');
+  fileUpdate = $state.raw<VaultFileRead | null>(null); // a newer HTML page or PDF: shown when the reader asks
 
   // Search / tags panels.
   searchQuery = $state('');
@@ -243,6 +240,7 @@ class VaultStore {
   okfBusy = $state(false);
 
   private fileLoadSeq = 0;
+  fileEtag: string | null = null; private fileSeen: string | null = null; // the bytes shown; the index generation they were read at
   private noteLoadSeq = 0;
   private openingPath = '';
   get noteNavigationVersion(): number { return this.noteLoadSeq; }
@@ -338,6 +336,7 @@ class VaultStore {
       // index moved, which is what an agent writing into the vault does.
       const before = this.status;
       await this.refreshStatus();
+      void this.refreshOpenFile();
       if (this.activeDocsRuns.length || this.status !== before) await this.refreshDocsRuns();
     }, { ms: 5000, immediate: false });
     if (typeof window !== 'undefined') window.addEventListener('pagehide', this.onPageHide);
@@ -901,8 +900,9 @@ class VaultStore {
 
   private clearFileView(): void {
     if (this.fileBlobUrl) URL.revokeObjectURL(this.fileBlobUrl);
+    dropFileUpdate(this);
     this.filePath = null; this.fileText = null; this.fileBlobUrl = null;
-    this.fileSize = 0; this.fileError = ''; this.fileLoading = false;
+    this.fileSize = 0; this.fileError = ''; this.fileLoading = false; this.fileEtag = this.fileSeen = null;
   }
 
   private async loadFile(path: string): Promise<void> {
@@ -911,28 +911,27 @@ class VaultStore {
     const current = () => this.fileLoadSeq === seq && this.current?.id === vaultId && this.filePath === path;
     this.clearFileView();
     this.filePath = path; this.fileLoading = true; this.centerMode = 'file';
-    try {
-      const asset = assetPath(this.wsId, vaultId, path);
-      if (/\.(png|jpe?g|gif|webp|svg|avif|bmp|ico|pdf)$/i.test(path)) {
-        const url = await authedBlobUrl(asset);
-        if (!current()) { URL.revokeObjectURL(url); return; }
-        this.fileBlobUrl = url;
-      } else {
-        const resp = await authedResponse(asset);
-        if (!current()) { void resp.body?.cancel(); return; }
-        const contentLen = Number(resp.headers.get('content-length') ?? 0);
-        if (Number.isFinite(contentLen) && contentLen > MAX_TEXT_FILE) {
-          this.fileSize = contentLen; this.fileError = `File is too large to display (${(contentLen / 1024 / 1024).toFixed(1)} MB)`;
-          void resp.body?.cancel(); return;
-        }
-        const text = await resp.text();
-        if (!current()) return;
-        this.fileSize = text.length;
-        if (text.length > MAX_TEXT_FILE) this.fileError = `File is too large to display (${(text.length / 1024 / 1024).toFixed(1)} MB)`;
-        else this.fileText = text;
-      }
-    } catch (e) { if (current()) this.fileError = msg(e); }
+    try { await this.readFile(path, vaultId, current); }
+    catch (e) { if (current()) this.fileError = msg(e); }
     finally { if (current()) this.fileLoading = false; }
+  }
+
+  /** Read the open file; what is shown is replaced once it is whole (a framed one: `fileUpdate`). */
+  private async readFile(path: string, vaultId: number, current: () => boolean): Promise<void> {
+    const seen = this.status?.generation ?? null;
+    const read = await readVaultFile(assetPath(this.wsId, vaultId, path), path, this.fileUpdate?.etag ?? this.fileEtag, current);
+    if (read) this.fileSeen = seen;
+    if (read && read !== 'same') takeFileRead(this, path, read);
+  }
+  showFileUpdate(): void { if (this.fileUpdate) showFileRead(this, this.fileUpdate); }
+
+  /** The index moved (any file) since the open file was read: read it again behind what is shown; a failed read keeps it and is tried again. */
+  async refreshOpenFile(): Promise<void> {
+    const path = this.filePath, vaultId = this.current?.id, now = this.status?.generation;
+    if (!path || vaultId == null || this.centerMode !== 'file' || this.fileLoading || !now || now === this.fileSeen) return;
+    const seq = ++this.fileLoadSeq;
+    await this.readFile(path, vaultId, () => this.fileLoadSeq === seq && this.current?.id === vaultId && this.filePath === path)
+      .catch((e) => { if (e instanceof ApiError && e.status === 404) this.fileSeen = now; }); // deleted: ask again after the next change
   }
 
   async reloadBacklinks(): Promise<void> {

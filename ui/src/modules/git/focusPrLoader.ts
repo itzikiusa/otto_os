@@ -39,7 +39,7 @@ export async function fetchFocusPrs(opts: {
   isStale: () => boolean;
   bgGet: <T>(path: string, signal?: AbortSignal) => Promise<T>;
   onIncremental: (rows: FocusPrRow[], errors: number) => void;
-}): Promise<{ rows: FocusPrRow[]; errors: number } | null> {
+}): Promise<{ rows: FocusPrRow[]; errors: number; stale?: boolean } | null> {
   const { candidates, force, signal, isStale, bgGet, onIncremental } = opts;
   if (candidates.length === 0) return { rows: [], errors: 0 };
 
@@ -47,7 +47,7 @@ export async function fetchFocusPrs(opts: {
     const resp = await bgGet<FocusPrsResp>(`/git/focus/prs${force ? '?fresh=true' : ''}`, signal);
     if (isStale()) return null;
     if (resp && Array.isArray(resp.rows)) {
-      return { rows: sortRows(resp.rows), errors: resp.errors ?? 0 };
+      return { rows: sortRows(resp.rows), errors: resp.errors ?? 0, stale: resp.stale };
     }
   } catch (e) {
     if (isStale()) return null;

@@ -16,6 +16,7 @@
   import { plural } from '../../../lib/plural';
   import { router } from '../../../lib/router.svelte';
   import { agentRunsWorking } from '../../../lib/stores/agentRunsWorking.svelte';
+  import { runtimeWorking } from '../../../lib/stores/runtimeWorking.svelte';
   import { git } from '../../../lib/stores/git.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
@@ -44,9 +45,9 @@
     };
   });
 
-  const working = $derived(ws.workingCount + agentRunsWorking.count);
+  const working = $derived(ws.workingCount + ws.threadsWorkingCount + agentRunsWorking.countBeside(runtimeWorking.list(ws.needsYou)));
   function showNeedsYou(): void {
-    ws.needsYouFilter = true;
+    ws.statusFilter = 'needs';
     router.go('agents');
   }
 

@@ -1,4 +1,4 @@
-//! LIVE: the INSTALLED ACP CLIs (gemini, agy, grok, opencode, muse) through
+//! LIVE: the INSTALLED ACP CLIs (agy, grok, opencode, muse) through
 //! the real `AgentRuntime` and each one's real `AcpFlavor` — handshake with
 //! a probe MCP server in `mcpServers`, one turn that runs a command (a
 //! permission round-trip under approval-required) and calls the probe's tool,
@@ -408,32 +408,6 @@ async fn muse_live_cancel_and_resume() {
     let live = start(RuntimeProvider::Muse, || AcpDriver::muse("muse"), ASK).await;
     live.ready(1).await;
     live.cancel_and_resume(0).await;
-}
-
-/// Gemini CLI 0.43 refuses `session/new` for a personal Google account
-/// ("This client is no longer supported for Gemini Code Assist for
-/// individuals"): the thread must carry the CLI's own words, not a generic
-/// sign-in failure. No turn is spent.
-#[tokio::test]
-#[ignore = "needs the real gemini CLI"]
-async fn gemini_live_handshake() {
-    let live = start(RuntimeProvider::Gemini, || AcpDriver::gemini("gemini"), ASK).await;
-    let _ = live.rt.prompt(&live.s.id, "hi").await;
-    let fin = live.host.wait_n(|e| terminal(e).is_some(), 1).await;
-    let RuntimeEventBody::TurnTerminal {
-        status, failure, ..
-    } = fin.body
-    else {
-        unreachable!()
-    };
-    println!("gemini: {status:?} {failure:?}");
-    match failure {
-        Some(f) if f.message.contains("no longer supported") => {}
-        // A signed-in account the CLI still serves: a normal turn.
-        None => assert_eq!(status, TurnTerminalStatus::Completed),
-        Some(f) => panic!("unexpected failure: {f:?}"),
-    }
-    live.rt.close(&live.s.id).await.unwrap();
 }
 
 /// No turn spent: handshake, the agent's slash commands reach the thread

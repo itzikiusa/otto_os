@@ -92,7 +92,7 @@ export function addTarget(list: readonly AskChildTarget[], t: AskChildTarget): A
 
 /** `effort` when the agent takes it, else null: switching to another
  *  provider must never carry a level it refuses (a 400 that fails the whole
- *  ask — Gemini takes none, Codex no `max`). */
+ *  ask — Grok takes no `max`). */
 export function clampEffort(effort: string | null | undefined, levels: readonly string[]): string | null {
   return effort && levels.includes(effort) ? effort : null;
 }

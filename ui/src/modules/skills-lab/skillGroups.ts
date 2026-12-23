@@ -91,6 +91,15 @@ export function sourceLabel(s: VariantSource): string {
 
 export const bodyKey = (source: VariantSource, name: string): string => `${source}:${name}`;
 
+/** Keys of the bodies whose file on disk changed between two provider lists. */
+export function changedBodies(before: readonly ProviderLike[], next: readonly ProviderLike[]): string[] {
+  const now = new Map(next.map((p) => [bodyKey(p.provider, p.name), p.body_hash]));
+  return before
+    .map((p) => ({ key: bodyKey(p.provider, p.name), hash: p.body_hash }))
+    .filter((p) => now.get(p.key) !== p.hash)
+    .map((p) => p.key);
+}
+
 /** Normalise a SKILL.md for comparison: line endings, trailing space, edges. */
 export function normalizeBody(s: string): string {
   return s

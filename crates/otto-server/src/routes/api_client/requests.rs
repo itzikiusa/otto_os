@@ -148,6 +148,12 @@ pub async fn update_request(
     let repo = repo(&ctx);
     let existing = repo.get_request(&id).await?;
     require_ws_role(&ctx, &user, &existing.workspace_id, WorkspaceRole::Editor).await?;
+    // An edit of an older version stops here, before a Keychain write; the
+    // UPDATE checks once more, against a writer that doesn't take the guard.
+    let expected = req.expected_updated_at;
+    if expected.is_some_and(|v| v != existing.updated_at) {
+        return Err(otto_state::stale_request().into());
+    }
     // Only a CHANGED collection is validated, so an unrelated edit of a
     // legacy row still saves; filed into another workspace's collection,
     // the request moves to that workspace with it.
@@ -207,7 +213,7 @@ pub async fn update_request(
     req.auth = auth_row.clone();
     let mut new = req_to_new(&home, req, existing.position, extras);
     new.auth = auth_row;
-    let updated = match repo.update_request(&id, new).await {
+    let updated = match repo.update_request_from(&id, new, expected).await {
         Ok(updated) => updated,
         Err(error) => {
             if let Some(prev) = rollback_blob {

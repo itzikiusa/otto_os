@@ -3684,7 +3684,7 @@ fn apply_step_with_activity(
     }
 }
 
-/// Poll the driver's off-lock sideband session log (`agy`, `grok`, `gemini`,
+/// Poll the driver's off-lock sideband session log (`agy`, `grok`,
 /// `opencode`, or `OTTO_ACP_SIDEBAND_FILE`) and feed any new step payload into
 /// [`StructuredDriver::on_sideband`]. Returns `true` when unread data remains.
 async fn poll_driver_sideband(inner: &Inner, live: &Live, expected_epoch: Option<u64>) -> bool {

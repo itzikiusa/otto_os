@@ -145,7 +145,7 @@ h2 { font-size: 20px; font-weight: 600; color: #0f172a; margin-top: 48px; margin
   ...behavioral sections...
 </section>
 <section id="view-agy" class="provider-view">
-  <div class="provider-banner basic">No agy/gemini sessions found this period (transcript path unconfirmed).</div>
+  <div class="provider-banner basic">No Antigravity (agy) sessions found this period (transcript path unconfirmed).</div>
 </section>
 ```
 

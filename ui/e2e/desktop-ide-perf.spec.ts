@@ -93,7 +93,7 @@ function countRuntimeAgentProcs(daemonPid: number): number {
     for (let d = 0, cur = pid; d < 32 && cur > 1; d++) { if (cur === daemonPid) return true; cur = ppidMap.get(cur) ?? 0; }
     return false;
   };
-  return rows.filter((m) => isDesc(Number(m[1])) && /otto-fake-|fake-agent-bin\/(claude|codex|gemini)/.test(m[3])).length;
+  return rows.filter((m) => isDesc(Number(m[1])) && /otto-fake-|fake-agent-bin\/(claude|codex)/.test(m[3])).length;
 }
 
 async function sampleResources(daemonPid: number, gapMs = 700): Promise<ResourceSample> {

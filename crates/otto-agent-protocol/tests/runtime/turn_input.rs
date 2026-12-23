@@ -316,66 +316,65 @@ async fn queued_first_message_keeps_its_preference_across_restart_after_a_slash_
 }
 
 #[tokio::test]
-async fn workspace_flag_matches_the_separate_acp_block_for_each_eligible_provider() {
-    for provider in [RuntimeProvider::Gemini, RuntimeProvider::Muse] {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().to_str().unwrap();
-        let mut host = teaching_host(cwd);
-        Arc::get_mut(&mut host).unwrap().settings = json!({"context":{
-            "thread_context_providers":[provider.as_str()], "goal_md":"CURATED_WORKSPACE_FIXTURE"
-        }});
-        let rt = runtime(&pool().await, &host, RuntimeConfig::default());
-        let id = create_as(&rt, cwd, provider).await.id;
-        for (text, background) in [
-            ("/inspect-workspace command", false),
-            ("inspect-workspace first", true),
-            ("inspect-workspace follow-up", false),
-        ] {
-            let (turn, input) = sent(
-                &rt,
-                &host,
-                &id,
-                json!({
-                    "text":text, "skip_delegation_instructions":true
-                }),
-            )
-            .await;
-            let received = answer_of(&host, &turn);
-            assert!(
-                received.contains(&format!("{text} shared={background}")),
-                "{received}"
-            );
-            let mut expected = json!({"provider":provider,"access_mode":"approval-required"});
-            if background {
-                expected["workspace_text"] = json!(true);
-            }
-            assert_eq!(input, expected);
-        }
-        let (_, path) = sent(
+async fn workspace_flag_matches_the_separate_acp_block_for_the_eligible_provider() {
+    let provider = RuntimeProvider::Muse;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut host = teaching_host(cwd);
+    Arc::get_mut(&mut host).unwrap().settings = json!({"context":{
+        "thread_context_providers":[provider.as_str()], "goal_md":"CURATED_WORKSPACE_FIXTURE"
+    }});
+    let rt = runtime(&pool().await, &host, RuntimeConfig::default());
+    let id = create_as(&rt, cwd, provider).await.id;
+    for (text, background) in [
+        ("/inspect-workspace command", false),
+        ("inspect-workspace first", true),
+        ("inspect-workspace follow-up", false),
+    ] {
+        let (turn, input) = sent(
             &rt,
             &host,
             &id,
             json!({
-                "text":"/Users/me/file.rs needs review", "fresh_context":true,
-                "skip_delegation_instructions":true
+                "text":text, "skip_delegation_instructions":true
             }),
         )
         .await;
-        assert_eq!(
-            path,
-            json!({"provider":provider, "access_mode":"approval-required", "workspace_text":true})
+        let received = answer_of(&host, &turn);
+        assert!(
+            received.contains(&format!("{text} shared={background}")),
+            "{received}"
         );
-        let (turn, _) = sent(
-            &rt,
-            &host,
-            &id,
-            json!({"text":"inspect-workspace after-path"}),
-        )
-        .await;
-        assert!(answer_of(&host, &turn).contains("inspect-workspace after-path shared=false"));
-        assert!(!serde_json::to_string(&host.all())
-            .unwrap()
-            .contains("CURATED_WORKSPACE_FIXTURE"));
-        rt.shutdown().await;
+        let mut expected = json!({"provider":provider,"access_mode":"approval-required"});
+        if background {
+            expected["workspace_text"] = json!(true);
+        }
+        assert_eq!(input, expected);
     }
+    let (_, path) = sent(
+        &rt,
+        &host,
+        &id,
+        json!({
+            "text":"/Users/me/file.rs needs review", "fresh_context":true,
+            "skip_delegation_instructions":true
+        }),
+    )
+    .await;
+    assert_eq!(
+        path,
+        json!({"provider":provider, "access_mode":"approval-required", "workspace_text":true})
+    );
+    let (turn, _) = sent(
+        &rt,
+        &host,
+        &id,
+        json!({"text":"inspect-workspace after-path"}),
+    )
+    .await;
+    assert!(answer_of(&host, &turn).contains("inspect-workspace after-path shared=false"));
+    assert!(!serde_json::to_string(&host.all())
+        .unwrap()
+        .contains("CURATED_WORKSPACE_FIXTURE"));
+    rt.shutdown().await;
 }

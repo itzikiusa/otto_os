@@ -14,10 +14,12 @@
   import { plural } from '../../lib/plural';
   import Notice from '../../lib/components/Notice.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { toasts } from '../../lib/toast.svelte';
   import { gitDensity } from './gitDensity.svelte';
   import { remoteHost } from './gitUiHelpers';
+  import { removeRepo } from './repoMenu';
   import { recentOverview } from '../../lib/api/gitOverview';
   import { prefetchFirstPage } from './graph/graphData.svelte';
   import { untrack } from 'svelte';
@@ -347,11 +349,15 @@
       <LoadState
         what={repo.name}
         variant="page"
-        error={`${statusError} If the folder moved or was deleted, remove the repository from the Git page and add it again.`}
+        error={`${statusError} If the folder moved or was deleted, remove the repository and add it again.`}
         empty
         loading={statusLoading}
         onretry={() => loadStatus(repo.id, true)}
-      />
+      >
+        {#snippet errorActions()}
+          <button type="button" class="btn danger" onclick={() => void removeRepo(repo)}><Icon name="trash" size={13} /> Remove from Otto…</button>
+        {/snippet}
+      </LoadState>
     {:else}
       <Skeleton rows={5} height={36} label="repository status" />
     {/if}

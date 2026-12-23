@@ -13,6 +13,8 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
+  import { cueSource } from '../../lib/liveCues';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
     reviewId: string;
@@ -26,6 +28,7 @@
   let exporting = $state(false);
   let exportedMd = $state('');
   let loadGeneration = 0;
+  let followSeq = 0;
 
   $effect(() => {
     void load(reviewId);
@@ -47,6 +50,25 @@
     } finally {
       if (generation === loadGeneration) loading = false;
     }
+  }
+
+  // A finding triaged, or a repo rule switched, in another window. The exported
+  // snapshot stays as exported; a failed background read keeps the pack.
+  useResourceSync({
+    kinds: ['workspace_context'],
+    source: cueSource({ finding_updated: (ev) => (ev.review_id === reviewId ? 'workspace_context' : null) }),
+    refetch: () => follow(reviewId),
+  });
+  async function follow(rid: string): Promise<void> {
+    if (loading) return;
+    const generation = loadGeneration;
+    const seq = ++followSeq;
+    try {
+      const result = await getProofPack(rid);
+      if (generation !== loadGeneration || seq !== followSeq) return;
+      pack = result;
+      loadErr = '';
+    } catch { /* the next change or Retry reads it again */ }
   }
 
   async function doExport(): Promise<void> {

@@ -55,9 +55,7 @@ impl SessionManager {
             .unwrap_or_else(|| session.provider.clone());
         // A shell (a Threads terminal dock too) or a CLI Otto doesn't know
         // takes no servers: nothing to resolve, write, or report as skipped.
-        let takes_mcp = [
-            "claude", "muse", "opencode", "agy", "gemini", "grok", "codex", "pi",
-        ];
+        let takes_mcp = ["claude", "muse", "opencode", "agy", "grok", "codex", "pi"];
         if !takes_mcp.contains(&cli_family.as_str()) {
             return Vec::new();
         }
@@ -149,13 +147,6 @@ impl SessionManager {
                     Vec::new()
                 })
             });
-            // Gemini reads no `.mcp.json` either: its project settings.
-            let gemini_names = (provider == "gemini").then(|| {
-                crate::mcp::reconcile_managed_servers_gemini(&cwd, &cfg).unwrap_or_else(|e| {
-                    tracing::warn!(session = %sid, cwd = %cwd, "reconcile gemini MCP config: {e}");
-                    Vec::new()
-                })
-            });
             // Terminal Muse reads the workspace `.mcp.json` above (its `otto`
             // entry forwards the bridge env by name, which Muse requires);
             // opencode is unverified. Their Threads sessions get the full set
@@ -164,18 +155,17 @@ impl SessionManager {
                 ("grok", Some(users)) => Some(crate::mcp::reconcile_user_servers_grok(&cwd, users)),
                 _ => None,
             };
-            (mcp_json_names, agy_names.or(gemini_names), grok)
+            (mcp_json_names, agy_names, grok)
         })
         .await;
-        // `own_names`: agy's or Gemini's own file (each reads no `.mcp.json`).
-        let (mcp_json_names, own_names, grok_result) = reconciled.unwrap_or_else(|e| {
+        let (mcp_json_names, agy_names, grok_result) = reconciled.unwrap_or_else(|e| {
             tracing::warn!(session = %session.id, "MCP launcher reconcile task failed: {e}");
             (Vec::new(), None, None)
         });
         let mut launch_args = Vec::new();
         let delivered: Vec<String> = match cli_family.as_str() {
-            // agy and Gemini never read `.mcp.json` — same set, their own file.
-            "agy" | "gemini" => own_names.unwrap_or_default(),
+            // agy never reads `.mcp.json` — same set, its own file.
+            "agy" => agy_names.unwrap_or_default(),
             // grok: `otto` via `enable_otto_tools_grok` (at token mint), user
             // tables here; no browser entry. Unknown user set → leave its
             // tables alone (preserved, but not claimed in the snapshot).
@@ -305,19 +295,21 @@ impl SessionManager {
             self.runtime_mcp.insert(session.id.clone(), status);
             return launch_args;
         }
-        if let Err(e) = self
-            .repo
-            .merge_meta(
-                &session.id,
-                &serde_json::json!({
-                    "mcp_servers": delivered,
-                    "mcp_skipped": skipped,
-                    "mcp_servers_error": lookup_error,
-                }),
-            )
-            .await
-        {
-            tracing::warn!(session = %session.id, "record MCP server snapshot: {e}");
+        let snapshot = serde_json::json!({
+            "mcp_servers": delivered,
+            "mcp_skipped": skipped,
+            "mcp_servers_error": lookup_error,
+        });
+        let changed = ["mcp_servers", "mcp_skipped", "mcp_servers_error"]
+            .iter()
+            .any(|k| session.meta.get(*k).unwrap_or(&serde_json::Value::Null) != &snapshot[*k]);
+        match self.repo.merge_meta(&session.id, &snapshot).await {
+            // An open "MCP tools" dialog lists what this start left out.
+            Ok(()) if changed => self.announce_meta_of(&session.id).await,
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!(session = %session.id, "record MCP server snapshot: {e}");
+            }
         }
         launch_args
     }
@@ -425,7 +417,6 @@ pub(crate) fn provider_name(family: &str) -> String {
     match family {
         "claude" => "Claude".into(),
         "codex" => "Codex".into(),
-        "gemini" => "Gemini".into(),
         "agy" => "Antigravity".into(),
         "grok" => "Grok".into(),
         "opencode" => "opencode".into(),
@@ -532,7 +523,7 @@ mod spawn_status_tests {
             serde_json::json!({"server": "probe", "reason": "its command “probe” isn’t on the daemon’s PATH"}),
         ];
         let s = spawn_mcp_status(
-            "gemini",
+            "muse",
             true,
             &["otto".into(), "jira".into()],
             &skipped,
@@ -552,7 +543,7 @@ mod spawn_status_tests {
         );
         assert_eq!(
             s[2].reason.as_deref(),
-            Some("Gemini can’t take it: its command “probe” isn’t on the daemon’s PATH")
+            Some("Muse can’t take it: its command “probe” isn’t on the daemon’s PATH")
         );
         // Otto's tools off for the workspace, and a failed lookup, are said too.
         let s = spawn_mcp_status("codex", false, &[], &[], Some("db locked"));

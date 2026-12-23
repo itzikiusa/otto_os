@@ -2,6 +2,7 @@
 //! the cached measurement, one clean-up at a time, and the audited clean-ups
 //! and retention settings.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,8 +10,8 @@ use otto_core::{Error, Id, Result};
 use otto_state::audit::NewAuditEntry;
 
 use super::{
-    category, clean, measure_with_wake, retention, Category, Clean, CleanReport, StorageCtx,
-    StorageReport, MAX_DAYS, MIN_DAYS, RETENTION_SETTING,
+    category, clean, measure_with_wake, retention, CachedReport, Category, Clean, CleanReport,
+    StorageCtx, StorageReport, MAX_DAYS, MIN_DAYS, RETENTION_SETTING,
 };
 
 /// The last measurement, per data dir. Measuring walks the whole data dir, so
@@ -34,8 +35,12 @@ impl Drop for Cleaning<'_> {
     }
 }
 
-async fn forget_measurement() {
-    *CACHE.lock().await = None;
+/// A clean-up changed the sizes: the next plain report measures again, a
+/// `cached` one says its figures are from before.
+async fn outdate_measurement() {
+    if let Some((_, report)) = CACHE.lock().await.as_mut() {
+        report.outdated = true;
+    }
 }
 
 /// `GET /admin/storage[?refresh=true]`: the cached (or a new) measurement,
@@ -43,7 +48,7 @@ async fn forget_measurement() {
 pub async fn report(ctx: &dyn StorageCtx, refresh: bool) -> Result<StorageReport> {
     let mut cache = CACHE.lock().await;
     let mut report = match cache.as_ref() {
-        Some((dir, r)) if !refresh && dir == ctx.data_dir() => r.clone(),
+        Some((dir, r)) if !refresh && !r.outdated && dir == ctx.data_dir() => r.clone(),
         _ => {
             let r = measure_with_wake(ctx, refresh).await?;
             *cache = Some((ctx.data_dir().to_path_buf(), r.clone()));
@@ -51,11 +56,31 @@ pub async fn report(ctx: &dyn StorageCtx, refresh: bool) -> Result<StorageReport
         }
     };
     drop(cache);
-    let days = retention(ctx).await;
+    with_retention(&retention(ctx).await, &mut report);
+    Ok(report)
+}
+
+fn with_retention(days: &HashMap<String, u32>, report: &mut StorageReport) {
     for c in &mut report.categories {
         c.retention_days = days.get(c.id).copied().unwrap_or(0);
     }
-    Ok(report)
+}
+
+/// `GET /admin/storage?cached=true`: the retention as it is now and the last
+/// measurement, however old. Never measures (that walks the whole data dir).
+pub async fn cached_report(ctx: &dyn StorageCtx) -> CachedReport {
+    let retention = retention(ctx).await;
+    // A running measurement holds the lock for its whole walk: do not wait.
+    let mut report = CACHE.try_lock().ok().and_then(|cache| {
+        cache
+            .as_ref()
+            .filter(|(dir, _)| dir == ctx.data_dir())
+            .map(|(_, report)| report.clone())
+    });
+    if let Some(report) = &mut report {
+        with_retention(&retention, report);
+    }
+    CachedReport { retention, report }
 }
 
 /// The person's confirmed clean-up: one at a time, audited, and the next
@@ -69,7 +94,8 @@ pub async fn clean_confirmed(
     let _busy = Cleaning::take(&CLEANING)
         .ok_or_else(|| Error::Conflict("a clean-up is already running".into()))?;
     let report = clean(ctx, cat, days, true).await?;
-    forget_measurement().await;
+    outdate_measurement().await;
+    ctx.changed();
     ctx.audit(NewAuditEntry {
         user_id: Some(user_id),
         action: "storage.clean".into(),
@@ -181,7 +207,8 @@ pub async fn run_retention(ctx: &dyn StorageCtx) {
         }
     }
     if removed {
-        forget_measurement().await;
+        outdate_measurement().await;
+        ctx.changed();
     }
 }
 

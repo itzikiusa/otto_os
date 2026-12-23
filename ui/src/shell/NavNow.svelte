@@ -7,10 +7,9 @@
   import Icon from '../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
   import { lsGet, lsSet } from '../lib/storage';
-  import { runningCount } from '../lib/navBadge';
+  import { workingNow, workingPlaces } from '../lib/workingNow';
   import { router } from '../lib/router.svelte';
   import { ui } from '../lib/stores/ui.svelte';
-  import { ws } from '../lib/stores/workspace.svelte';
   import { triage } from './triage.svelte';
   import { approvalAsk, type TriageItem } from './triageModel';
 
@@ -19,16 +18,9 @@
 
   let folded = $state(lsGet(LS_FOLD) === '1');
   const items = $derived(triage.items);
-  const running = $derived(runningCount());
+  const now = $derived(workingNow());
+  const running = $derived(now.total);
   const needsText = $derived(items.length === 1 ? '1 needs you' : `${items.length} need you`);
-  const wfRunning = $derived(
-    ws.activeWorkflowRuns.filter(
-      (r) =>
-        r.overview?.state !== 'paused' &&
-        !(r.overview ? ['needs_you', 'blocked', 'exhausted'].includes(r.overview.state) : r.waiting_approval),
-    ).length,
-  );
-
   triage.watchApprovals();
 
   function onHeadClick(e: MouseEvent): void {
@@ -38,10 +30,7 @@
       return;
     }
     // Nothing waiting on you, only running work: jump straight to it (or pick when multiple kinds run).
-    const sources: { label: string; icon: string; count: number; route: string }[] = [];
-    if (ws.workingCount > 0) sources.push({ label: 'Agents', icon: 'terminal', count: ws.workingCount, route: 'agents' });
-    if (ws.threadsWorkingCount > 0) sources.push({ label: 'Threads', icon: 'threads', count: ws.threadsWorkingCount, route: 'threads' });
-    if (wfRunning > 0) sources.push({ label: 'Workflows', icon: 'split', count: wfRunning, route: 'workflows' });
+    const sources = workingPlaces(now);
     if (sources.length <= 1) {
       ui.navDrawerOpen = false;
       router.openModule(sources[0]?.route ?? 'agents');

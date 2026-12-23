@@ -32,6 +32,8 @@
   import RegionPicker from './RegionPicker.svelte';
   import { athenaCostUsd, fmtAgo, fmtBytes, fmtMs, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
+  import { followAthena } from './athenaLive.svelte';
+  import { keepIfSame } from '../../lib/quietRead';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { statusPollMs } from '../../lib/pollBackoff';
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
@@ -82,15 +84,13 @@
   let workgroup = $state(readKey(WG_KEY));
   let database = $state(readKey(DB_KEY));
   let editorSel = $state<{ text: string; cursor: number }>({ text: '', cursor: 0 });
-
   // Execution state.
   let qid = $state<string | null>(null);
   /** Region the running query was started in (status/cancel must follow it). */
   let qRegion = '';
   let executionGeneration = 0;
   let qstate = $state.raw<AthenaQueryState | null>(null);
-  let scanned = $state(0);
-  let execMs = $state(0);
+  let scanned = $state(0), execMs = $state(0);
   let pageState = $state.raw<AthenaPageState | null>(null);
   const currentPage = $derived(currentAthenaPage(pageState));
   const result = $derived(currentPage?.result ?? null);
@@ -130,10 +130,8 @@
   let history = $state.raw<AthenaExecution[]>([]);
   let historyLoading = $state(false);
   let historyError = $state('');
-  let historyRegion = '';
-  let historyWorkgroup = '';
-  let historyGeneration = 0;
-  let catalogGeneration = 0;
+  let historyRegion = '', historyWorkgroup = '';
+  let historyGeneration = 0, catalogGeneration = 0;
 
   async function loadCatalog(useCache = false): Promise<void> {
     const seq = ++catalogGeneration;
@@ -202,6 +200,11 @@
       historyWorkgroup = wg;
       if (tab === 'history') void loadHistory();
     });
+  });
+
+  followAthena({
+    historyShown: () => tab === 'history', history: () => loadHistory(true),
+    catalog: async () => !catalog || catLoading || aws.refreshAthenaCatalog(account.id, rq, Object.keys(openDbs).filter((d) => openDbs[d])),
   });
 
   // Persist the editor (debounced so typing never hits synchronous localStorage) + selectors.
@@ -431,8 +434,7 @@
   }
 
   async function cancel(): Promise<void> {
-    const targetId = qid;
-    const targetRegion = qRegion;
+    const targetId = qid, targetRegion = qRegion;
     if (!targetId) {
       if (submitting) {
         executionGeneration++;
@@ -450,21 +452,22 @@
     }
   }
 
-  async function loadHistory(): Promise<void> {
-    const seq = ++historyGeneration;
-    const requestedRegion = rq;
-    const requestedWorkgroup = workgroup;
-    historyLoading = true;
+  /** `quiet`: a background read; a failure keeps the rows shown. */
+  async function loadHistory(quiet = false): Promise<boolean> {
+    if (quiet && historyLoading) return true;
+    const seq = ++historyGeneration, requestedRegion = rq, requestedWorkgroup = workgroup;
+    historyLoading = !quiet;
     try {
       const rows = (await awsApi.athenaHistory(account.id, requestedWorkgroup || undefined, 50, requestedRegion || undefined)).executions;
-      if (seq !== historyGeneration || requestedRegion !== rq || requestedWorkgroup !== workgroup) return;
-      history = rows;
+      if (seq !== historyGeneration || requestedRegion !== rq || requestedWorkgroup !== workgroup) return true;
+      history = quiet ? keepIfSame(history, rows) : rows;
       historyRegion = requestedRegion;
       historyWorkgroup = requestedWorkgroup;
       historyError = '';
+      return true;
     } catch (e) {
-      if (seq !== historyGeneration || requestedRegion !== rq || requestedWorkgroup !== workgroup) return;
-      historyError = awsLoadText(e);
+      if (seq === historyGeneration && requestedRegion === rq && requestedWorkgroup === workgroup && !quiet) historyError = awsLoadText(e);
+      return false;
     } finally {
       if (seq === historyGeneration) historyLoading = false;
     }
