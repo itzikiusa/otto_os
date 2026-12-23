@@ -28,11 +28,13 @@ pub use security::{SecurityHost, SecurityRunConfig};
 pub use service::FlowsService;
 
 /// Apply the feature grant before distributing flow row bodies, Factory item
-/// updates and what agents read in databases on WS.
+/// updates and what agents read in databases on WS. `owner` tells whose a
+/// session is: one without a workspace is only its own person's.
 pub async fn can_view_event(
     event: &otto_core::event::Event,
     user: &otto_core::domain::User,
     grants: otto_state::GrantsRepo,
+    owner: impl AsyncFnOnce(&otto_core::Id) -> Option<otto_core::Id>,
 ) -> bool {
     use otto_core::domain::{Capability, Feature, SCRATCH_WORKSPACE_ID};
     use otto_core::event::Event;
@@ -44,10 +46,23 @@ pub async fn can_view_event(
         Event::DbMcpActivity { workspace_id, .. } => (workspace_id, Feature::Database),
         _ => return true,
     };
-    user.is_root
-        || (workspace_id != SCRATCH_WORKSPACE_ID
-            && grants
-                .capability_of(user, feature)
-                .await
-                .is_ok_and(|cap| cap >= Capability::View))
+    if user.is_root {
+        return true;
+    }
+    if workspace_id == SCRATCH_WORKSPACE_ID {
+        let Event::DbMcpActivity {
+            session_id: Some(session),
+            ..
+        } = event
+        else {
+            return false;
+        };
+        if owner(session).await.as_ref() != Some(&user.id) {
+            return false;
+        }
+    }
+    grants
+        .capability_of(user, feature)
+        .await
+        .is_ok_and(|cap| cap >= Capability::View)
 }
