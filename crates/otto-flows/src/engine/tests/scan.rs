@@ -287,16 +287,15 @@ fn a_chain_of_merged_findings_reopens_whole() {
     assert!(!crate::engine::review::reopen(&mut all, &"C".into()));
 }
 
-/// Runs a performance flow whose settings collector finds `value` or not.
-async fn measured_with(value: Option<&'static str>) -> (Vec<FlowTurn>, String) {
+/// Runs a performance flow whose settings collector returns `fact` or none.
+async fn measured_with(fact: Option<Value>) -> (Vec<FlowTurn>, String) {
     let executor = MockFlowExecutor::new(move |turn, _| {
         if turn.prompt.contains("FACT QUESTIONS") {
             return json!({"collect": [{"collector": "settings", "questions": ["limit?"]}]});
         }
         if turn.prompt.contains("# Collector: production settings") {
-            let facts =
-                value.map(|v| json!({"fact": v, "proof": "SELECT v FROM c", "quote": "50"}));
-            return json!({"answers": [{"q": 1, "facts": facts.into_iter().collect::<Vec<_>>(), "not_found": []}]});
+            let facts: Vec<_> = fact.iter().collect();
+            return json!({"answers": [{"q": 1, "facts": facts, "not_found": []}]});
         }
         match turn.role {
             AgentRole::Planner => {
@@ -329,15 +328,32 @@ async fn measured_with(value: Option<&'static str>) -> (Vec<FlowTurn>, String) {
 
 #[tokio::test]
 async fn a_measuring_run_uses_the_production_settings_and_says_what_it_cannot_show() {
-    for (value, told) in [
-        (Some("limit is 50"), "Measure each workload twice"),
+    let known = "Measure each workload twice";
+    let unknown = "none are known";
+    let fact = |environment: &str, set: Value, proof: &str| json!({"fact": "size is 50, timeout is not set", "proof": proof, "quote": "50", "environment": environment, "set": set});
+    let query = "SELECT v FROM c";
+    for (fact, told) in [
+        (Some(fact("production", json!(true), query)), known),
+        // A port and a time are no file and its line.
         (
-            Some("limit is not set in production, the code default applies"),
-            "none are known",
+            Some(fact(
+                "Production",
+                json!(true),
+                "config-db:3306 at 10:15:00",
+            )),
+            known,
         ),
-        (None, "none are known"),
+        (Some(fact("staging", json!(true), query)), unknown),
+        (Some(fact("production", json!(false), query)), unknown),
+        (Some(fact("production", json!(true), "a.txt:1")), unknown),
+        // Without the two fields nobody knows.
+        (
+            Some(json!({"fact": "limit is 50", "proof": query, "quote": "50"})),
+            unknown,
+        ),
+        (None, unknown),
     ] {
-        let (calls, summary) = measured_with(value).await;
+        let (calls, summary) = measured_with(fact).await;
         let has = |role: AgentRole, words: &str| {
             (calls.iter()).any(|t| t.role == role && !t.otto_tools && t.prompt.contains(words))
         };

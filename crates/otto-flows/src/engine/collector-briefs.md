@@ -30,6 +30,7 @@ Report: introducing commit, date, ticket key, the stated reason quoted exactly, 
 Input: the setting names found by the files collector, and the service name.
 Method: read them from the config server database through Otto, not from the service's own database. Select ONLY the named keys, for the named service and its shared defaults. Never select all rows: this table holds secrets. Report each environment separately. When a key exists at several levels, report every level and which one wins.
 A key that is absent: report "absent in <environment>, code default applies: <value> at <file:line>".
+Every fact has two more fields: "environment": where you read it ("production" for the live one, else its name), and "set": true when that environment sets a value, false when it does not.
 
 # Collector: database facts
 Input: the tables and the exact SQL statements on the path.

@@ -117,29 +117,23 @@ pub(crate) struct Fact {
     pub(crate) proof: String,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) quote: String,
+    /// Where a setting was read.
+    #[serde(deserialize_with = "null_as_default")]
+    environment: String,
+    /// Whether a value is set there: `true`, or anything else.
+    set: Value,
+    /// Its proof names a file of the run's folder. Otto finds that out.
+    in_file: bool,
 }
-
-/// What a settings fact says when production sets nothing.
-const NOT_SET: [&str; 9] = [
-    "default applies",
-    "absent",
-    "not set",
-    "unset",
-    "not configured",
-    "not overridden",
-    "not present",
-    "no value",
-    "no row",
-];
 
 impl Fact {
     /// Whether a settings fact gives a value read from production: not one a
     /// file holds, and not that there is none.
     fn production_value(&self) -> bool {
-        let text = self.fact.to_lowercase();
-        !self.quote.trim().is_empty()
-            && !tokens(&self.proof).any(|t| cited(t).is_some())
-            && !NOT_SET.iter().any(|words| text.contains(words))
+        self.environment.trim().eq_ignore_ascii_case("production")
+            && self.set == true
+            && !self.quote.trim().is_empty()
+            && !self.in_file
     }
 }
 
@@ -186,7 +180,7 @@ impl Section {
         self.answers.iter().map(|a| a.facts.len()).sum()
     }
 
-    fn render(&self) -> String {
+    pub(super) fn render(&self) -> String {
         use std::fmt::Write as _;
         let mut out = format!("\n## {}\n", self.collector);
         if matches!(self.collector.as_str(), "files" | "git") {
@@ -214,7 +208,7 @@ impl Section {
 impl Sheet {
     /// Add what a second look found to its collector's section, whose room in
     /// a prompt it shares. The same answers again change nothing.
-    fn join(&mut self, new: Section) {
+    pub(super) fn join(&mut self, new: Section) {
         let Some(old) = (self.sections.iter_mut()).find(|s| s.collector == new.collector) else {
             self.sections.push(new);
             return;
@@ -228,7 +222,8 @@ impl Sheet {
         }
         old.answers
             .retain(|o| new.answers.iter().all(|a| a.question != o.question));
-        old.answers.extend(new.answers);
+        // What was asked for again comes first: a long section is cut at its end.
+        old.answers.splice(..0, new.answers);
         for conflict in new.conflicts {
             if !old.conflicts.contains(&conflict) {
                 old.conflicts.push(conflict);
@@ -237,7 +232,7 @@ impl Sheet {
     }
 
     /// The sheet as a prompt part; empty when no collector was asked.
-    fn render(&self) -> String {
+    pub(super) fn render(&self) -> String {
         if self.sections.is_empty() {
             return String::new();
         }
@@ -310,6 +305,16 @@ fn cited(token: &str) -> Option<(&str, usize, usize)> {
     let from: usize = from.trim_start_matches('L').parse().ok()?;
     let to = to.trim_start_matches('L').parse().unwrap_or(from);
     (from > 0 && !path.is_empty()).then_some((path, from, to.max(from)))
+}
+
+/// The citation `token` starts with, without what stands behind its lines:
+/// `path:3:text` is how a search prints a line, with whatever that holds.
+fn cite(token: &str) -> Option<String> {
+    let (path, from, to) = cited(token)?;
+    Some(match to > from {
+        true => format!("{path}:{from}-{to}"),
+        false => format!("{path}:{from}"),
+    })
 }
 
 fn commit_hash(token: &str) -> bool {
@@ -791,11 +796,12 @@ impl Stage<'_> {
             };
             let mut judge = |f: Fact| {
                 let quote = quoted(&f.quote);
-                let holds: Vec<&str> = tokens(&f.proof)
+                let holds: Vec<String> = tokens(&f.proof)
                     .filter(|t| {
                         let cited = cited(t).filter(|_| !quote.is_empty());
                         cited.is_some_and(|(path, from, to)| lines.hold(path, from, to, &quote))
                     })
+                    .filter_map(cite)
                     .collect();
                 let holds = (!holds.is_empty()).then(|| holds.join(", "));
                 // A time or a port in a query's proof reads like a file's line.
@@ -820,6 +826,7 @@ impl Stage<'_> {
             let mut kept = Vec::new();
             for (mut fact, holds, files) in facts {
                 let quote = quoted(&fact.quote);
+                fact.in_file = files;
                 let commits: Vec<String> = (tokens(&fact.proof))
                     .filter(|t| commit_hash(t))
                     .map(str::to_string)
@@ -890,11 +897,11 @@ pub(super) fn scrub(report: &mut Report, roots: &[&Path]) {
             // a key and its value.
             let cites: Vec<String> = tokens(&fact.proof)
                 .filter(|t| cited(t).is_some_and(|(path, ..)| lines.has(path)))
-                .map(str::to_string)
+                .filter_map(cite)
                 .collect();
             clean(&mut fact.proof);
             for cite in cites {
-                if !tokens(&fact.proof).any(|t| t == cite) {
+                if !tokens(&fact.proof).any(|t| self::cite(t).as_ref() == Some(&cite)) {
                     fact.proof = format!("{}, {cite}", fact.proof);
                 }
             }

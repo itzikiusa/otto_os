@@ -427,7 +427,7 @@ async fn a_stop_while_closing_the_gaps_keeps_the_plan_they_are_for() {
     let asked: Vec<_> = (sections[0]["answers"].as_array().unwrap().iter())
         .map(|a| a["question"].as_str().unwrap())
         .collect();
-    assert_eq!(asked, ["first?", "limit?"]);
+    assert_eq!(asked, ["limit?", "first?"]);
 }
 
 /// What an accepted reason leaves out is not fixed after all, and nobody is

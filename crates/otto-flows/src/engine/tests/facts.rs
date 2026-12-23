@@ -332,7 +332,11 @@ async fn a_proof_in_a_file_named_after_a_secret_stays() {
         Some(_) => json!({"answers": [{"q": 1, "facts": [
             {"fact": "BARE", "proof": "src/token.rs:1", "quote": "fn issue"},
             {"fact": "MIXED", "proof": "password: src/token.rs:1, password=hunter2", "quote": "fn issue"},
-            {"fact": "ABSENT", "proof": "src/secret.rs:1", "quote": "fn issue"}
+            {"fact": "ABSENT", "proof": "src/secret.rs:1", "quote": "fn issue"},
+            // As a search prints a line.
+            {"fact": "GREP", "proof": "config/app.yml:3:password=hunter2", "quote": "pool: 5"},
+            {"fact": "TEXT", "proof": "src/token.rs:1:hunter2", "quote": "fn issue"},
+            {"fact": "RANGE", "proof": "src/token.rs:1-hunter2", "quote": "fn issue"}
         ]}]}),
         None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("files", &["Where?"])]),
         None => json!({"summary": "planned"}),
@@ -342,8 +346,10 @@ async fn a_proof_in_a_file_named_after_a_secret_stays() {
     fixture_repo(&repo).await;
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::write(repo.join("src/token.rs"), "fn issue\n").unwrap();
+    std::fs::create_dir_all(repo.join("config")).unwrap();
+    std::fs::write(repo.join("config/app.yml"), "a: 1\nb: 2\npool: 5\n").unwrap();
     let who = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
-    for args in [&["add", "src"][..], &["commit", "-qm", "Token"]] {
+    for args in [&["add", "src", "config"][..], &["commit", "-qm", "Token"]] {
         let args = [&who[..], args].concat();
         crate::token_opt::git(&repo, &args).await.unwrap();
     }
@@ -354,7 +360,15 @@ async fn a_proof_in_a_file_named_after_a_secret_stays() {
         .unwrap();
     until(&svc, &run.run.id, RunStatus::Completed).await;
     let plan = (executor.calls.lock().unwrap().last().unwrap().prompt).clone();
-    for kept in ["BARE", "MIXED", "src/token.rs:1"] {
+    for kept in [
+        "BARE",
+        "MIXED",
+        "src/token.rs:1",
+        "GREP",
+        "config/app.yml:3",
+        "TEXT",
+        "RANGE",
+    ] {
         assert!(plan.contains(kept), "{kept}: {plan}");
     }
     assert!(!plan.contains("ABSENT"), "{plan}");
@@ -450,4 +464,23 @@ async fn a_codex_collector_never_gets_the_otto_tools() {
             "{plan}"
         );
     }
+}
+
+/// What the second look found stands before the older answers, which a long
+/// section loses first.
+#[test]
+fn a_second_look_stands_first_in_its_section() {
+    use crate::engine::facts::{Section, Sheet};
+    let section = |question: &str, fact: &str| -> Section {
+        serde_json::from_value(
+            json!({"collector": "settings", "answers": [{"question": question,
+            "facts": [{"fact": fact, "proof": "SELECT 1", "quote": "1"}]}]}),
+        )
+        .unwrap()
+    };
+    let mut sheet = Sheet::default();
+    sheet.join(section("old?", &"x".repeat(200_000)));
+    sheet.join(section("again?", "FOUND"));
+    let text = sheet.render();
+    assert!(text.contains("again?") && text.contains("FOUND"));
 }
