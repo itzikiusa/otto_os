@@ -3,7 +3,7 @@
 //! turn, and the change is applied at once between two turns, never beside a
 //! working agent. Lowering the bar needs the plan reviewer's agreement, and
 //! what only a person may change stays as it is.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -25,6 +25,10 @@ use crate::types::*;
 
 /// The most changes a run takes from its agents.
 pub(crate) const MAX_ASKED: usize = 10;
+/// How often one task may go to the lead because its review does not settle.
+const MAX_TASK_ASKS: usize = 2;
+/// The checkpoint, before a task's id, of the new tasks it goes on after.
+pub(super) const AFTER: &str = "after-change:";
 /// The checkpoint of the requests being decided together.
 const BATCH: &str = "plan-change";
 /// The checkpoint of a repository checked out for a change, before the change
@@ -239,6 +243,10 @@ pub(super) fn register(run: &mut ThreadFlowRun, by: String, change: FlowPlanChan
                 let both = format!("{}\n{}", prior.evidence, change.evidence);
                 prior.evidence = clip(both.trim(), 8_000).to_string();
             }
+            if waits {
+                let new = (change.waiting.into_iter()).filter(|id| !prior.waiting.contains(id));
+                prior.waiting.extend(new.collect::<Vec<_>>());
+            }
             return;
         }
     }
@@ -259,6 +267,80 @@ pub(super) fn register(run: &mut ThreadFlowRun, by: String, change: FlowPlanChan
         asked_by: vec![by],
         ..change
     });
+}
+
+/// Task `id` goes on only after the lead decided.
+pub(super) fn waits(run: &ThreadFlowRun, id: &Id) -> bool {
+    (run.plan_changes.iter()).any(|c| undecided(c) && c.waiting.contains(id))
+}
+
+/// Whether task `id` may still go to the lead.
+fn may_wait(run: &ThreadFlowRun, id: &Id) -> bool {
+    allowed(&run.config)
+        && (run.plan_changes.iter().filter(|c| c.waiting.contains(id))).count() < MAX_TASK_ASKS
+}
+
+/// Bring `task`, whose fixes ran out, to the lead. `false` when the lead has
+/// refused this already, or the run or the task has asked often enough.
+pub(super) fn ask_about(run: &mut ThreadFlowRun, by: &str, task: &ThreadFlowTask) -> bool {
+    let review = clip(task.review_notes.as_deref().unwrap_or_default(), 4_000).to_string();
+    let refused = |c: &FlowPlanChange| {
+        c.status == PlanChangeStatus::Refused
+            && c.waiting.contains(&task.id)
+            && plain(&c.evidence).contains(&plain(&review))
+    };
+    if !may_wait(run, &task.id) || run.plan_changes.iter().any(refused) {
+        return false;
+    }
+    let title = clip(&task.title, 120);
+    let reason = format!(
+        "Task {} ({title}) still needs fixes after {} attempts",
+        task.seq,
+        super::tasks::MAX_TASK_FIXES
+    );
+    let mut change = repos::asked(reason, Vec::new());
+    change.wants = vec![format!(
+        "Task: settle what the review of task {} asks for",
+        task.seq
+    )];
+    change.evidence = review;
+    change.waiting = vec![task.id.clone()];
+    register(run, format!("{by} · {title}"), change);
+    waits(run, &task.id)
+}
+
+/// What the lead last decided about task `id`, for its worker and reviewer.
+pub(super) fn said_about(run: &ThreadFlowRun, id: &Id) -> String {
+    let last = (run.plan_changes.iter().rev())
+        .find(|c| c.waiting.contains(id) && !undecided(c))
+        .filter(|c| !c.decision.is_empty());
+    last.map_or(String::new(), |c| {
+        let what = match c.status {
+            PlanChangeStatus::Applied => "changed the plan for this task",
+            _ => "did not change the plan for this task",
+        };
+        format!(
+            "\nThe lead read the last review and {what}: {}",
+            clip(&c.decision, 2_000)
+        )
+    })
+}
+
+/// The changes a rejected `task` needs in files that are not its own.
+fn outside(report: &Report, task: &ThreadFlowTask) -> Vec<String> {
+    let rows = match &report.outside {
+        Some(Value::Array(rows)) => rows.as_slice(),
+        _ => return Vec::new(),
+    };
+    (rows.iter().take(30))
+        .filter_map(|row| {
+            let field = |name: &str| row.get(name).and_then(Value::as_str).unwrap_or_default();
+            let file =
+                crate::token_opt::normalize_owned_path(row.as_str().unwrap_or(field("file")));
+            (!file.is_empty() && !is_owned(&file, &task.owned_files))
+                .then(|| format!("Change {file}: {}", clip(field("change").trim(), 2_000)))
+        })
+        .collect()
 }
 
 /// A check only a person changes: theirs, a standing one, or one they judge.
@@ -285,12 +367,21 @@ fn overlap(a: &[String], b: &[String]) -> bool {
 }
 
 /// Tasks in the order they may be built: those whose files overlap run one
-/// after the other, as they stand on the board.
-pub(super) fn waves(tasks: Vec<ThreadFlowTask>) -> Vec<Vec<ThreadFlowTask>> {
+/// after the other, as they stand on the board, and one that waits for others
+/// (`after`) comes last.
+pub(super) fn waves(
+    mut tasks: Vec<ThreadFlowTask>,
+    after: &HashMap<Id, Vec<Id>>,
+) -> Vec<Vec<ThreadFlowTask>> {
     let mut waves: Vec<Vec<ThreadFlowTask>> = Vec::new();
+    tasks.sort_by_key(|t| after.contains_key(&t.id));
     for task in tasks {
+        let first = after.get(&task.id);
+        let before = |t: &ThreadFlowTask| {
+            overlap(&t.owned_files, &task.owned_files) || first.is_some_and(|f| f.contains(&t.id))
+        };
         let after = (waves.iter())
-            .rposition(|w| (w.iter()).any(|t| overlap(&t.owned_files, &task.owned_files)))
+            .rposition(|w| w.iter().any(before))
             .map_or(0, |i| i + 1);
         match waves.get_mut(after) {
             Some(wave) => wave.push(task),
@@ -361,10 +452,31 @@ impl Stage<'_> {
         if !allowed(&self.run.config) || decides(job.key()) {
             return;
         }
-        let Some(change) = wanted(report) else {
+        let task = (job.about()).and_then(|id| snap.tasks.iter().find(|t| &t.id == id));
+        let mut change = wanted(report);
+        // A fix that needs another task's file, or a new one, is not the
+        // worker's: the task waits for the lead.
+        if let Some(task) = task
+            && job.role() == AgentRole::TaskReviewer
+            && report.approved == Some(false)
+            && may_wait(&snap.run, &task.id)
+        {
+            let files = outside(report, task);
+            if change.is_some() || !files.is_empty() {
+                let mut ask = change.unwrap_or_else(|| {
+                    let reason = "What the review asks for needs files that are not the task's";
+                    repos::asked(reason.into(), Vec::new())
+                });
+                ask.wants.extend(files);
+                let both = format!("{}\n{}", ask.evidence, report.summary);
+                ask.evidence = clip(both.trim(), 8_000).to_string();
+                ask.waiting = vec![task.id.clone()];
+                change = Some(ask);
+            }
+        }
+        let Some(change) = change else {
             return;
         };
-        let task = (job.about()).and_then(|id| snap.tasks.iter().find(|t| &t.id == id));
         let who = task.map_or(job.key(), |t| clip(&t.title, 120));
         let by = format!("{} · {who}", self.spec.title);
         register(&mut snap.run, by, change);
@@ -589,9 +701,19 @@ impl Stage<'_> {
                 let repos: Vec<_> = (c.repos.iter())
                     .map(|r| json!({"path": r.path, "reason": r.reason, "work": r.work}))
                     .collect();
-                json!({"id": c.id, "asked_by": by, "reason": c.reason, "evidence": c.evidence, "repos": repos, "wants": c.wants})
+                let mut ask = json!({"id": c.id, "asked_by": by, "reason": c.reason, "evidence": c.evidence, "repos": repos, "wants": c.wants});
+                if !c.waiting.is_empty() {
+                    ask["waiting_tasks"] = json!(c.waiting);
+                }
+                ask
             })
             .collect();
+        let waiting: Vec<&Id> = batch.iter().flat_map(|c| &c.waiting).collect();
+        let stuck = if waiting.is_empty() {
+            ""
+        } else {
+            "waiting_tasks are built, but their review still asks for changes, and they go on only after your decision. Edit such a task (edit_tasks: owned_files names the further files it may change, description says how to go on) and its worker gets new attempts with that; or add a task that does the rest, and the waiting one goes on after it. Refuse when the review asks for more than the request needs, and say why: worker and reviewer read it. A task whose attempts ran out stops the run when you refuse.\n"
+        };
         let have: Vec<&str> = (self.repo.repos.values())
             .filter_map(|r| r.checkout.as_deref())
             .collect();
@@ -620,7 +742,7 @@ impl Stage<'_> {
         let tasks: Vec<_> = (snap.tasks.iter())
             .map(|t| {
                 json!({"id": t.id, "seq": t.seq, "title": t.title, "description": clip(&t.description, 2_000), "owned_files": t.owned_files,
-                    "status": t.status, "can_be_edited": untouched(snap, t), "built": built(t), "report": t.review_notes.as_deref().map(|n| clip(n, 1_000))})
+                    "status": t.status, "can_be_edited": untouched(snap, t) || waiting.contains(&&t.id), "built": built(t), "report": t.review_notes.as_deref().map(|n| clip(n, 1_000))})
             })
             .collect();
         let checks: Vec<_> = (snap.checks.iter())
@@ -640,7 +762,7 @@ impl Stage<'_> {
              stages: {{build: bool, task_review: bool, review: bool}}, true to bring back a stage the plan dropped}}}}. Leave out every field that does not change.\n\
              Rules: finished work stays; an edit of a task somebody worked on becomes a task that follows it. Every new task gets a check that fails when its work is missing. Tasks run at the same time unless their files overlap: then in board order. Split a task by editing it to keep one part and adding the others. \
              Dropping or changing a check, or dropping a task, needs a reviewer's agreement: give the evidence that it is wrong, never that it is hard to pass. Never skip or disable a test, push, publish, deploy, or touch production or credentials.\n\
-             {repos}Tasks: {tasks}\nChecklist: {checks}"
+             {stuck}{repos}Tasks: {tasks}\nChecklist: {checks}"
         ))
     }
 
@@ -1194,8 +1316,9 @@ impl Stage<'_> {
                 let mut change = Board::new(&stage, s, &settled, &by_plan);
                 change.checks();
                 change.tasks();
-                change.edit_tasks();
+                change.edit_tasks(batch);
                 change.edit_checks();
+                change.release(batch, out);
                 change.reopen();
                 change.steps(out);
                 let done = change.done;
@@ -1343,8 +1466,9 @@ impl<'a> Board<'a> {
         }
     }
 
-    fn edit_tasks(&mut self) {
+    fn edit_tasks(&mut self, batch: &[FlowPlanChange]) {
         let settled = self.settled;
+        let waiting: Vec<&Id> = batch.iter().flat_map(|c| &c.waiting).collect();
         for edit in &settled.decision.edit_tasks {
             let id = edit.id.trim();
             let Some(at) = self.s.tasks.iter().position(|t| t.id == id) else {
@@ -1394,6 +1518,22 @@ impl<'a> Board<'a> {
                     row.description = description;
                 }
                 row.owned_files = files;
+                row.updated_at = Utc::now();
+                self.done.edited.push(format!("Task: {}", row.title));
+                self.to_build.push(task.id);
+                continue;
+            }
+            // Its review waits for this: it goes on itself, with what it needs.
+            if waiting.contains(&&task.id) && task.status == TaskStatus::NeedsFixes {
+                let row = &mut self.s.tasks[at];
+                for file in files {
+                    if !is_owned(&file, &row.owned_files) {
+                        row.owned_files.push(file);
+                    }
+                }
+                if let Some(description) = description {
+                    row.description = format!("{}\n\n{description}", row.description);
+                }
                 row.updated_at = Utc::now();
                 self.done.edited.push(format!("Task: {}", row.title));
                 self.to_build.push(task.id);
@@ -1552,6 +1692,35 @@ impl<'a> Board<'a> {
                 c.status = CheckStatus::Pending;
                 c.rounds_allowed = c.rounds_allowed.max(c.attempts + fresh);
                 c.updated_at = Utc::now();
+            }
+        }
+    }
+
+    /// Give the tasks that waited for this change new fix attempts, after the
+    /// tasks it added.
+    fn release(&mut self, batch: &[FlowPlanChange], out: &mut Vec<(&'static str, Value)>) {
+        let done = &self.done;
+        if done.added.is_empty() && done.edited.is_empty() && done.dropped.is_empty() {
+            return;
+        }
+        let refused = |c: &FlowPlanChange| {
+            (self.settled.decision.refused.iter()).any(|r| r.id.trim() == c.id)
+        };
+        let waited: BTreeSet<Id> = (batch.iter().filter(|c| !refused(c)))
+            .flat_map(|c| c.waiting.iter().cloned())
+            .chain(self.to_build.iter().cloned())
+            .collect();
+        let new: Vec<Id> = (self.to_build.iter())
+            .filter(|id| !batch.iter().any(|c| c.waiting.contains(id)))
+            .cloned()
+            .collect();
+        for task in (self.s.tasks.iter())
+            .filter(|t| t.status == TaskStatus::NeedsFixes && waited.contains(&t.id))
+        {
+            checkpoint(out, &format!("fix-base:{}", task.id), task.fix_attempts);
+            checkpoint(out, &format!("{AFTER}{}", task.id), &new);
+            if !self.to_build.contains(&task.id) {
+                self.to_build.push(task.id.clone());
             }
         }
     }

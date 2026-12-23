@@ -1,0 +1,210 @@
+//! A task whose review does not settle goes to the lead; the others go on.
+
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+use super::build_review::{Paced, about, plan, start_on, steps};
+use super::*;
+
+fn deciding(turn: &FlowTurn) -> bool {
+    turn.prompt.contains("PLAN CHANGE, DECIDE ONLY")
+}
+
+fn count(executor: &Paced, which: impl Fn(&FlowTurn) -> bool) -> usize {
+    executor.calls().iter().filter(|t| which(t)).count()
+}
+
+/// The board's task over `file` and the open request, as the lead reads them.
+fn asked(turn: &FlowTurn, file: &str) -> (Value, String) {
+    let row = (context_items(&turn.prompt, "change-tasks").into_iter())
+        .find(|r| r["description"] == format!("update {file}"))
+        .unwrap();
+    let requests = turn.prompt.split("Requests: ").nth(1).unwrap();
+    let requests: Vec<Value> = serde_json::Deserializer::from_str(requests)
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests[0]["waiting_tasks"], json!([row["id"]]));
+    (row, requests[0]["id"].as_str().unwrap().to_string())
+}
+
+/// Writes the first of the files the task may change; a fixer all of them.
+fn write(turn: &FlowTurn) -> Value {
+    let owned = turn.prompt.split("may be changed): ").nth(1).unwrap();
+    let owned: Vec<String> = serde_json::Deserializer::from_str(owned)
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    for file in owned {
+        std::fs::write(turn.cwd.join(file), format!("{}\n", turn.label)).unwrap();
+    }
+    json!({"summary": "built"})
+}
+
+fn limits(n: usize) -> Value {
+    json!({"max_worktrees": n, "max_parallel_agents": n})
+}
+
+#[tokio::test]
+async fn a_review_that_needs_another_file_widens_the_task_not_the_fix_attempts() {
+    let mock = MockFlowExecutor::new(|turn, _| match turn.role {
+        _ if deciding(turn) => {
+            let (task, _) = asked(turn, "a.txt");
+            assert_eq!(task["can_be_edited"], true);
+            assert!(turn.prompt.contains("Change new.txt: say it there, too"));
+            json!({"summary": "the note belongs to it", "change": {"edit_tasks":
+                [{"id": task["id"], "owned_files": ["new.txt"], "description": "write the note"}]}})
+        }
+        AgentRole::Planner => plan(&["a.txt"]),
+        AgentRole::Implementer => write(turn),
+        AgentRole::Fixer => {
+            assert!(
+                turn.prompt.contains("the note belongs to it"),
+                "{}",
+                turn.prompt
+            );
+            write(turn)
+        }
+        AgentRole::TaskReviewer => {
+            assert!(turn.prompt.contains("outside: [{file"));
+            let there = turn.prompt.contains("write the note");
+            json!({"approved": there, "summary": "a note is missing", "outside":
+                [{"file": "./new.txt", "change": "say it there, too"}, {"file": "a.txt", "change": "x"}]})
+        }
+        _ => json!({"summary": "covered"}),
+    });
+    let executor = Paced::new(mock, |_| false);
+    let (svc, id, fs) = start_on(executor.clone(), steps(), limits(1)).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(end.tasks.len(), 1);
+    assert_eq!(end.tasks[0].owned_files, ["a.txt", "new.txt"]);
+    assert_eq!(end.tasks[0].status, TaskStatus::Done);
+    let change = &end.run.plan_changes[0];
+    assert_eq!(change.status, PlanChangeStatus::Applied);
+    assert_eq!(change.wants, ["Change new.txt: say it there, too"]);
+    assert_eq!(count(&executor, |t| t.role == AgentRole::Fixer), 1);
+    assert!(end.questions.is_empty(), "no person is asked");
+    assert!(landed(fs.path().join("repo/new.txt")).is_ok());
+}
+
+/// Rejects a.txt until `fixed`; b.txt is built slowly and c.txt after both.
+fn stuck(lead: impl Fn(&FlowTurn) -> Value + Send + Sync + 'static) -> Arc<MockFlowExecutor> {
+    MockFlowExecutor::new(move |turn, _| match turn.role {
+        _ if deciding(turn) => lead(turn),
+        AgentRole::Planner => plan(&["a.txt", "b.txt", "c.txt"]),
+        AgentRole::Implementer | AgentRole::Fixer => write(turn),
+        AgentRole::TaskReviewer => {
+            let ok = !about(turn, "a.txt") || turn.prompt.contains("sort it first");
+            json!({"approved": ok, "summary": "the order is wrong"})
+        }
+        _ => json!({"summary": "covered"}),
+    })
+}
+
+fn slow(turn: &FlowTurn) -> bool {
+    turn.role == AgentRole::Implementer && about(turn, "b.txt")
+}
+
+#[tokio::test]
+async fn a_task_out_of_attempts_is_reported_while_the_others_are_built() {
+    let mock = stuck(|turn| {
+        let (task, _) = asked(turn, "a.txt");
+        json!({"summary": "sort first", "change": {"edit_tasks":
+            [{"id": task["id"], "description": "sort it first"}]}})
+    });
+    let seen = Arc::new(AtomicBool::new(false));
+    let executor = Paced::gated(mock, slow, seen.clone());
+    let (svc, id, _fs) = start_on(executor.clone(), steps(), limits(2)).await;
+    let wait = async {
+        loop {
+            let snap = svc.snapshot(&id).await.unwrap();
+            if let Some(change) = snap.run.plan_changes.first() {
+                return (change.clone(), snap);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let (change, snap) = (tokio::time::timeout(Duration::from_secs(60), wait).await).unwrap();
+    assert_eq!(snap.run.status, RunStatus::Running);
+    assert_eq!(
+        change.reason,
+        "Task 1 (Update a.txt) still needs fixes after 2 attempts"
+    );
+    assert_eq!(change.waiting, std::slice::from_ref(&snap.tasks[0].id));
+    let b = snap
+        .tasks
+        .iter()
+        .find(|t| t.owned_files == ["b.txt"])
+        .unwrap();
+    assert_eq!(b.status, TaskStatus::InProgress, "it is not interrupted");
+    seen.store(true, SeqCst);
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
+    assert!(executor.in_time.load(SeqCst));
+    assert_eq!(count(&executor, deciding), 1);
+    let a = |t: &FlowTurn| t.role == AgentRole::Fixer && about(t, "a.txt");
+    assert_eq!(
+        count(&executor, a),
+        3,
+        "two attempts, then one the lead gave"
+    );
+    assert_eq!(count(&executor, slow), 1);
+}
+
+#[tokio::test]
+async fn a_refused_stuck_task_ends_the_run_after_the_others() {
+    let mock = stuck(|turn| {
+        let (_, request) = asked(turn, "a.txt");
+        json!({"summary": "no", "change": {"refused": [{"id": request, "reason": "the order matters"}]}})
+    });
+    let executor = Paced::new(mock, |_| false);
+    let (svc, id, _fs) = start_on(executor.clone(), steps(), limits(1)).await;
+    let end = until(&svc, &id, RunStatus::Failed).await;
+    let error = end.run.error_message.unwrap();
+    assert!(
+        error.contains("task 1 still needs fixes after 2 attempts"),
+        "{error}"
+    );
+    let status: Vec<_> = end.tasks.iter().map(|t| t.status).collect();
+    assert_eq!(
+        status,
+        [TaskStatus::NeedsFixes, TaskStatus::Done, TaskStatus::Done]
+    );
+    assert_eq!(
+        count(&executor, deciding),
+        1,
+        "a refusal is not asked again"
+    );
+}
+
+#[tokio::test]
+async fn a_stuck_task_goes_on_after_the_one_the_lead_adds() {
+    let mock = MockFlowExecutor::new(|turn, _| match turn.role {
+        _ if deciding(turn) => {
+            json!({"summary": "a helper first", "change": {"tasks": [{"title": "Helper",
+                "description": "update new.txt", "owned_files": ["new.txt"], "checks": [0]}],
+                "checklist": [{"title": "The helper works"}]}})
+        }
+        AgentRole::Planner => plan(&["a.txt"]),
+        AgentRole::Implementer => write(turn),
+        AgentRole::Fixer => {
+            assert!(
+                turn.cwd.join("new.txt").exists(),
+                "it is built on the helper"
+            );
+            write(turn)
+        }
+        AgentRole::TaskReviewer => {
+            let ok = !about(turn, "a.txt") || turn.prompt.contains("a helper first");
+            json!({"approved": ok, "summary": "needs a helper", "outside": ["new.txt"]})
+        }
+        _ => json!({"summary": "covered"}),
+    });
+    let executor = Paced::new(mock, |_| false);
+    let (svc, id, _fs) = start_on(executor.clone(), steps(), limits(2)).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(end.tasks.len(), 2);
+    assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
+    assert_eq!(count(&executor, |t| t.role == AgentRole::Fixer), 1);
+}

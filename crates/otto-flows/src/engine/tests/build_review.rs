@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 use super::*;
 
-fn steps() -> Vec<FlowStepSpec> {
+pub(super) fn steps() -> Vec<FlowStepSpec> {
     vec![
         step("tasks", StepKind::TaskList),
         step("implement", StepKind::Implement),
@@ -13,14 +13,14 @@ fn steps() -> Vec<FlowStepSpec> {
 }
 
 /// One task per file, titled after it.
-fn plan(files: &[&str]) -> Value {
+pub(super) fn plan(files: &[&str]) -> Value {
     let tasks: Vec<_> = (files.iter())
         .map(|f| json!({"title": format!("Update {f}"), "description": format!("update {f}"), "owned_files": [f]}))
         .collect();
     json!({"checklist": [{"title": "Tests pass"}], "tasks": tasks})
 }
 
-fn about(turn: &FlowTurn, file: &str) -> bool {
+pub(super) fn about(turn: &FlowTurn, file: &str) -> bool {
     turn.prompt.contains(&format!("update {file}"))
 }
 
@@ -92,7 +92,7 @@ impl FlowAgentExecutor for Paced {
     }
 }
 
-async fn start_on(
+pub(super) async fn start_on(
     executor: Arc<Paced>,
     steps: Vec<FlowStepSpec>,
     patch: Value,

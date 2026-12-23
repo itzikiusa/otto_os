@@ -190,6 +190,7 @@ mod plan_change;
 mod planner_repos;
 mod record;
 mod security;
+mod stuck_tasks;
 
 /// An in-memory database with the Thread Flow migrations.
 async fn flow_pool() -> sqlx::SqlitePool {

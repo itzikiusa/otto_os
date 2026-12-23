@@ -960,17 +960,20 @@ fn tasks_that_share_files_run_one_after_the_other() {
         }))
         .unwrap()
     };
-    let waves = crate::engine::plan_change::waves(vec![
-        task("a", &["src"]),
-        task("b", &["ui"]),
-        task("c", &["src/x.rs"]),
-        task("d", &["docs"]),
-        task("e", &["src/x.rs", "ui/y.ts"]),
-    ]);
+    let waves = crate::engine::plan_change::waves(
+        vec![
+            task("a", &["src"]),
+            task("b", &["ui"]),
+            task("c", &["src/x.rs"]),
+            task("d", &["docs"]),
+            task("e", &["src/x.rs", "ui/y.ts"]),
+        ],
+        &HashMap::from([("b".into(), vec!["c".into()])]),
+    );
     let ids: Vec<Vec<&str>> = (waves.iter())
         .map(|w| w.iter().map(|t| t.id.as_str()).collect())
         .collect();
-    assert_eq!(ids, [vec!["a", "b", "d"], vec!["c"], vec!["e"]]);
+    assert_eq!(ids, [vec!["a", "d"], vec!["c"], vec!["e"], vec!["b"]]);
 }
 
 #[test]

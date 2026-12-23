@@ -4,6 +4,7 @@ use chrono::Utc;
 use otto_core::{Error, Id, Result, new_id};
 use serde_json::{Value, json};
 
+use super::HashMap;
 use super::agents::{Call, wait_for_human};
 use super::blueprint::Blueprint;
 use super::depth::{LinkedCheck, ONE_STEP, count, plain_title};
@@ -933,10 +934,20 @@ impl Stage<'_> {
             .partition(|t| t.bet.is_some() && self.measures_bets());
         // Planned together, tasks share no file and all may run at once; one a
         // plan change added after another in the same files waits for it.
-        for wave in super::plan_change::waves(tasks) {
+        let mut after = HashMap::new();
+        for task in tasks.iter().filter(|t| under_review(t)) {
+            let key = format!("{}{}", super::plan_change::AFTER, task.id);
+            if let Some(ids) = self.service.store.checkpoint(&self.run.id, &key).await? {
+                after.insert(task.id.clone(), serde_json::from_value(ids)?);
+            }
+        }
+        for wave in super::plan_change::waves(tasks, &after) {
             if !self.task_batch(wave, false, reviewed).await? {
                 return Ok(None);
             }
+        }
+        if reviewed {
+            self.all_settled().await?;
         }
         if !bets.is_empty() && !Box::pin(self.run_bets(bets)).await? {
             return Ok(None);
@@ -956,8 +967,62 @@ impl Stage<'_> {
                 ) || (t.status == TaskStatus::Pending && t.assigned_session_id.is_some())
             })
             .collect();
-        let settled = self.task_batch(tasks, true, false).await?;
-        Ok(settled.then(|| "Per-task reviews settled.".into()))
+        if !self.task_batch(tasks, true, false).await? {
+            return Ok(None);
+        }
+        self.all_settled().await?;
+        Ok(Some("Per-task reviews settled.".into()))
+    }
+
+    /// The other tasks went on; one whose fixes ran out ends the step now.
+    async fn all_settled(&self) -> Result<()> {
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let stuck: Vec<String> = (snap.tasks.iter())
+            .filter(|t| t.status == TaskStatus::NeedsFixes && t.bet.is_none())
+            .map(|t| t.seq.to_string())
+            .collect();
+        match stuck.as_slice() {
+            [] => Ok(()),
+            [one] => Err(Error::Conflict(format!(
+                "task {one} still needs fixes after {MAX_TASK_FIXES} attempts"
+            ))),
+            many => Err(Error::Conflict(format!(
+                "tasks {} still need fixes after {MAX_TASK_FIXES} attempts each",
+                many.join(", ")
+            ))),
+        }
+    }
+
+    /// `task` has no fix attempt left: say so at once, and let the lead
+    /// change the plan. Without that the other tasks go on and the step ends
+    /// with it. `false` while the lead decides.
+    async fn out_of_fixes(&self, id: &Id) -> Result<bool> {
+        let (task, asked) = (self.service.store)
+            .change(&self.run.id, |snap, _| {
+                let task = (snap.tasks.iter().find(|t| &t.id == id).cloned())
+                    .ok_or_else(|| Error::NotFound("flow task".into()))?;
+                let asked = self.live(snap)
+                    && super::plan_change::ask_about(&mut snap.run, &self.spec.title, &task);
+                Ok((task, asked))
+            })
+            .await?;
+        let told = format!("stuck-{id}-{}-{asked}", task.fix_attempts);
+        if self.prior(&told).await?.is_none() {
+            self.mark(&told, json!(true)).await?;
+            let next = if asked {
+                "The lead decides how it goes on; running tasks are not interrupted."
+            } else {
+                "The other tasks go on; the run then stops for you."
+            };
+            let note = format!(
+                "⚠ Task {} ({}) still needs fixes after {MAX_TASK_FIXES} attempts. {next}\nLast review: {}",
+                task.seq,
+                clip(&task.title, 120),
+                clip(task.review_notes.as_deref().unwrap_or_default(), 1_000)
+            );
+            self.service.notify_root(self.run, &note).await;
+        }
+        Ok(!asked)
     }
 
     /// Work `tasks` off, as many at once as the limits let. `review`: they are
@@ -1050,6 +1115,7 @@ impl Stage<'_> {
             let _ = write!(prompt, "\nReview changes requested: {}", clip(notes, 4000));
         }
         if fix {
+            prompt.push_str(&super::plan_change::said_about(self.run, id));
             prompt.push_str(&must_keep(id, &flow_checks));
         }
         prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
@@ -1661,16 +1727,17 @@ impl Stage<'_> {
                 return Ok(true);
             }
             if task.status == TaskStatus::NeedsFixes {
+                let run = self.service.store.run(&self.run.id).await?;
+                if super::plan_change::waits(&run, id) {
+                    return Ok(false);
+                }
                 if task.fix_attempts >= max_fixes
                     && self
                         .prior(&format!("review-{}-{}", task.id, task.fix_attempts))
                         .await?
                         .is_some()
                 {
-                    return Err(Error::Conflict(format!(
-                        "task {} still needs fixes after {MAX_TASK_FIXES} attempts",
-                        task.seq
-                    )));
+                    return self.out_of_fixes(id).await;
                 }
                 // The attempt number was persisted by the review below.
                 if !self.run_task(id, true, true).await? {
@@ -1702,8 +1769,14 @@ impl Stage<'_> {
                     break;
                 }
             }
+            let outside = if super::plan_change::allowed(&self.run.config) {
+                " Its worker may only change the owned files. A needed change in any other file is not a fix for the worker: list it as outside: [{file, change: what must change there}], and the lead changes the plan."
+            } else {
+                ""
+            };
             let base_prompt = format!(
-                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
+                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.{outside}{}\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
+                super::plan_change::said_about(self.run, id),
                 slice_brief(self.run, &task, &checks),
                 json!(task.skill_checks),
                 task.review_notes.as_deref().unwrap_or_default(),
@@ -1761,11 +1834,18 @@ impl Stage<'_> {
                 }
                 return Ok(true);
             }
+            let run = self.service.store.run(&self.run.id).await?;
+            if super::plan_change::waits(&run, id) {
+                let note = format!(
+                    "⚠ The review of task {} ({}) asks for changes its worker may not make. The lead decides how it goes on; running tasks are not interrupted.",
+                    task.seq,
+                    clip(&task.title, 120)
+                );
+                self.service.notify_root(self.run, &note).await;
+                return Ok(false);
+            }
             if task.fix_attempts >= max_fixes {
-                return Err(Error::Conflict(format!(
-                    "task {} still needs fixes after {MAX_TASK_FIXES} attempts",
-                    task.seq
-                )));
+                return self.out_of_fixes(id).await;
             }
         }
     }

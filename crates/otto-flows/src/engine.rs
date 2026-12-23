@@ -99,6 +99,9 @@ pub(crate) struct Report {
     /// short form that asks for repositories only.
     pub(crate) plan_change: Option<Value>,
     pub(crate) needs_repos: Option<Value>,
+    /// A task review: the changes its fix needs in files that are not the
+    /// task's, as `{file, change}`.
+    pub(crate) outside: Option<Value>,
     /// The lead's answer to such requests.
     pub(crate) change: Option<plan_change::Decision>,
 }

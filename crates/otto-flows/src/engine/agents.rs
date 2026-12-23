@@ -90,6 +90,10 @@ impl<'a> Call<'a> {
         self.key
     }
 
+    pub(super) fn role(&self) -> AgentRole {
+        self.role
+    }
+
     /// The task this turn works on.
     pub(super) fn about(&self) -> Option<&Id> {
         self.task

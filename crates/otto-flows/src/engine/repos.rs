@@ -336,6 +336,7 @@ pub(crate) fn asked(reason: String, by: Vec<String>) -> FlowPlanChange {
         asked_at: Utc::now(),
         reason,
         evidence: String::new(),
+        waiting: Vec::new(),
         repos: Vec::new(),
         wants: Vec::new(),
         decided_at: None,

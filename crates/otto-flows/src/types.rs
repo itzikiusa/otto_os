@@ -850,6 +850,10 @@ pub struct FlowPlanChange {
     pub reason: String,
     #[serde(default)]
     pub evidence: String,
+    /// The built tasks whose review still asks for changes and that go on
+    /// only after this is decided.
+    #[serde(default)]
+    pub waiting: Vec<Id>,
     /// The repositories asked for, then the ones added.
     #[serde(default)]
     pub repos: Vec<FlowPlanRepo>,
