@@ -1,6 +1,8 @@
 //! The Record step: the recording it keeps and the replay checks the daemon
 //! adds from it.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -14,16 +16,50 @@ struct Recorder {
     calls: Mutex<Vec<FlowTurn>>,
     script: Box<Turn>,
     notices: Mutex<Vec<String>>,
+    beside: Beside,
+}
+
+/// A scan and a recording at the same time.
+#[derive(Default)]
+struct Beside {
+    /// The scanner's turn goes on once a recording was made (or after a while).
+    held: bool,
+    /// The recorder's turn goes on until it is stopped.
+    endless: bool,
+    /// The scanner's turn fails, once the recorder works when `endless`.
+    fails: bool,
+    recording: AtomicBool,
+    recorded: AtomicBool,
+    stopped: AtomicBool,
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+async fn seen(flag: &AtomicBool) {
+    for _ in 0..600 {
+        if flag.load(SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 impl Recorder {
     fn new(
         script: impl Fn(&FlowTurn) -> (Value, Vec<ObservedCommand>) + Send + Sync + 'static,
     ) -> Arc<Self> {
+        Self::beside(Beside::default(), script)
+    }
+
+    fn beside(
+        beside: Beside,
+        script: impl Fn(&FlowTurn) -> (Value, Vec<ObservedCommand>) + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
             script: Box::new(script),
             notices: Mutex::default(),
+            beside,
         })
     }
 
@@ -58,8 +94,23 @@ impl FlowAgentExecutor for Recorder {
         &self,
         turn: FlowTurn,
         progress: mpsc::UnboundedSender<AgentProgress>,
-        _: CancelSignal,
+        cancel: CancelSignal,
     ) -> Result<AgentOutput> {
+        let b = &self.beside;
+        let records = turn.prompt.contains("RECORD BEHAVIOUR");
+        b.most.fetch_max(b.now.fetch_add(1, SeqCst) + 1, SeqCst);
+        if records {
+            b.recording.store(true, SeqCst);
+            if b.endless {
+                cancel.cancelled().await;
+                b.stopped.store(true, SeqCst);
+            }
+        } else if b.fails {
+            seen(&b.recording).await;
+            return Err(Error::Upstream("the scanner broke".into()));
+        } else if b.held {
+            seen(&b.recorded).await;
+        }
         let n = {
             let mut calls = self.calls.lock().unwrap();
             calls.push(turn.clone());
@@ -68,6 +119,8 @@ impl FlowAgentExecutor for Recorder {
         let session = format!("worker-{n}");
         let _ = progress.send(AgentProgress::Started(session.clone()));
         let (reply, commands) = (self.script)(&turn);
+        b.now.fetch_sub(1, SeqCst);
+        b.recorded.fetch_or(records, SeqCst);
         Ok(AgentOutput {
             session_id: Some(session),
             reply: reply.to_string(),
@@ -918,4 +971,106 @@ fn the_replay_command_matches_itself_as_agents_run_it() {
             "{other}"
         );
     }
+}
+
+/// What a scan, a recorder, a planner and a verifier answer.
+fn answers(turn: &FlowTurn) -> (Value, Vec<ObservedCommand>) {
+    if turn.prompt.contains("VERIFY THESE CHECKS") {
+        return verify(turn);
+    }
+    if turn.prompt.contains("RECORD BEHAVIOUR") {
+        return (json!({"summary": "recorded"}), record(turn, 0));
+    }
+    (json!({"summary": "the slow path is a.txt"}), Vec::new())
+}
+
+fn scan_and_record(key: &str) -> Vec<FlowStepSpec> {
+    vec![
+        step(key, StepKind::Scan),
+        record_step(),
+        step("verify", StepKind::VerifyGate),
+    ]
+}
+
+#[tokio::test]
+async fn the_recorder_works_beside_the_scan_before_it() {
+    let held = Beside {
+        held: true,
+        ..Beside::default()
+    };
+    let executor = Recorder::beside(held, answers);
+    let (done, svc, _fs) = finished(
+        executor.clone(),
+        "refactor-migration",
+        scan_and_record("scan"),
+    )
+    .await;
+    assert_eq!(executor.beside.most.load(SeqCst), 2, "side by side");
+    assert_eq!(executor.record_turns(), 1);
+    assert_eq!(done.checks.len(), 1, "{:?}", done.checks);
+    let [scan, recorded, _] = done.steps.as_slice() else {
+        panic!("three steps");
+    };
+    assert!(
+        (recorded.output_summary.as_deref()).is_some_and(|s| s.contains("Recorded 3 cases")),
+        "{recorded:?}"
+    );
+    assert!(recorded.started_at < scan.finished_at);
+    let checkout = (svc.worktrees.join(&done.run.id)).join(format!("scan-{RECORD_STEP}-0"));
+    gone(&checkout).await;
+}
+
+#[tokio::test]
+async fn a_recording_never_runs_during_the_timed_scan_or_past_the_agent_limit() {
+    for (preset, key, limit) in [("/perf", "perf_scan", 3), ("refactor-migration", "scan", 1)] {
+        let executor = Recorder::new(answers);
+        let (svc, repo, _fs) = spaced(executor.clone()).await;
+        let patch = json!({"max_parallel_agents": limit});
+        let mut req = request(&repo, scan_and_record(key), patch);
+        req.preset_id = preset.into();
+        let started = svc.start("w".into(), "u".into(), req).await.unwrap();
+        until(&svc, &started.run.id, RunStatus::Completed).await;
+        assert_eq!(executor.beside.most.load(SeqCst), 1, "{preset}");
+        assert_eq!(executor.record_turns(), 1, "{preset}");
+    }
+}
+
+#[tokio::test]
+async fn a_recorder_waits_for_the_plan_it_records_for_and_reads_it() {
+    let executor = Recorder::new(|turn| {
+        let (reply, ran) = answers(turn);
+        if turn.role == AgentRole::Planner {
+            return (json!({"summary": "Only a.txt changes."}), ran);
+        }
+        (reply, ran)
+    });
+    let mut steps = scan_and_record("scan");
+    steps.insert(0, step("plan", StepKind::Plan));
+    let (_, _svc, _fs) = finished(executor.clone(), "refactor-migration", steps).await;
+    assert_eq!(executor.beside.most.load(SeqCst), 1);
+    let calls = executor.calls.lock().unwrap();
+    let asked = (calls.iter()).find(|t| t.prompt.contains("RECORD BEHAVIOUR"));
+    let asked = &asked.unwrap().prompt;
+    assert!(
+        asked.contains("Only a.txt changes.") && asked.contains("the slow path is a.txt"),
+        "{asked}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_scan_stops_the_recorder_and_only_the_scan_failed() {
+    let endless = Beside {
+        endless: true,
+        fails: true,
+        ..Beside::default()
+    };
+    let executor = Recorder::beside(endless, answers);
+    let (svc, repo, _fs) = spaced(executor.clone()).await;
+    let req = request(&repo, scan_and_record("scan"), json!({}));
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &id, RunStatus::Failed).await;
+    assert!(executor.beside.stopped.load(SeqCst));
+    assert_eq!(end.steps[0].status, StepStatus::Failed);
+    assert_eq!(end.steps[1].status, StepStatus::Pending);
+    assert!(end.agents.iter().all(|a| a.finished_at.is_some()));
 }

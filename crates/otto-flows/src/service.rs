@@ -1855,17 +1855,19 @@ impl FlowsService {
         cancel: &CancelSignal,
     ) -> Result<HeavyLockLease> {
         let wait = Duration::from_secs(req.timeout_secs.unwrap_or(600).clamp(1, 86_400));
-        self.admit_heavy(req, cancel, Some(wait)).await
+        self.admit_heavy(req, cancel, Some(wait), None).await
     }
 
     /// `wait: None` is the engine's own heavy turn: it waits as long as the
     /// run lives and holds a lease with no expiry until its agent settles
-    /// (`remove_agent`), so a long build is never cut off.
+    /// (`remove_agent`), so a long build is never cut off. `step`: the
+    /// agent's own, which may run beside the current one.
     pub(crate) async fn admit_heavy(
         &self,
         req: AcquireHeavyLockReq,
         cancel: &CancelSignal,
         wait: Option<Duration>,
+        step: Option<Id>,
     ) -> Result<HeavyLockLease> {
         if req.command_label.trim().is_empty() || req.command_label.len() > 300 {
             return Err(Error::Invalid(
@@ -1892,7 +1894,7 @@ impl FlowsService {
             }
         });
         let mut ticket = self.lock.enqueue(req)?;
-        let step = snap.run.current_step_id;
+        let step = step.or(snap.run.current_step_id);
         let base = a.lock_wait_secs;
         let mut admission = LockAdmission {
             service: self,
@@ -2151,6 +2153,7 @@ impl LockAdmission<'_> {
             .store
             .change(&self.run, |snap, _| {
                 let state = self.service.lock.status();
+                let current = live_step(snap, self.step.as_ref());
                 let Some(agent) = snap.agents.iter_mut().find(|a| a.id == self.agent) else {
                     return Ok(false);
                 };
@@ -2158,7 +2161,7 @@ impl LockAdmission<'_> {
                     snap.run.status,
                     RunStatus::Running | RunStatus::WaitingInput
                 ) || agent.finished_at.is_some()
-                    || snap.run.current_step_id != self.step
+                    || !current
                 {
                     return Ok(false);
                 }
@@ -2204,6 +2207,15 @@ impl LockAdmission<'_> {
         self.charged = waited;
         Ok(active)
     }
+}
+
+/// Whether `step` is the run's current one, or under way beside it.
+fn live_step(snap: &FlowRunSnapshot, step: Option<&Id>) -> bool {
+    snap.run.current_step_id.as_ref() == step
+        || snap.steps.iter().any(|s| {
+            Some(&s.id) == step
+                && matches!(s.status, StepStatus::Running | StepStatus::WaitingInput)
+        })
 }
 
 /// The root-thread note for a run that stopped driving, if any.
@@ -2264,12 +2276,12 @@ fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
         });
     if resume {
         snap.run.status = RunStatus::Running;
-        if let Some(step) = snap
-            .steps
-            .iter_mut()
-            .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
-        {
-            step.status = StepStatus::Running;
+        for step in &mut snap.steps {
+            if Some(&step.id) == snap.run.current_step_id.as_ref()
+                || step.status == StepStatus::WaitingInput
+            {
+                step.status = StepStatus::Running;
+            }
         }
     }
     resume
@@ -2393,12 +2405,17 @@ pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option
     }
     for step in &mut snap.steps {
         if matches!(step.status, StepStatus::Running | StepStatus::WaitingInput) {
+            let current = snap.run.current_step_id.as_ref();
+            // A step beside the one that failed did not fail.
+            let beside = current.is_some_and(|id| id != &step.id);
             step.status = match status {
+                RunStatus::Failed if beside => StepStatus::Pending,
                 RunStatus::Failed => StepStatus::Failed,
                 RunStatus::Cancelled => StepStatus::Skipped,
                 _ => StepStatus::Pending,
             };
-            step.finished_at = status.terminal().then_some(now);
+            step.finished_at =
+                (status.terminal() && step.status != StepStatus::Pending).then_some(now);
         } else if status == RunStatus::Cancelled && step.status == StepStatus::Pending {
             step.status = StepStatus::Skipped;
             step.finished_at = Some(now);

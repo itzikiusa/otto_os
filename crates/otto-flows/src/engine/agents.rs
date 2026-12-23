@@ -47,6 +47,8 @@ enum FollowUp {
 const MAX_FORMAT_RETRIES: u32 = 1;
 const MAX_CLARIFICATIONS: u32 = 5;
 const MAX_TRANSIENT_RETRIES: u32 = 4;
+/// How often a turn that found the run's agent limit reached looks again.
+const ROOM_TICK: Duration = Duration::from_millis(500);
 
 /// Wait before retry `attempt` of a transient failure: 5, 10, 20, 40 s.
 fn backoff(attempt: u32) -> Duration {
@@ -747,6 +749,29 @@ impl Stage<'_> {
         Ok(true)
     }
 
+    /// Whether a turn of a scan or of the recorder beside it may start now:
+    /// both share the run's agent limit, and the recorder takes a place the
+    /// scan leaves free, once nothing of the run holds or wants the heavy lock.
+    fn has_room(&self, snap: &FlowRunSnapshot, role: AgentRole, limit: usize) -> bool {
+        if self.spec.kind != StepKind::Scan
+            || !matches!(role, AgentRole::Scanner | AgentRole::Skeptic)
+            || !super::record::beside(snap)
+        {
+            return true;
+        }
+        let working = (snap.agents.iter())
+            .filter(|a| a.finished_at.is_none())
+            .count();
+        if self.spec.key != super::RECORD_STEP || working >= limit {
+            return working < limit;
+        }
+        let lock = self.service.lock.status();
+        let timed = (lock.holder.iter().map(|h| &h.run_id))
+            .chain(lock.waiting.iter().map(|w| &w.run_id))
+            .any(|run| run == &self.run.id);
+        !snap.agents.is_empty() && !timed
+    }
+
     pub(super) async fn execute(
         &self,
         job: &Call<'_>,
@@ -822,42 +847,53 @@ impl Stage<'_> {
             quiet_secs: 0,
             usage: None,
         };
-        let registered = self
-            .service
-            .store
-            .change(&self.run.id, |s, _| {
-                if !self.live(s) || s.run.status != RunStatus::Running {
-                    return Ok(None);
-                }
-                // The step budget is per agent (see `monitor`); parallel
-                // agents' time is never summed against it.
-                if self.run.config.max_total_tokens.is_some_and(|cap| {
-                    s.run
-                        .metrics
-                        .tokens_in
-                        .saturating_add(s.run.metrics.tokens_out)
-                        >= cap
-                }) {
-                    return Err(Error::Conflict("Thread Flow token budget reached".into()));
-                }
-                let mut agent = agent;
-                let session = thread.clone().or_else(|| {
-                    (self.run.config.session_mode == SessionMode::Reuse && !job.delta_only)
-                        .then(|| reusable_thread(&agent, &s.agents))
-                        .flatten()
-                });
-                agent.session_id = session;
-                s.agents.push(agent.clone());
-                if let Some(task) = s.tasks.iter_mut().find(|t| Some(&t.id) == job.task)
-                    && matches!(job.role, AgentRole::Implementer | AgentRole::Fixer)
-                {
-                    task.assigned_provider = Some(agent.provider.clone());
-                    task.assigned_model = agent.model.clone();
-                    task.updated_at = now;
-                }
-                Ok(Some(agent))
-            })
-            .await?;
+        let limit = self.linked_parallel_agents().await;
+        let registered = loop {
+            let claimed = self
+                .service
+                .store
+                .change(&self.run.id, |s, _| {
+                    if !self.live(s) || s.run.status != RunStatus::Running {
+                        return Ok(Ok(None));
+                    }
+                    // The step budget is per agent (see `monitor`); parallel
+                    // agents' time is never summed against it.
+                    if self.run.config.max_total_tokens.is_some_and(|cap| {
+                        s.run
+                            .metrics
+                            .tokens_in
+                            .saturating_add(s.run.metrics.tokens_out)
+                            >= cap
+                    }) {
+                        return Err(Error::Conflict("Thread Flow token budget reached".into()));
+                    }
+                    if !self.has_room(s, job.role, limit) {
+                        return Ok(Err(()));
+                    }
+                    let mut agent = agent.clone();
+                    let session = thread.clone().or_else(|| {
+                        (self.run.config.session_mode == SessionMode::Reuse && !job.delta_only)
+                            .then(|| reusable_thread(&agent, &s.agents))
+                            .flatten()
+                    });
+                    agent.session_id = session;
+                    s.agents.push(agent.clone());
+                    if let Some(task) = s.tasks.iter_mut().find(|t| Some(&t.id) == job.task)
+                        && matches!(job.role, AgentRole::Implementer | AgentRole::Fixer)
+                    {
+                        task.assigned_provider = Some(agent.provider.clone());
+                        task.assigned_model = agent.model.clone();
+                        task.updated_at = now;
+                    }
+                    Ok(Ok(Some(agent)))
+                })
+                .await?;
+            match claimed {
+                Ok(registered) => break registered,
+                Err(()) if self.cancel.sleep(ROOM_TICK).await => return Ok(None),
+                Err(()) => {}
+            }
+        };
         let Some(agent) = registered else {
             return Ok(None);
         };
@@ -870,7 +906,8 @@ impl Stage<'_> {
                 command_label: label.clone(),
                 timeout_secs: None,
             };
-            match self.service.admit_heavy(req, self.cancel, None).await {
+            let step = Some(self.step.id.clone());
+            match self.service.admit_heavy(req, self.cancel, None, step).await {
                 Ok(lease) => Some(lease),
                 Err(error) => {
                     // The agent never started: settle its row, never leave it live.

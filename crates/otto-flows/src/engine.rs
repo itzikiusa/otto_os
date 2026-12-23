@@ -685,6 +685,22 @@ async fn drive_steps(
     initial: &FlowRunSnapshot,
     repo: &RepoCheckpoint,
 ) -> Result<()> {
+    let mut recorder = record::Recorder::default();
+    let steps = steps_in_order(service, id, cancel, initial, repo, &mut recorder);
+    let result = Box::pin(steps).await;
+    // Nothing goes on recording for a run that stopped here.
+    recorder.stop().await;
+    result
+}
+
+async fn steps_in_order(
+    service: &Arc<FlowsService>,
+    id: &str,
+    cancel: &CancelSignal,
+    initial: &FlowRunSnapshot,
+    repo: &RepoCheckpoint,
+    recorder: &mut record::Recorder,
+) -> Result<()> {
     let repo = repo.clone();
     // An own-branch run's agents work, and its checks run, in the flow
     // folder inside the run's own worktree: every stage sees that folder as
@@ -723,6 +739,11 @@ async fn drive_steps(
             cancel,
             deciding: otto_core::keyed_lock::KeyedLocks::new(),
         };
+        Box::pin(recorder.start_beside(&stage)).await?;
+        if stage.spec.key == RECORD_STEP {
+            // What it recorded beside the scan is this step's result.
+            recorder.finished().await;
+        }
         // Also resolves questions imported from a failed turn, including
         // stages that have no new agent call on resume.
         let pending = snap
@@ -761,6 +782,10 @@ async fn drive_steps(
                 summary = format!("{summary}\nFollow-ups: {more}");
             }
             _ => {}
+        }
+        // A question the recorder asked meanwhile holds the run, not its end.
+        if recorder.busy() && stage.when_runnable().await?.is_none() {
+            return Ok(());
         }
         let note = format!(
             "✓ {} done.\n{}",
@@ -1125,7 +1150,8 @@ impl Stage<'_> {
                 snap.run.status,
                 RunStatus::Running | RunStatus::WaitingInput
             )
-            && snap.run.current_step_id.as_ref() == Some(&self.step.id)
+            && (snap.run.current_step_id.as_ref() == Some(&self.step.id)
+                || (self.spec.key == RECORD_STEP && record::beside(snap)))
             && snap.steps.iter().any(|s| {
                 s.id == self.step.id
                     && matches!(s.status, StepStatus::Running | StepStatus::WaitingInput)
