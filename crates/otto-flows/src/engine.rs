@@ -129,6 +129,8 @@ pub(crate) struct Report {
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) left_out: Vec<gaps::LeftOut>,
     pub(crate) refused: Option<Vec<gaps::Refused>>,
+    /// The errors a comparison says are new; none = it was not judged.
+    pub(crate) new: Option<Vec<old_errors::NewError>>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -2171,6 +2173,7 @@ fn has_report_keys(v: &Value) -> bool {
             "answers",
             "refused",
             "left_out",
+            "new",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))

@@ -13,11 +13,28 @@ struct Run {
     _fs: tempfile::TempDir,
 }
 
-/// Build and Verify one task whose worker leaves `writes` in a.txt, on a
-/// repository whose lint already fails.
+const JUDGES: &str = "SAME FAILURE OR A NEW ONE";
+
 async fn start(checklist: Value, writes: &'static str, skill: bool) -> Run {
+    start_with(checklist, writes, skill, SCRIPT, json!({"summary": "ok"})).await
+}
+
+/// Build and Verify one task whose worker leaves `writes` in a.txt, on a
+/// repository whose lint, `script`, already fails. `judged`: what the model
+/// says that compares the lines that look new.
+async fn start_with(
+    checklist: Value,
+    writes: &'static str,
+    skill: bool,
+    script: &str,
+    judged: Value,
+) -> Run {
     let executor = OutputExecutor::new(move |turn, n| {
         assert!(!turn.prompt.contains(IS_VERIFY), "Otto ran them itself");
+        if turn.prompt.contains(JUDGES) {
+            assert!(turn.read_only && turn.prompt.contains(LINT));
+            return turn_output(turn, n, judged.to_string());
+        }
         match turn.role {
             AgentRole::Planner => turn_output(
                 turn,
@@ -42,7 +59,7 @@ async fn start(checklist: Value, writes: &'static str, skill: bool) -> Run {
     svc.set_check_host(Arc::new(check_runner::TestHost));
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
-    std::fs::write(repo.join("lint.sh"), SCRIPT).unwrap();
+    std::fs::write(repo.join("lint.sh"), script).unwrap();
     for args in [
         &["add", "lint.sh"][..],
         &[
@@ -127,6 +144,8 @@ async fn an_evaluation_with_a_new_error_still_stops_the_task() {
         "{}",
         asked[0]
     );
+    // The model gave no usable answer.
+    assert!(asked[0].contains("nobody judged it"), "{}", asked[0]);
     assert!(!asked[0].contains("\nold.go:3:1"), "{}", asked[0]);
     let end = r.svc.snapshot(&r.id).await.unwrap();
     assert_eq!(end.tasks[0].status, TaskStatus::NeedsFixes);
@@ -175,4 +194,31 @@ async fn a_tasks_own_check_with_old_errors_elsewhere_costs_no_fix() {
     })
     .await
     .expect("it goes back to the builder");
+}
+
+/// A log line has a time and a process id in it, which differ in every run.
+#[tokio::test]
+async fn what_looks_new_is_judged_once_before_it_counts() {
+    let logs = "echo \"{\\\"time\\\":\\\"2026-12-23T19:58:42.$$+02:00\\\",\\\"level\\\":\\\"ERROR\\\",\\\"msg\\\":\\\"no such row\\\"}\"\necho '--- FAIL: TestRow (0.01s)'\nexit 1\n";
+    let same = json!({"summary": "The same test fails", "new": []});
+    let r = start_with(passes(), "work", true, logs, same).await;
+    let done = until(&r.svc, &r.id, RunStatus::Completed).await;
+    assert!(!r.prompts(JUDGES).is_empty());
+    assert!(r.prompts("SKILL CHECK CORRECTION").is_empty());
+    let detail = done.tasks[0].skill_checks[1].detail.as_deref().unwrap();
+    assert!(detail.contains("a model compared"), "{detail}");
+    assert_eq!(done.checks[1].status, CheckStatus::Passed);
+
+    let other = json!({"summary": "Another one", "new": [{"line": "a.txt:2:bad", "why": "it is in no output before"}]});
+    let r = start_with(passes(), "bad", true, SCRIPT, other).await;
+    until(&r.svc, &r.id, RunStatus::Failed).await;
+    let asked = r.prompts("SKILL CHECK CORRECTION");
+    assert!(
+        asked[0].contains("a.txt:2:bad (it is in no output before)")
+            && !asked[0].contains("nobody judged"),
+        "{}",
+        asked[0]
+    );
+    // The repair left the same tree: the same outputs are judged once.
+    assert_eq!(r.prompts(JUDGES).len(), 1);
 }

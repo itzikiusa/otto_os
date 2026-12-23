@@ -707,7 +707,16 @@ impl Stage<'_> {
                 // same failure, in the command's own words, was there before.
                 verdict.preexisting = before.as_ref().is_some_and(|b| r.fails_like(b))
                     && (c.task_ids.is_empty() || !r.output_tail.trim().is_empty());
-                if let Some(errors) = before.as_ref().and_then(|b| compare(r, b)) {
+                let errors = match &before {
+                    // Only this one asks which are new.
+                    Some(b) if c.source == OLD_ERRORS => match self.compared(r, b).await? {
+                        Ok(errors) => errors,
+                        Err(()) => return Ok(false),
+                    },
+                    Some(b) => compare(r, b),
+                    None => None,
+                };
+                if let Some(errors) = errors {
                     let _ = write!(
                         verdict.summary,
                         " Against the starting tree: {}.",
@@ -723,7 +732,16 @@ impl Stage<'_> {
                 && r.lines.as_ref().is_some_and(|l| !l.is_empty())
             {
                 let before = Box::pin(self.on_tree(base, &on_base, &r.command, heavy(c))).await?;
-                if let Some(errors) = before.as_ref().and_then(|b| compare(r, b)) {
+                let mut errors = before.as_ref().and_then(|b| compare(r, b));
+                if let (Some(b), Some(true)) =
+                    (&before, errors.as_ref().map(|e| e.elsewhere(owned)))
+                {
+                    errors = match self.compared(r, b).await? {
+                        Ok(errors) => errors,
+                        Err(()) => return Ok(false),
+                    };
+                }
+                if let Some(errors) = errors {
                     let _ = write!(
                         verdict.summary,
                         " Against the task's base: {}.",
