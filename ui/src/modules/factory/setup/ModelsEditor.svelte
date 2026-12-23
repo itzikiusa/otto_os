@@ -14,7 +14,7 @@
   }
   let { config, base, disabled = false, onchange }: Props = $props();
   const MAX = 16;
-  const EMPTY: FlowRoleAssignment = { provider: null, model: null, effort: null };
+  const EMPTY: FlowRoleAssignment = { provider: null, model: null, effort: null, account_id: null };
   const several = $derived(config.steps.filter((s) => s.enabled && s.multi_model));
 
   const fallback = (role: FlowRole): string => {

@@ -78,6 +78,7 @@ export const FIELDS: readonly FieldMeta[] = [
   { key: 'pause_after_planning', group: 'behavior', section: 'Questions and pauses', label: 'Pause after planning', hint: 'Wait for you to read the plan and its checks before any code changes.', kind: 'toggle', def: false },
   { key: 'delegate_questions_to_ai', group: 'behavior', section: 'Questions and pauses', label: 'Let the lead answer questions', hint: 'Routine questions are answered for you. Approvals and blockers still ask you.', kind: 'toggle', def: false },
   { key: 'question_auto_answer_secs', group: 'behavior', section: 'Questions and pauses', label: 'Answer for me after', hint: 'If you have not answered by then, the lead goes with its own recommendation.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'waits for you', nullable: true, nullWord: 'Waits for you', def: null },
+  { key: 'planner_picks_repos', group: 'behavior', section: 'Code and review', label: 'The plan can add repositories', hint: 'You pick one repository; the plan adds the others that must change, each on its own branch. Work items start with this on.', kind: 'toggle', def: false },
   { key: 'read_only', group: 'behavior', section: 'Code and review', label: 'Read only', hint: 'Agents report; they change no code.', kind: 'toggle', def: false },
   { key: 'review_lenses', group: 'behavior', section: 'Code and review', label: 'Review lenses', hint: 'One reviewer looks at the change through each of these.', kind: 'custom', def: ['correctness', 'security', 'performance', 'architecture', 'tests', 'usability'] },
   { key: 'require_build_gate_before_review', group: 'behavior', section: 'Code and review', label: 'Build must pass before review', hint: 'Reviewers never look at code that does not build.', kind: 'toggle', def: true },
@@ -178,9 +179,9 @@ function listWords(key: string, v: unknown): string {
   return v == null ? 'None' : String(v);
 }
 
-function roleWords(a: { provider?: string | null; model?: string | null; effort?: string | null } | null | undefined): string {
+function roleWords(a: { provider?: string | null; model?: string | null; effort?: string | null; account_id?: string | null } | null | undefined): string {
   if (!a || (!a.provider && !a.model && !a.effort)) return 'Default';
-  return [a.provider ?? 'Default agent', a.model, a.effort].filter(Boolean).join(' · ');
+  return [a.provider ?? 'Default agent', a.model, a.effort, a.account_id && 'own account'].filter(Boolean).join(' · ');
 }
 
 /** What an empty box runs with: "3 h (Standard)", or the field's own word. */
@@ -286,7 +287,9 @@ export function diffConfig(base: Partial<FlowPresetConfig>, edited: Partial<Flow
   let out: Obj = {};
   for (const p of changedPaths(base, edited)) {
     const v = getPath(edited, p);
-    out = withPath(out, p, p.startsWith('roles.') ? roleOf(v) : (v ?? null));
+    // The daemon merges a role field by field: an account taken out is named.
+    const own = p.startsWith('roles.') && (getPath(base, p) as Obj | null | undefined)?.account_id ? { account_id: null } : {};
+    out = withPath(out, p, p.startsWith('roles.') ? { ...own, ...(roleOf(v) as Obj) } : (v ?? null));
   }
   return out as FactoryConfigPatch;
 }

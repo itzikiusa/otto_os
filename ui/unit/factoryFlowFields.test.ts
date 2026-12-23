@@ -55,6 +55,17 @@ test('the depth numbers match the daemon’s', () => {
   }
 });
 
+test('another agent for a role never keeps the first one’s account', () => {
+  const own = { provider: 'codex', model: null, effort: null, account_id: 'acc-1' };
+  const base = config({ roles: { planner: own, implementer: NONE } });
+  const patch = diffConfig(base, config({ roles: { planner: { provider: 'claude', model: null, effort: null }, implementer: NONE } }));
+  // The daemon merges a role field by field, so the account has to be taken out by name.
+  assert.deepEqual(patch, { roles: { planner: { provider: 'claude', model: null, effort: null, account_id: null } } });
+  assert.equal(applyPatch(base, patch).roles.planner?.account_id, null);
+  assert.deepEqual(diffConfig(config({ roles: { planner: NONE } }), config({ roles: { planner: own } })), { roles: { planner: own } });
+  assert.equal(fieldWords('roles.planner', base), 'codex · own account');
+});
+
 test('Customize sends only what changed, role by role, and one reset undoes one value', () => {
   const base = config();
   const edited = config({

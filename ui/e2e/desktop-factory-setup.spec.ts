@@ -21,7 +21,7 @@ const REPOS = [
 ];
 const SETTINGS = {
   max_running_items: 3, auto_start: true, flow_by_kind: { feature: null, bug: null, performance: null, chore: null }, depth: 'standard', autonomy: 'ask_before_ship', base_branch: null,
-  roles: { planner: null, plan_reviewer: null, implementer: null, task_reviewer: null, lens_reviewer: null, skeptic: null, fixer: null, summarizer: null, verifier: null },
+  roles: { planner: null, scanner: null, collector: null, plan_reviewer: null, implementer: null, task_reviewer: null, lens_reviewer: null, skeptic: null, fixer: null, summarizer: null, verifier: null },
   max_parallel_agents: null, run_budget_secs: null, run_budget_tokens: null, scan_roots: ['/Users/dev/code'],
 };
 const LIMITS = { max_linked_open: 12, open_agents: 4, heavy_slots: 1, free_disk_gb: 212.4, ram_percent: 61.2, min_free_disk_gb: 10, running_items: 3, max_running_items: 3, queued_items: 2 };
@@ -424,3 +424,22 @@ for (const [name, hash] of [['new', 'factory/new'], ['flows', 'factory/flows/fea
     await shot(page, `phone-${name}`);
   });
 }
+
+test('a role can run on one of your own accounts; settings everyone shares offer none', async ({ page }) => {
+  const m = await setup(page);
+  await page.route(/\/auth\/provider-accounts$/, (r) => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ id: 'acc-1', provider: 'claude', label: 'Team', created_at: TS }]) }));
+  await page.goto('/#/factory/new');
+  await page.getByLabel('What should change?').fill('Add a dry run');
+  await page.getByTestId('factory-customize').click({ timeout: 20_000 });
+  const role = 'flow-role-planner';
+  await page.getByTestId(`${role}-provider`).selectOption('claude');
+  await expect(page.getByTestId(`${role}-account`)).toHaveValue('');
+  await page.getByTestId(`${role}-account`).selectOption({ label: 'Account Team' });
+  await shot(page, 'customize-account');
+  await page.getByTestId('customize-done').click();
+  await expect.poll(() => m.previews.findLast((p) => p.config)?.config?.roles?.planner).toEqual({ provider: 'claude', model: null, effort: null, account_id: 'acc-1' });
+  await page.goto('/#/factory/settings');
+  await page.getByTestId('settings-role-planner-provider').selectOption('claude');
+  await expect(page.getByTestId('settings-role-planner-model')).toBeVisible();
+  await expect(page.getByTestId('settings-role-planner-account')).toHaveCount(0);
+});
