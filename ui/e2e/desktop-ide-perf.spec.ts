@@ -281,7 +281,8 @@ test.describe('Desktop IDE — Perf, Virtualization, Retention & Parallel Load',
     // The sidebar's facts are read once, 6 s after the start (shell/installShell.svelte.ts).
     await sleep(Math.max(0, 9_000 - (await page.evaluate(() => performance.now()))));
 
-    const apiReqs = requestLog(page, /https?:\/\/[^/]+\/api\//);
+    // `/meta` is read again once when the providers' model lists have arrived.
+    const apiReqs = requestLog(page, /https?:\/\/[^/]+\/api\/(?!v1\/meta$)/);
     if (browserName === 'chromium') {
       await watchLongTasks(page);
     }

@@ -200,12 +200,18 @@ test('selecting another file clears actionable hunks and a late hunk reply stays
   const previous = { files: [{ path: 'a.ts' }] };
   const status: string[] = [];
   const view = componentFunctions(new URL('../src/modules/ide/git/IdeGitChangesView.svelte', import.meta.url), ['loadSelectedDiff', 'appliedHunk'], {
-    repo: source, selectedPath: 'a.ts', selTarget: 'worktree', diff: previous, diffRetry: 0,
-    diffOwner: JSON.stringify(['R', 'a.ts', 'worktree']), diffError: null, diffLoading: false,
+    repo: source, selectedPath: 'a.ts', selTarget: 'worktree', diffRetry: 0,
+    loaded: { owner: JSON.stringify(['R', 'a.ts', 'worktree']), diff: previous }, diff: previous, diffOwner: '', diffError: null, diffLoading: false,
     git: { liveRev: {} }, ide: { target: { kind: 'local' } }, AbortController,
     ideGit: { applyStatus: (id: string) => status.push(id), reloadIdeTabIfOpen() {} },
     api: { get: () => new Promise(() => {}) },
   });
+  // As the component derives them: a diff shows only for the selection it was read for.
+  Object.defineProperties(view, {
+    diffOwner: { get: () => JSON.stringify([view.repo.id, view.selectedPath, view.selTarget]) },
+    diff: { get: () => (view.loaded?.owner === view.diffOwner ? view.loaded.diff : null) },
+  });
+  assert.equal(view.diff, previous);
   const reply = view.appliedHunk(source, 'a.ts', 'worktree', previous);
   view.selectedPath = 'b.ts';
   view.repo = { id: 'other', path: '/other' };

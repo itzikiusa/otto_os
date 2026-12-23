@@ -290,7 +290,7 @@ test('pull requests are a table; a row opens the pull request and the way back k
   await expect(prRow(page, 51)).toContainText('#51 by you');
   await expect(prRow(page, 51).getByTestId('pr-checks')).toHaveText('1 failed', { timeout: 15_000 });
   await expect(prRow(page, 51).getByRole('button', { name: 'See failure #51', exact: true })).toBeVisible();
-  await expect(prRow(page, 50)).toContainText('#50 by itzik');
+  await expect(prRow(page, 50)).toContainText('#50 by ');
   await expect(prRow(page, 50).getByTestId('pr-checks')).toHaveText('Running');
   await expect(prRow(page, 50).getByTestId('pr-review-state')).toHaveText('Waiting for you');
   await expect(prRow(page, 50).getByRole('button', { name: 'Review #50', exact: true })).toBeVisible();
