@@ -20,6 +20,8 @@ const SQLITE_PREPARE: &[&str] = &[
 ];
 
 const SQL_ARG1_FUNCS: &[&str] = &[
+    "cdb2_run_statement",
+    "cdb2_run_statement_typed",
     "PQexec",
     "PQexecParams",
     "PQsendQuery",
@@ -166,7 +168,9 @@ fn match_c_nosql_ldap(name: &str, raw_args: &[&str]) -> Option<FrameworkSinkHit>
             )
         }
         "ldap_search_s" | "ldap_search_ext_s" | "ldap_search" | "ldap_search_ext"
-        | "ldap_search_st" => hit(
+        | "ldap_search_st" | "ldap_searchA" | "ldap_searchW" | "ldap_search_sA"
+        | "ldap_search_sW" | "ldap_search_stA" | "ldap_search_stW" | "ldap_search_extA"
+        | "ldap_search_extW" | "ldap_search_ext_sA" | "ldap_search_ext_sW" => hit(
             "CWE-90",
             "otto.verifier.c.ldap-injection",
             "Tainted LDAP base/filter reaches OpenLDAP search.",

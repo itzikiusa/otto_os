@@ -3,8 +3,9 @@
 //! Aggregates findings emitted by independent security scanners (`trivy`,
 //! `opengrep`, `otto-verifier`, `gosec`, `gitleaks`, `otto-secrets`, `osv`,
 //! `nuclei`, `owasp-zap`, SARIF imports) into deduplicated clusters keyed on
-//! `(normalized_root, normalized_path, overlapping_line_span_within_3_lines,
-//! canonical_cwe_or_cve_or_category)`.
+//! `(normalized_root, normalized_path, overlapping_line_span,
+//! canonical_cwe_or_cve_or_category)`. Source-code findings must cover the same lines; other
+//! checks tolerate [`LINE_TOLERANCE`].
 //!
 //! When 2+ independent engines corroborate the same underlying issue:
 //! - The highest-severity, richest-evidence finding is selected as the primary.
@@ -25,8 +26,8 @@ use crate::report::{
 };
 use crate::{Check, Finding, FindingRelevance, ReachState, Reachability};
 
-/// Maximum line distance between two spans in the same file to cluster as the
-/// same underlying code location.
+/// Maximum line distance between two non-SAST spans in the same file to cluster as the
+/// same underlying location.
 pub const LINE_TOLERANCE: u64 = 3;
 
 const CORROBORATION_PREFIX: &str = "Corroborated by: ";
@@ -105,7 +106,7 @@ pub fn canonical_cwe(raw: &str) -> String {
         // Unsafe deserialization family
         "CWE-502" => "CWE-502",
         // CI/CD supply-chain / untrusted functionality inclusion family
-        "CWE-829" | "CWE-494" => "CWE-829",
+        "CWE-829" | "CWE-494" | "CWE-1357" => "CWE-829",
         // Excessive privileges / improper access control / permissions family (IaC + GHA)
         "CWE-250" | "CWE-284" | "CWE-732" => "CWE-732",
         // Missing encryption / cleartext storage or transmission family (IaC)
@@ -581,8 +582,25 @@ impl Cluster {
         }
 
         // 3. General SAST / Misconfiguration / DAST / Edge clustering.
+        //    Source findings merge only when they cover the same code: two injectable statements
+        //    on neighbouring lines are two bugs. One wide match (a multi-line statement or a whole
+        //    handler) can stand for only one finding of each engine.
+        let is_sast = cand_sig.check == Check::Sast
+            && self
+                .member_indices
+                .iter()
+                .all(|&m| sigs[m].check == Check::Sast);
+        let tolerance = if is_sast { 0 } else { LINE_TOLERANCE };
+        if is_sast
+            && self.member_indices.iter().any(|&m| {
+                sigs[m].engine == cand_sig.engine
+                    && matches!((sigs[m].span, cand_sig.span), (Some(a), Some(b)) if !spans_within(a, b, 0))
+            })
+        {
+            return false;
+        }
         let lines_ok = match (self.anchor_span, cand_sig.span) {
-            (Some(a), Some(b)) => spans_within(a, b, LINE_TOLERANCE),
+            (Some(a), Some(b)) => spans_within(a, b, tolerance),
             (None, None) => true,
             _ => false,
         };
@@ -906,6 +924,12 @@ fn merge_cluster(members: Vec<Finding>, stats: &mut ConsensusStats) -> Finding {
             .then_with(|| a.fingerprint.cmp(&b.fingerprint))
     });
 
+    // Two rules that both fire on a shape do not confirm each other (see `audit_notes`).
+    let is_note = |f: &Finding| {
+        f.relevance == Some(FindingRelevance::LowConfidence) && f.mitigation_reason.is_some()
+    };
+    let only_notes = is_note(&primary) && members.iter().all(is_note);
+
     for sec in members {
         record_engine(&mut engines_display, &sec.engine);
         for prev in corroborated_engines(&sec) {
@@ -920,6 +944,16 @@ fn merge_cluster(members: Vec<Finding>, stats: &mut ConsensusStats) -> Finding {
             if let (Some(p_line), Some(s_end)) = (primary.line, sec.end_line) {
                 if s_end >= p_line {
                     primary.end_line = Some(s_end);
+                }
+            }
+        }
+
+        // A flow match can start where the value is read. Point at the call that uses it.
+        if primary.check == Check::Sast && sec.engine == "otto-verifier" {
+            if let (Some(from), Some(to), Some(at)) = (primary.line, primary.end_line, sec.line) {
+                if from < at && at <= to && sec.end_line.unwrap_or(at) == at {
+                    primary.line = Some(at);
+                    primary.end_line = Some(at);
                 }
             }
         }
@@ -1013,6 +1047,7 @@ fn merge_cluster(members: Vec<Finding>, stats: &mut ConsensusStats) -> Finding {
 
         // Confidence boost / FindingRelevance upgrade when 2+ independent engines agree.
         match primary.relevance {
+            Some(FindingRelevance::LowConfidence) if only_notes => {}
             Some(FindingRelevance::LowConfidence) => {
                 primary.relevance = Some(FindingRelevance::Applicable);
                 primary.mitigation_reason = None;
@@ -1346,7 +1381,39 @@ mod tests {
     }
 
     #[test]
-    fn clusters_opengrep_and_gosec_within_3_lines_and_boosts_low_confidence() {
+    fn notes_do_not_confirm_each_other() {
+        let make = |engine: &str, rule: &str, note: bool| {
+            let mut f = make_finding(
+                engine,
+                Check::Sast,
+                Severity::Medium,
+                "a.go",
+                Some(4),
+                rule,
+                &["CWE-22"],
+                &[],
+            );
+            if note {
+                f.relevance = Some(FindingRelevance::LowConfidence);
+                f.mitigation_reason = Some("a note".into());
+            }
+            f
+        };
+        let mut notes = vec![make("gosec", "G304", true), make("opengrep", "path", true)];
+        cluster_and_deduplicate(&mut notes);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].relevance, Some(FindingRelevance::LowConfidence));
+        let mut confirmed = vec![
+            make("gosec", "G304", true),
+            make("otto-verifier", "path", false),
+        ];
+        cluster_and_deduplicate(&mut confirmed);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].relevance, Some(FindingRelevance::Applicable));
+    }
+
+    #[test]
+    fn clusters_opengrep_and_gosec_on_overlapping_lines_and_boosts_low_confidence() {
         let mut og = make_finding(
             "opengrep",
             Check::Sast,
@@ -1357,6 +1424,7 @@ mod tests {
             &["CWE-89"],
             &[],
         );
+        og.end_line = Some(44);
         og.relevance = Some(FindingRelevance::LowConfidence);
         og.references = vec!["https://cwe.mitre.org/data/definitions/89.html".into()];
 
@@ -1365,7 +1433,7 @@ mod tests {
             Check::Sast,
             Severity::High,
             "pkg/db/query.go",
-            Some(45), // 3 lines away
+            Some(43), // inside the Opengrep match
             "G201",
             &["CWE-89"],
             &[],
@@ -1401,6 +1469,74 @@ mod tests {
         assert_eq!(findings[0], before);
     }
 
+    /// Two injectable statements next to each other are two bugs. Merging them hid the second one.
+    #[test]
+    fn neighbouring_sast_findings_on_different_lines_stay_separate() {
+        let at = |engine: &str, line: u64, end: u64| {
+            let mut f = make_finding(
+                engine,
+                Check::Sast,
+                Severity::High,
+                "db/users.go",
+                Some(line),
+                "sqli",
+                &["CWE-89"],
+                &[],
+            );
+            f.end_line = Some(end);
+            f
+        };
+        // Same engine, adjacent lines.
+        let mut same = vec![at("otto-verifier", 17, 17), at("otto-verifier", 18, 18)];
+        cluster_and_deduplicate(&mut same);
+        assert_eq!(same.len(), 2);
+
+        // Different engines, adjacent lines.
+        let mut cross = vec![at("opengrep", 17, 17), at("otto-verifier", 18, 18)];
+        cluster_and_deduplicate(&mut cross);
+        assert_eq!(cross.len(), 2);
+
+        // A wide match covers both verifier lines, but can stand for only one of them.
+        let mut wide = vec![
+            at("opengrep", 10, 20),
+            at("otto-verifier", 12, 12),
+            at("otto-verifier", 18, 18),
+        ];
+        cluster_and_deduplicate(&mut wide);
+        let mut lines: Vec<_> = wide.iter().filter_map(|f| f.line).collect();
+        lines.sort_unstable();
+        assert_eq!(wide.len(), 2, "{lines:?}");
+        assert!(lines.contains(&18), "{lines:?}");
+    }
+
+    #[test]
+    fn a_flow_match_takes_the_line_of_the_exact_sink() {
+        let at = |engine: &str, line: u64, end: u64| {
+            let mut f = make_finding(
+                engine,
+                Check::Sast,
+                Severity::High,
+                "app.py",
+                Some(line),
+                "open-redirect",
+                &["CWE-601"],
+                &[],
+            );
+            f.end_line = Some(end);
+            f
+        };
+        let mut flow = at("opengrep", 121, 124);
+        flow.references = vec!["https://cwe.mitre.org/data/definitions/601.html".into()];
+        let mut merged = vec![flow.clone(), at("otto-verifier", 124, 124)];
+        cluster_and_deduplicate(&mut merged);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].line, merged[0].end_line), (Some(124), Some(124)));
+        // Another scanner's match inside the range says nothing about the sink.
+        let mut other = vec![flow, at("gosec", 124, 124)];
+        cluster_and_deduplicate(&mut other);
+        assert_eq!((other[0].line, other[0].end_line), (Some(121), Some(124)));
+    }
+
     #[test]
     fn merges_cwe_parent_child_aliases_across_opengrep_and_verifier() {
         let mut og = make_finding(
@@ -1420,7 +1556,7 @@ mod tests {
             Check::Sast,
             Severity::High,
             "src/files.ts",
-            Some(19),
+            Some(18),
             "verifier.path-traversal",
             &["CWE-22"],
             &[],
@@ -1560,7 +1696,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_findings_separated_when_over_3_lines_apart_or_different_roots_or_different_cwes() {
+    fn keeps_findings_separated_when_lines_roots_or_cwes_differ() {
         let a = make_finding(
             "opengrep",
             Check::Sast,
@@ -1571,7 +1707,7 @@ mod tests {
             &["CWE-89"],
             &[],
         );
-        // 4 lines away -> outside 3-line tolerance
+        // Another line
         let b = make_finding(
             "gosec",
             Check::Sast,
@@ -1632,7 +1768,7 @@ mod tests {
             Check::Sast,
             Severity::Medium,
             "src/handler.ts",
-            Some(21),
+            Some(20),
             "owasp.sqli.rule-b",
             &["CWE-89"],
             &[],
@@ -1670,7 +1806,7 @@ mod tests {
                 Check::Sast,
                 Severity::High,
                 &file,
-                Some(line + 1),
+                Some(line),
                 "G201",
                 &["CWE-89"],
                 &[],

@@ -173,6 +173,108 @@ fn ambiguous_messages_never_lower_priority() {
     }
 }
 
+const IMPORTED: &str = r#"{"finding":{"osv":"GO-1","trace":[{"module":"demo","version":"v1.0.0","package":"demo/paint"}]}}"#;
+
+#[test]
+fn reports_from_current_govulncheck_versions_are_accepted() {
+    // v1.1.5 and later write the bill of materials as "SBOM", earlier versions as "sbom".
+    for sbom in [
+        r#"{"SBOM":{"go_version":"go1.27.3"}}"#,
+        r#"{"sbom":{"go_version":"go1.24.0"}}"#,
+    ] {
+        let mut rows = [dependency()];
+        let raw = format!("{CFG}{sbom}{OSV}{MODULE}");
+        assert_eq!(apply(&mut rows, Path::new(ROOT), &parse(raw.as_bytes())), 1);
+        assert_eq!(rows[0].severity, Severity::High);
+    }
+}
+
+#[test]
+fn a_vulnerable_package_in_the_build_is_reported_when_no_scanner_knew() {
+    // The advisory names a package inside the module, which a go.mod lookup can't match.
+    let osv = r#"{"osv":{"id":"GO-2","aliases":["CVE-2026-2","GHSA-2222-3333-4444"],"summary":"Baggage uses too much memory","details":"Long headers."}}"#;
+    let found = |module: &str, package: &str| {
+        format!(
+            r#"{{"finding":{{"osv":"GO-2","fixed_version":"v1.44.0","trace":[{{"module":"{module}","version":"v1.43.0"{package}}}]}}}}"#
+        )
+    };
+    let root = Path::new(ROOT);
+    let run = |events: String, rows: &mut Vec<Finding>| {
+        let report = parse(format!("{CFG}{osv}{events}").as_bytes());
+        apply(rows, root, &report);
+        super::go::add_govulncheck_findings(rows, root, &root.join("svc"), &report)
+    };
+    let imported = r#","package":"example.org/otel/baggage""#;
+    let mut rows = Vec::new();
+    assert_eq!(run(found("example.org/otel", imported), &mut rows), 1);
+    let f = &rows[0];
+    assert_eq!(
+        (f.engine.as_str(), f.path.as_str()),
+        ("govulncheck", "svc/go.mod")
+    );
+    assert_eq!(f.package_name.as_deref(), Some("example.org/otel"));
+    assert_eq!(f.installed_version.as_deref(), Some("v1.43.0"));
+    assert_eq!(f.fixed_version.as_deref(), Some("1.44.0"));
+    assert_eq!(f.cve_ids, ["CVE-2026-2", "GHSA-2222-3333-4444", "GO-2"]);
+    assert_eq!(f.title, "Baggage uses too much memory");
+    // Already reported, under any of its ids.
+    assert_eq!(run(found("example.org/otel", imported), &mut rows), 0);
+    rows[0].rule = "GHSA-2222-3333-4444".into();
+    rows[0].cve_ids = vec!["GHSA-2222-3333-4444".into()];
+    assert_eq!(run(found("example.org/otel", imported), &mut rows), 0);
+    // Not imported, or the local Go toolchain rather than a dependency.
+    assert_eq!(run(found("example.org/otel", ""), &mut Vec::new()), 0);
+    assert_eq!(run(found("stdlib", imported), &mut Vec::new()), 0);
+}
+
+#[test]
+fn an_advisory_listed_twice_keeps_every_alias() {
+    // Listed once for the standard library and once for the module that also ships the code.
+    let other = r#"{"osv":{"id":"GO-1","aliases":["GHSA-b"]}}"#;
+    let raws = [
+        format!("{CFG}{OSV}{OSV}{MODULE}"),
+        format!("{CFG}{OSV}{other}{MODULE}"),
+        format!("{CFG}{other}{OSV}{MODULE}"),
+    ];
+    for raw in raws {
+        let mut rows = [dependency()];
+        let report = parse(raw.as_bytes());
+        assert_eq!(apply(&mut rows, Path::new(ROOT), &report), 1, "{raw}");
+        assert_eq!(rows[0].severity, Severity::High);
+    }
+}
+
+#[test]
+fn a_vulnerable_package_outside_the_build_is_unreachable() {
+    let run = |events: &str| {
+        let mut rows = [dependency()];
+        let raw = format!("{CFG}{OSV}{events}");
+        apply(&mut rows, Path::new(ROOT), &parse(raw.as_bytes()));
+        rows[0].relevance
+    };
+    let unreachable = Some(crate::FindingRelevance::Unreachable);
+    assert_eq!(run(MODULE), unreachable);
+    // Imported or called, in any order: the package is part of the program.
+    for events in [
+        IMPORTED.to_owned(),
+        format!("{MODULE}{IMPORTED}"),
+        format!("{IMPORTED}{MODULE}"),
+        format!("{MODULE}{CALLED}"),
+        format!("{MODULE}{IMPORTED}{CALLED}"),
+    ] {
+        assert_ne!(run(&events), unreachable, "{events}");
+    }
+    // A later scan that does import it makes the finding actionable again.
+    for later in [IMPORTED, CALLED] {
+        let mut rows = [dependency()];
+        for events in [MODULE, later] {
+            let raw = format!("{CFG}{OSV}{events}");
+            apply(&mut rows, Path::new(ROOT), &parse(raw.as_bytes()));
+        }
+        assert_ne!(rows[0].relevance, unreachable, "{later}");
+    }
+}
+
 #[test]
 fn a_later_call_replaces_the_build_specific_reduction() {
     let mut rows = [dependency()];

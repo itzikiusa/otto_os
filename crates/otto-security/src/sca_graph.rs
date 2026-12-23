@@ -531,7 +531,10 @@ impl LockfileGraph {
                         .unwrap_or(default_root_name)
                         .to_owned()
                 } else if is_node_mod {
-                    extract_npm_pkg_name_from_key(pkg_key)
+                    // npm writes `name` only for an alias, whose folder has another name.
+                    obj.get("name")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| extract_npm_pkg_name_from_key(pkg_key), str::to_owned)
                 } else {
                     obj.get("name")
                         .and_then(Value::as_str)
@@ -782,8 +785,9 @@ impl LockfileGraph {
                 TopSection::Packages | TopSection::Snapshots => {
                     if indent == 2 {
                         in_dep_subblock = false;
-                        let raw_key = trimmed.trim_end_matches(':');
-                        let key = unquote_yaml(raw_key).to_owned();
+                        // A snapshot without dependencies is `name@1.0.0: {}`.
+                        let raw_key = trimmed.strip_suffix("{}").unwrap_or(trimmed).trim_end();
+                        let key = unquote_yaml(raw_key.trim_end_matches(':')).to_owned();
                         let (name, version) = parse_pnpm_pkg_key(&key);
                         if !name.is_empty() {
                             let canonical = format!("{name}@{version}");
@@ -1684,7 +1688,7 @@ fn parse_yarn_dep_line(trimmed: &str) -> Option<(String, String)> {
     (!name.is_empty() && !range.is_empty()).then_some((name, range))
 }
 
-fn normalize_pep503(name: &str) -> String {
+pub(crate) fn normalize_pep503(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut prev_dash = false;
     for ch in name.trim().chars() {
@@ -1822,7 +1826,7 @@ pub fn format_upgrade_guidance(
     text(&raw, MAX_FIX_LEN)
 }
 
-fn lockfile_kind_for_name(file_name: &str) -> Option<LockfileEcosystem> {
+pub(crate) fn lockfile_kind_for_name(file_name: &str) -> Option<LockfileEcosystem> {
     let lower = file_name.to_ascii_lowercase();
     if lower == "cargo.lock" {
         Some(LockfileEcosystem::Cargo)
@@ -1873,7 +1877,7 @@ fn contained_regular_file(
     Some((file_canon, sym_meta))
 }
 
-fn safe_read_contained_lockfile(root_canon: &Path, abs_path: &Path) -> Option<String> {
+pub(crate) fn safe_read_contained_lockfile(root_canon: &Path, abs_path: &Path) -> Option<String> {
     let (file_canon, sym_meta) = contained_regular_file(root_canon, abs_path)?;
     if sym_meta.len() == 0 || sym_meta.len() > MAX_LOCKFILE_BYTES {
         return None;
@@ -2318,6 +2322,8 @@ snapshots:
         );
         assert_eq!(p.direct_parent.as_ref().unwrap().name, "vite");
         assert_eq!(p.target_line, Some(15));
+        let versions: Vec<_> = g.nodes.iter().filter(|n| n.name == "fflate").collect();
+        assert_eq!(versions.len(), 1, "{versions:?}");
     }
 
     #[test]

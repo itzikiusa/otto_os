@@ -39,7 +39,7 @@ fn match_rust_web_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framew
             | "dangerous_inner_html"
             | "dangerously_set_inner_html"
     ) || matches!(f, "horrorshow::Raw" | "sailfish::runtime::Raw")
-        || (tail == "Html" && mname == "from")
+        || (tail == "Html" && matches!(mname, "from" | "new"))
         || (tail == "reply" && mname == "html")
         || (matches!(tail, "Response" | "ResponseExt") && mname == "html");
     if raw_html {

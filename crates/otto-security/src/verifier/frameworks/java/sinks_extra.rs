@@ -138,6 +138,10 @@ fn match_deser_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     if c.recv_is(&["Gson", "Moshi", "JsonAdapter"]) || c.low_has(&["gson", "moshi"]) {
         return None;
     }
+    // Spring Security's own helper of that name only accepts classes on its list.
+    if c.low_has(&["securityjackson2modules"]) {
+        return None;
+    }
     // Legacy `enableDefaultTyping*` is unconditionally unsafe; `activateDefaultTyping*`
     // accepts a `PolymorphicTypeValidator` at arg 0, so do NOT raise unconditional High when
     // a validator argument is present.

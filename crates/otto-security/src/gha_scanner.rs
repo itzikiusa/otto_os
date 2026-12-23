@@ -953,6 +953,7 @@ pub fn scan_roots_blocking(
     let mut findings = Vec::new();
 
     for root in roots {
+        let first = findings.len();
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -987,6 +988,7 @@ pub fn scan_roots_blocking(
                     .take(remaining),
             );
         }
+        crate::audit_notes::mark_actions(root, &mut findings[first..]);
     }
 
     if !scanned_any {

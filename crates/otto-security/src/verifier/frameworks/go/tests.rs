@@ -147,7 +147,7 @@ fn fprintf_only_on_http_writers() {
             "Fprintf",
             &["w", "\"<p>%s</p>\"", "\"Hi \" + name"]
         )),
-        Some(("CWE-79", SinkArgScope::All))
+        Some(("CWE-79", SinkArgScope::From(1)))
     );
     assert_eq!(
         idx(match_go_sink(
@@ -155,7 +155,7 @@ fn fprintf_only_on_http_writers() {
             "",
             &["w", "\"%s %s\"", "a", "b"]
         )),
-        Some(("CWE-79", SinkArgScope::All))
+        Some(("CWE-79", SinkArgScope::From(1)))
     );
     assert_eq!(
         idx(match_go_sink("io.WriteString", "", &["w", "s"])),
@@ -205,6 +205,10 @@ fn stdlib_sanitizers_are_cwe_typed() {
     assert_eq!(go_sanitizer_mask("template.JSEscapeString", ""), None);
     assert_eq!(go_sanitizer_mask("template.JSEscaper", ""), None);
     // Basename returns ".." for "..": never a CWE-22 path sanitizer.
+    let login = go_sanitizer_mask("conf.AuthCodeURL", "AuthCodeURL").unwrap();
+    assert!(login & CWE_MASK_REDIRECT != 0 && login & CWE_MASK_SQLI == 0);
+    assert!(go_sanitizer_mask("cast.ToInt", "ToInt").is_some());
+    assert_eq!(go_sanitizer_mask("cast.ToString", "ToString"), None);
     assert_eq!(go_sanitizer_mask("filepath.Base", "Base"), None);
     assert_eq!(go_sanitizer_mask("path.Base", "Base"), None);
     // url.PathEscape leaves ':' unescaped (javascript: URI): CRLF bit ONLY.
@@ -268,6 +272,8 @@ fn gin_sources_and_sinks() {
         Some(("CWE-79", SinkArgScope::Index(2)))
     );
     assert!(match_go_sink("c.Data", "Data", &["200", "\"application/json\"", "b"]).is_none());
+    assert!(match_go_sink("c.Data", "Data", &["200", "gin.MIMEJSON", "b"]).is_none());
+    assert!(match_go_sink("c.Data", "Data", &["200", "gin.MIMEHTML", "b"]).is_some());
     // Concatenated content type must not be exempted as a safe JSON literal.
     assert!(match_go_sink("c.Data", "Data", &["200", "\"application/json\" + ct", "b"]).is_some());
     assert!(match_go_sink("c.String", "String", &["200", "\"%s\"", "x"]).is_none());
@@ -426,6 +432,15 @@ fn gorm_checks_only_sql_string() {
     assert!(match_go_sink("db.Model(&User{}).Where", "Where", &["\"name = \" + n"]).is_some());
     assert!(match_go_sink("tx.Order", "Order", &["sort"]).is_some());
     assert!(match_go_sink("list.Order", "Order", &["x"]).is_none());
+    // A comparison of a generated column binds its value; the same call on a package may not.
+    let column = ["u.Name.Eq(c.Query(\"n\"))"];
+    assert!(match_go_sink("db.Where", "Where", &column).is_none());
+    for text in ["helpers.Like(n)", "u.Name.Eq(n) + q", "u.Name.Raw(n)"] {
+        assert!(
+            match_go_sink("db.Where", "Where", &[text]).is_some(),
+            "{text}"
+        );
+    }
     assert!(match_go_sink("userRepo.Select", "Select", &["filter"]).is_none());
     assert!(match_go_sink("myCtx.Where", "Where", &["x"]).is_none());
     assert!(match_go_sink("appContext.Select", "Select", &["x"]).is_none());
@@ -1203,6 +1218,9 @@ fn new_templates_scripting_shell_and_fs() {
         idx(match_go_sink("afero.ReadFile", "", &["fs", "p"])),
         Some(("CWE-22", SinkArgScope::Index(1)))
     );
+    // The file system of one user stays in that user's folder.
+    assert!(match_go_sink("afero.Walk", "", &["d.user.Fs", "p", "walk"]).is_none());
+    assert!(match_go_sink("afero.Walk", "", &["app.Fs", "p", "walk"]).is_some());
     assert_eq!(
         idx(match_go_sink("sftpClient.Open", "Open", &["p"])),
         Some(("CWE-22", SinkArgScope::Index(0)))
