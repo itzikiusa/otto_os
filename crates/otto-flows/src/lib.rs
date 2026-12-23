@@ -3,6 +3,8 @@
 mod api;
 mod api_checks;
 mod branch;
+mod command_rules;
+mod command_words;
 mod engine;
 pub mod executor;
 pub mod factory_hooks;
