@@ -6,13 +6,14 @@ use otto_agent_protocol::{
     runtime::Asked,
     step_runner::{DaemonStepHost, ThreadStepRunner},
 };
-use otto_agent_run::step::{StepEvent, StepRunner, StepTurn};
+use otto_agent_run::step::{StepError, StepErrorClass, StepEvent, StepRunner, StepTurn};
 use otto_core::{
     Error, Id, Result,
     agent_runtime::{
-        ApprovalDecision, AttentionKind, AttentionVia, CreateRuntimeSessionReq, OpenPeerReq,
-        PROVIDER_SLUG_META_KEY, PromptFile, PromptImage, RuntimeEventBody, RuntimeReplay,
-        RuntimeSessionStatus, TurnItem, TurnItemKind, TurnItemStatus, TurnTokenUsage,
+        ApprovalDecision, Attention, AttentionKind, AttentionVia, CreateRuntimeSessionReq,
+        OpenPeerReq, PROVIDER_SLUG_META_KEY, PromptFile, PromptImage, RuntimeEventBody,
+        RuntimeReplay, RuntimeSessionStatus, TurnItem, TurnItemKind, TurnItemStatus,
+        TurnTokenUsage,
     },
     cancel_signal::CancelSignal,
     event::Event,
@@ -199,6 +200,16 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
     ) -> Option<String> {
         None
     }
+}
+
+/// The longest usage limit a turn waits out in its place, with the agent and
+/// heavy-command places it holds: a five-hour window. A weekly one pauses the
+/// run, which shows the reset.
+const MAX_LIMIT_WAIT_HOURS: i64 = 6;
+
+fn long_wait(att: &Attention, now: chrono::DateTime<chrono::Utc>) -> bool {
+    att.kind == AttentionKind::UsageLimit
+        && (att.resets_at).is_none_or(|at| at - now > chrono::Duration::hours(MAX_LIMIT_WAIT_HOURS))
 }
 
 #[derive(Clone)]
@@ -554,6 +565,8 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         let execution = self.runner.run(step, tx, turn_cancel.clone());
         tokio::pin!(execution);
         let mut native_question = None;
+        // The limit a turn does not wait out, with its reset.
+        let mut limit = None;
         let mut stream_open = true;
         let outcome = loop {
             tokio::select! {
@@ -567,6 +580,10 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                         }
                         Some(StepEvent::NeedsYou(att)) if att.kind == AttentionKind::Question => {
                             native_question = Some(att.text);
+                            turn_cancel.cancel();
+                        }
+                        Some(StepEvent::NeedsYou(att)) if long_wait(&att, chrono::Utc::now()) => {
+                            limit = Some(att.text);
                             turn_cancel.cancel();
                         }
                         Some(StepEvent::NeedsYou(att)) => {
@@ -629,7 +646,10 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                 peer.id.clear();
             }
         }
-        let outcome = outcome?;
+        let mut outcome = outcome?;
+        if let Some(text) = limit {
+            outcome.error = Some(StepError::new(StepErrorClass::UsageLimit, text));
+        }
         let error = outcome.error.filter(|_| native_question.is_none());
         Ok(AgentOutput {
             session_id: settled,
@@ -952,7 +972,19 @@ fn succeeded(exit_code: Option<i32>, output: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{flagship_model, succeeded};
+    use super::{Attention, AttentionKind, flagship_model, long_wait, succeeded};
+
+    #[test]
+    fn a_weekly_limit_pauses_the_run_and_a_five_hour_one_is_waited_out() {
+        let now = chrono::Utc::now();
+        let mut limit = Attention::new(AttentionKind::UsageLimit, "x", now);
+        limit.resets_at = Some(now + chrono::Duration::hours(5));
+        assert!(!long_wait(&limit, now));
+        limit.resets_at = Some(now + chrono::Duration::days(5));
+        assert!(long_wait(&limit, now));
+        limit.kind = AttentionKind::Approval;
+        assert!(!long_wait(&limit, now));
+    }
 
     #[test]
     fn default_selection_skips_lower_tiers_in_catalog_order() {

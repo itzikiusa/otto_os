@@ -864,7 +864,8 @@ pub(crate) async fn prepare_worktree(cwd: &Path, target: &Path, base: &str) -> R
         checked(
             output_within(
                 command(cwd)
-                    .args(["worktree", "add", "--detach", "--"])
+                    // Forced: a folder removed by hand is still registered.
+                    .args(["worktree", "add", "--force", "--detach", "--"])
                     .arg(target)
                     .arg(&start),
                 CHECKOUT_SECS,

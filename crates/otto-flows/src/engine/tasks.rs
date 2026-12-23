@@ -1106,7 +1106,12 @@ impl Stage<'_> {
         let key = format!("task-{}-{}", task.id, task.fix_attempts);
         let repo = self.repo.holding(&task.owned_files);
         let rel = repo.map_or("", |(rel, _)| rel);
-        let (worktree, cwd, baseline) = self.checkout(&task, &key).await?;
+        let Checkout {
+            path: worktree,
+            cwd,
+            baseline,
+            kept,
+        } = self.checkout(&task, &key).await?;
         // The task's repository worktree inside its checkout.
         let worker = worktree.as_deref().map(|path| at(path, rel));
         let mut prompt = slice_brief(self.run, &task, &flow_checks);
@@ -1118,6 +1123,13 @@ impl Stage<'_> {
             prompt.push_str(&super::plan_change::said_about(self.run, id));
             prompt.push_str(&must_keep(id, &flow_checks));
         }
+        if let Some(base) = baseline.as_deref().filter(|_| kept) {
+            use std::fmt::Write as _;
+            let _ = write!(
+                prompt,
+                "\nAn earlier attempt at this was stopped. Its uncommitted edits are still in your folder (git diff {base}, git status): read them first, keep what is right and go on from there."
+            );
+        }
         prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
         if !task.required_skills.is_empty() {
             prompt.push_str(OLD_ERRORS_RULE);
@@ -1127,15 +1139,20 @@ impl Stage<'_> {
         } else {
             AgentRole::Implementer
         };
-        let Some(receipt) = self
+        let built = self
             .call(
                 Call::new(role, &key, &prompt)
                     .task(id, cwd.as_deref())
                     .write()
                     .collect(),
             )
-            .await?
-        else {
+            .await;
+        if !matches!(built, Ok(Some(_)))
+            && let (Some(worker), Some(base)) = (worker.as_deref(), baseline.as_deref())
+        {
+            self.save_edits(&key, worker, base).await;
+        }
+        let Some(receipt) = built? else {
             return Ok(false);
         };
         let latest = self.service.store.snapshot(&self.run.id).await?;
@@ -1382,6 +1399,7 @@ impl Stage<'_> {
             key.to_string(),
             format!("{key}-skills"),
             format!("{key}-checkout-ready"),
+            format!("{key}-saved"),
             format!("{key}-outside"),
         ] {
             self.mark(&job, Value::Null).await?;
@@ -1568,13 +1586,9 @@ impl Stage<'_> {
     }
 
     /// The task's worktree, the agent's folder inside it, and its base tree.
-    async fn checkout(
-        &self,
-        task: &ThreadFlowTask,
-        key: &str,
-    ) -> Result<(Option<PathBuf>, Option<PathBuf>, Option<String>)> {
+    async fn checkout(&self, task: &ThreadFlowTask, key: &str) -> Result<Checkout> {
         let Some((rel, repo)) = self.repo.holding(&task.owned_files) else {
-            return Ok((None, None, None));
+            return Ok(Checkout::default());
         };
         let root = repo.root.as_str();
         // Store the private tree identity before creating or touching the
@@ -1596,25 +1610,51 @@ impl Stage<'_> {
         };
         let ready = format!("{key}-checkout-ready");
         let ready_ok = self.prior(&ready).await?.is_some_and(|v| !v.is_null());
-        // Half-done edits of an attempt that never reported would leak into
-        // the retry: start it from the base again.
-        let abandoned = ready_ok
-            && worker.is_dir()
-            && self.prior(key).await?.is_none_or(|v| v.is_null())
-            && tree(&worker).await? != baseline;
-        if abandoned {
-            self.remove_workspace(&path).await;
-        }
-        if abandoned || !ready_ok || !worker.is_dir() {
-            prepare_worktree(Path::new(root), &worker, &baseline).await?;
+        // An attempt that was stopped before it reported goes on with what it
+        // had written: from its folder, or from the copy when that is gone.
+        let unreported = self.prior(key).await?.is_none_or(|v| v.is_null());
+        if !ready_ok || !worker.is_dir() {
+            let saved = match self.prior(&format!("{key}-saved")).await? {
+                Some(Value::String(saved)) if ready_ok && unreported => Some(saved),
+                _ => None,
+            };
+            let start = saved.as_deref().unwrap_or(&baseline);
+            prepare_worktree(Path::new(root), &worker, start).await?;
             self.mark(&ready, json!(true)).await?;
         }
+        let kept = ready_ok && unreported && tree(&worker).await? != baseline;
         self.edit_task(&task.id, |row| {
             row.worktree_path = Some(path.to_string_lossy().into_owned())
         })
         .await?;
-        let cwd = self.task_cwd(&path, rel);
-        Ok((Some(path), Some(cwd), Some(baseline)))
+        Ok(Checkout {
+            cwd: Some(self.task_cwd(&path, rel)),
+            path: Some(path),
+            baseline: Some(baseline),
+            kept,
+        })
+    }
+
+    /// Note what attempt `key` has written so far, for a resume that finds
+    /// its folder gone. The stop goes on without it.
+    async fn save_edits(&self, key: &str, worker: &Path, base: &str) {
+        let saved = async {
+            let now = tree(worker).await?;
+            if now == base {
+                return Ok(());
+            }
+            let key = self.key(&format!("{key}-saved"));
+            (self.service.store)
+                .change(&self.run.id, |_, out| {
+                    checkpoint(out, &key, now);
+                    Ok(())
+                })
+                .await
+        };
+        let saved: Result<()> = saved.await;
+        if let Err(error) = saved {
+            tracing::warn!(run_id = %self.run.id, %error, "saving a stopped task's edits");
+        }
     }
 
     /// Integrate a finished task whose files moved on the run's branch since
@@ -1885,6 +1925,18 @@ pub(crate) fn under_review(task: &ThreadFlowTask) -> bool {
             task.status,
             TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
         ))
+}
+
+/// Where a task's worker works; all unset outside a repository.
+#[derive(Default)]
+struct Checkout {
+    path: Option<PathBuf>,
+    /// The worker's folder in it.
+    cwd: Option<PathBuf>,
+    /// The tree it started from.
+    baseline: Option<String>,
+    /// It holds the edits of an attempt that was stopped.
+    kept: bool,
 }
 
 /// What happens to the files a task changed outside its list.
