@@ -353,6 +353,21 @@ fn built(task: &ThreadFlowTask) -> bool {
     task.status == TaskStatus::Done || super::tasks::under_review(task)
 }
 
+/// The findings `task` was to fix stand again: nobody builds it. Whether
+/// there were any.
+pub(crate) fn stands_again(findings: &mut [ThreadFlowFinding], task: &Id) -> bool {
+    let mut any = false;
+    for f in (findings.iter_mut()).filter(|f| {
+        f.status == FindingStatus::Assigned && f.assigned_task_id.as_ref() == Some(task)
+    }) {
+        f.status = FindingStatus::Verified;
+        f.assigned_task_id = None;
+        f.updated_at = Utc::now();
+        any = true;
+    }
+    any
+}
+
 /// Nobody has worked on the task yet, so it can still be rewritten.
 fn untouched(snap: &FlowRunSnapshot, task: &ThreadFlowTask) -> bool {
     task.status == TaskStatus::Pending
@@ -1491,15 +1506,7 @@ impl<'a> Board<'a> {
                     q.status = QuestionStatus::Dismissed;
                     q.answered_at = Some(Utc::now());
                 }
-                // What it was to fix stands again.
-                for f in (self.s.findings.iter_mut()).filter(|f| {
-                    f.status == FindingStatus::Assigned
-                        && f.assigned_task_id.as_ref() == Some(&task.id)
-                }) {
-                    f.status = FindingStatus::Verified;
-                    f.assigned_task_id = None;
-                    f.updated_at = Utc::now();
-                }
+                stands_again(&mut self.s.findings, &task.id);
                 self.done.dropped.push(format!("Task: {}", task.title));
                 continue;
             }

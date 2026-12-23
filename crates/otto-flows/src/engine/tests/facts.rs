@@ -353,8 +353,7 @@ async fn a_proof_in_a_file_named_after_a_secret_stays() {
         .await
         .unwrap();
     until(&svc, &run.run.id, RunStatus::Completed).await;
-    let calls = executor.calls.lock().unwrap();
-    let plan = &calls.last().unwrap().prompt;
+    let plan = (executor.calls.lock().unwrap().last().unwrap().prompt).clone();
     for kept in ["BARE", "MIXED", "src/token.rs:1"] {
         assert!(plan.contains(kept), "{kept}: {plan}");
     }

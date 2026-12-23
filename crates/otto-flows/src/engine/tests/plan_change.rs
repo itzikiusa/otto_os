@@ -455,6 +455,126 @@ async fn an_open_fix_keeps_its_edits_when_the_plan_goes_back_to_build() {
     assert_eq!(wrong.status, FindingStatus::Reverified, "{wrong:?}");
 }
 
+/// The fix of a finding is open when the plan goes back to Build, and nobody
+/// builds it: the lead drops it, or a person skips Build. The review fixes the
+/// finding then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finding_whose_fix_is_given_up_is_not_forgotten() {
+    use std::sync::atomic::Ordering::SeqCst;
+    async fn opened(gate: &std::sync::atomic::AtomicBool) {
+        for _ in 0..6000 {
+            if gate.load(SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("nobody came");
+    }
+    for skips in [false, true] {
+        let [(fixing, fixed), (building, built)] = [gate(), gate()];
+        let gates = [
+            (fixing.clone(), fixed.clone()),
+            (building.clone(), built.clone()),
+        ];
+        let hold = move |n: usize| {
+            let (seen, wait) = &gates[n];
+            let first = !seen.swap(true, SeqCst);
+            let start = std::time::Instant::now();
+            while first && !wait.load(SeqCst) && start.elapsed() < Duration::from_secs(20) {
+                // Other tasks of this thread move to another one.
+                tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(5)));
+            }
+            first
+        };
+        let found = Mutex::new(false);
+        let executor = Runs::new(move |turn, _| {
+            if deciding(turn) {
+                let fix = (context_items(&turn.prompt, "change-tasks").into_iter())
+                    .find(|r| r["title"] != "One")
+                    .unwrap();
+                let drop = json!([{"id": fix["id"], "drop": true, "reason": "no longer needed"}]);
+                return json!({"summary": "one more", "change": {
+                    "tasks": [{"title": "Two", "description": "d", "owned_files": ["b.txt"]}],
+                    "edit_tasks": if skips { json!([]) } else { drop },
+                }});
+            }
+            match turn.role {
+                AgentRole::Planner if turn.label.contains("task-list") => plan(&[("One", "a.txt")]),
+                AgentRole::LensReviewer
+                    if !std::mem::replace(&mut *found.lock().unwrap(), true) =>
+                {
+                    json!({"summary": "r", "findings": [{"title": "Wrong", "file_path": "app/a.txt", "line_start": 1, "severity": "blocker", "claim": "c", "evidence": "e", "lens": "correctness"}]})
+                }
+                AgentRole::LensReviewer => json!({"summary": "r", "findings": []}),
+                AgentRole::Skeptic => {
+                    let rows: Vec<_> = (extract_skeptic_findings(&turn.prompt).iter())
+                        .map(|f| {
+                            let status = match f["status"] == "fixed" {
+                                true => "reverified",
+                                false => "verified",
+                            };
+                            json!({"id": f["id"], "status": status, "note": "seen in a.txt"})
+                        })
+                        .collect();
+                    json!({"summary": "v", "verifications": rows})
+                }
+                // The first fix is stopped halfway.
+                AgentRole::Fixer => {
+                    if !hold(0) {
+                        std::fs::write(turn.cwd.join("app/a.txt"), "whole\n").unwrap();
+                    }
+                    json!({"summary": "fixed"})
+                }
+                AgentRole::Implementer if turn.prompt.contains("Evidence: e") => {
+                    assert!(skips, "the lead dropped it");
+                    hold(1);
+                    json!({"summary": "too late"})
+                }
+                AgentRole::Implementer => {
+                    write_owned(turn);
+                    json!({"summary": "built"})
+                }
+                _ => json!({"summary": "done", "repos": [], "approved": true}),
+            }
+        });
+        let lens = json!({"review_lenses": ["correctness"], "review_fix_iterations": 2});
+        let (svc, fs, id) = one_repo(&executor, reviewed(), lens).await;
+        opened(&fixing).await;
+        let req = DirectFlowReq {
+            message: "Write b too".into(),
+            rethink: true,
+        };
+        svc.direct(&id, &"u".to_string(), req).await.unwrap();
+        fixed.store(true, SeqCst);
+        resume(&svc, &id).await;
+        if skips {
+            opened(&building).await;
+            let req = ControlFlowReq {
+                action: ControlAction::SkipStep,
+                step_key: Some("implement".into()),
+                reason: None,
+                adopt_reply: false,
+            };
+            svc.control(&id, req).await.unwrap();
+            built.store(true, SeqCst);
+        }
+        let end = until(&svc, &id, RunStatus::Completed).await;
+        let wrong = &end.findings[0];
+        assert_eq!(
+            wrong.status,
+            FindingStatus::Reverified,
+            "{skips}: {wrong:?}"
+        );
+        assert_eq!(landed(fs.path().join("app/a.txt")).unwrap(), "whole\n");
+        let fixes = end
+            .tasks
+            .iter()
+            .filter(|t| !["One", "Two"].contains(&&*t.title));
+        let statuses: Vec<_> = fixes.map(|t| t.status).collect();
+        assert_eq!(statuses, [TaskStatus::Skipped, TaskStatus::Done], "{skips}");
+    }
+}
+
 /// The finding ids a prompt carries inline.
 fn ids_in(prompt: &str) -> Vec<String> {
     prompt

@@ -1278,6 +1278,18 @@ impl FlowsService {
                             }
                             restore_answered_tasks(snap);
                         }
+                        // A plan change can send a review's open fix to Build: the
+                        // review makes it again.
+                        if snap.run.config.steps[index].kind == StepKind::Implement {
+                            for task in (snap.tasks.iter_mut()).filter(|t| {
+                                !matches!(t.status, TaskStatus::Done | TaskStatus::Skipped)
+                            }) {
+                                if crate::engine::stands_again(&mut snap.findings, &task.id) {
+                                    task.status = TaskStatus::Skipped;
+                                    task.updated_at = Utc::now();
+                                }
+                            }
+                        }
                         let step = &mut snap.steps[index];
                         step.status = StepStatus::Skipped;
                         step.output_summary = req.reason;

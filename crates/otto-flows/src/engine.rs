@@ -38,7 +38,7 @@ pub use check_runner::CheckHost;
 pub(crate) use check_runner::asked_again_key;
 
 pub(crate) use facts::FACTS_STEP;
-pub(crate) use plan_change::left_behind;
+pub(crate) use plan_change::{left_behind, stands_again};
 pub(crate) use record::RECORD_STEP;
 pub(crate) use repos::READING;
 pub(crate) use verify::{evidence_type, recount};
