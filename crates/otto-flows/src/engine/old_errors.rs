@@ -37,69 +37,138 @@ pub(super) fn lines(output: &str, cwd: &str) -> Vec<String> {
         .collect()
 }
 
-/// A line that says something passed: a new one is no error.
+/// A line that says something passed or how the run goes: a new one is no
+/// error.
 fn passes(line: &str) -> bool {
     let first = line.split_whitespace().next().unwrap_or_default();
-    matches!(first, "ok" | "PASS" | "===" | "✓" | "✔" | "?")
-        || line.starts_with("--- PASS")
+    matches!(
+        first,
+        "ok" | "PASS" | "===" | "✓" | "✔" | "?"
+        // Cargo says what it builds, which differs with what is built already.
+        | "Blocking" | "Checking" | "Compiling" | "Doc-tests" | "Downloaded" | "Downloading"
+        | "Finished" | "Locking" | "Running" | "Updating"
+    ) || line.starts_with("--- PASS")
         || line.ends_with(" ... ok")
         || line.ends_with(" ... ignored")
+        // Where Node itself was differs with the number of tests.
+        || line.contains("(node:")
+        // Pytest's progress: each failure has its own lines below.
+        || (line.ends_with("%]") && !line.contains("FAILED") && !line.contains("ERROR"))
 }
 
-/// A number before one of these counts something, unless it names it
-/// (`case 2 failed`): then it follows a word that is not in `COUNTING`.
-const COUNTED: &[&str] = &[
-    "issue", "problem", "error", "warning", "failure", "failed", "passed", "skipped", "ignored",
-    "test", "file", "total",
+/// A number after one of these is a name or a value: `case 2`, `exit 1`,
+/// `want 5`. Any other number that stands alone counts something or says where
+/// or when, and changes with the lines and the tests around the error.
+const NAMING: &[&str] = &[
+    "case", "test", "step", "code", "status", "exit", "error", "http", "expected", "got", "want",
+    "actual", "left", "right",
 ];
-const COUNTING: &[&str] = &["found", "in", "with", "ran", "and", "of", "are", "total"];
 /// A number before one of these is how long something took.
 const TIMED: &[&str] = &[
     "ns", "us", "µs", "ms", "s", "sec", "second", "m", "min", "minute",
 ];
-/// A number after one of these says where, not what.
-const PLACED: &[&str] = &["line", "lines", "column", "col", "goroutine", "pid"];
+/// What a summary counts beside the failures, and leaves out when there is none.
+const PASSED: &[&str] = &["passed", "pass", "skipped", "ignored", "pending", "todo"];
 
-/// `line` without where the error is and how long things took: both change
-/// with the lines around it. A number in a name, a path or an error code
-/// stays, so that `Test2` is not taken for `Test1`.
+/// `line` without what changes from run to run or with the lines and tests
+/// around the error: positions, counts, times and addresses. A number in a
+/// name, a path or an error code stays, so that `Test2` is not taken for
+/// `Test1`.
 fn words(line: &str) -> String {
     let bare = |w: &str| -> String {
         w.trim_matches(|c: char| !(c.is_alphanumeric() || c == '%'))
             .to_lowercase()
     };
-    let all: Vec<&str> = line.split_whitespace().collect();
-    let kept = all.iter().enumerate().filter_map(|(i, word)| {
+    let numeric = |w: &str| {
+        w.starts_with(|c: char| c.is_ascii_digit())
+            && (w.chars()).all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '/'))
+    };
+    let unit = |w: &str| TIMED.contains(&w) || TIMED.contains(&w.trim_end_matches('s'));
+    let mut kept: Vec<String> = Vec::new();
+    let (mut shares, mut counted) = (0, false);
+    let mut before = String::new();
+    for word in line.split_whitespace() {
         let core = bare(word);
-        let next = all.get(i + 1).copied().unwrap_or_default();
-        let after = bare(next);
-        let is = |list: &[&str]| {
-            list.contains(&after.as_str())
-                || (after.strip_suffix('s')).is_some_and(|one| list.contains(&one))
+        let last = std::mem::replace(&mut before, core.clone());
+        let after_number = std::mem::take(&mut counted);
+        if (numeric(&core) || core.starts_with("0x")) && !NAMING.contains(&last.as_str()) {
+            counted = true;
+        } else if core.ends_with('%') && core.starts_with(|c: char| c.is_ascii_digit()) {
+            shares += 1;
+        } else if place(&core)
+            || took(&core)
+            || moment(&core)
+            || word == "|"
+            || rule(word)
+            || (numeric(&last) && unit(&core))
+        {
+            // Left out.
+        } else if after_number && !core.is_empty() && core.chars().all(char::is_alphabetic) {
+            if !PASSED.contains(&core.as_str()) {
+                kept.push(core.trim_end_matches('s').to_string());
+            }
+        } else {
+            kept.push(positionless(&unaddressed(word)));
+        }
+    }
+    // Shares of a time are listed by size.
+    if shares > 1 {
+        kept.sort();
+    }
+    kept.join(" ")
+}
+
+/// `=====`: as long as the text beside it leaves room for.
+fn rule(word: &str) -> bool {
+    let first = word.chars().next().unwrap_or('a');
+    !first.is_alphanumeric() && word.len() > 2 && word.chars().all(|c| c == first)
+}
+
+/// `2026-12-23T10:30:01.5Z`.
+fn moment(word: &str) -> bool {
+    let day = word.split(['t', '-']).take(3);
+    word.len() >= 10
+        && day.map(str::len).eq([4, 2, 2])
+        && (word.chars()).all(|c| c.is_ascii_digit() || "-:.,tz+".contains(c))
+}
+
+/// `f(0xc000102340?,` and `pc=0x104b2` without the address, unless its name
+/// says it is a value (`code=0x2`).
+fn unaddressed(word: &str) -> String {
+    let mut out = String::new();
+    let mut rest = word;
+    while let Some(at) = rest.find("0x") {
+        let (head, tail) = rest.split_at(at);
+        out.push_str(head);
+        let end = (tail[2..].find(|c: char| !c.is_ascii_hexdigit())).map_or(tail.len(), |n| n + 2);
+        let stays = match out.chars().last() {
+            None => true,
+            Some('=') => {
+                let name = out.trim_end_matches('=').to_lowercase();
+                NAMING.iter().any(|n| name.ends_with(n))
+            }
+            Some(c) => c.is_alphanumeric(),
         };
-        let counting = i == 0
-            || all[i - 1].ends_with(|c: char| c.is_ascii_punctuation())
-            || word.starts_with('(')
-            || COUNTING.contains(&bare(all[i - 1]).as_str());
-        let counted = is(TIMED) || (counting && is(COUNTED));
-        let placed = i > 0 && PLACED.contains(&bare(all[i - 1]).as_str());
-        let numeric = |w: &str| {
-            w.starts_with(|c: char| c.is_ascii_digit())
-                && w.chars().all(|c| c.is_ascii_digit() || c == '.')
-        };
-        let number = numeric(&core);
-        let unit =
-            i > 0 && TIMED.contains(&core.trim_end_matches('s')) && numeric(&bare(all[i - 1]));
-        let drop = (number && (counted || placed || (i == 0 && next.starts_with('|'))))
-            || (core.ends_with('%') && core.starts_with(|c: char| c.is_ascii_digit()))
-            // An address, not an error code.
-            || (core.starts_with("0x") && (word.starts_with('+') || core.len() > 10))
-            || unit
-            || place(&core)
-            || took(&core);
-        (!drop).then(|| positionless(word))
-    });
-    kept.collect::<Vec<_>>().join(" ")
+        if stays {
+            out.push_str(&tail[..end]);
+        }
+        rest = &tail[end..];
+    }
+    out + rest
+}
+
+/// A line of the source a tool shows around an error: `> 12 | f(1)`, `| ^^`.
+fn excerpt(line: &str) -> bool {
+    let line = line.trim_start_matches(['>', ' ']);
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    (rest.len() < line.len() && rest.trim_start().starts_with('|')) || points(line)
+}
+
+/// `|     ^^^`.
+fn points(line: &str) -> bool {
+    line.starts_with('|')
+        && line.contains('^')
+        && line.chars().all(|c| matches!(c, '|' | '^' | '~' | ' '))
 }
 
 /// `12:5`, `10:30:01`.
@@ -137,7 +206,9 @@ fn positionless(word: &str) -> String {
     {
         return word.chars().filter(|c| !c.is_ascii_digit()).collect();
     }
-    let Some((path, rest)) = word.split_once([':', '(']) else {
+    let inner = word.trim_start_matches(['(', '[', '"', '\'', '`']);
+    let lead = &word[..word.len() - inner.len()];
+    let Some((path, rest)) = inner.split_once([':', '(']) else {
         return word.to_string();
     };
     if !(path.contains('.') || path.ends_with("file"))
@@ -147,7 +218,7 @@ fn positionless(word: &str) -> String {
     }
     let rest =
         rest.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ':' | ',' | ')'));
-    format!("{path}:{rest}")
+    format!("{lead}{path}:{rest}")
 }
 
 /// The file an error line points at: `a/b.go:12:5` or `a/b.ts(12,5)`.
@@ -204,10 +275,14 @@ pub(super) fn compare(now: &Ran, before: &Ran) -> Option<Errors> {
     for line in theirs {
         *old.entry(words(line)).or_default() += 1;
     }
+    // The source around an error changes with the lines beside it. Without
+    // a line that points into it, it could be a table of errors.
+    let framed = ours.iter().any(|line| points(line));
     let mut new = Vec::new();
     for line in ours {
         match old.get_mut(&words(line)).filter(|n| **n > 0) {
             Some(left) => *left -= 1,
+            None if framed && excerpt(line) => {}
             None => new.push(line.clone()),
         }
     }
@@ -396,6 +471,11 @@ mod tests {
             ("test case 1 failed", "test case 2 failed"),
             ("error 0x80070005", "error 0x80070006"),
             ("FAIL pkg/v1 0.1s", "FAIL pkg/v2 0.1s"),
+            ("status: 404 error", "status: 500 error"),
+            ("expected 4 to be 5", "expected 6 to be 5"),
+            ("read(fd=3) code=0x2", "read(fd=3) code=0x5"),
+            ("Error [HTTP 502] from it", "Error [HTTP 503] from it"),
+            ("1 | no such row", "1 | no such table"),
         ] {
             assert_eq!(new(before, now), [now], "{before}");
         }
@@ -418,6 +498,23 @@ mod tests {
                 "coverage: 82% of statements",
             ),
             ("goroutine 7 [running]:", "goroutine 31 [running]:"),
+            ("running 1 test", "running 52 tests"),
+            ("1 failed in 0.1s", "1 failed, 1 passed in 0.1s"),
+            ("Tests  1 failed (1)", "Tests  1 failed | 3 passed (4)"),
+            (
+                "Tests: 1 failed, 1 total",
+                "Tests: 1 failed, 1 passed, 2 total",
+            ),
+            ("> 12 | f(1)", "> 14 | f(1)"),
+            ("at f (a.js:12:5)", "at f (a.js:14:5)"),
+            (
+                "[signal SIGSEGV addr=0x0 pc=0x104b2]",
+                "[signal SIGSEGV addr=0x0 pc=0x2f4b8]",
+            ),
+            (
+                "2026-12-23T10:00:01.5Z E no such row",
+                "2026-12-23T11:07:31.2Z E no such row",
+            ),
             ("a.go:3 +0x1d4", "a.go:3 +0x2f"),
             (
                 "/tmp/go-build123/b001/x.test",
@@ -426,6 +523,45 @@ mod tests {
         ] {
             assert_eq!(new(before, now), [""; 0], "{now}");
         }
+    }
+
+    /// What each tool really prints for one failing test, then with one more
+    /// passing test in the file, then with another failing one.
+    #[test]
+    fn a_failing_test_is_old_and_another_one_beside_it_is_new() {
+        macro_rules! output {
+            ($tool:literal) => {
+                [
+                    include_str!(concat!("old_errors_output/", $tool, "-base.txt")),
+                    include_str!(concat!("old_errors_output/", $tool, "-pass.txt")),
+                    include_str!(concat!("old_errors_output/", $tool, "-fail.txt")),
+                ]
+            };
+        }
+        let mut wrong = Vec::new();
+        for (tool, printed, old, other) in [
+            ("cargo", output!("cargo"), "adds_up", "tests::other_fails"),
+            ("go", output!("go"), "TestAddsUp", "TestOther"),
+            ("vitest", output!("vitest"), "adds up", "other fails"),
+            ("node", output!("node"), "adds up", "other fails"),
+            ("pytest", output!("pytest"), "adds_up", "test_other"),
+        ] {
+            let [base, passes, fails] = printed.map(|text| Ran {
+                lines: Some(lines(text, "/work/tree")),
+                ..failed("")
+            });
+            for line in compare(&passes, &base).unwrap().new {
+                wrong.push(format!("{tool}, same failure: {line}"));
+            }
+            let new = compare(&fails, &base).unwrap().new;
+            if !new.iter().any(|line| line.contains(other)) {
+                wrong.push(format!("{tool}, the other failure is not told: {new:?}"));
+            }
+            for line in new.iter().filter(|line| line.contains(old)) {
+                wrong.push(format!("{tool}, the old failure is new: {line}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
