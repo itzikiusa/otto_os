@@ -25,22 +25,22 @@ fn about(turn: &FlowTurn, file: &str) -> bool {
 }
 
 /// The mock, whose turns take a moment and wait for `gate` where `held` says.
-struct Paced {
+pub(super) struct Paced {
     inner: Arc<MockFlowExecutor>,
     held: fn(&FlowTurn) -> bool,
     gate: Arc<AtomicBool>,
     /// A held turn went on because the gate opened, not for the time.
-    in_time: AtomicBool,
+    pub(super) in_time: AtomicBool,
     now: AtomicUsize,
     most: AtomicUsize,
 }
 
 impl Paced {
-    fn new(inner: Arc<MockFlowExecutor>, held: fn(&FlowTurn) -> bool) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<MockFlowExecutor>, held: fn(&FlowTurn) -> bool) -> Arc<Self> {
         Self::gated(inner, held, Arc::default())
     }
 
-    fn gated(
+    pub(super) fn gated(
         inner: Arc<MockFlowExecutor>,
         held: fn(&FlowTurn) -> bool,
         gate: Arc<AtomicBool>,
@@ -55,7 +55,7 @@ impl Paced {
         })
     }
 
-    fn calls(&self) -> Vec<FlowTurn> {
+    pub(super) fn calls(&self) -> Vec<FlowTurn> {
         self.inner.calls.lock().unwrap().clone()
     }
 }

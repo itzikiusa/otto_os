@@ -475,68 +475,8 @@ impl Stage<'_> {
             .collect();
         let batches: Vec<_> = candidates.chunks(12).map(<[_]>::to_vec).collect();
         let review = |(chunk, findings): (usize, Vec<ThreadFlowFinding>)| async move {
-            let base_prompt = format!(
-                "Independently validate each claim against the implementation. Return verifications: [{{id,status,note}}]. \
-                 For unverified claims use verified for a real issue or refuted for a false claim. \
-                 For fixed or previously verified claims use reverified only if the issue is now resolved, or verified if it still stands. \
-                 {}Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
-                if baseline {
-                    "Count independent causes only. If a second claim in this batch describes the same operation and the same fix, refute its independence and identify the original id in the note. Different costs in the same function may both be real. "
-                } else {
-                    ""
-                },
-                if self.run.config.security.is_some() {
-                    super::pentest::TRIAGE
-                } else {
-                    ""
-                },
-                json!(findings),
-            );
-            // Reuse the receipt only for the same batch and input states.
-            use sha2::{Digest, Sha256};
-            let batch = Sha256::digest(serde_json::to_vec(&findings)?);
-            let batch: String = batch.iter().map(|byte| format!("{byte:02x}")).collect();
-            let base_job = format!("{key}-{chunk}-{batch}");
-            let mut repair_err: Option<String> = None;
-            for attempt in 0..2 {
-                let job = if attempt == 0 {
-                    base_job.clone()
-                } else {
-                    format!("{base_job}-repair")
-                };
-                let prompt = if let Some(err) = repair_err.as_deref() {
-                    format!(
-                        "{base_prompt}\n\nVALIDATION CORRECTION: Your previous verification response was rejected ({err}). Return EVERY listed finding id exactly once with a valid status and non-empty code evidence in `note`."
-                    )
-                } else {
-                    base_prompt.clone()
-                };
-                let Some(receipt) = self
-                    .call(Call::new(AgentRole::Skeptic, &job, &prompt).delta(
-                        round > 1
-                            && self.run.config.delta_only_rereviews
-                            && !self.repo.repos.is_empty(),
-                    ))
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                if let Some(reason) = super::pentest::declined_reason(&receipt.report) {
-                    return Err(Error::Upstream(format!("declined: {reason}")));
-                }
-                match validate_verifications(&findings, receipt.report.verifications) {
-                    Ok(validated) => return Ok(Some((findings, validated))),
-                    Err(err) => {
-                        self.mark(&job, serde_json::Value::Null).await?;
-                        if attempt == 0 {
-                            repair_err = Some(err.public_message());
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            unreachable!()
+            let job = format!("{key}-{chunk}");
+            self.review_batch(round, &job, findings, baseline).await
         };
         let width = self.linked_parallel_agents().await;
         let jobs = batches.into_iter().enumerate().map(review);
@@ -563,6 +503,103 @@ impl Stage<'_> {
             return Ok(false);
         };
         self.publish_verifications(results, integrated).await
+    }
+
+    /// Independently review what scanner `session` found in the performance
+    /// scan, while the others still scan. Whatever stays unverified is left to
+    /// the review that ends the pass.
+    pub(super) async fn review_arrived(&self, key: &str, session: &Id) -> Result<bool> {
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let mut found = snap.findings;
+        found.retain(|f| {
+            f.lens == super::discovery::CANDIDATE
+                && f.duplicate_of.is_none()
+                && f.status == FindingStatus::Unverified
+                && f.reviewer_session_id.as_ref() == Some(session)
+        });
+        for (chunk, findings) in found.chunks(12).enumerate() {
+            let job = format!("{key}-{chunk}");
+            let Some(batch) = self.review_batch(1, &job, findings.to_vec(), true).await? else {
+                return Ok(false);
+            };
+            if !self.publish_verifications(vec![batch], false).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// One independent review of `findings`, asked again once when its answer
+    /// cannot be used. `baseline`: claims about the code before any change.
+    async fn review_batch(
+        &self,
+        round: u32,
+        key: &str,
+        findings: Vec<ThreadFlowFinding>,
+        baseline: bool,
+    ) -> Result<Option<ReviewedBatch>> {
+        let base_prompt = format!(
+            "Independently validate each claim against the implementation. Return verifications: [{{id,status,note}}]. \
+             For unverified claims use verified for a real issue or refuted for a false claim. \
+             For fixed or previously verified claims use reverified only if the issue is now resolved, or verified if it still stands. \
+             {}Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
+            if baseline {
+                "Count independent causes only. If a second claim in this batch describes the same operation and the same fix, refute its independence and identify the original id in the note. Different costs in the same function may both be real. "
+            } else {
+                ""
+            },
+            if self.run.config.security.is_some() {
+                super::pentest::TRIAGE
+            } else {
+                ""
+            },
+            json!(findings),
+        );
+        // Reuse the receipt only for the same batch and input states.
+        use sha2::{Digest, Sha256};
+        let batch = Sha256::digest(serde_json::to_vec(&findings)?);
+        let batch: String = batch.iter().map(|byte| format!("{byte:02x}")).collect();
+        let base_job = format!("{key}-{batch}");
+        let mut repair_err: Option<String> = None;
+        for attempt in 0..2 {
+            let job = if attempt == 0 {
+                base_job.clone()
+            } else {
+                format!("{base_job}-repair")
+            };
+            let prompt = if let Some(err) = repair_err.as_deref() {
+                format!(
+                    "{base_prompt}\n\nVALIDATION CORRECTION: Your previous verification response was rejected ({err}). Return EVERY listed finding id exactly once with a valid status and non-empty code evidence in `note`."
+                )
+            } else {
+                base_prompt.clone()
+            };
+            let Some(receipt) = self
+                .call(Call::new(AgentRole::Skeptic, &job, &prompt).delta(
+                    round > 1
+                        && self.run.config.delta_only_rereviews
+                        && !self.repo.repos.is_empty(),
+                ))
+                .await?
+            else {
+                return Ok(None);
+            };
+            if let Some(reason) = super::pentest::declined_reason(&receipt.report) {
+                return Err(Error::Upstream(format!("declined: {reason}")));
+            }
+            match validate_verifications(&findings, receipt.report.verifications) {
+                Ok(validated) => return Ok(Some((findings, validated))),
+                Err(err) => {
+                    self.mark(&job, serde_json::Value::Null).await?;
+                    if attempt == 0 {
+                        repair_err = Some(err.public_message());
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        unreachable!()
     }
 
     async fn publish_verifications(

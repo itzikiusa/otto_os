@@ -429,6 +429,18 @@ impl Stage<'_> {
                         }
                         Ok(())
                     }).await?;
+                    // Reviewed now, not when the slowest scanner is done. A
+                    // review that fails is made again at the end of the pass.
+                    if screen && let Some(session) = &receipt.session {
+                        let job = format!("discovery-review-{pass}-s{}", i + 1);
+                        match Box::pin(self.review_arrived(&job, session)).await {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(None),
+                            Err(error) => {
+                                tracing::warn!(run_id = %self.run.id, %job, %error, "reviewing a scanner's findings");
+                            }
+                        }
+                    }
                     Ok::<_, otto_core::Error>(Some((i, receipt.report.summary)))
                 }
             })).buffer_unordered(parallel);
