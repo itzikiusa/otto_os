@@ -38,8 +38,8 @@ pub(crate) use sanitizers::{
     is_fixed_host_url_expr, is_py_safe_response_call, py_framework_sanitizer_mask,
 };
 pub(crate) use sources::{
-    is_py_annotated_source_param, is_py_framework_source_attr, is_py_framework_source_call,
-    is_py_route_decorator,
+    has_only_fixed_routes, is_py_annotated_source_param, is_py_framework_source_attr,
+    is_py_framework_source_call, is_py_route_decorator, route_param_value,
 };
 
 /// Every genuine Python framework or library modeled in this catalog.
@@ -208,17 +208,17 @@ pub(crate) const CATALOG_FRAMEWORKS: &[&str] = &[
 
 /// CWE-918 has no dedicated sanitizer bit (`cwe_to_mask("CWE-918") == 0`): any taint reaches the
 /// sink, and a zero mask never lets `all_sink_args_on_line_safe` refute a finding.
-pub(super) const CWE_MASK_SSRF: u16 = 0;
+pub(super) const CWE_MASK_SSRF: u32 = 0;
 /// CWE-943 (NoSQL / query-language injection) likewise has no sanitizer bit.
-pub(super) const CWE_MASK_NOSQL: u16 = 0;
+pub(super) const CWE_MASK_NOSQL: u32 = 0;
 /// CWE-327 / CWE-328 (weak crypto / weak hash) are static findings and never have a sanitizer bit.
-pub(super) const CWE_MASK_CRYPTO: u16 = 0;
+pub(super) const CWE_MASK_CRYPTO: u32 = 0;
 
 /// Static description of a sink category; `at` binds the checked-argument scope.
 #[derive(Clone, Copy)]
 pub(super) struct Sink {
     pub(super) cwe: &'static str,
-    pub(super) mask: u16,
+    pub(super) mask: u32,
     pub(super) rule_id: &'static str,
     pub(super) message: &'static str,
 }
@@ -412,7 +412,7 @@ impl Call<'_> {
             .is_some_and(|r| r.to_ascii_lowercase().contains(needle_lower))
     }
 
-    pub(super) fn kw_tainted(&self, keys: &[&str], mask: u16) -> bool {
+    pub(super) fn kw_tainted(&self, keys: &[&str], mask: u32) -> bool {
         keys.iter()
             .any(|k| self.kw.get(*k).is_some_and(|v| v.is_tainted_for(mask)))
     }
@@ -650,6 +650,12 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
         "requests",
         "httpx",
         "urlopen",
+        "azure.",
+        "HTTPConnection",
+        "HTTPSConnection",
+        "elementpath",
+        "XPath",
+        "xpathEval",
         "urllib",
         "aiohttp",
         "ClientSession",

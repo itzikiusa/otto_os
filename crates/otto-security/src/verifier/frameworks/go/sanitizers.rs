@@ -10,14 +10,14 @@
 //! - Every sanitizer requires a qualified package or library token (never bare local helpers).
 
 use crate::verifier::eval::{
-    CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CRLF, CWE_MASK_LDAPI, CWE_MASK_SQLI,
-    CWE_MASK_XSS,
+    CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CRLF, CWE_MASK_LDAPI, CWE_MASK_REDIRECT,
+    CWE_MASK_SQLI, CWE_MASK_SSRF, CWE_MASK_XSS,
 };
 
 use super::mname_or_split;
 
 /// Returns the exact bitmask of CWE classes neutralized by a Go sanitizer call, or `None`.
-pub(crate) fn go_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
+pub(crate) fn go_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u32> {
     let f = func_txt.trim();
     let mname = mname_or_split(f, mname);
     match f {
@@ -35,6 +35,8 @@ pub(crate) fn go_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
         "url.QueryEscape" => Some(CWE_MASK_CRLF | CWE_MASK_XSS),
         // URL path escaper preserves `:` -> CRLF only.
         "url.PathEscape" => Some(CWE_MASK_CRLF),
+        // `encoding/json` writes `<`, `>` and `&` as \u escapes.
+        "json.Marshal" | "json.MarshalIndent" => Some(CWE_MASK_XSS),
         // SQL identifier / literal quoting (`lib/pq`).
         "pq.QuoteIdentifier" | "pq.QuoteLiteral" => Some(CWE_MASK_SQLI),
         // LDAP filter escaper (`go-ldap/ldap`; `ldap.EscapeDN` is intentionally excluded).
@@ -50,6 +52,14 @@ pub(crate) fn go_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
         | "govalidator.ToInt"
         | "govalidator.ToFloat"
         | "govalidator.ToBoolean"
+        | "cast.ToBool"
+        | "cast.ToInt"
+        | "cast.ToInt32"
+        | "cast.ToInt64"
+        | "cast.ToUint"
+        | "cast.ToUint32"
+        | "cast.ToUint64"
+        | "cast.ToFloat64"
         | "uuid.Parse"
         | "uuid.MustParse"
         | "uuid.ParseBytes" => Some(CWE_MASK_ALL_INJECTION),
@@ -61,6 +71,10 @@ pub(crate) fn go_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
             // pgx `pgx.Identifier{"t"}.Sanitize()` quotes SQL identifiers.
             if mname == "Sanitize" && f.contains("pgx.Identifier") {
                 return Some(CWE_MASK_SQLI);
+            }
+            // `oauth2.Config`: the state is an escaped parameter of the configured login address.
+            if mname == "AuthCodeURL" && f.contains('.') {
+                return Some(CWE_MASK_REDIRECT | CWE_MASK_SSRF | CWE_MASK_CRLF);
             }
             None
         }

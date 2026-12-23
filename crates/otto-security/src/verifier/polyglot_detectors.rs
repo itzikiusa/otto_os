@@ -787,7 +787,7 @@ impl<'a> PolyEvaluator<'a> {
                         .map(|n| self.text(n))
                         .unwrap_or("");
                     if let Some(hit) = frameworks::js_ts::match_jsts_assignment_sink(lhs, rhs) {
-                        if hit.cwe == "CWE-1321" {
+                        if hit.cwe == "CWE-1321" && !frameworks::js_ts::sets_one_prototype(lhs) {
                             emit(
                                 &mut new_sinks,
                                 SinkObservation {
@@ -883,6 +883,7 @@ impl<'a> PolyEvaluator<'a> {
                             || func_txt.ends_with(".jwt.decode"))
                         && !self.fn_text.contains(".verify(")
                         && !self.fn_text.contains("jwtVerify(")
+                        && !super::js_flow::reads_only_token_facts(self.fn_text, raw_call_txt)
                     {
                         emit(
                             &mut new_sinks,
@@ -1075,6 +1076,11 @@ impl<'a> PolyEvaluator<'a> {
         } else {
             self.eval_expr(right_n, env).is_any_tainted()
         };
+        // Writing back to the object the keys came from adds no key.
+        let iterated = ["Object.keys(", "Object.entries("]
+            .iter()
+            .find_map(|call| right_txt.strip_prefix(call)?.strip_suffix(')'))
+            .or(Some(right_txt));
         let is_merge_helper = (!self.fn_name.is_empty()
             && loop_txt.contains(&format!("{}(", self.fn_name)))
             || (loop_txt.contains("typeof") && loop_txt.contains("object"));
@@ -1099,7 +1105,11 @@ impl<'a> PolyEvaluator<'a> {
                             .or_else(|| lhs.named_child(1))
                             .map(|n| self.text(n).trim())
                             .unwrap_or("");
-                        if loop_vars.contains(idx_txt) {
+                        if loop_vars.contains(idx_txt)
+                            && self.merges_into_child(body, lhs, loop_txt)
+                            && lhs.child_by_field_name("object").map(|o| self.text(o)) != iterated
+                            && !self.is_behind_key_check(cur, loop_node, idx_txt, env)
+                        {
                             self.analysis.detected_sinks.push(SinkObservation {
                                 line: self.line_of(cur),
                                 cwe: "CWE-1321",
@@ -1116,6 +1126,241 @@ impl<'a> PolyEvaluator<'a> {
                 stack.push(ch);
             }
         }
+    }
+}
+
+impl<'a> PolyEvaluator<'a> {
+    /// `write` in this loop runs only for keys that can't be `__proto__`.
+    fn is_behind_key_check(
+        &mut self,
+        write: Node<'a>,
+        loop_node: Node<'a>,
+        key: &str,
+        env: &mut Env,
+    ) -> bool {
+        let mut node = write;
+        while node != loop_node {
+            let Some(parent) = node.parent() else {
+                return false;
+            };
+            // `if (/^pf_/.test(key)) out[key] = …`
+            let inside = parent.kind() == "if_statement"
+                && parent.child_by_field_name("consequence") == Some(node);
+            let condition = parent.child_by_field_name("condition");
+            if inside && condition.is_some_and(|test| self.checks_key(test, key, env)) {
+                return true;
+            }
+            // `if (!FIELDS.includes(key)) continue;`
+            let mut before = node.prev_named_sibling();
+            while let Some(earlier) = before.filter(|_| parent.kind() == "statement_block") {
+                if self.skips_other_keys(earlier, key, env) {
+                    return true;
+                }
+                before = earlier.prev_named_sibling();
+            }
+            node = parent;
+        }
+        false
+    }
+
+    /// `if (!FIELDS.includes(key)) continue;`
+    fn skips_other_keys(&mut self, statement: Node<'a>, key: &str, env: &mut Env) -> bool {
+        if statement.kind() != "if_statement" {
+            return false;
+        }
+        let leaves = statement
+            .child_by_field_name("consequence")
+            .map_or("", |body| {
+                self.text(body).trim_start_matches(['{', ' ', '\n', '\t'])
+            })
+            .starts_with("continue");
+        let negated = statement
+            .child_by_field_name("condition")
+            .and_then(|condition| condition.named_child(0))
+            .filter(|test| test.kind() == "unary_expression" && self.text(*test).starts_with('!'))
+            .and_then(|test| test.child_by_field_name("argument"));
+        leaves && negated.is_some_and(|test| self.checks_key(test, key, env))
+    }
+
+    /// The condition holds only for keys that can't be `__proto__`: `/\d$/.test(key)`,
+    /// `FIELDS.includes(key)`.
+    fn checks_key(&mut self, condition: Node<'a>, key: &str, env: &mut Env) -> bool {
+        let part = |name: &str| condition.child_by_field_name(name);
+        match condition.kind() {
+            "parenthesized_expression" => condition
+                .named_child(0)
+                .is_some_and(|inner| self.checks_key(inner, key, env)),
+            "binary_expression" => {
+                let (Some(left), Some(right)) = (part("left"), part("right")) else {
+                    return false;
+                };
+                match part("operator").map_or("", |op| self.text(op)) {
+                    "&&" => self.checks_key(left, key, env) || self.checks_key(right, key, env),
+                    "||" => self.checks_key(left, key, env) && self.checks_key(right, key, env),
+                    _ => false,
+                }
+            }
+            "call_expression" => {
+                let callee = part("function");
+                let object = callee.and_then(|callee| callee.child_by_field_name("object"));
+                let method = callee.and_then(|callee| callee.child_by_field_name("property"));
+                let first = part("arguments").and_then(|args| args.named_child(0));
+                let (Some(object), Some(method), Some(first)) = (object, method, first) else {
+                    return false;
+                };
+                if self.text(first) != key {
+                    return false;
+                }
+                match self.text(method) {
+                    "test" => {
+                        let text = self.text(object);
+                        super::url_safety::regex_literal(text)
+                            .or_else(|| self.file_ctx.patterns.get(text).map(String::as_str))
+                            .is_some_and(super::js_url::excludes_prototype_keys)
+                    }
+                    "includes" | "has" => self.is_server_list(object, env),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `merge(target[key], source[key])` next to the write `target[key] = …` (`lhs`). For the key
+    /// `__proto__` the merge then writes into the prototype that all objects share. The write
+    /// alone changes one object only.
+    fn merges_into_child(&self, body: Node<'a>, lhs: Node<'a>, loop_txt: &str) -> bool {
+        let mut nodes = vec![body];
+        let mut at = 0;
+        while at < nodes.len() && nodes.len() < 2048 {
+            let node = nodes[at];
+            nodes.extend(node.named_children(&mut node.walk()));
+            at += 1;
+        }
+        // `target[key]`, and `old` after `const old = target[key]`.
+        let mut names = vec![self.text(lhs)];
+        for node in nodes.iter().filter(|n| n.kind() == "variable_declarator") {
+            let value = node.child_by_field_name("value").map(|v| self.text(v));
+            if value == Some(self.text(lhs)) {
+                names.extend(node.child_by_field_name("name").map(|n| self.text(n)));
+            }
+        }
+        let is_child = |arg: &Node<'a>| {
+            let arg = self.text(*arg);
+            names.iter().any(|name| {
+                arg.strip_prefix(name)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            })
+        };
+        nodes.iter().any(|call| {
+            let callee = call.child_by_field_name("function");
+            let Some((callee, args)) = callee.zip(call.child_by_field_name("arguments")) else {
+                return false;
+            };
+            let callee = self.text(callee).rsplit('.').next().unwrap_or("");
+            let args: Vec<Node<'a>> = args.named_children(&mut args.walk()).collect();
+            if !self.fn_name.is_empty() && callee == self.fn_name {
+                // This function returns a copy, so the prototype is only read.
+                return args.iter().any(is_child) && !self.is_new_object(lhs, loop_txt);
+            }
+            // `Object.assign(target[key], { seen: true })` writes no key that somebody chose.
+            let fixed = |arg: &Node<'a>| {
+                let pair = |part: Node<'a>| {
+                    let key = part.child_by_field_name("key");
+                    part.kind() == "shorthand_property_identifier"
+                        || key.is_some_and(|k| k.kind() != "computed_property_name")
+                };
+                arg.kind() == "object" && arg.named_children(&mut arg.walk()).all(pair)
+            };
+            if callee == "assign" && args.len() > 1 && args[1..].iter().all(fixed) {
+                return false;
+            }
+            let callee = callee.to_ascii_lowercase();
+            ["merge", "extend", "assign"]
+                .iter()
+                .any(|verb| callee.contains(verb))
+                && args.first().is_some_and(is_child)
+        })
+    }
+
+    /// `obj[first][second] = v` after `const [first, second] = path.split('.')`.
+    pub(super) fn is_part_of_a_path(&self, outer: Node<'a>) -> bool {
+        let Some(key) = outer.child_by_field_name("index").map(|n| self.text(n)) else {
+            return false;
+        };
+        is_plain_ident(key)
+            && self.fn_text.lines().any(|line| {
+                let line = line.trim_start();
+                let parts = line.strip_prefix("const [").or(line.strip_prefix("let ["));
+                let Some((names, value)) = parts.and_then(|parts| parts.split_once("] = ")) else {
+                    return false;
+                };
+                names.split(',').next() == Some(key)
+                    && (value.contains(".split('.')") || value.contains(".split(\".\")"))
+                    && !value.contains(".map(Number")
+            })
+            && !self.is_known_js_key(outer, key)
+    }
+
+    /// The key is looked up in a list, or a function around this one keeps the prototype out.
+    fn is_known_js_key(&self, at: Node<'a>, key: &str) -> bool {
+        if self.fn_text.contains(&format!(".includes({key})"))
+            || self.fn_text.contains(&format!(".has({key})"))
+        {
+            return true;
+        }
+        let mut outer = None;
+        let mut next = at.parent();
+        while let Some(node) = next {
+            if super::polyglot::is_function_node(node.kind()) {
+                outer = Some(node);
+            }
+            next = node.parent();
+        }
+        outer.is_some_and(|function| has_proto_pollution_guard(self.text(function)))
+    }
+
+    /// `lhs` writes into this function's own `{}` or `{ ...first }`.
+    fn is_new_object(&self, lhs: Node<'a>, loop_txt: &str) -> bool {
+        let Some(base) = lhs.child_by_field_name("object") else {
+            return false;
+        };
+        let name = self.text(base);
+        if base.kind() != "identifier" {
+            return false;
+        }
+        let whole = |text: &str, at: usize| {
+            !text[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+        };
+        let Some(loop_at) = self.fn_text.find(loop_txt) else {
+            return false;
+        };
+        // The nearest `const out = {}`, `const out: Type = {}` or `const out = { ...first }`.
+        let declared = ["const", "let", "var"]
+            .iter()
+            .flat_map(|word| {
+                let start = format!("{word} {name}");
+                self.fn_text[..loop_at]
+                    .match_indices(&start)
+                    .map(|(at, _)| at + start.len())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|at| self.fn_text[*at..].starts_with([' ', ':', '=']))
+            .max();
+        let Some((ty, value)) = declared.and_then(|at| self.fn_text[at..].split_once('=')) else {
+            return false;
+        };
+        let ty = ty.trim();
+        let is_new = (ty.is_empty() || (ty.starts_with(':') && !ty.contains([';', '\n'])))
+            && value.trim_start().starts_with('{');
+        let replaced = value
+            .match_indices(name)
+            .filter(|(at, _)| whole(value, *at))
+            .any(|(at, _)| {
+                let rest = value[at + name.len()..].trim_start();
+                rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>")
+            });
+        is_new && !replaced
     }
 }
 

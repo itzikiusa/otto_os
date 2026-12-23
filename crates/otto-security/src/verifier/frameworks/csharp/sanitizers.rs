@@ -9,7 +9,7 @@ use crate::verifier::eval::{CWE_MASK_ALL_INJECTION, CWE_MASK_CRLF, CWE_MASK_LDAP
 use super::helpers::{base_method, last_segment, lower_contains_any, receiver};
 
 /// CWE-typed sanitizer mask for a call, or `None` when the call is not a modeled sanitizer.
-pub(crate) fn cs_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
+pub(crate) fn cs_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u32> {
     let m = base_method(mname);
     let recv = receiver(func_txt);
     let seg = last_segment(recv);

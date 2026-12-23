@@ -377,12 +377,16 @@ fn match_cs_http_net(
             SinkArgScope::Index(0),
         );
     }
-    if is_ctor_of(func_txt, m, &["HttpRequestMessage"]) && !is_fixed_host_url(raw_args.get(1)) {
+    // The method and the body do not choose the server. `RequestUri` is a property sink.
+    if is_ctor_of(func_txt, m, &["HttpRequestMessage"])
+        && raw_args.len() > 1
+        && !is_fixed_host_url(raw_args.get(1))
+    {
         return hit(
             "CWE-918",
             RULE_SSRF,
             "Tainted URL reaches HttpRequestMessage.",
-            SinkArgScope::All,
+            SinkArgScope::Index(1),
         );
     }
     if is_ctor_of(

@@ -134,6 +134,8 @@ pub(crate) enum SinkArgScope {
     All,
     /// Check positional arguments up to `max` (e.g. LDAP search base + filter = `FirstN(2)`).
     FirstN(usize),
+    /// Check every argument from `idx` on (e.g. `fmt.Fprintf(w, …)`, where `w` is no data).
+    From(usize),
     /// Check the last positional argument (e.g. Express `res.redirect(302, url)`).
     Last,
     /// Check the receiver expression (e.g. `Path.read_text()`, `url.openConnection()`).
@@ -147,13 +149,23 @@ pub(crate) enum SinkArgScope {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameworkSinkHit {
     pub(crate) cwe: &'static str,
-    pub(crate) mask: u16,
+    pub(crate) mask: u32,
     pub(crate) rule_id: &'static str,
     pub(crate) message: &'static str,
     pub(crate) scope: SinkArgScope,
 }
 
 impl FrameworkSinkHit {
+    /// Whether any relevant argument carries input that is dangerous for this sink.
+    pub(crate) fn is_tainted(&self, relevant: &[AbstractValue]) -> bool {
+        let mask = if self.cwe == "CWE-918" {
+            super::eval::CWE_MASK_SSRF
+        } else {
+            self.mask
+        };
+        relevant.iter().any(|v| v.is_tainted_for(mask))
+    }
+
     /// Extracts the slice/vec of argument values relevant to this sink.
     pub(crate) fn relevant_args(
         &self,
@@ -164,6 +176,7 @@ impl FrameworkSinkHit {
             SinkArgScope::Index(i) => args.get(i).cloned().into_iter().collect(),
             SinkArgScope::All => args.to_vec(),
             SinkArgScope::FirstN(n) => args.iter().take(n).cloned().collect(),
+            SinkArgScope::From(n) => args.iter().skip(n).cloned().collect(),
             SinkArgScope::Last => args.last().cloned().into_iter().collect(),
             SinkArgScope::Receiver => recv.cloned().into_iter().collect(),
             SinkArgScope::Unconditional => Vec::new(),
@@ -246,4 +259,116 @@ pub(crate) fn poly_sink_lines(lang: super::polyglot::PolyLang, src: &str) -> Vec
             .filter_map(|(idx, line)| lang.might_contain_sink(line).then_some(idx as u64 + 1))
             .collect(),
     }
+}
+
+/// Programs that run code or other programs named in their arguments.
+const ARG_EXECUTORS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "node",
+    "deno",
+    "bun",
+    "npx",
+    "npm",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "php",
+    "env",
+    "xargs",
+    "sudo",
+    "ssh",
+    "git",
+    "find",
+    "tar",
+    "docker",
+    "kubectl",
+    "awk",
+    "sed",
+    "rsync",
+    "nohup",
+    "timeout",
+];
+
+/// The text of a plain string literal, or `None` for anything built from other values.
+pub(crate) fn literal_text(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let quote = raw
+        .chars()
+        .next()
+        .filter(|q| matches!(q, '"' | '\'' | '`'))?;
+    let mut out = String::new();
+    let mut chars = raw[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quote != '`' => out.push(chars.next()?),
+            _ if c == quote => {
+                return (chars.as_str().is_empty() && !(quote == '`' && out.contains("${")))
+                    .then_some(out)
+            }
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+/// `["-c", "wc -l \"$1\"", "sh", x]`: the script is fixed and only reads `x` as a parameter.
+/// `args` are the shell's arguments, `None` where one is not a literal.
+pub(crate) fn is_fixed_shell_script(args: &[Option<String>]) -> bool {
+    let mut saw_c = false;
+    for arg in args {
+        let Some(arg) = arg else { return false };
+        if arg.starts_with('-') {
+            saw_c |= !arg.starts_with("--") && arg.contains('c');
+        } else if saw_c {
+            let words = || arg.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            let runs_text = words().any(|w| {
+                matches!(w, "eval" | "exec" | "source" | "command" | "xargs" | "trap")
+                    || ARG_EXECUTORS.contains(&w)
+            });
+            let runs_parameter = arg.split([';', '|', '&', '\n', '(', '`']).any(|part| {
+                let mut part = part.trim_start();
+                for keyword in ["do ", "then ", "else ", "if ", "while ", "! "] {
+                    part = part.strip_prefix(keyword).unwrap_or(part).trim_start();
+                }
+                part.trim_start_matches('"').starts_with('$')
+            });
+            return !runs_text && !runs_parameter;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+/// `["convert", x]` or `["/usr/bin/env", "convert", x]`: a known program that does not run its
+/// arguments, started without a shell.
+pub(crate) fn is_fixed_program(items: &[AbstractValue]) -> bool {
+    let mut items = items.iter().peekable();
+    while let Some(AbstractValue::ConstStr(program)) = items.next() {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        if !matches!(name, "env" | "env.exe" | "timeout" | "nice" | "nohup") {
+            return !runs_its_arguments(program);
+        }
+        while items.next_if(|next| {
+            matches!(next, AbstractValue::ConstStr(s)
+                if s.starts_with('-') || s.contains('=') || s.starts_with(|c: char| c.is_ascii_digit()))
+        }).is_some() {}
+    }
+    false
+}
+
+/// Whether `program` treats its arguments as code or commands.
+pub(crate) fn runs_its_arguments(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    name.is_empty() || ARG_EXECUTORS.contains(&name) || name.contains(char::is_whitespace)
 }

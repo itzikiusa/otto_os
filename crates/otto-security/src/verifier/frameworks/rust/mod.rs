@@ -27,7 +27,7 @@ use crate::verifier::eval::{
 use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
 pub(crate) use sanitizers::rust_sanitizer_mask;
-pub(crate) use sources::{is_rust_source_call, is_rust_source_param};
+pub(crate) use sources::{is_rust_source_call, is_rust_source_param, is_warp_input_filter};
 
 /// Authoritative list of modeled Rust std modules and ecosystem crates/frameworks.
 /// Every entry has active matcher logic (source, sink, safe exemption, or CWE-typed sanitizer)
@@ -173,7 +173,7 @@ pub(crate) const CATALOG_FRAMEWORKS: &[&str] = &[
 
 /// SSRF (CWE-918), NoSQLi (CWE-943), weak crypto (CWE-327/328), and TLS bypass (CWE-295)
 /// have no sanitizer bit: mask 0 never refutes.
-pub(super) const NO_SANITIZER_MASK: u16 = 0;
+pub(super) const NO_SANITIZER_MASK: u32 = 0;
 
 const RUST_SINK_TOKENS: &[&str] = &[
     // Process & shell execution
@@ -253,6 +253,10 @@ const RUST_SINK_TOKENS: &[&str] = &[
     ".query_drop(",
     ".exec_drop(",
     ".query_first(",
+    ".query_first_opt(",
+    ".query_fold",
+    ".query_map_opt(",
+    ".query_stream",
     ".exec_first(",
     ".exec_iter(",
     ".exec_map(",
@@ -368,7 +372,7 @@ const RUST_SINK_TOKENS: &[&str] = &[
 
 pub(super) const fn hit(
     cwe: &'static str,
-    mask: u16,
+    mask: u32,
     rule_id: &'static str,
     message: &'static str,
     scope: SinkArgScope,
@@ -572,6 +576,9 @@ pub(crate) fn match_rust_sink(
     is_macro: bool,
 ) -> Option<FrameworkSinkHit> {
     if is_macro {
+        return None;
+    }
+    if system::changes_only_lifetimes(func_txt) {
         return None;
     }
     let f = normalize(func_txt);

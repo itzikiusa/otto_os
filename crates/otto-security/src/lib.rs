@@ -1,8 +1,10 @@
 //! Security scans for named local IDE projects.
 
 pub mod active_grant;
+mod audit_notes;
 pub mod cloudflare;
 pub mod consensus;
+mod cve_packages;
 mod dast;
 mod download;
 pub mod edge;
@@ -13,6 +15,7 @@ mod governor;
 pub mod iac_scanner;
 mod incremental;
 pub mod passive;
+mod pnpm_dev;
 pub mod policy_ignore;
 pub mod preferences;
 mod reachability;

@@ -4,21 +4,47 @@
 //! Never infer absence from an OSV catalogue entry, incomplete output, a
 //! different module version, an unrelated sibling module, or a package-level scan.
 use super::MAX_STEPS;
+use crate::report::text;
 use crate::{Check, Finding, FindingRelevance, ReachState, ReachStep, Reachability, Severity};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path, sync::Arc};
+
+struct Advisory {
+    ids: Vec<String>,
+    summary: String,
+    details: String,
+}
+
+/// A vulnerable package that is compiled into the build.
+struct InBuild {
+    advisory: String,
+    module: String,
+    version: String,
+    fixed: Option<String>,
+    reach: Arc<Reachability>,
+}
 
 #[derive(Default)]
 pub(crate) struct GovulncheckReport {
     pub complete: bool,
+    advisories: HashMap<String, Advisory>,
+    in_build: Vec<InBuild>,
     // Advisory aliases share one trace. Index by ID first, never scan every
     // advisory for every installed package.
     by_id: HashMap<String, HashMap<String, Versions>>,
 }
 
+struct Evidence {
+    reach: Arc<Reachability>,
+    /// The vulnerable package is compiled into this build, called or not. A module can be
+    /// required without any of its vulnerable packages being imported.
+    in_build: bool,
+}
+
 #[derive(Default)]
 struct Versions {
-    exact: HashMap<String, Arc<Reachability>>,
+    exact: HashMap<String, Evidence>,
     unversioned_call: Option<Arc<Reachability>>,
 }
 
@@ -96,8 +122,23 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
                 .map(normalized)
                 .filter(|s| !s.is_empty())
                 .collect();
-            if ids.iter().any(|s| s.len() > 128) || aliases.insert(normalized(id), ids).is_some() {
+            if ids.iter().any(|s| s.len() > 128) {
                 valid = false;
+            }
+            report
+                .advisories
+                .entry(normalized(id))
+                .or_insert_with(|| Advisory {
+                    ids: Vec::new(),
+                    summary: text(osv["summary"].as_str().unwrap_or_default(), 240),
+                    details: text(osv["details"].as_str().unwrap_or_default(), 600),
+                });
+            // An advisory about the standard library and a module is listed once for each.
+            let known: &mut Vec<String> = aliases.entry(normalized(id)).or_default();
+            for alias in ids {
+                if !known.contains(&alias) {
+                    known.push(alias);
+                }
             }
         } else if let Some(finding) = v.get("finding") {
             let (Some(id), Some(trace)) = (finding["osv"].as_str(), finding["trace"].as_array())
@@ -152,14 +193,28 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
                 continue;
             }
             if called || installed.is_some() {
+                let in_build = called || first.get("package").is_some();
+                if let Some(version) = first["version"].as_str().filter(|_| in_build) {
+                    report.in_build.push(InBuild {
+                        advisory: normalized(id),
+                        module: module.to_owned(),
+                        version: version.to_owned(),
+                        fixed: finding["fixed_version"].as_str().map(str::to_owned),
+                        reach: Arc::new(reach.clone()),
+                    });
+                }
                 matches.push((
                     normalized(id),
                     module.to_owned(),
                     installed.map(str::to_owned),
                     Arc::new(reach),
+                    in_build,
                 ));
             }
-        } else if !v["progress"].is_object() && !v["sbom"].is_object() {
+        } else if !["progress", "sbom", "SBOM"]
+            .iter()
+            .any(|event| v[*event].is_object())
+        {
             valid = false;
         }
     }
@@ -167,8 +222,11 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
     if !report.complete {
         return report;
     }
+    for (id, advisory) in &mut report.advisories {
+        advisory.ids = aliases.get(id).cloned().unwrap_or_default();
+    }
     let mut remaining = 250_000usize;
-    for (id, module, installed, reach) in matches {
+    for (id, module, installed, reach, in_build) in matches {
         for key in std::iter::once(&id).chain(aliases.get(&id).into_iter().flatten()) {
             // Bound alias expansion for large or malformed scanner output.
             if remaining == 0 {
@@ -182,12 +240,13 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
                 .entry(module.clone())
                 .or_default();
             if let Some(v) = &installed {
-                let current = versions
-                    .exact
-                    .entry(v.clone())
-                    .or_insert_with(|| reach.clone());
-                if current.state != ReachState::Called {
-                    *current = reach.clone();
+                let current = versions.exact.entry(v.clone()).or_insert_with(|| Evidence {
+                    reach: reach.clone(),
+                    in_build,
+                });
+                current.in_build |= in_build;
+                if current.reach.state != ReachState::Called {
+                    current.reach = reach.clone();
                 }
             } else {
                 versions.unversioned_call = Some(reach.clone());
@@ -200,10 +259,13 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
 const NO_CALL_REASON: &str =
     "govulncheck found no call in this build. Other build tags or dynamic dispatch may differ.";
 
+const NOT_IN_BUILD_REASON: &str =
+    "govulncheck found that this build doesn't import the vulnerable package. Other build tags or platforms may differ.";
+
 fn is_supported_go_sca_engine(engine: &str) -> bool {
     matches!(
         engine.trim().to_ascii_lowercase().as_str(),
-        "trivy" | "osv-scanner" | "osv" | "grype" | "govulncheck"
+        "trivy" | "otto-advisories" | "osv-scanner" | "osv" | "grype" | "govulncheck"
     )
 }
 
@@ -279,6 +341,7 @@ pub(crate) fn apply_govulncheck_reachability_for_module(
             .filter(|v| !v.is_empty());
         let mut no_call = None;
         let mut called = None;
+        let mut in_build = false;
         for key in std::iter::once(&f.rule).chain(&f.cve_ids) {
             let Some(versions) = report.by_id.get(&normalized(key)).and_then(|m| m.get(pkg)) else {
                 continue;
@@ -287,11 +350,20 @@ pub(crate) fn apply_govulncheck_reachability_for_module(
                 called = Some(ev);
             }
             if let Some(ev) = installed.and_then(|v| versions.exact.get(v)) {
-                if ev.state == ReachState::Called {
-                    called = Some(ev.as_ref());
+                if ev.reach.state == ReachState::Called {
+                    called = Some(ev.reach.as_ref());
                 } else {
-                    no_call = Some(ev.as_ref());
+                    no_call = Some(ev.reach.as_ref());
                 }
+                in_build |= ev.in_build;
+            }
+        }
+        if (called.is_some() || in_build) && f.relevance == Some(FindingRelevance::Unreachable) {
+            f.relevance = Some(FindingRelevance::Applicable);
+            if f.original_severity.is_some() {
+                f.mitigation_reason = Some(NO_CALL_REASON.into());
+            } else {
+                f.mitigation_reason = None;
             }
         }
         if let Some(reach) = called {
@@ -316,6 +388,15 @@ pub(crate) fn apply_govulncheck_reachability_for_module(
                 continue;
             }
             f.reachability = Some(reach.clone());
+            let reason = if in_build {
+                NO_CALL_REASON
+            } else {
+                NOT_IN_BUILD_REASON
+            };
+            if !in_build && matches!(f.relevance, None | Some(FindingRelevance::Applicable)) {
+                f.relevance = Some(FindingRelevance::Unreachable);
+                f.mitigation_reason = Some(reason.into());
+            }
             if f.original_severity.is_some() {
                 continue;
             }
@@ -327,9 +408,112 @@ pub(crate) fn apply_govulncheck_reachability_for_module(
             };
             f.original_severity = Some(f.severity);
             f.severity = priority;
-            f.mitigation_reason = Some(NO_CALL_REASON.into());
+            f.mitigation_reason = Some(reason.into());
             lowered += 1;
         }
     }
     lowered
+}
+
+/// Reports the vulnerable packages of this build that no other scanner reported. Their
+/// advisories name a package inside a module, which a lookup by module name can't match.
+pub(crate) fn add_govulncheck_findings(
+    findings: &mut Vec<Finding>,
+    root: &Path,
+    module_dir: &Path,
+    report: &GovulncheckReport,
+) -> usize {
+    if !report.complete {
+        return 0;
+    }
+    let Some(mod_rel) = module_rel_prefix(root, module_dir) else {
+        return 0;
+    };
+    let root = crate::consensus::normalize_root(&root.to_string_lossy());
+    let path = if mod_rel.is_empty() {
+        "go.mod".to_owned()
+    } else {
+        format!("{mod_rel}/go.mod")
+    };
+    let before = findings.len();
+    // A call first: it is the stronger evidence for the same advisory.
+    let mut in_build: Vec<&InBuild> = report.in_build.iter().collect();
+    in_build.sort_by_key(|hit| hit.reach.state != ReachState::Called);
+    for hit in in_build {
+        // Vulnerabilities of the Go toolchain on this machine aren't dependencies.
+        if matches!(hit.module.as_str(), "stdlib" | "toolchain") {
+            continue;
+        }
+        let Some(advisory) = report.advisories.get(&hit.advisory) else {
+            continue;
+        };
+        let known = |id: &String| {
+            let id = normalized(id);
+            id == hit.advisory || advisory.ids.contains(&id)
+        };
+        if findings.iter().any(|f| {
+            f.check == Check::Vulnerability
+                && f.package_name.as_deref() == Some(hit.module.as_str())
+                && finding_matches_go_module_manifest(&f.path, &mod_rel)
+                && crate::consensus::normalize_root(&f.root) == root
+                && std::iter::once(&f.rule).chain(&f.cve_ids).any(known)
+        }) {
+            continue;
+        }
+        let mut cve_ids: Vec<String> = Vec::new();
+        let (cves, others): (Vec<&String>, Vec<&String>) =
+            advisory.ids.iter().partition(|id| id.starts_with("CVE-"));
+        crate::report::merge_advisory_ids(
+            &mut cve_ids,
+            cves.into_iter()
+                .chain(others)
+                .chain([&hit.advisory])
+                .map(String::as_str),
+        );
+        let rule = cve_ids.first().unwrap_or(&hit.advisory).clone();
+        let identity = format!(
+            "{root}\0{path}\0{:?}\0{rule}\0{}\0{:?}",
+            Check::Vulnerability,
+            hit.module,
+            None::<u64>
+        );
+        let fixed = hit.fixed.as_deref().map(|v| version(v).to_owned());
+        findings.push(Finding {
+            sarif_source: None,
+            fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
+            engine: "govulncheck".into(),
+            check: Check::Vulnerability,
+            // The Go vulnerability database doesn't rate severity.
+            severity: Severity::Medium,
+            root: root.clone(),
+            path: path.clone(),
+            line: None,
+            end_line: None,
+            title: if advisory.summary.is_empty() {
+                rule.clone()
+            } else {
+                advisory.summary.clone()
+            },
+            rule,
+            description: format!("{} {}. {}", hit.module, hit.version, advisory.details),
+            fix: match &fixed {
+                Some(fixed) => format!("Update {} to {fixed}.", hit.module),
+                None => {
+                    "Check for a patched version, a mitigation, or a replacement dependency.".into()
+                }
+            },
+            cve_ids,
+            cwe_ids: Vec::new(),
+            package_name: Some(hit.module.clone()),
+            installed_version: Some(hit.version.clone()),
+            fixed_version: fixed,
+            references: vec![format!("https://pkg.go.dev/vuln/{}", hit.advisory)],
+            original_severity: None,
+            relevance: Some(FindingRelevance::Applicable),
+            mitigation_reason: None,
+            reachability: Some(hit.reach.as_ref().clone()),
+            suppressions: Vec::new(),
+        });
+    }
+    findings.len() - before
 }

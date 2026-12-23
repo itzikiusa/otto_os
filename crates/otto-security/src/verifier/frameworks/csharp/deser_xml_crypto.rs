@@ -26,7 +26,6 @@ const WEAK_HASH_CTORS: &[&str] = &[
     "MD5Digest",
     "Sha1Digest",
     "MD4Digest",
-    "RipeMD160Digest",
 ];
 
 const WEAK_CIPHER_CTORS: &[&str] = &[
@@ -40,6 +39,24 @@ const WEAK_CIPHER_CTORS: &[&str] = &[
     "RC2Engine",
     "BlowfishEngine",
 ];
+
+/// Types whose `Key` is an encryption key.
+pub(crate) fn is_symmetric_cipher(ty: &str) -> bool {
+    matches!(
+        ty,
+        "Aes"
+            | "AesManaged"
+            | "AesCng"
+            | "AesCryptoServiceProvider"
+            | "RijndaelManaged"
+            | "Rijndael"
+            | "SymmetricAlgorithm"
+            | "TripleDES"
+            | "TripleDESCryptoServiceProvider"
+            | "DES"
+            | "DESCryptoServiceProvider"
+    )
+}
 
 /// Unsafe deserialization (BinaryFormatter, SoapFormatter, NetDataContractSerializer,
 /// LosFormatter, ObjectStateFormatter, JavaScriptSerializer, Newtonsoft.Json, MessagePack-CSharp,
@@ -194,9 +211,29 @@ pub(super) fn match_cs_deser_xml(
             SinkArgScope::Index(0),
         );
     }
+    // Resource files hold serialized objects of any type.
+    if is_ctor_of(func_txt, m, &["ResourceReader"]) {
+        return hit(
+            "CWE-502",
+            DESER,
+            "Tainted resource stream reaches ResourceReader, which deserializes any type.",
+            SinkArgScope::Index(0),
+        );
+    }
     // XmlDocument.XmlResolver defaults to null on .NET Framework 4.5.2+ and all .NET Core/.NET
     // versions, so Load/LoadXml is safe by default; only explicit DtdProcessing.Parse is XXE.
-    if m == "Create" && seg == "XmlReader" && raw_any_contains(raw_args, &["DtdProcessing.Parse"]) {
+    // Without a resolver the parser loads nothing from outside the document.
+    let no_resolver = || {
+        raw_args.iter().any(|a| {
+            let packed: String = a.chars().filter(|c| !c.is_whitespace()).collect();
+            packed.contains("XmlResolver=null")
+        })
+    };
+    if m == "Create"
+        && seg == "XmlReader"
+        && raw_any_contains(raw_args, &["DtdProcessing.Parse"])
+        && !no_resolver()
+    {
         return hit(
             "CWE-611",
             XXE,
@@ -340,7 +377,7 @@ pub(super) fn match_cs_ldap_crypto(
         return hit(
             "CWE-328",
             HASH,
-            "Weak hash algorithm (MD5/SHA-1/MD4/RIPEMD160) instantiated.",
+            "Weak hash algorithm (MD5/SHA-1/MD4) instantiated.",
             SinkArgScope::Unconditional,
         );
     }

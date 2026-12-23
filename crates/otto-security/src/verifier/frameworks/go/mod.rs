@@ -10,6 +10,7 @@
 //! source text of each positional argument). Everything is pure string inspection: zero regex,
 //! zero I/O, zero AI. `os.Getenv` / `os.Args` / flags are NEVER attacker-tainted sources here.
 
+mod binding;
 mod data;
 mod sanitizers;
 mod sources;
@@ -25,6 +26,10 @@ use crate::verifier::eval::{
 };
 use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
+pub(crate) use binding::{
+    conventional_receiver, is_go_binder, is_go_decoder, is_go_request_ident, is_go_scalar_type,
+};
+pub(crate) use data::is_query_clause;
 pub(crate) use sanitizers::go_sanitizer_mask;
 pub(crate) use sources::{is_go_source_call, is_go_source_member};
 pub(crate) use web::{go_imports_text_template, match_go_text_template_exec};
@@ -177,7 +182,7 @@ pub(crate) const CATALOG_FRAMEWORKS: &[&str] = &[
 
 /// SSRF (CWE-918), NoSQLi (CWE-943), weak crypto (CWE-327/328), and TLS bypass (CWE-295)
 /// have no sanitizer bit: mask 0 means the refuter never refutes on them.
-pub(super) const NO_SANITIZER_MASK: u16 = 0;
+pub(super) const NO_SANITIZER_MASK: u32 = 0;
 
 /// Receiver identifiers conventionally bound to a framework request context
 /// (Gin/Echo/Fiber/Buffalo/Hertz/Fuego `c`, Iris/fasthttp/Kratos `ctx`, Beego `this`/`c`).
@@ -300,6 +305,7 @@ const GO_SINK_TOKENS: &[&str] = &[
     "os.Rename",
     "os.Symlink",
     "os.Link",
+    ".Linkname",
     "ioutil.",
     "afero.",
     "zip.OpenReader",
@@ -378,6 +384,42 @@ const GO_SINK_TOKENS: &[&str] = &[
     ".RenderFileName(",
     ".Inline(",
     "SetBody",
+    // Cookies
+    "Cookie{",
+    ".SetCookie(",
+    "sessions.Options{",
+    "session.Options{",
+    "session.CookieOptions{",
+    "NewCookieStore(",
+    // Fixed accounts and secrets compared as text
+    "Pass:",
+    "Secret !=",
+    "Secret() !=",
+    "ecret != ",
+    "oken != ",
+    "oken() != ",
+    "Key != ",
+    "Key() != ",
+    "ignature != ",
+    // Passwords in logs, fixed passwords and fixed keys
+    "assword)",
+    "assword,",
+    "assword:",
+    "wd)",
+    "wd,",
+    "wd:",
+    "assphrase)",
+    "assphrase,",
+    // Passwords compared as text, and servers without a time limit
+    "assword ==",
+    "assword !=",
+    "== pass",
+    "!= pass",
+    "assword(",
+    "http.Server{",
+    ".NewCipher(",
+    ".NewTripleDESCipher(",
+    "chacha20poly1305.New",
     // Weak crypto & insecure TLS/SSH
     "md5.",
     "md4.",
@@ -396,6 +438,17 @@ const GO_SINK_TOKENS: &[&str] = &[
     "FindElement",
     "CompilePath",
     "xmlpath.",
+    "jsonquery.",
+    "goxpath.",
+    "xpathparser.",
+    "EvalXPath",
+    "SearchWithVariables",
+    "SelectElement",
+    "gowebsocket.",
+    ".BuildProxy(",
+    "websocket.New",
+    "Location",
+    "edir",
     "XMLParseNoEnt",
     "RunString(",
     "RunScript(",
@@ -414,7 +467,7 @@ const GO_SINK_TOKENS: &[&str] = &[
 
 pub(super) const fn hit(
     cwe: &'static str,
-    mask: u16,
+    mask: u32,
     rule_id: &'static str,
     message: &'static str,
     scope: SinkArgScope,
@@ -528,7 +581,30 @@ pub(super) fn split_callee(func_txt: &str) -> (&str, &str) {
 }
 
 /// First identifier of a selector chain (`c` for `c.Request.URL`, `db` for `db.Model(x).Where`).
-pub(super) fn root_ident(chain: &str) -> &str {
+/// Request values another site cannot make a victim's browser send in a link, so redirecting to
+/// them is not an open redirect. `r.URL` carries no host on a server request.
+pub(crate) fn is_unforgeable_redirect(arg: &str) -> bool {
+    let a = arg.trim();
+    if a.contains('+') {
+        return false;
+    }
+    a.ends_with(".URL.String()")
+        || a.ends_with(".UserAgent()")
+        || a.ends_with(".Referer()")
+        || [
+            ".Header.Get(",
+            ".Trailer.Get(",
+            ".Cookies()[",
+            ".PostFormValue(",
+            ".PostForm.Get(",
+            ".PostForm[",
+            ".MultipartForm.Value[",
+        ]
+        .iter()
+        .any(|read| a.contains(read) && a.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
+pub(crate) fn root_ident(chain: &str) -> &str {
     let t = chain.trim().trim_start_matches(['&', '*', '(']);
     let end = t.find(['.', '(', '[', ')', ' ']).unwrap_or(t.len());
     &t[..end]

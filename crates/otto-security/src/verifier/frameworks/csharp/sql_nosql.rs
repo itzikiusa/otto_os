@@ -41,6 +41,23 @@ const ADO_COMMAND_TYPES: &[&str] = &[
     "SnowflakeDbDataAdapter",
 ];
 
+/// `SqlConnection`, `NpgsqlConnection`: takes a connection string.
+pub(crate) fn is_db_connection_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "SqlConnection"
+            | "NpgsqlConnection"
+            | "MySqlConnection"
+            | "SqliteConnection"
+            | "SQLiteConnection"
+            | "OdbcConnection"
+            | "OleDbConnection"
+            | "OracleConnection"
+            | "DB2Connection"
+            | "FbConnection"
+    )
+}
+
 const DAPPER_METHODS: &[&str] = &[
     "Query",
     "QueryAsync",

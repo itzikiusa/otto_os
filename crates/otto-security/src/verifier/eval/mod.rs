@@ -24,7 +24,31 @@ use std::sync::{Arc, Mutex};
 
 use tree_sitter::{Node, Parser, Tree};
 
+mod guess;
 mod helpers;
+mod java_calls;
+mod java_config;
+#[cfg(test)]
+mod java_config_tests;
+mod java_lists;
+mod java_login;
+mod java_paths;
+mod java_private;
+pub(crate) use java_private::share_private_values;
+pub(crate) use java_rules::ConstantCache;
+#[cfg(test)]
+mod java_private_tests;
+mod java_rules;
+#[cfg(test)]
+mod java_rules_tests;
+mod java_secrets;
+#[cfg(test)]
+mod java_secrets_tests;
+#[cfg(test)]
+mod java_sinks_tests;
+mod java_web;
+mod java_wicket;
+pub(crate) use guess::*;
 use helpers::*;
 pub(crate) use helpers::{
     is_nontrivial_base_prefix, is_weak_hash_algorithm, parse_java_int, parse_java_string,
@@ -32,7 +56,7 @@ pub(crate) use helpers::{
 };
 
 const MAX_LIST_SLOTS: usize = 64;
-const MAX_CALL_DEPTH: u8 = 2;
+const MAX_CALL_DEPTH: u8 = 4;
 const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
 const MAX_EVAL_DEPTH: u16 = 160;
 const MAX_GUARD_DEPTH: u8 = 64;
@@ -42,19 +66,19 @@ const MAX_TOP_LEVEL_STEPS: u32 = 1_500;
 const MAX_HELPER_STEPS: u32 = 300;
 
 /// Bitmask of CWE categories a value has been sanitized against.
-pub(crate) const CWE_MASK_XSS: u16 = 1 << 0;
-pub(crate) const CWE_MASK_SQLI: u16 = 1 << 1;
-pub(crate) const CWE_MASK_CMDI: u16 = 1 << 2;
-pub(crate) const CWE_MASK_LDAPI: u16 = 1 << 3;
-pub(crate) const CWE_MASK_XPATHI: u16 = 1 << 4;
-pub(crate) const CWE_MASK_PATH: u16 = 1 << 5;
-pub(crate) const CWE_MASK_TRUST: u16 = 1 << 6;
-pub(crate) const CWE_MASK_CRLF: u16 = 1 << 7;
-pub(crate) const CWE_MASK_REDIRECT: u16 = 1 << 8;
-pub(crate) const CWE_MASK_CODE: u16 = 1 << 9;
-pub(crate) const CWE_MASK_DESER: u16 = 1 << 10;
-pub(crate) const CWE_MASK_XXE: u16 = 1 << 11;
-pub(crate) const CWE_MASK_ALL_INJECTION: u16 = CWE_MASK_XSS
+pub(crate) const CWE_MASK_XSS: u32 = 1 << 0;
+pub(crate) const CWE_MASK_SQLI: u32 = 1 << 1;
+pub(crate) const CWE_MASK_CMDI: u32 = 1 << 2;
+pub(crate) const CWE_MASK_LDAPI: u32 = 1 << 3;
+pub(crate) const CWE_MASK_XPATHI: u32 = 1 << 4;
+pub(crate) const CWE_MASK_PATH: u32 = 1 << 5;
+pub(crate) const CWE_MASK_TRUST: u32 = 1 << 6;
+pub(crate) const CWE_MASK_CRLF: u32 = 1 << 7;
+pub(crate) const CWE_MASK_REDIRECT: u32 = 1 << 8;
+pub(crate) const CWE_MASK_CODE: u32 = 1 << 9;
+pub(crate) const CWE_MASK_DESER: u32 = 1 << 10;
+pub(crate) const CWE_MASK_XXE: u32 = 1 << 11;
+pub(crate) const CWE_MASK_ALL_INJECTION: u32 = CWE_MASK_XSS
     | CWE_MASK_SQLI
     | CWE_MASK_CMDI
     | CWE_MASK_LDAPI
@@ -66,8 +90,33 @@ pub(crate) const CWE_MASK_ALL_INJECTION: u16 = CWE_MASK_XSS
     | CWE_MASK_CODE
     | CWE_MASK_DESER
     | CWE_MASK_XXE;
+/// Host of an outbound request. Only decides whether Otto reports SSRF itself: `cwe_to_mask` leaves
+/// CWE-918 at 0, so an Opengrep SSRF finding is never refuted by it.
+pub(crate) const CWE_MASK_SSRF: u32 = 1 << 12;
+/// Marker: text the person who runs the program chose as a whole (C / C++ `argv[1]`).
+pub(crate) const OPERATOR_INPUT: u32 = 1 << 24;
+/// Marker: text the program's own user typed (C# `Console.ReadLine`, a desktop text box).
+pub(crate) const LOCAL_INPUT: u32 = 1 << 25;
+/// Marker: text read back from a database row.
+pub(crate) const STORED_INPUT: u32 = 1 << 26;
+/// Marker: a line of a file or of an answer from another server.
+pub(crate) const FILE_INPUT: u32 = 1 << 30;
+/// Marker: input added behind text of the program.
+pub(crate) const JOINED_INPUT: u32 = 1 << 31;
+/// Where the input came from stays known when it is mixed with unknown text.
+const INPUT_ORIGIN: u32 = OPERATOR_INPUT | LOCAL_INPUT | STORED_INPUT | FILE_INPUT | JOINED_INPUT;
+/// Not a data flow: the arguments recorded for this mask are Clean when the cookie flags are on.
+pub(crate) const CWE_MASK_COOKIE: u32 = 1 << 17;
+/// Marker for text escaped for a regular expression (`re.escape`, `Pattern.quote`).
+pub(crate) const CWE_MASK_REGEX: u32 = 1 << 18;
+/// Marker for the raw request line and headers, where the server already split the lines.
+pub(crate) const RAW_HEADER: u32 = 1 << 19;
+/// Went through `escapeXml`. Safe in XPath only between quotes.
+pub(crate) const XML_ESCAPED: u32 = 1 << 23;
+/// Class names loaded by reflection.
+pub(crate) const CWE_MASK_REFLECTION: u32 = 1 << 29;
 
-pub(crate) fn cwe_to_mask(cwe: &str) -> u16 {
+pub(crate) fn cwe_to_mask(cwe: &str) -> u32 {
     match cwe {
         "CWE-79" | "CWE-80" | "CWE-81" | "CWE-83" => CWE_MASK_XSS,
         "CWE-89" => CWE_MASK_SQLI,
@@ -81,6 +130,8 @@ pub(crate) fn cwe_to_mask(cwe: &str) -> u16 {
         "CWE-94" | "CWE-95" => CWE_MASK_CODE,
         "CWE-502" => CWE_MASK_DESER,
         "CWE-611" => CWE_MASK_XXE,
+        "CWE-614" => CWE_MASK_COOKIE,
+        "CWE-470" => CWE_MASK_REFLECTION,
         _ => 0,
     }
 }
@@ -96,10 +147,10 @@ pub(crate) enum AbstractValue {
     Clean,
     /// Tainted input that passed through a CWE-specific sanitizer (safe ONLY for CWEs in mask,
     /// still Tainted for every other CWE!).
-    Sanitized(u16),
+    Sanitized(u32),
     /// Unknown (non-tainted) input that passed through a CWE-specific sanitizer (provably safe
     /// ONLY for CWEs in mask, remains Unknown — never Tainted — for every other CWE!).
-    SafeFor(u16),
+    SafeFor(u32),
     /// Derived from an untrusted external source (HTTP request, env, stream, etc.).
     Tainted,
     /// Conservative top value for unmodeled control/data flow — NEVER refutes a finding.
@@ -107,7 +158,7 @@ pub(crate) enum AbstractValue {
 }
 
 impl AbstractValue {
-    pub(crate) fn is_provably_safe_for(&self, cwe_mask: u16) -> bool {
+    pub(crate) fn is_provably_safe_for(&self, cwe_mask: u32) -> bool {
         match self {
             Self::ConstInt(_)
             | Self::ConstChar(_)
@@ -119,10 +170,20 @@ impl AbstractValue {
         }
     }
 
-    pub(crate) fn is_tainted_for(&self, cwe_mask: u16) -> bool {
+    pub(crate) fn is_tainted_for(&self, cwe_mask: u32) -> bool {
         match self {
             Self::Tainted => true,
             Self::Sanitized(m) => cwe_mask == 0 || (*m & cwe_mask) != cwe_mask,
+            _ => false,
+        }
+    }
+
+    /// Tainted with no protection against any CWE; a check such as `!x.contains("..")` leaves only
+    /// marker bits, which protect nothing on their own.
+    pub(crate) fn is_unprotected(&self) -> bool {
+        match self {
+            Self::Tainted => true,
+            Self::Sanitized(m) => m & (CWE_MASK_ALL_INJECTION | CWE_MASK_SSRF) == 0,
             _ => false,
         }
     }
@@ -143,7 +204,7 @@ impl AbstractValue {
     }
 
     /// Applies a CWE-typed sanitizer mask without fabricating taint on `Unknown` or `Clean` inputs.
-    pub(crate) fn with_sanitized(&self, mask: u16) -> Self {
+    pub(crate) fn with_sanitized(&self, mask: u32) -> Self {
         match self {
             Self::ConstInt(_)
             | Self::ConstChar(_)
@@ -163,11 +224,54 @@ impl AbstractValue {
         }
         match (self, other) {
             (Self::Tainted, _) | (_, Self::Tainted) => Self::Tainted,
+            (Self::Unknown | Self::SafeFor(_), Self::Sanitized(m))
+            | (Self::Sanitized(m), Self::Unknown | Self::SafeFor(_))
+                if m & INPUT_ORIGIN != 0 =>
+            {
+                Self::Sanitized(m & INPUT_ORIGIN)
+            }
+            // Marker bits protect nothing, so the input is still there.
+            (Self::Unknown, Self::Sanitized(_)) if other.is_unprotected() => Self::Tainted,
+            (Self::Sanitized(_), Self::Unknown) if self.is_unprotected() => Self::Tainted,
+            (Self::Unknown, Self::Sanitized(m)) | (Self::Sanitized(m), Self::Unknown)
+                if super::go_safety::stays_input(*m) =>
+            {
+                Self::Sanitized(*m)
+            }
+            // What an unread function made of the input is still input next to other text.
+            (Self::Unknown, Self::Sanitized(m)) | (Self::Sanitized(m), Self::Unknown)
+                if m & (CWE_MASK_ALL_INJECTION | CWE_MASK_SSRF) == GUESSED =>
+            {
+                Self::Sanitized(GUESSED)
+            }
             (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            // Unknown text that only carries marker bits is still unknown text.
+            (Self::SafeFor(marks), Self::Sanitized(_))
+            | (Self::Sanitized(_), Self::SafeFor(marks))
+                if marks & (CWE_MASK_ALL_INJECTION | CWE_MASK_SSRF) == 0
+                    && !self.is_unprotected()
+                    && !other.is_unprotected() =>
+            {
+                let input = if matches!(self, Self::Sanitized(_)) {
+                    self
+                } else {
+                    other
+                };
+                Self::Unknown.join(input)
+            }
             (Self::Sanitized(a), Self::Sanitized(b))
             | (Self::Sanitized(a), Self::SafeFor(b))
             | (Self::SafeFor(b), Self::Sanitized(a)) => {
-                let both = a & b;
+                let mut both = a & b;
+                // Next to escaped text a guess stays a guess, never a proof.
+                let guess = |m: &u32| m & (CWE_MASK_ALL_INJECTION | CWE_MASK_SSRF) == GUESSED;
+                if (guess(a) || guess(b)) && both & GUESSED != 0 {
+                    return Self::Sanitized(both | GUESSED);
+                }
+                // One of two origins is still an origin.
+                if a & INPUT_ORIGIN != 0 && b & INPUT_ORIGIN != 0 {
+                    both |= (a | b) & INPUT_ORIGIN;
+                }
                 if both == 0 {
                     Self::Tainted
                 } else {
@@ -288,6 +392,22 @@ pub(crate) struct Env {
     /// Variables validated against an explicit URL/host/redirect allowlist on the current branch
     /// (suppresses augmented SSRF / Open Redirect FPs without relaxing Stage-1 refutation).
     pub(crate) validated_url_vars: HashSet<String>,
+    /// Variables holding (part of) the URL in another variable, and whether it is only the host.
+    pub(crate) url_aliases: HashMap<String, (String, bool)>,
+    /// Variables whose text starts with the address of the current page, and that text.
+    pub(crate) page_text: HashMap<String, String>,
+    /// Checks already made on the URL text a variable holds (`url_safety::url_facts`).
+    pub(crate) url_facts: HashMap<String, u8>,
+    /// Request fields (`req.query.id`) checked on this branch, and what for.
+    pub(crate) field_checks: HashMap<String, u32>,
+    /// `ok` in `ok, _ := regexp.MatchString(pattern, text)`, as `(text, pattern)`.
+    pub(crate) pattern_results: HashMap<String, (String, String)>,
+    /// Response variables whose content type was set to one browsers never render as HTML.
+    pub(crate) plain_responses: HashSet<String>,
+    /// Java lists holding a command whose program is fixed and does not run its arguments.
+    pub(crate) fixed_programs: HashSet<String>,
+    /// Java variables that may hold a view name with untrusted text behind `redirect:`.
+    pub(crate) view_names: HashMap<String, Vec<java_web::ViewName>>,
 }
 
 impl Env {
@@ -357,6 +477,47 @@ impl Env {
             .intersection(&other.validated_url_vars)
             .cloned()
             .collect();
+        out.plain_responses = self
+            .plain_responses
+            .intersection(&other.plain_responses)
+            .cloned()
+            .collect();
+        out.fixed_programs = self
+            .fixed_programs
+            .intersection(&other.fixed_programs)
+            .cloned()
+            .collect();
+        out.view_names = self.view_names.clone();
+        for (k, v) in &other.view_names {
+            out.view_names.entry(k.clone()).or_default().extend(v);
+        }
+        for (k, v) in &self.page_text {
+            if other.page_text.get(k) == Some(v) {
+                out.page_text.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &self.field_checks {
+            let both = v & other.field_checks.get(k).unwrap_or(&0);
+            if both != 0 {
+                out.field_checks.insert(k.clone(), both);
+            }
+        }
+        for (k, v) in &self.pattern_results {
+            if other.pattern_results.get(k) == Some(v) {
+                out.pattern_results.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &self.url_facts {
+            let both = v & other.url_facts.get(k).unwrap_or(&0);
+            if both != 0 {
+                out.url_facts.insert(k.clone(), both);
+            }
+        }
+        for (k, v) in &self.url_aliases {
+            if other.url_aliases.get(k) == Some(v) {
+                out.url_aliases.insert(k.clone(), v.clone());
+            }
+        }
         out
     }
 
@@ -381,12 +542,14 @@ impl Env {
 pub(crate) struct ParsedJavaFile {
     pub(crate) source: String,
     pub(crate) tree: Tree,
+    constants: java_rules::ConstantCache,
 }
 
 type SummaryKey = (String, String, Vec<AbstractValue>, bool);
 type MethodSummaryResult = Option<(AbstractValue, Option<String>)>;
 
-const MAX_PARSED_CLASS_CACHE: usize = 256;
+/// Source text whose syntax trees are kept. Past it, classes are parsed again for every call.
+const MAX_PARSED_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREPASS_NODES: usize = 4_096;
 
 /// Lightweight project-wide index of Java classes, interface implementations (CHA),
@@ -396,6 +559,9 @@ pub(crate) struct ProjectIndex {
     pub(crate) properties: HashMap<String, String>,
     cache: Mutex<HashMap<PathBuf, Arc<ParsedJavaFile>>>,
     summary_cache: Mutex<HashMap<SummaryKey, MethodSummaryResult>>,
+    implementations: std::sync::OnceLock<HashMap<String, Vec<String>>>,
+    /// Sinks in other files that untrusted data reached through a call.
+    called_sinks: Mutex<Vec<(PathBuf, SinkObservation)>>,
 }
 
 impl ProjectIndex {
@@ -408,7 +574,38 @@ impl ProjectIndex {
             properties,
             cache: Mutex::new(HashMap::new()),
             summary_cache: Mutex::new(HashMap::new()),
+            implementations: std::sync::OnceLock::new(),
+            called_sinks: Mutex::new(Vec::new()),
         }
+    }
+
+    fn note_sinks(&self, class_name: &str, sinks: &[SinkObservation]) {
+        let Some(path) = self.classes.get(class_name).filter(|_| !sinks.is_empty()) else {
+            return;
+        };
+        if let Ok(mut guard) = self.called_sinks.lock() {
+            guard.extend(sinks.iter().map(|s| (path.clone(), s.clone())));
+        }
+    }
+
+    /// The sinks noted so far by file, in a fixed order.
+    pub(crate) fn take_called_sinks(&self) -> HashMap<PathBuf, Vec<SinkObservation>> {
+        let mut by_file: HashMap<PathBuf, Vec<SinkObservation>> = HashMap::new();
+        if let Ok(mut guard) = self.called_sinks.lock() {
+            for (path, sink) in guard.drain(..) {
+                by_file.entry(path).or_default().push(sink);
+            }
+        }
+        for sinks in by_file.values_mut() {
+            sinks.sort_by_key(|s| (s.line, s.cwe, s.rule_id));
+        }
+        by_file
+    }
+
+    /// Project classes by the type they extend or implement, read on first use.
+    pub(crate) fn implementations(&self) -> &HashMap<String, Vec<String>> {
+        self.implementations
+            .get_or_init(|| java_rules::read_implementations(&self.classes))
     }
 
     pub(crate) fn cached_summary(
@@ -424,7 +621,7 @@ impl ProjectIndex {
         val: Option<(AbstractValue, Option<String>)>,
     ) {
         if let Ok(mut guard) = self.summary_cache.lock() {
-            if guard.len() < 4096 {
+            if guard.len() < 65_536 {
                 guard.insert(key, val);
             }
         }
@@ -443,9 +640,13 @@ impl ProjectIndex {
         }
         let source = std::fs::read_to_string(&path).ok()?;
         let tree = parse_java(&source)?;
-        let parsed = Arc::new(ParsedJavaFile { source, tree });
+        let parsed = Arc::new(ParsedJavaFile {
+            source,
+            tree,
+            constants: Default::default(),
+        });
         if let Ok(mut guard) = self.cache.lock() {
-            if guard.len() < MAX_PARSED_CLASS_CACHE {
+            if guard.values().map(|p| p.source.len()).sum::<usize>() < MAX_PARSED_SOURCE_BYTES {
                 guard.insert(path, Arc::clone(&parsed));
             }
         }
@@ -483,11 +684,52 @@ pub(crate) struct MethodAnalysis {
     /// because their guard (`if`/`switch`) folded to a compile-time constant.
     pub(crate) pruned_ranges: Vec<(u64, u64)>,
     /// (Line, CWE mask) -> evaluated sink-relevant argument(s) for recognized standard sinks.
-    pub(crate) line_sink_args: HashMap<(u64, u16), Vec<AbstractValue>>,
+    pub(crate) line_sink_args: HashMap<(u64, u32), Vec<AbstractValue>>,
     /// Standard sink observations with provably `Tainted` or weak-crypto arguments.
     pub(crate) detected_sinks: Vec<SinkObservation>,
     /// True if analysis hit its step/depth budget or encountered a syntax error.
     pub(crate) incomplete: bool,
+    /// Whether every `return` seen gives back a hardened parser, factory or reader.
+    pub(crate) returns_hardened: Option<bool>,
+    /// Name -> whether every value assigned to it was a hardened parser, factory or reader.
+    pub(crate) hardened_names: HashMap<String, bool>,
+    /// Java view names with untrusted text behind `redirect:` or `forward:` that were returned.
+    pub(crate) returned_views: Vec<java_web::ViewName>,
+    /// Arguments of unqualified calls and values assigned to variables, by position in the file.
+    pub(crate) private_args: HashMap<usize, Vec<AbstractValue>>,
+    pub(crate) field_writes: HashMap<usize, AbstractValue>,
+    /// (Line, CWE mask) of a sink -> whether every argument was a constant each time it ran.
+    pub(crate) fixed_sinks: HashMap<(u64, u32), bool>,
+    /// The same for sinks in methods run for their callers.
+    pub(crate) helpers: HelperRuns,
+    /// Some code was not looked at, so later values may be wrong.
+    pub(crate) cut: bool,
+    /// True if the analysis stopped early. `incomplete` also covers code it read but could not
+    /// prove safe.
+    pub(crate) out_of_budget: bool,
+    /// Lines of Go code that only other files of the project can judge.
+    pub(crate) go_questions: Vec<(u64, super::go_project::Question)>,
+}
+
+/// Same-class methods that were run with the values of their callers.
+#[derive(Debug, Default)]
+pub(crate) struct HelperRuns {
+    pub(crate) sinks: HashMap<(u64, u32), bool>,
+    /// (method, call)
+    pub(crate) calls: HashSet<(String, usize)>,
+}
+
+impl MethodAnalysis {
+    /// Every sink for `mask` on `line` only ever got constants. Unlike a sanitized value, a
+    /// constant is certain even in a function with constructs the evaluator does not model.
+    pub(crate) fn fixed_args_on_line(&self, line: u64, mask: u32) -> bool {
+        let mut on_line = self
+            .fixed_sinks
+            .iter()
+            .filter(|((l, m), _)| *l == line && m & mask != 0)
+            .peekable();
+        !self.cut && on_line.peek().is_some() && on_line.all(|(_, fixed)| *fixed)
+    }
 }
 
 type SameFileCache = HashMap<
@@ -512,12 +754,20 @@ pub(crate) struct MethodEvaluator<'a> {
     file_tree: &'a Tree,
     project: &'a ProjectIndex,
     depth: u8,
+    /// Sinks reached here are reported. Off for calls that are only evaluated for their value.
+    reports: bool,
+    /// Inside a lambda or an anonymous class, where `return` does not leave the method.
+    in_callback: bool,
     branch_depth: u8,
     eval_depth: u16,
     in_loop_depth: u8,
+    /// Variables at the `break` and `continue` statements of each loop being run.
+    jumps: Vec<Option<Env>>,
     steps: u32,
     shared_steps: Option<&'a std::cell::Cell<u32>>,
     same_file_cache: SameFileCache,
+    /// Constants of the classes in this file, shared by the evaluators of its methods.
+    constants: java_rules::ConstantCache,
     analysis: MethodAnalysis,
     return_val: Option<AbstractValue>,
     /// Three-state join for returned concrete class: `None` = no return seen yet,
@@ -540,17 +790,35 @@ impl<'a> MethodEvaluator<'a> {
             file_tree,
             project,
             depth,
+            reports: depth == 0,
+            in_callback: false,
             branch_depth: 0,
             eval_depth: 0,
             in_loop_depth: 0,
+            jumps: Vec::new(),
             steps: 0,
             shared_steps: None,
             same_file_cache: HashMap::new(),
+            constants: Default::default(),
             analysis: MethodAnalysis::default(),
             return_val: None,
             return_concrete_class: None,
             xxe_factories: helpers::JavaXxeFactoryState::default(),
         }
+    }
+
+    /// Keeps the class constants in `constants`, which must belong to the same file.
+    pub(crate) fn sharing(mut self, constants: &java_rules::ConstantCache) -> Self {
+        self.constants = Arc::clone(constants);
+        self
+    }
+
+    fn same_file(&self, depth: u8) -> Self {
+        Self::new(self.source, self.file_tree, self.project, depth).sharing(&self.constants)
+    }
+
+    fn of_class(parsed: &'a ParsedJavaFile, project: &'a ProjectIndex, depth: u8) -> Self {
+        Self::new(&parsed.source, &parsed.tree, project, depth).sharing(&parsed.constants)
     }
 
     fn with_shared_budget(
@@ -595,8 +863,14 @@ impl<'a> MethodEvaluator<'a> {
                         let param_txt = self.text(child);
                         let is_annotated_src =
                             super::frameworks::java::is_annotated_source_param(param_txt);
-                        let init_val = if simple == "Cookie" || is_annotated_src {
-                            AbstractValue::Tainted
+                        let init_val = if is_numeric_type(&ty) || self.is_plain_value_type(&simple)
+                        {
+                            AbstractValue::Clean
+                        } else if simple == "Cookie"
+                            || is_annotated_src
+                            || self.is_bound_parameter(method_node, child, &simple)
+                        {
+                            self.bound_input(method_node, child)
                         } else {
                             AbstractValue::Unknown
                         };
@@ -610,6 +884,8 @@ impl<'a> MethodEvaluator<'a> {
                 }
             }
         }
+        self.seed_constant_fields(method_node, &mut env);
+        self.seed_hardened_fields(method_node);
         if let Some(body) = method_node.child_by_field_name("body") {
             let _ = self.exec_stmt(body, &mut env);
         }
@@ -618,6 +894,93 @@ impl<'a> MethodEvaluator<'a> {
             self.return_val,
             self.return_concrete_class.flatten(),
         )
+    }
+
+    /// Makes `static final String X = "…"` and numeric fields known unless a parameter hides them.
+    fn seed_constant_fields(&self, method_node: Node<'a>, env: &mut Env) {
+        let Some(class_body) = method_node.parent().filter(|p| p.kind() == "class_body") else {
+            return;
+        };
+        for field in class_body.named_children(&mut class_body.walk()) {
+            if field.kind() != "field_declaration" {
+                continue;
+            }
+            let text = self.text(field);
+            let is_static_final = text.contains("static") && text.contains("final ");
+            let is_number = field
+                .child_by_field_name("type")
+                .is_some_and(|t| is_numeric_type(self.text(t)));
+            for sub in field.named_children(&mut field.walk()) {
+                let Some(name) = sub.child_by_field_name("name") else {
+                    continue;
+                };
+                if is_number {
+                    env.vars
+                        .entry(self.text(name).to_owned())
+                        .or_insert(AbstractValue::Clean);
+                }
+                let Some(value) = sub.child_by_field_name("value") else {
+                    continue;
+                };
+                let key = self.text(name);
+                if value.kind() != "string_literal" {
+                    let used = is_static_final
+                        && !is_number
+                        && self.depth < MAX_CALL_DEPTH
+                        && self.text(method_node).contains(key);
+                    if let Some(known) =
+                        used.then(|| self.class_constant(class_body, key)).flatten()
+                    {
+                        env.vars.entry(key.to_owned()).or_insert(known);
+                    }
+                    continue;
+                }
+                if !is_static_final && !self.unchanged_private_field(field, key) {
+                    continue;
+                }
+                if value.kind() == "string_literal" {
+                    if let Some(s) = super::frameworks::literal_text(self.text(value)) {
+                        env.vars
+                            .entry(self.text(name).to_owned())
+                            .or_insert(AbstractValue::ConstStr(s));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The command list handed to `new ProcessBuilder(…)`, `.command(…)` or `exec(String[])` names
+    /// a fixed program that does not run its arguments.
+    fn is_fixed_command(
+        &mut self,
+        arg_list: Option<Node<'a>>,
+        args: &[AbstractValue],
+        env: &Env,
+    ) -> bool {
+        use super::frameworks::is_fixed_program;
+        let Some(first) = arg_list.and_then(|al| al.named_child(0)) else {
+            return false;
+        };
+        match first.kind() {
+            "identifier" if args.len() == 1 => match env.lists.get(self.text(first)) {
+                Some(ListState::Known(items)) => is_fixed_program(items),
+                _ => env.fixed_programs.contains(self.text(first)),
+            },
+            "method_invocation" if args.len() == 1 => self.returns_fixed_command(first),
+            "array_creation_expression" => {
+                let Some(items) = first.child_by_field_name("value") else {
+                    return false;
+                };
+                let mut scratch = env.clone();
+                let nodes: Vec<Node<'a>> = items.named_children(&mut items.walk()).collect();
+                let items: Vec<AbstractValue> = nodes
+                    .into_iter()
+                    .map(|n| self.eval_expr(n, &mut scratch))
+                    .collect();
+                is_fixed_program(&items)
+            }
+            _ => args.len() > 1 && is_fixed_program(args),
+        }
     }
 
     fn seed_enclosing_class_fields(&self, method_node: Node<'a>, env: &mut Env) {
@@ -753,8 +1116,14 @@ impl<'a> MethodEvaluator<'a> {
                             continue;
                         };
                         let name = self.text(name_node).to_owned();
+                        let ty = match child.child_by_field_name("value") {
+                            Some(value) if ty == "var" => self
+                                .resolve_receiver_class(value, env)
+                                .unwrap_or_else(|| ty.clone()),
+                            _ => ty.clone(),
+                        };
                         if !ty.is_empty() {
-                            env.var_types.insert(name.clone(), ty.clone());
+                            env.var_types.insert(name.clone(), ty);
                         }
                         if let Some(ref p) = pkg {
                             env.var_pkgs.insert(name.clone(), p.clone());
@@ -787,6 +1156,12 @@ impl<'a> MethodEvaluator<'a> {
             }
             "return_statement" => {
                 self.mark_line(node);
+                if self.in_callback {
+                    if let Some(expr) = node.named_child(0) {
+                        self.eval_expr(expr, env);
+                    }
+                    return FlowAction::Return;
+                }
                 if let Some(expr) = node.named_child(0) {
                     let concrete = self.extract_concrete_class(expr, env);
                     self.return_concrete_class = match (&self.return_concrete_class, concrete) {
@@ -794,7 +1169,9 @@ impl<'a> MethodEvaluator<'a> {
                         (Some(Some(prev)), Some(cur)) if prev == &cur => Some(Some(cur)),
                         _ => Some(None),
                     };
+                    self.note_returned(expr);
                     let val = self.eval_expr(expr, env);
+                    self.check_returned(expr, &val, env);
                     self.return_val = Some(match &self.return_val {
                         Some(prev) => prev.join(&val),
                         None => val,
@@ -802,10 +1179,14 @@ impl<'a> MethodEvaluator<'a> {
                 }
                 FlowAction::Return
             }
+            "yield_statement" => self.run_yield(node, env),
             "break_statement" | "continue_statement" => {
                 self.mark_line(node);
                 if node.named_child_count() > 0 {
                     self.analysis.incomplete = true;
+                }
+                if let Some(seen) = self.jumps.last_mut() {
+                    *seen = Some(seen.take().map_or_else(|| env.clone(), |e| e.join(env)));
                 }
                 FlowAction::Break
             }
@@ -884,6 +1265,18 @@ impl<'a> MethodEvaluator<'a> {
                             (_, FlowAction::Return) => {
                                 *env = env_then;
                                 act_then
+                            }
+                            (FlowAction::Break, FlowAction::Continue)
+                                if !self.jumps.is_empty() && skips_the_round(node) =>
+                            {
+                                *env = env_else;
+                                FlowAction::Continue
+                            }
+                            (FlowAction::Continue, FlowAction::Break)
+                                if !self.jumps.is_empty() && skips_the_round(node) =>
+                            {
+                                *env = env_then;
+                                FlowAction::Continue
                             }
                             (FlowAction::Break, FlowAction::Break) => {
                                 *env = env_then.join(&env_else);
@@ -969,6 +1362,15 @@ impl<'a> MethodEvaluator<'a> {
             }
             "for_statement" | "enhanced_for_statement" | "while_statement" | "do_statement" => {
                 self.analysis.reachable_lines.insert(self.line_of(node));
+                if let Some(parts) = self.body_that_runs_once(node) {
+                    for part in parts {
+                        let action = self.exec_stmt(part, env);
+                        if action != FlowAction::Continue {
+                            return action;
+                        }
+                    }
+                    return FlowAction::Continue;
+                }
                 if node.kind() == "for_statement" {
                     if let Some(init) = node.child_by_field_name("init") {
                         let _ = self.exec_stmt(init, env);
@@ -998,11 +1400,18 @@ impl<'a> MethodEvaluator<'a> {
                 if let Some(body) = node.child_by_field_name("body") {
                     self.in_loop_depth = self.in_loop_depth.saturating_add(1);
                     let mut iter_env = env.clone();
+                    self.jumps.push(None);
                     let _ = self.exec_stmt(body, &mut iter_env);
+                    if let Some(jumped) = self.jumps.pop().flatten() {
+                        iter_env = iter_env.join(&jumped);
+                    }
                     self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
                     // Preserve any state reachable via mid-loop break/continue by joining with
                     // the havoced loop environment as well as pre-loop entry.
                     *env = pre_loop.join(env).join(&iter_env);
+                }
+                if let Some(text) = self.text_with_checked_chars(node) {
+                    env.mark_alphanumeric(text);
                 }
                 FlowAction::Continue
             }
@@ -1048,6 +1457,8 @@ impl<'a> MethodEvaluator<'a> {
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
                             env.obj_concrete.remove(name);
+                            env.fixed_programs.remove(name);
+                            env.forget_checks(name);
                             self.xxe_factories.clear_var(name);
                             if env.lists.contains_key(name) {
                                 env.lists.insert(
@@ -1121,6 +1532,15 @@ impl<'a> MethodEvaluator<'a> {
             if cur.kind() == "method_invocation" {
                 if let Some(obj) = cur.child_by_field_name("object") {
                     if let Some(var) = self.root_identifier(obj) {
+                        let method = cur.child_by_field_name("name").map_or("", |n| self.text(n));
+                        let args = cur
+                            .child_by_field_name("arguments")
+                            .map_or(0, |al| al.named_child_count());
+                        if obj.kind() != "identifier"
+                            || !java_rules::keeps_first_items(method, args)
+                        {
+                            env.fixed_programs.remove(var);
+                        }
                         if let Some(l) = env.lists.get(var) {
                             let s = l.summary().join(&AbstractValue::Unknown);
                             env.lists.insert(var.to_owned(), ListState::Opaque(s));
@@ -1314,6 +1734,14 @@ impl<'a> MethodEvaluator<'a> {
     }
 
     fn assign_var(&mut self, name: &str, raw_ty: &str, val_node: Node<'a>, env: &mut Env) {
+        let views = self.view_names(val_node, env);
+        env.view_names.remove(name);
+        if !views.is_empty() {
+            env.view_names.insert(name.to_owned(), views);
+        }
+        env.note_url_alias(name, self.text(val_node));
+        self.note_matcher(name, val_node, env);
+        env.fixed_programs.remove(name);
         let declared_ty = simple_type_name(raw_ty);
         let is_array = raw_ty.contains('[');
         let mut concrete = self.extract_concrete_class(val_node, env);
@@ -1354,13 +1782,13 @@ impl<'a> MethodEvaluator<'a> {
                 .unwrap_or_default();
             let arg_list = val_node.child_by_field_name("arguments");
             let args = self.eval_arg_list(arg_list, env);
+            let line = self.line_of(val_node);
+            self.check_constructor_sink(line, &ctor_ty, arg_list, &args, env);
             self.widen_escaped_subtree(arg_list, env);
             if let Some(body) = has_class_body(val_node) {
                 self.analysis.incomplete = true;
                 self.widen_escaped_subtree(Some(body), env);
             }
-            let line = self.line_of(val_node);
-            self.check_constructor_sink(line, &ctor_ty, arg_list, &args, env);
 
             let has_req_arg = arg_list.is_some_and(|al| self.args_contain_request(al, env));
             if has_req_arg {
@@ -1395,10 +1823,10 @@ impl<'a> MethodEvaluator<'a> {
                 env.vars.remove(name);
                 return;
             }
+            let configured = self.configured_ctor(&ctor_ty, arg_list, &args);
             if ctor_ty == "StringBuilder" || ctor_ty == "StringBuffer" {
-                let init = args
-                    .first()
-                    .cloned()
+                let init = configured
+                    .or_else(|| args.first().cloned())
                     .unwrap_or(AbstractValue::ConstStr(String::new()));
                 env.builders.insert(name.to_owned(), init.clone());
                 env.vars.insert(name.to_owned(), init);
@@ -1412,11 +1840,29 @@ impl<'a> MethodEvaluator<'a> {
                 env.vars.insert(name.to_owned(), init);
                 return;
             }
+            if let Some(value) = configured {
+                env.vars.insert(name.to_owned(), value);
+                return;
+            }
             if let Some(safe_v) = super::frameworks::java::eval_safe_builder_ctor(&ctor_ty, &args) {
                 env.vars.insert(name.to_owned(), safe_v);
                 return;
             }
-            let v = if has_req_arg || args.iter().any(AbstractValue::is_any_tainted) {
+            let v = if let ("URL" | "URI", false, [text]) =
+                (ctor_ty.as_str(), has_req_arg, args.as_slice())
+            {
+                if text.is_any_tainted() {
+                    super::url_safety::parsed_url(text)
+                } else {
+                    AbstractValue::Unknown
+                }
+            } else if let (false, "File", Some(inside)) = (
+                has_req_arg,
+                ctor_ty.as_str(),
+                java_paths::opened_file(&args),
+            ) {
+                inside
+            } else if has_req_arg || args.iter().any(AbstractValue::is_any_tainted) {
                 AbstractValue::Tainted
             } else if ctor_ty == "File" {
                 super::frameworks::java::join_const_path_args(&args).unwrap_or_else(|| {
@@ -1507,6 +1953,12 @@ impl<'a> MethodEvaluator<'a> {
             }
         }
 
+        if let Some(items) = self.copied_array(val_node, env) {
+            env.lists.insert(name.to_owned(), ListState::Known(items));
+            env.vars.remove(name);
+            return;
+        }
+
         // Aliasing a tracked mutable container/builder (`List a = l;` or `StringBuilder b = sb;`):
         // subsequent mutations through the alias would desync the original binding, so widen both
         // and disable refutation for this method.
@@ -1549,18 +2001,40 @@ impl<'a> MethodEvaluator<'a> {
         // `Normalizer.normalize(...)` and never `base.getCanonicalPath() + "/" + name`.
         let is_normalized_rhs = self.is_canonical_path_expr(val_node, env);
         let inherits_safe_xml = val_node.kind() == "method_invocation"
-            && val_node
-                .child_by_field_name("name")
-                .is_some_and(|n| matches!(self.text(n), "newDocumentBuilder" | "newSAXParser"))
+            && val_node.child_by_field_name("name").is_some_and(|n| {
+                matches!(
+                    self.text(n),
+                    "newDocumentBuilder" | "newSAXParser" | "getXMLReader"
+                )
+            })
             && val_node
                 .child_by_field_name("object")
                 .and_then(|o| self.root_identifier(o))
                 .is_some_and(|id| self.xxe_factories.is_safe(id));
+        let inherits_safe_xml = inherits_safe_xml
+            || is_secure_xml_factory(self.text(val_node))
+            || self.is_hardened_value(val_node);
+        let transformer_factory = val_node
+            .child_by_field_name("object")
+            .filter(|_| self.text(val_node).contains(".newT"))
+            .map(|o| self.text(o));
         let val = self.eval_expr(val_node, env);
         let unconditional = self.branch_depth == 0 && self.in_loop_depth == 0;
         self.xxe_factories.clear_var(name);
+        let all_safe = self
+            .analysis
+            .hardened_names
+            .entry(name.to_owned())
+            .or_insert(true);
+        *all_safe &= inherits_safe_xml;
         if unconditional && inherits_safe_xml {
             self.xxe_factories.mark_derived_safe(name.to_owned());
+        }
+        if unconditional && is_secure_xml_factory(self.text(val_node)) {
+            self.xxe_factories.harden_transformer(name);
+        }
+        if let Some(factory) = transformer_factory.filter(|_| unconditional) {
+            self.xxe_factories.inherit_transformer(factory, name);
         }
         if is_array {
             env.lists.insert(name.to_owned(), ListState::Opaque(val));
@@ -1576,6 +2050,11 @@ impl<'a> MethodEvaluator<'a> {
         }
         env.maps.remove(name);
         env.builders.remove(name);
+        // `StringBuilder b = new StringBuilder("x").append(y)`
+        if matches!(declared_ty.as_str(), "StringBuilder" | "StringBuffer") {
+            let text = env.get_var(name);
+            env.builders.insert(name.to_owned(), text);
+        }
     }
 
     fn args_contain_request(&self, arg_list: Node<'a>, env: &Env) -> bool {
@@ -1606,7 +2085,7 @@ impl<'a> MethodEvaluator<'a> {
         out
     }
 
-    fn record_sink_args(&mut self, line: u64, cwe_mask: u16, args: &[AbstractValue]) {
+    fn record_sink_args(&mut self, line: u64, cwe_mask: u32, args: &[AbstractValue]) {
         if args.is_empty() || cwe_mask == 0 {
             return;
         }
@@ -1616,6 +2095,10 @@ impl<'a> MethodEvaluator<'a> {
             .entry((line, cwe_mask))
             .or_default();
         entry.extend(args.iter().cloned());
+        // A guess keeps quiet, but it proves nothing.
+        if cwe_mask & GUESSED != 0 && args.iter().any(is_guess) {
+            entry.push(AbstractValue::Tainted);
+        }
     }
 
     fn eval_expr(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
@@ -1760,7 +2243,9 @@ impl<'a> MethodEvaluator<'a> {
                     .child_by_field_name("right")
                     .map(|n| self.eval_expr(n, env))
                     .unwrap_or(AbstractValue::Unknown);
-                eval_binary(op, &left, &right)
+                let right = self.in_xpath_quotes(node.child_by_field_name("left"), right);
+                let value = eval_binary(op, &left, &right);
+                self.joined_name(node, &left, &right, value)
             }
             "ternary_expression" => {
                 let cond = node
@@ -1801,20 +2286,28 @@ impl<'a> MethodEvaluator<'a> {
                 let Some(right) = node.child_by_field_name("right") else {
                     return AbstractValue::Unknown;
                 };
+                // `file = null;` carries no data to any sink.
+                if right.kind() == "null_literal" {
+                    self.record_sink_args(self.line_of(node), u32::MAX, &[AbstractValue::Clean]);
+                }
                 if left.kind() == "identifier" {
                     let var = self.text(left).to_owned();
                     let ty = env.var_types.get(&var).cloned().unwrap_or_default();
                     if op == "=" {
                         self.assign_var(&var, &ty, right, env);
-                        return env.get_var(&var);
+                        let value = env.get_var(&var);
+                        self.note_field_write(node, &value);
+                        return value;
                     }
                     let cur = env.get_var(&var);
                     let rhs = self.eval_expr(right, env);
                     let base_op = op.trim_end_matches('=');
                     let new_val = eval_binary(base_op, &cur, &rhs);
                     env.normalized_vars.remove(&var);
+                    env.note_url_alias(&var, "");
                     env.obj_concrete.remove(&var);
                     env.vars.insert(var, new_val.clone());
+                    self.note_field_write(node, &new_val);
                     return new_val;
                 }
                 if left.kind() == "array_access" {
@@ -1859,6 +2352,13 @@ impl<'a> MethodEvaluator<'a> {
                 }
                 let val = self.eval_expr(right, env);
                 self.widen_escaped_subtree(Some(right), env);
+                self.note_field(left, &val, env);
+                let written = if op == "=" {
+                    val.clone()
+                } else {
+                    AbstractValue::Unknown
+                };
+                self.note_field_write(node, &written);
                 val
             }
             "object_creation_expression" => {
@@ -1868,13 +2368,24 @@ impl<'a> MethodEvaluator<'a> {
                     .unwrap_or_default();
                 let arg_list = node.child_by_field_name("arguments");
                 let args = self.eval_arg_list(arg_list, env);
-                self.widen_escaped_subtree(arg_list, env);
-                if let Some(body) = has_class_body(node) {
-                    self.analysis.incomplete = true;
-                    self.widen_escaped_subtree(Some(body), env);
-                }
                 let line = self.line_of(node);
                 self.check_constructor_sink(line, &ctor_ty, arg_list, &args, env);
+                // `new ProcessBuilder(cmd).start()` only reads the list.
+                let only_read = ctor_ty == "ProcessBuilder"
+                    && node.parent().is_some_and(|p| {
+                        p.child_by_field_name("name").map(|n| self.text(n)) == Some("start")
+                    });
+                if !only_read {
+                    self.widen_escaped_subtree(arg_list, env);
+                }
+                if let Some(body) = has_class_body(node) {
+                    self.analysis.incomplete = true;
+                    self.run_callback(body, env);
+                    self.widen_escaped_subtree(Some(body), env);
+                }
+                if let Some(value) = self.configured_ctor(&ctor_ty, arg_list, &args) {
+                    return value;
+                }
                 if matches!(
                     ctor_ty.as_str(),
                     "String" | "StringBuilder" | "StringBuffer"
@@ -1889,7 +2400,14 @@ impl<'a> MethodEvaluator<'a> {
                 {
                     return safe_v;
                 }
-                if args.iter().any(AbstractValue::is_any_tainted) {
+                if let ("URL" | "URI", [text]) = (ctor_ty.as_str(), args.as_slice()) {
+                    if text.is_any_tainted() {
+                        return super::url_safety::parsed_url(text);
+                    }
+                }
+                if let ("File", Some(inside)) = (ctor_ty.as_str(), java_paths::opened_file(&args)) {
+                    inside
+                } else if args.iter().any(AbstractValue::is_any_tainted) {
                     AbstractValue::Tainted
                 } else if ctor_ty == "File" {
                     super::frameworks::java::join_const_path_args(&args).unwrap_or_else(|| {
@@ -1962,19 +2480,30 @@ impl<'a> MethodEvaluator<'a> {
             }
             "array_creation_expression" => {
                 let mut c = node.walk();
+                let mut items = AbstractValue::Unknown;
                 for ch in node.named_children(&mut c) {
                     if ch.kind() == "array_initializer" {
                         let mut ic = ch.walk();
                         for elem in ch.named_children(&mut ic) {
-                            let _ = self.eval_expr(elem, env);
+                            items = items.join(&self.eval_expr(elem, env));
                         }
                         self.widen_escaped_subtree(Some(ch), env);
                     }
                 }
+                if items.is_any_tainted() {
+                    items
+                } else {
+                    AbstractValue::Unknown
+                }
+            }
+            "switch_expression" => self.run_switch_value(node, env),
+            "lambda_expression" => {
+                self.analysis.incomplete = true;
+                self.run_callback(node, env);
                 AbstractValue::Unknown
             }
             _ => {
-                // Opt-in soundness: lambdas, method references, and any unmodeled expression
+                // Opt-in soundness: method references and any unmodeled expression
                 // constructs disable refutation for this method.
                 self.analysis.incomplete = true;
                 AbstractValue::Unknown
@@ -1995,10 +2524,15 @@ impl<'a> MethodEvaluator<'a> {
             (
                 "File",
                 "separator" | "pathSeparator" | "separatorChar" | "pathSeparatorChar"
-            ) | ("StandardCharsets", _)
+            ) | ("StandardCharsets" | "Locale" | "java.util.Locale", _)
                 | ("Collections", "EMPTY_LIST" | "EMPTY_MAP" | "EMPTY_SET")
         ) {
             return AbstractValue::Clean;
+        }
+        if obj == "this" {
+            if let Some(value) = env.vars.get(&format!("this.{field}")) {
+                return value.clone();
+            }
         }
         let obj_val = if let Some(o) = obj_node {
             let class_seg = obj.rsplit('.').next().unwrap_or(obj);
@@ -2012,6 +2546,9 @@ impl<'a> MethodEvaluator<'a> {
                     .next()
                     .is_some_and(|c| c.is_ascii_uppercase());
             if is_static_ref {
+                if let Some(value) = self.static_member_value(obj, field) {
+                    return value;
+                }
                 AbstractValue::Unknown
             } else {
                 self.eval_expr(o, env)
@@ -2038,6 +2575,13 @@ impl<'a> MethodEvaluator<'a> {
             } else {
                 AbstractValue::Unknown
             };
+        }
+        // A field of an object built from the request.
+        if obj_val.is_unprotected() {
+            return AbstractValue::Tainted;
+        }
+        if is_guess(&obj_val) {
+            return AbstractValue::Sanitized(GUESSED);
         }
         AbstractValue::Unknown
     }
@@ -2073,9 +2617,45 @@ impl<'a> MethodEvaluator<'a> {
             .map(|n| self.text(n))
             .unwrap_or("");
         let obj_node = node.child_by_field_name("object");
+        if obj_node.is_some_and(|o| o.kind() == "class_literal")
+            && matches!(
+                mname,
+                "getName" | "getSimpleName" | "getCanonicalName" | "getTypeName"
+            )
+        {
+            return AbstractValue::Clean;
+        }
         let arg_list = node.child_by_field_name("arguments");
-        let args = self.eval_arg_list(arg_list, env);
+        let mut args = self.eval_arg_list(arg_list, env);
+        super::url_safety::whole_folder_args(mname, &mut args);
+        // `new File(x).getName()`, `FilenameUtils.getName(x)`.
+        if let ("getName" | "getFileName", Some(o)) = (mname, obj_node) {
+            let whole = if args.is_empty()
+                && matches!(
+                    self.resolve_receiver_class(o, env).as_deref(),
+                    Some("File" | "Path")
+                ) {
+                Some(self.eval_expr(o, env))
+            } else if self.text(o).ends_with("FilenameUtils") {
+                args.first().cloned()
+            } else {
+                None
+            };
+            if let Some(whole) = whole.filter(AbstractValue::is_any_tainted) {
+                return AbstractValue::Tainted
+                    .with_sanitized(super::url_safety::ONE_SEGMENT)
+                    .join(&whole.with_sanitized(super::url_safety::ONE_SEGMENT));
+            }
+        }
+        if mname == "toString"
+            && args.len() == 1
+            && obj_node.is_some_and(|o| is_numeric_type(self.text(o)))
+        {
+            return AbstractValue::Clean;
+        }
         let line = self.line_of(node);
+        self.note_private_call(node, &args);
+        self.check_jndi_environment(line, mname, arg_list, &args);
 
         // Widen any tracked container/array/builder passed anywhere in call arguments BEFORE
         // container early returns (e.g. `parts.add(sb)` must widen `sb` before returning).
@@ -2087,8 +2667,26 @@ impl<'a> MethodEvaluator<'a> {
             if obj.kind() == "identifier" {
                 let var = self.text(obj);
                 if env.lists.contains_key(var) {
+                    if mname == "addAll" && args.len() == 1 {
+                        let added =
+                            self.listed_values(arg_list.and_then(|al| al.named_child(0)), env);
+                        if let (Some(added), Some(ListState::Known(items))) =
+                            (added, env.lists.get_mut(var))
+                        {
+                            if items.len() + added.len() <= MAX_LIST_SLOTS {
+                                items.extend(added);
+                                self.note_command_list(var, mname, 1, env);
+                                return AbstractValue::ConstBool(true);
+                            }
+                        }
+                    }
+                    if let ("add", [.., word]) = (mname, args.as_slice()) {
+                        // A fixed word cannot change the command this list may become.
+                        self.record_sink_args(line, CWE_MASK_CMDI, std::slice::from_ref(word));
+                    }
                     if !args_escaped_mutable {
                         if let Some(res) = self.handle_list_call(var, mname, &args, env) {
+                            self.note_command_list(var, mname, args.len(), env);
                             return res;
                         }
                     }
@@ -2100,6 +2698,7 @@ impl<'a> MethodEvaluator<'a> {
                             a.join(b)
                         });
                     env.lists.insert(var.to_owned(), ListState::Opaque(widened));
+                    self.note_command_list(var, mname, args.len(), env);
                 }
                 if env.maps.contains_key(var) {
                     if !args_escaped_mutable {
@@ -2180,6 +2779,27 @@ impl<'a> MethodEvaluator<'a> {
             AbstractValue::Unknown
         };
 
+        let raw_args: Vec<&str> = arg_list
+            .map(|al| {
+                al.named_children(&mut al.walk())
+                    .map(|n| self.text(n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        env.note_content_type(obj_txt, mname, &args, &raw_args);
+        self.note_java_call(node, recv_class.as_deref(), mname, &args, env);
+        if let Some(obj) = obj_node {
+            self.note_filled_arguments(obj, recv_class.as_deref(), mname, arg_list, &args, env);
+        }
+        if let Some(value) = self.eval_java_text_call(obj_node, mname, &recv_val, &args) {
+            return value;
+        }
+        if mname == "group" && obj_node.is_some_and(|o| o.kind() == "identifier") {
+            if let Some(part) = self.matched_group(obj_txt, &args, env) {
+                return part;
+            }
+        }
+
         // 2. Check standard & framework sinks on this invocation (records sink-relevant args +
         //    tainted detections).
         self.check_method_sink(
@@ -2207,78 +2827,36 @@ impl<'a> MethodEvaluator<'a> {
             }
         }
 
-        // 3. CWE-typed standard & framework sanitizers (strictly requiring known library receiver;
-        //    never matching bare local calls or classes shadowed in the same file).
-        if obj_node.is_some() && obj_txt != "this" {
-            let recv_simple = simple_type_name(obj_txt);
-            let shadowed = !recv_simple.is_empty()
-                && find_class_in_tree(self.file_tree.root_node(), self.source, &recv_simple)
-                    .is_some();
-            if !shadowed {
-                let effective_obj = if recv_class.as_deref() == Some("Encoder")
-                    && self.source.contains("org.owasp.esapi")
-                {
-                    "ESAPI.encoder()"
-                } else if recv_class.as_deref() == Some("PolicyFactory")
-                    && self.source.contains("org.owasp.html")
-                {
-                    "Sanitizers.FORMATTING"
-                } else {
-                    obj_txt
-                };
-                if let Some(sani_mask) = standard_sanitizer_mask(effective_obj, mname) {
-                    let idx = super::frameworks::java::framework_sanitizer_input_index(mname);
-                    let input = args.get(idx).or_else(|| args.first()).unwrap_or(&recv_val);
-                    return input.with_sanitized(sani_mask);
-                }
+        if obj_txt == "String" && mname == "format" {
+            // `String.format(Locale, fmt, …)` puts the format second.
+            let at = usize::from(!matches!(args.first(), Some(AbstractValue::ConstStr(_))));
+            if let Some(fmt) = args.get(at) {
+                return super::url_safety::eval_format(fmt, &args[at + 1..]);
             }
         }
-
-        // 3b. CRLF stripping via `replaceAll("[\r\n]", "")` — ONLY when the pattern is a character
-        // class `[...]` stripping BOTH `\r` and `\n` (not literal `"\r\n"`, which misses standalone
-        // `\n`) and the replacement is a safe constant without CR/LF.
-        if mname == "replaceAll" && is_instance_receiver {
-            if let (Some(AbstractValue::ConstStr(pat)), Some(AbstractValue::ConstStr(repl))) =
-                (args.first(), args.get(1))
-            {
-                let is_char_class = pat.contains('[') && pat.contains(']');
-                let strips_cr = pat.contains('\r') || pat.contains("\\r");
-                let strips_lf = pat.contains('\n') || pat.contains("\\n");
-                let safe_repl = !repl.contains('\r')
-                    && !repl.contains('\n')
-                    && !repl.contains("\\r")
-                    && !repl.contains("\\n");
-                if is_char_class && strips_cr && strips_lf && safe_repl {
-                    return recv_val.with_sanitized(CWE_MASK_CRLF);
-                }
-            }
+        if mname == "formatted" && is_instance_receiver {
+            return super::url_safety::eval_format(&recv_val, &args);
         }
 
-        // 4. Trusted read-only JVM system properties (`os.name`, `user.dir`, etc.) vs arbitrary properties.
-        // Arbitrary system properties return Unknown (never falsely refuted, never noisy CLI High).
-        if obj_txt == "System" && mname == "getProperty" {
-            if let Some(AbstractValue::ConstStr(prop)) = args.first() {
-                if super::frameworks::java::is_trusted_jvm_property(prop) {
-                    return AbstractValue::Clean;
-                }
-            }
-            return AbstractValue::Unknown;
+        if let Some(value) = self.eval_library_call(
+            obj_txt,
+            recv_class.as_deref(),
+            mname,
+            &recv_val,
+            &args,
+            obj_node.is_some(),
+            is_instance_receiver,
+        ) {
+            return value;
         }
-
-        // 5. JCA `Properties.getProperty(key, default)` lookup against static project `.properties`
-        // files (only when the key exists in static config and `props` is not tainted).
-        if mname == "getProperty"
-            && (recv_class.as_deref() == Some("Properties")
-                || obj_txt.to_ascii_lowercase().contains("prop"))
+        if let Some(value) =
+            self.eval_path_call(node, recv_class.as_deref(), mname, &recv_val, &args)
         {
-            if !recv_val.is_any_tainted() {
-                if let Some(AbstractValue::ConstStr(key)) = args.first() {
-                    if let Some(prop_val) = self.project.properties.get(key) {
-                        return AbstractValue::ConstStr(prop_val.clone());
-                    }
-                }
-            }
-            return AbstractValue::Unknown;
+            return value;
+        }
+
+        if let Some(name) = self.archive_entry_name(recv_class.as_deref(), mname, obj_node) {
+            return name;
         }
 
         // 6. Standard Servlet / JDK / Java framework external input sources.
@@ -2320,6 +2898,7 @@ impl<'a> MethodEvaluator<'a> {
         // 8. Bounded 1-hop same-file, inner-class, or cross-file method summary.
         //    Only devirtualize when the concrete class is known (e.g. `new Foo()`, static call)
         //    OR the target method/class is non-overridable (`private`/`static`/`final`).
+        let map_class = recv_class.clone();
         if self.depth < MAX_CALL_DEPTH {
             let is_exact_concrete = obj_node.is_some_and(|o| {
                 is_static_class_receiver || self.is_exact_concrete_receiver(o, env)
@@ -2362,19 +2941,29 @@ impl<'a> MethodEvaluator<'a> {
                 ) {
                     return ret;
                 }
+                if let Some(value) =
+                    self.invoke_implementations(&cls, explicit_pkg.as_deref(), mname, &args)
+                {
+                    return value;
+                }
+                self.reach_implementations(&cls, mname, &args);
             }
         }
 
-        // 9. Conservative fallback for unknown calls: never preserve `Sanitized` masks through
-        //    unknown functions (e.g. `unescape(escapeHtml(x))`), propagate Tainted if any input is
-        //    tainted, otherwise return Unknown.
-        if matches!(recv_val, AbstractValue::Tainted)
-            || args.iter().any(|a| matches!(a, AbstractValue::Tainted))
-        {
-            AbstractValue::Tainted
-        } else {
-            AbstractValue::Unknown
+        if let Some(value) = self.built_uri(obj_node, mname, &recv_val, &args, env) {
+            return value;
         }
+        if !recv_val.is_any_tainted()
+            && Self::is_stored_data_lookup(obj_txt, map_class.as_deref(), mname)
+        {
+            return AbstractValue::Unknown;
+        }
+        if let Some(value) = self.looked_up(obj_node, map_class.as_deref(), mname, &recv_val, &args)
+        {
+            return value;
+        }
+
+        self.unread_call(obj_node, mname, &recv_val, &args)
     }
 
     fn resolve_receiver_class(&self, mut obj: Node<'a>, env: &Env) -> Option<String> {
@@ -2427,6 +3016,20 @@ impl<'a> MethodEvaluator<'a> {
                         }
                         "newDocumentBuilder" => Some("DocumentBuilder".into()),
                         "newSAXParser" => Some("SAXParser".into()),
+                        "getXMLReader" | "createXMLReader" => Some("XMLReader".into()),
+                        "newXPath" => Some("XPath".into()),
+                        "newTransformer" => Some("Transformer".into()),
+                        "newXsltCompiler" => Some("XsltCompiler".into()),
+                        "getClass" => Some("Class".into()),
+                        "getClassLoader" => Some("ClassLoader".into()),
+                        "getModule" => Some("Module".into()),
+                        // `XFactory.newInstance()`
+                        "newInstance" | "newFactory" | "newDefaultInstance" => obj
+                            .child_by_field_name("object")
+                            .filter(|o| o.kind() == "identifier")
+                            .map(|o| self.text(o))
+                            .filter(|o| o.ends_with("Factory"))
+                            .map(str::to_owned),
                         _ => None,
                     };
                 }
@@ -2458,7 +3061,9 @@ impl<'a> MethodEvaluator<'a> {
             })
             .unwrap_or_default();
         let cache_key = (
-            inner_class.map(str::to_owned),
+            inner_class
+                .map(str::to_owned)
+                .or_else(|| java_rules::enclosing_class_key(arg_list?)),
             method_name.to_owned(),
             args.to_vec(),
             arg_concretes,
@@ -2466,20 +3071,26 @@ impl<'a> MethodEvaluator<'a> {
         if let Some(hit) = self.same_file_cache.get(&cache_key) {
             return hit.clone();
         }
-        let search_root = if let Some(cls) = inner_class {
-            find_class_in_tree(self.file_tree.root_node(), self.source, cls)?
-        } else {
-            self.file_tree.root_node()
+        let root = self.file_tree.root_node();
+        let target = match (inner_class, arg_list) {
+            (Some(cls), _) => find_method_in_tree(
+                find_class_in_tree(root, self.source, cls)?,
+                self.source,
+                method_name,
+                args.len(),
+            ),
+            (None, Some(call)) => {
+                java_rules::find_called_method(call, root, self.source, method_name, args.len())
+            }
+            (None, None) => find_method_in_tree(root, self.source, method_name, args.len()),
         };
-        let Some(target) = find_method_in_tree(search_root, self.source, method_name, args.len())
-        else {
+        let Some(target) = target else {
             self.same_file_cache.insert(cache_key, None);
             return None;
         };
-        if !is_exact_concrete && !is_non_overridable_method(target, self.source) {
-            self.same_file_cache.insert(cache_key, None);
-            return None;
-        }
+        // An override could return anything, so only untrusted data found here is used.
+        let overridable = !is_exact_concrete && self.may_be_overridden(target, self.source);
+        let steps_before = self.steps;
         let mut callee_env = Env::default();
         bind_callee_params(
             target,
@@ -2492,24 +3103,35 @@ impl<'a> MethodEvaluator<'a> {
         );
         let local_budget = std::cell::Cell::new(self.steps);
         let shared = self.shared_steps.unwrap_or(&local_budget);
-        let evaluator = MethodEvaluator::with_shared_budget(
+        let mut evaluator = MethodEvaluator::with_shared_budget(
             self.source,
             self.file_tree,
             self.project,
             self.depth + 1,
             self.eval_depth.saturating_add(1),
             shared,
-        );
-        let (sub_analysis, ret_val, ret_cls) = evaluator.analyze_method(target, callee_env);
+        )
+        .sharing(&self.constants);
+        evaluator.reports = self.reports;
+        let (mut sub_analysis, ret_val, ret_cls) = evaluator.analyze_method(target, callee_env);
+        // A sink in a helper belongs to the caller that hands it untrusted data.
+        self.analysis
+            .detected_sinks
+            .append(&mut sub_analysis.detected_sinks);
         if self.depth == 0 {
             self.steps = shared.get();
         }
-        let res = if sub_analysis.incomplete {
+        if overridable && !ret_val.as_ref().is_some_and(AbstractValue::is_unprotected) {
+            self.steps = steps_before;
+            self.same_file_cache.insert(cache_key, None);
+            return None;
+        }
+        let res = if sub_analysis.incomplete && !overridable {
             Some((AbstractValue::Unknown, None))
         } else {
             Some((ret_val.unwrap_or(AbstractValue::Unknown), ret_cls))
         };
-        if !sub_analysis.incomplete {
+        if !sub_analysis.incomplete || overridable {
             self.same_file_cache.insert(cache_key, res.clone());
         }
         res
@@ -2542,8 +3164,22 @@ impl<'a> MethodEvaluator<'a> {
             args.len(),
         )?;
         target.child_by_field_name("body")?;
-        if !is_exact_concrete && !is_non_overridable_method(target, &parsed.source) {
-            return None;
+        if !is_exact_concrete && self.may_be_overridden(target, &parsed.source) {
+            // An override could return anything, but untrusted data still reaches the sinks here.
+            if !args.iter().any(AbstractValue::is_any_tainted) {
+                return None;
+            }
+            let steps_before = self.steps;
+            let found = self.invoke_project_method(
+                class_name,
+                explicit_pkg,
+                method_name,
+                args,
+                instance_has_request,
+                true,
+            );
+            self.steps = steps_before;
+            return found.filter(|(value, _)| value.is_unprotected());
         }
         let key: SummaryKey = (
             class_name.to_owned(),
@@ -2566,15 +3202,20 @@ impl<'a> MethodEvaluator<'a> {
         bind_callee_params_simple(target, &parsed.source, args, &mut callee_env);
         let local_budget = std::cell::Cell::new(self.steps);
         let shared = self.shared_steps.unwrap_or(&local_budget);
-        let evaluator = MethodEvaluator::with_shared_budget(
+        let mut evaluator = MethodEvaluator::with_shared_budget(
             &parsed.source,
             &parsed.tree,
             self.project,
             self.depth + 1,
             self.eval_depth.saturating_add(1),
             shared,
-        );
+        )
+        .sharing(&parsed.constants);
+        // Always on: the result is cached, so a later caller would not see these sinks.
+        evaluator.reports = true;
         let (sub_analysis, ret_val, ret_cls) = evaluator.analyze_method(target, callee_env);
+        self.project
+            .note_sinks(class_name, &sub_analysis.detected_sinks);
         if self.depth == 0 {
             self.steps = shared.get();
         }
@@ -2803,529 +3444,94 @@ impl<'a> MethodEvaluator<'a> {
         }
     }
 
-    fn check_constructor_sink(
-        &mut self,
-        line: u64,
-        ctor_ty: &str,
-        arg_list: Option<Node<'a>>,
-        args: &[AbstractValue],
-        env: &Env,
-    ) {
-        if self.depth > 0 {
-            return;
-        }
-        if matches!(
-            ctor_ty,
-            "File" | "FileInputStream" | "FileOutputStream" | "FileReader" | "FileWriter"
-        ) {
-            self.record_sink_args(line, CWE_MASK_PATH, args);
-            if args.iter().any(|v| v.is_tainted_for(CWE_MASK_PATH)) {
-                self.analysis.detected_sinks.push(SinkObservation {
-                    line,
-                    cwe: "CWE-22",
-                    rule_id: "otto.verifier.java.path-traversal",
-                    message: "Tainted data reaches a filesystem path constructor.",
-                });
-            }
-        } else if ctor_ty == "ProcessBuilder" {
-            self.record_sink_args(line, CWE_MASK_CMDI, args);
-            if args.iter().any(|v| v.is_tainted_for(CWE_MASK_CMDI)) {
-                self.analysis.detected_sinks.push(SinkObservation {
-                    line,
-                    cwe: "CWE-78",
-                    rule_id: "otto.verifier.java.command-injection",
-                    message: "Tainted data reaches ProcessBuilder command execution.",
-                });
-            }
-            return;
-        }
-        if let Some(hit) = super::frameworks::java::match_framework_constructor_sink(ctor_ty, args)
-        {
-            self.record_framework_sink_hit(line, hit, None, arg_list, args, env);
-        }
-    }
-
-    fn record_framework_sink_hit(
-        &mut self,
-        line: u64,
-        hit: super::frameworks::FrameworkSinkHit,
-        recv: Option<&AbstractValue>,
-        arg_list: Option<Node<'a>>,
-        args: &[AbstractValue],
-        env: &Env,
-    ) {
-        if hit.scope == super::frameworks::SinkArgScope::Unconditional {
-            self.analysis.detected_sinks.push(SinkObservation {
-                line,
-                cwe: hit.cwe,
-                rule_id: hit.rule_id,
-                message: hit.message,
-            });
-            return;
-        }
-        let relevant = hit.relevant_args(recv, args);
-        if relevant.is_empty() {
-            return;
-        }
-        if hit.mask != 0 {
-            self.record_sink_args(line, hit.mask, &relevant);
-        }
-        let is_tainted = if hit.mask != 0 {
-            relevant.iter().any(|v| v.is_tainted_for(hit.mask))
-        } else {
-            relevant.iter().any(AbstractValue::is_any_tainted)
-        };
-        if is_tainted {
-            // Suppress noisy SSRF augmentation on fixed-host URL prefixes (e.g.
-            // `"https://api.x/users/" + id`); mask is 0 so Stage-1 findings are never refuted.
-            if hit.cwe == "CWE-918" && self.is_fixed_host_ssrf(hit.scope, arg_list, args, env) {
-                return;
-            }
-            self.analysis.detected_sinks.push(SinkObservation {
-                line,
-                cwe: hit.cwe,
-                rule_id: hit.rule_id,
-                message: hit.message,
-            });
-        }
-    }
-
-    fn is_fixed_host_ssrf(
-        &self,
-        scope: super::frameworks::SinkArgScope,
-        arg_list: Option<Node<'a>>,
-        args: &[AbstractValue],
-        env: &Env,
-    ) -> bool {
-        use super::frameworks::{java::is_fixed_host_url_prefix, SinkArgScope};
-        let url_idx = match scope {
-            SinkArgScope::Index(i) => i,
-            SinkArgScope::All | SinkArgScope::FirstN(_) => 0,
-            SinkArgScope::Last => args.len().saturating_sub(1),
-            SinkArgScope::Receiver | SinkArgScope::Unconditional => return false,
-        };
-        if let Some(AbstractValue::ConstStr(s)) = args.get(url_idx) {
-            return !s.contains('{') || is_fixed_host_url_prefix(s);
-        }
-        let Some(arg_node) = arg_list.and_then(|al| al.named_child(url_idx as u32)) else {
-            return false;
-        };
-        self.leading_const_str_prefix(arg_node, env, 0)
-            .is_some_and(|(prefix, _)| is_fixed_host_url_prefix(&prefix))
-    }
-
-    fn leading_const_str_prefix(
-        &self,
-        node: Node<'a>,
-        env: &Env,
-        depth: u8,
-    ) -> Option<(String, bool)> {
-        if depth >= MAX_GUARD_DEPTH {
-            return None;
-        }
-        match node.kind() {
-            "parenthesized_expression" => {
-                self.leading_const_str_prefix(node.named_child(0)?, env, depth + 1)
-            }
-            "string_literal" | "text_block" => {
-                parse_java_string(self.text(node)).map(|s| (s, true))
-            }
-            "identifier" => match env.get_var(self.text(node)) {
-                AbstractValue::ConstStr(s) => Some((s, true)),
-                _ => None,
-            },
-            "binary_expression"
-                if node.child_by_field_name("operator").map(|n| self.text(n)) == Some("+") =>
-            {
-                let (lp, l_const) = self.leading_const_str_prefix(
-                    node.child_by_field_name("left")?,
-                    env,
-                    depth + 1,
-                )?;
-                if l_const {
-                    if let Some((rp, r_const)) = self.leading_const_str_prefix(
-                        node.child_by_field_name("right")?,
-                        env,
-                        depth + 1,
-                    ) {
-                        return Some((format!("{lp}{rp}"), r_const));
-                    }
-                }
-                Some((lp, false))
-            }
-            _ => None,
-        }
-    }
-
+    /// Sanitizers and property lookups of known libraries.
     #[allow(clippy::too_many_arguments)]
-    fn check_method_sink(
-        &mut self,
-        line: u64,
+    fn eval_library_call(
+        &self,
         obj_txt: &str,
         recv_class: Option<&str>,
         mname: &str,
         recv_val: &AbstractValue,
-        arg_list: Option<Node<'a>>,
         args: &[AbstractValue],
-        env: &Env,
-    ) {
-        if self.depth > 0 {
-            return;
-        }
-
-        // 1. Weak hash via JCA MessageDigest.getInstance(alg) (including `.properties` lookup).
-        if mname == "getInstance"
-            && (obj_txt.ends_with("MessageDigest") || recv_class == Some("MessageDigest"))
-        {
-            if let Some(AbstractValue::ConstStr(alg)) = args.first() {
-                if is_weak_hash_algorithm(alg) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-328",
-                        rule_id: "otto.verifier.java.weak-hash-config",
-                        message:
-                            "MessageDigest.getInstance uses a weak cryptographic hash algorithm.",
-                    });
+        has_receiver: bool,
+        is_instance_receiver: bool,
+    ) -> Option<AbstractValue> {
+        // 3. CWE-typed standard & framework sanitizers (strictly requiring known library receiver;
+        //    never matching bare local calls or classes shadowed in the same file).
+        if has_receiver && obj_txt != "this" {
+            let recv_simple = simple_type_name(obj_txt);
+            let shadowed = !recv_simple.is_empty()
+                && find_class_in_tree(self.file_tree.root_node(), self.source, &recv_simple)
+                    .is_some();
+            if !shadowed {
+                let effective_obj =
+                    if recv_class == Some("Encoder") && self.source.contains("org.owasp.esapi") {
+                        "ESAPI.encoder()"
+                    } else if recv_class == Some("PolicyFactory")
+                        && self.source.contains("org.owasp.html")
+                    {
+                        "Sanitizers.FORMATTING"
+                    } else {
+                        obj_txt
+                    };
+                if let Some(sani_mask) = standard_sanitizer_mask(effective_obj, mname) {
+                    let idx = super::frameworks::java::framework_sanitizer_input_index(mname);
+                    let input = args.get(idx).or_else(|| args.first()).unwrap_or(recv_val);
+                    return Some(input.with_sanitized(sani_mask));
                 }
             }
-            return;
         }
 
-        // 2. Trust Boundary Violation (CWE-501): HttpSession.setAttribute(key, val) / putValue(key, val)
-        if matches!(mname, "setAttribute" | "putValue")
-            && (recv_class == Some("HttpSession")
-                || obj_txt.contains("getSession")
-                || obj_txt.to_ascii_lowercase().contains("session"))
-        {
-            let relevant: Vec<AbstractValue> = args.iter().take(2).cloned().collect();
-            self.record_sink_args(line, CWE_MASK_TRUST, &relevant);
-            if relevant.iter().any(|v| v.is_tainted_for(CWE_MASK_TRUST)) {
-                self.analysis.detected_sinks.push(SinkObservation {
-                    line,
-                    cwe: "CWE-501",
-                    rule_id: "otto.verifier.java.trust-boundary-session",
-                    message: "Untrusted input is stored in HttpSession attributes.",
-                });
-            }
-            return;
-        }
-
-        // 3. Path Traversal (CWE-22): java.nio.file.Paths.get / Path.of / Path.resolve / Files.*
-        //    Record ALL arguments on path builders so Stage-1 findings are never falsely refuted,
-        //    and emit augmented CWE-22 findings on actual `Files.*` filesystem I/O sinks (so
-        //    `Path p = Paths.get(...).normalize(); if (!p.startsWith(...)) throw; Files.readAllBytes(p);`
-        //    never false-positives before the containment guard!).
-        let is_nio_path_builder = (matches!(mname, "get" | "of")
-            && (obj_txt.ends_with("Paths") || obj_txt.ends_with("Path")))
-            || (mname == "resolve"
-                && (recv_class == Some("Path")
-                    || obj_txt.contains("Paths.get")
-                    || obj_txt.contains("Path.of")
-                    || obj_txt.contains("toPath")));
-        let is_nio_files_io = matches!(
-            mname,
-            "newInputStream"
-                | "newOutputStream"
-                | "readAllBytes"
-                | "readString"
-                | "readAllLines"
-                | "lines"
-                | "newBufferedReader"
-                | "newBufferedWriter"
-                | "write"
-                | "writeString"
-                | "delete"
-                | "deleteIfExists"
-                | "copy"
-                | "move"
-                | "createFile"
-                | "createDirectories"
-                | "walk"
-                | "list"
-        ) && obj_txt.ends_with("Files");
-        if is_nio_path_builder || is_nio_files_io {
-            self.record_sink_args(line, CWE_MASK_PATH, args);
-            if is_nio_files_io && args.iter().any(|v| v.is_tainted_for(CWE_MASK_PATH)) {
-                self.analysis.detected_sinks.push(SinkObservation {
-                    line,
-                    cwe: "CWE-22",
-                    rule_id: "otto.verifier.java.nio-path-traversal",
-                    message: "Tainted path reaches java.nio.file API.",
-                });
-            }
-            return;
-        }
-
-        // 4. XSS (CWE-79): HttpServletResponse writer/outputstream print*/write/format/printf.
-        if matches!(
-            mname,
-            "print" | "println" | "write" | "format" | "printf" | "append"
-        ) && (matches!(
-            recv_class,
-            Some("PrintWriter" | "ServletOutputStream" | "JspWriter")
-        ) || obj_txt.contains("getWriter")
-            || obj_txt.contains("getOutputStream"))
-        {
-            self.record_sink_args(line, CWE_MASK_XSS, args);
-            if args.iter().any(|v| v.is_tainted_for(CWE_MASK_XSS)) {
-                self.analysis.detected_sinks.push(SinkObservation {
-                    line,
-                    cwe: "CWE-79",
-                    rule_id: "otto.verifier.java.servlet-xss",
-                    message: "Tainted data is written directly to the HTTP response.",
-                });
-            }
-            return;
-        }
-
-        // 5. SQL Injection (CWE-89): Statement / Connection / JdbcTemplate SQL execution (arg 0 is SQL).
-        //    Guard generic `.execute(...)` so HTTP clients (`httpClient.execute(...)`) are not
-        //    misclassified as SQL sinks.
-        let low_obj_cell = std::cell::OnceCell::<String>::new();
-        let low_obj = || {
-            low_obj_cell
-                .get_or_init(|| obj_txt.to_ascii_lowercase())
-                .as_str()
-        };
-        let is_sql_call = matches!(
-            mname,
-            "executeQuery" | "executeUpdate" | "addBatch" | "prepareStatement" | "prepareCall"
-        ) || (mname == "execute" && {
-            let is_http_or_executor = recv_class.is_some_and(|c| {
-                c.contains("Http") || c.contains("Client") || c.contains("Executor")
-            }) || low_obj().contains("http")
-                || low_obj().contains("client")
-                || low_obj().contains("executor");
-            !is_http_or_executor
-                && (recv_class.is_some_and(|c| {
-                    c.contains("Statement") || c.contains("Jdbc") || c.contains("Connection")
-                }) || low_obj().contains("stmt")
-                    || low_obj().contains("statement")
-                    || low_obj().contains("jdbc")
-                    || low_obj() == "st"
-                    || low_obj() == "s")
-        }) || (matches!(
-            mname,
-            "query" | "queryForObject" | "queryForList" | "queryForRowSet" | "update"
-        ) && !low_obj().contains(".sql(")
-            && (low_obj().contains("jdbc") || recv_class.is_some_and(|c| c.contains("Jdbc"))));
-        if is_sql_call {
-            if let Some(sql_arg) = args.first() {
-                self.record_sink_args(line, CWE_MASK_SQLI, std::slice::from_ref(sql_arg));
-                if sql_arg.is_tainted_for(CWE_MASK_SQLI) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-89",
-                        rule_id: "otto.verifier.java.sql-injection",
-                        message: "Tainted SQL statement reaches database execution.",
-                    });
+        // 3b. CRLF stripping via `replaceAll("[\r\n]", "")` — ONLY when the pattern is a character
+        // class `[...]` stripping BOTH `\r` and `\n` (not literal `"\r\n"`, which misses standalone
+        // `\n`) and the replacement is a safe constant without CR/LF.
+        if mname == "replaceAll" && is_instance_receiver {
+            if let (Some(AbstractValue::ConstStr(pat)), Some(AbstractValue::ConstStr(repl))) =
+                (args.first(), args.get(1))
+            {
+                let is_char_class = pat.contains('[') && pat.contains(']');
+                let strips_cr = pat.contains('\r') || pat.contains("\\r");
+                let strips_lf = pat.contains('\n') || pat.contains("\\n");
+                let safe_repl = !repl.contains('\r')
+                    && !repl.contains('\n')
+                    && !repl.contains("\\r")
+                    && !repl.contains("\\n");
+                if is_char_class && strips_cr && strips_lf && safe_repl {
+                    return Some(recv_val.with_sanitized(CWE_MASK_CRLF));
+                }
+                let kept = super::url_safety::kept_only_mask(pat, repl);
+                if kept != 0 {
+                    return Some(recv_val.with_sanitized(kept));
                 }
             }
-            return;
         }
 
-        // 6. OS Command Injection (CWE-78): Runtime.exec (arg 0 cmd + arg 1 envp) / ProcessBuilder.command.
-        if (mname == "exec" && (obj_txt.contains("Runtime") || recv_class == Some("Runtime")))
-            || (mname == "command" && recv_class == Some("ProcessBuilder"))
-        {
-            let relevant: Vec<AbstractValue> = if mname == "exec" {
-                args.iter().take(2).cloned().collect()
-            } else {
-                args.to_vec()
-            };
-            self.record_sink_args(line, CWE_MASK_CMDI, &relevant);
-            if relevant.iter().any(|v| v.is_tainted_for(CWE_MASK_CMDI)) {
-                self.analysis.detected_sinks.push(SinkObservation {
-                    line,
-                    cwe: "CWE-78",
-                    rule_id: "otto.verifier.java.command-injection",
-                    message: "Tainted command reaches OS process execution.",
-                });
-            }
-            return;
-        }
-
-        // 7. LDAP Injection (CWE-90): DirContext / LdapContext .search (arg 0 base, arg 1 filter).
-        if mname == "search"
-            && (recv_class.is_some_and(|c| {
-                matches!(
-                    c,
-                    "DirContext" | "InitialDirContext" | "LdapContext" | "InitialLdapContext"
-                )
-            }) || low_obj().contains("dircontext")
-                || low_obj().contains("ldap"))
-        {
-            let relevant: Vec<AbstractValue> = args.iter().take(2).cloned().collect();
-            self.record_sink_args(line, CWE_MASK_LDAPI, &relevant);
-            if relevant.iter().any(|v| v.is_tainted_for(CWE_MASK_LDAPI)) {
-                self.analysis.detected_sinks.push(SinkObservation {
-                    line,
-                    cwe: "CWE-90",
-                    rule_id: "otto.verifier.java.ldap-injection",
-                    message: "Tainted filter reaches LDAP directory search.",
-                });
-            }
-            return;
-        }
-
-        // 8. XPath Injection (CWE-643): XPath.compile / evaluate (arg 0 is the XPath expression).
-        if matches!(mname, "compile" | "evaluate")
-            && (recv_class == Some("XPath") || low_obj().contains("xpath"))
-        {
-            if let Some(expr_arg) = args.first() {
-                self.record_sink_args(line, CWE_MASK_XPATHI, std::slice::from_ref(expr_arg));
-                if expr_arg.is_tainted_for(CWE_MASK_XPATHI) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-643",
-                        rule_id: "otto.verifier.java.xpath-injection",
-                        message: "Tainted expression reaches XPath evaluation.",
-                    });
+        // 4. Trusted read-only JVM system properties (`os.name`, `user.dir`, etc.) vs arbitrary properties.
+        // Arbitrary system properties return Unknown (never falsely refuted, never noisy CLI High).
+        if obj_txt == "System" && mname == "getProperty" {
+            if let Some(AbstractValue::ConstStr(prop)) = args.first() {
+                if super::frameworks::java::is_trusted_jvm_property(prop) {
+                    return Some(AbstractValue::Clean);
                 }
             }
-            return;
+            return Some(AbstractValue::Unknown);
         }
 
-        // 9. XSS via HttpServletResponse.sendError(statusCode, msg) (CWE-79 / CWE-81).
-        if mname == "sendError"
-            && (recv_class == Some("HttpServletResponse")
-                || low_obj().contains("response")
-                || low_obj().contains("resp"))
+        // 5. JCA `Properties.getProperty(key, default)` lookup against static project `.properties`
+        // files (only when the key exists in static config and `props` is not tainted).
+        if mname == "getProperty"
+            && (recv_class == Some("Properties") || obj_txt.to_ascii_lowercase().contains("prop"))
         {
-            if let Some(msg_arg) = args.get(1) {
-                self.record_sink_args(line, CWE_MASK_XSS, std::slice::from_ref(msg_arg));
-                if msg_arg.is_tainted_for(CWE_MASK_XSS) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-79",
-                        rule_id: "otto.verifier.java.servlet-send-error-xss",
-                        message: "Tainted message reaches HttpServletResponse.sendError.",
-                    });
+            if !recv_val.is_any_tainted() {
+                if let Some(AbstractValue::ConstStr(key)) = args.first() {
+                    if let Some(prop_val) = self.project.properties.get(key) {
+                        return Some(AbstractValue::ConstStr(prop_val.clone()));
+                    }
                 }
             }
-            return;
+            return Some(AbstractValue::Unknown);
         }
-
-        // 10. HTTP Response Splitting / CRLF Injection (CWE-113): addHeader, setHeader, addCookie.
-        if matches!(mname, "addHeader" | "setHeader" | "addCookie")
-            && (recv_class == Some("HttpServletResponse")
-                || low_obj().contains("response")
-                || low_obj().contains("resp"))
-        {
-            let relevant: Vec<AbstractValue> = if mname == "addCookie" {
-                args.iter().take(1).cloned().collect()
-            } else {
-                args.iter().take(2).cloned().collect()
-            };
-            self.record_sink_args(line, CWE_MASK_CRLF, &relevant);
-            if relevant.iter().any(|v| v.is_tainted_for(CWE_MASK_CRLF)) {
-                self.analysis.detected_sinks.push(SinkObservation {
-                    line,
-                    cwe: "CWE-113",
-                    rule_id: "otto.verifier.java.http-response-splitting",
-                    message: "Tainted header or cookie value reaches HTTP response without CRLF encoding.",
-                });
-            }
-            return;
-        }
-
-        // 11. Open Redirect (CWE-601): HttpServletResponse.sendRedirect(location).
-        if mname == "sendRedirect"
-            && (recv_class == Some("HttpServletResponse")
-                || low_obj().contains("response")
-                || low_obj().contains("resp"))
-        {
-            if let Some(loc_arg) = args.first() {
-                self.record_sink_args(line, CWE_MASK_REDIRECT, std::slice::from_ref(loc_arg));
-                if loc_arg.is_tainted_for(CWE_MASK_REDIRECT) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-601",
-                        rule_id: "otto.verifier.java.open-redirect",
-                        message: "Tainted URL reaches HttpServletResponse.sendRedirect.",
-                    });
-                }
-            }
-            return;
-        }
-
-        // 11b. Stateful JDK XXE (CWE-611): track DocumentBuilderFactory / SAXParserFactory /
-        //      XMLInputFactory hardening (`disallow-doctype-decl`, `ACCESS_EXTERNAL_DTD`, etc.)
-        //      so unhardened `.parse(...)` / `createXMLStreamReader(...)` fires CWE-611 while
-        //      hardened factories stay clean and refute Stage-1 FPs.
-        if matches!(mname, "setFeature" | "setAttribute" | "setProperty")
-            && matches!(
-                recv_class,
-                Some("DocumentBuilderFactory" | "SAXParserFactory" | "XMLInputFactory")
-            )
-        {
-            let root = obj_txt.split(['.', '(']).next().unwrap_or(obj_txt).trim();
-            let first_arg_raw = arg_list
-                .and_then(|al| al.named_child(0))
-                .map(|n| self.text(n))
-                .unwrap_or("");
-            let conditional = self.branch_depth > 0 || self.in_loop_depth > 0;
-            self.xxe_factories.apply_config(
-                root,
-                recv_class,
-                mname,
-                first_arg_raw,
-                args,
-                conditional,
-            );
-            return;
-        }
-        let is_jdk_xml_parse = (mname == "parse"
-            && (matches!(recv_class, Some("DocumentBuilder" | "SAXParser"))
-                || obj_txt.contains("newDocumentBuilder")
-                || obj_txt.contains("newSAXParser")))
-            || (matches!(mname, "createXMLStreamReader" | "createXMLEventReader")
-                && (recv_class == Some("XMLInputFactory") || obj_txt.contains("XMLInputFactory")));
-        if is_jdk_xml_parse {
-            let root = obj_txt.split(['.', '(']).next().unwrap_or(obj_txt).trim();
-            if !root.is_empty() && self.xxe_factories.is_safe(root) {
-                self.record_sink_args(
-                    line,
-                    CWE_MASK_XXE,
-                    &[AbstractValue::Sanitized(CWE_MASK_XXE)],
-                );
-            } else if let Some(first_arg) = args.first() {
-                self.record_sink_args(line, CWE_MASK_XXE, std::slice::from_ref(first_arg));
-                if first_arg.is_tainted_for(CWE_MASK_XXE) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-611",
-                        rule_id: "otto.verifier.java.xxe",
-                        message:
-                            "Untrusted XML reaches JDK parser without XXE/DOCTYPE protections.",
-                    });
-                }
-            }
-            return;
-        }
-
-        // 11c. SnakeYAML safe-constructor tracking: `new Yaml(new SafeConstructor(...))`
-        //      is provably safe for `load`/`loadAll`/`loadAs` (never CWE-502).
-        if matches!(mname, "load" | "loadAll" | "loadAs")
-            && (recv_class == Some("Yaml") || low_obj().ends_with("yaml"))
-        {
-            let root = obj_txt.split(['.', '(']).next().unwrap_or(obj_txt).trim();
-            if !root.is_empty() && self.xxe_factories.is_safe_yaml(root) {
-                self.record_sink_args(
-                    line,
-                    CWE_MASK_DESER,
-                    &[AbstractValue::Sanitized(CWE_MASK_DESER)],
-                );
-                return;
-            }
-        }
-
-        // 12. Declarative Java framework catalog (21+ web/ORM/DB/NoSQL/template/HTTP frameworks).
-        if let Some(hit) =
-            super::frameworks::java::match_framework_sink(obj_txt, recv_class, mname, args)
-        {
-            self.record_framework_sink_hit(line, hit, Some(recv_val), arg_list, args, env);
-        }
+        None
     }
 
     /// Applies generic validation-guard refinements from a boolean guard condition.
@@ -3377,6 +3583,17 @@ impl<'a> MethodEvaluator<'a> {
                 if let Some(r) = cur.child_by_field_name("right") {
                     self.apply_guard_refinements(r, holds, env, guard_depth + 1);
                 }
+                // A prefix check counts only next to a `..` check, which may come after it.
+                if guard_depth == 0 && self.text(cur).contains("startsWith") {
+                    if let Some(l) = cur.child_by_field_name("left") {
+                        self.apply_guard_refinements(l, holds, env, 1);
+                    }
+                }
+            } else if let Some(rest) = self.beside_null_check(cur, holds) {
+                self.apply_guard_refinements(rest, holds, env, guard_depth + 1);
+            }
+            if holds == (op == "==") {
+                self.note_missing_authority(cur, env);
             }
             return;
         }
@@ -3388,7 +3605,88 @@ impl<'a> MethodEvaluator<'a> {
             .map(|n| self.text(n))
             .unwrap_or("");
         let obj = cur.child_by_field_name("object");
+        if !holds {
+            self.note_refused_uri(cur, env);
+        }
 
+        let args: Vec<Node<'a>> = cur
+            .child_by_field_name("arguments")
+            .map(|al| al.named_children(&mut al.walk()).collect())
+            .unwrap_or_default();
+        if let (true, "matches", Some(o)) = (holds, mname, obj) {
+            env.mark_matched(self.text(o));
+            if let Some((name, value)) = self.text(o).split_once(".matcher(") {
+                let compiled = super::url_safety::compiled_patterns(self.source);
+                if let Some(p) = compiled.get(name.trim()) {
+                    env.mark_pattern_match(value.trim_end_matches(')'), p, true);
+                }
+            }
+        }
+        if let (false, "contains", Some(o), Some(&arg)) = (holds, mname, obj, args.first()) {
+            if matches!(
+                self.eval_expr(arg, env).as_const_str().as_deref(),
+                Some(".." | "../")
+            ) {
+                env.mark_no_parent_steps(self.text(o));
+            }
+            if self.eval_expr(arg, env).as_const_str().as_deref() == Some("/")
+                || self.text(arg) == "File.separator"
+            {
+                env.mark_no_separators(self.text(o));
+            }
+        }
+        if let (true, Some(&arg)) = (holds, args.first()) {
+            let arg_txt = self.text(arg);
+            match (mname, obj) {
+                ("equals" | "equalsIgnoreCase", Some(o)) => {
+                    let fixed = |v| matches!(v, AbstractValue::ConstStr(s) if !s.is_empty());
+                    if fixed(self.eval_expr(o, env)) {
+                        env.mark_allowlisted(arg_txt);
+                    } else if fixed(self.eval_expr(arg, env)) {
+                        env.mark_allowlisted(self.text(o));
+                    }
+                }
+                ("contains", Some(o)) if java_lists::builds_fixed_list(self.text(o)) => {
+                    let items: Vec<Node<'a>> = o
+                        .child_by_field_name("arguments")
+                        .map(|al| al.named_children(&mut al.walk()).collect())
+                        .unwrap_or_default();
+                    if items.iter().all(|&item| {
+                        self.is_checked_null(item, cur, arg_txt)
+                            || matches!(self.eval_expr(item, env), AbstractValue::ConstStr(s) if !s.is_empty())
+                    }) {
+                        env.mark_allowlisted(arg_txt);
+                    }
+                }
+                ("startsWith", Some(o)) => {
+                    let prefix = self.eval_expr(arg, env);
+                    env.mark_url_prefix(self.text(o), &prefix);
+                }
+                ("contains", Some(o)) => self.note_listed(o, arg, env),
+                ("matches", Some(o)) => {
+                    let (pattern, value) = match args.get(1) {
+                        Some(&v) if self.text(o).ends_with("Pattern") => (arg, v),
+                        _ => (arg, o),
+                    };
+                    if let AbstractValue::ConstStr(p) = self.eval_expr(pattern, env) {
+                        env.mark_pattern_match(self.text(value), &p, true);
+                    }
+                }
+                _ if super::url_safety::is_inside_check(mname) => {
+                    for arg in &args {
+                        env.mark_local_path(self.text(*arg));
+                    }
+                }
+                _ if super::url_safety::is_validator_name(mname) => {
+                    env.mark_validated_url(arg_txt);
+                }
+                _ => {}
+            }
+        }
+
+        if let (true, "equals", Some(o), Some(&arg)) = (holds, mname, obj, args.first()) {
+            self.note_checked_parent(o, arg, env);
+        }
         // Canonical/normalized path containment guard: ONLY accept `startsWith` when the
         // receiver's OUTERMOST expression is canonicalized/normalized (`getCanonicalPath`,
         // `getCanonicalFile`, or `Path.normalize()`, never `Normalizer.normalize` and never
@@ -3405,8 +3703,15 @@ impl<'a> MethodEvaluator<'a> {
             let recv_is_path = self.resolve_receiver_class(o, env).as_deref() == Some("Path");
             let prefix_ok = arg_node.is_some_and(|arg| {
                 let arg_val = self.eval_expr(arg, env);
-                if recv_is_path && self.resolve_receiver_class(arg, env).as_deref() == Some("Path")
-                {
+                let arg_class = self.resolve_receiver_class(arg, env);
+                if recv_is_path && matches!(arg_class.as_deref(), Some("Path" | "var")) {
+                    // A folder the server chose (only its value is not known here), or one that
+                    // passed a check of its own.
+                    if (arg_val == AbstractValue::Unknown && self.is_set_by_server(arg, 0))
+                        || matches!(&arg_val, AbstractValue::Sanitized(m) if m & CWE_MASK_PATH != 0)
+                    {
+                        return true;
+                    }
                     // `Path.startsWith(Path)` compares path components, so no trailing `/` is
                     // required, but the base MUST be a provably non-trivial constant directory
                     // (never a tainted, Unknown, or `"/"` Path).
@@ -3419,13 +3724,17 @@ impl<'a> MethodEvaluator<'a> {
                 is_nontrivial_base_prefix(&arg_val, self.text(arg))
             });
             if !prefix_ok {
+                self.note_folder_of_caller(o, arg_node, recv_is_path, env);
                 return;
             }
             if let Some(root_var) = self.root_identifier(o) {
                 let is_canonicalized = self.is_canonical_path_expr(o, env)
-                    || (o.kind() == "identifier" && env.normalized_vars.contains(root_var));
+                    || (o.kind() == "identifier"
+                        && (env.normalized_vars.contains(root_var)
+                            || env.has_no_parent_step(root_var)));
                 if is_canonicalized {
-                    self.sanitize_var_for(root_var, CWE_MASK_PATH, env);
+                    self.sanitize_var_for(root_var, java_paths::INSIDE, env);
+                    self.mark_inside(o, true, env);
                 }
             }
         }
@@ -3447,6 +3756,7 @@ impl<'a> MethodEvaluator<'a> {
             if cur.kind() == "identifier" {
                 let aname = self.text(cur);
                 if env.lists.contains_key(aname) {
+                    env.fixed_programs.remove(aname);
                     env.lists
                         .insert(aname.to_owned(), ListState::Opaque(AbstractValue::Unknown));
                     if env.vars.contains_key(aname) {
@@ -3527,7 +3837,9 @@ impl<'a> MethodEvaluator<'a> {
         match mname {
             "getCanonicalPath" | "getCanonicalFile" | "toRealPath" => true,
             "normalize" => self.resolve_receiver_class(obj, env).as_deref() == Some("Path"),
-            "toAbsolutePath" | "toString" => self.is_canonical_path_expr(obj, env),
+            "toAbsolutePath" | "toString" | "toPath" | "toFile" => {
+                self.is_canonical_path_expr(obj, env)
+            }
             _ => false,
         }
     }
@@ -3548,7 +3860,7 @@ impl<'a> MethodEvaluator<'a> {
         None
     }
 
-    fn sanitize_var_for(&self, var: &str, mask: u16, env: &mut Env) {
+    fn sanitize_var_for(&self, var: &str, mask: u32, env: &mut Env) {
         let cur = env.get_var(var);
         if cur.is_always_safe() {
             return;
@@ -3641,7 +3953,7 @@ fn eval_string_concat(left: &AbstractValue, right: &AbstractValue) -> AbstractVa
     if let (Some(a), Some(b)) = (left.as_const_str(), right.as_const_str()) {
         return AbstractValue::ConstStr(format!("{a}{b}"));
     }
-    left.join(right)
+    super::url_safety::concat_origin(left, right, left.join(right))
 }
 
 fn checked_int32_fold(a: i64, b: i64, op: fn(i32, i32) -> Option<i32>) -> AbstractValue {
@@ -3653,408 +3965,32 @@ fn checked_int32_fold(a: i64, b: i64, op: fn(i32, i32) -> Option<i32>) -> Abstra
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn analyze(src: &str, method: &str) -> (MethodAnalysis, Option<AbstractValue>, Option<String>) {
-        let tree = parse_java(src).expect("valid java");
-        let proj = ProjectIndex::new(HashMap::new(), HashMap::new());
-        let mut stack = vec![tree.root_node()];
-        let mut target = None;
-        while let Some(cur) = stack.pop() {
-            if cur.kind() == "method_declaration"
-                && cur
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(src.as_bytes()).ok())
-                    == Some(method)
-            {
-                target = Some(cur);
-                break;
-            }
-            let mut c = cur.walk();
-            for ch in cur.named_children(&mut c) {
-                stack.push(ch);
-            }
-        }
-        let mnode = target.expect("method not found");
-        MethodEvaluator::new(src, &tree, &proj, 0).analyze_method(mnode, Env::default())
-    }
-
-    fn all_sink_args_safe(analysis: &MethodAnalysis, mask: u16) -> bool {
-        let mut saw = false;
-        for ((_, m), args) in &analysis.line_sink_args {
-            if *m == mask {
-                saw = true;
-                if !args.iter().all(|v| v.is_provably_safe_for(mask)) {
-                    return false;
-                }
-            }
-        }
-        saw
-    }
-
-    #[test]
-    fn eval_binary_handles_strict_equality_operators() {
-        assert_eq!(
-            eval_binary(
-                "===",
-                &AbstractValue::ConstInt(0),
-                &AbstractValue::ConstInt(0)
-            ),
-            AbstractValue::ConstBool(true)
-        );
-        assert_eq!(
-            eval_binary(
-                "!==",
-                &AbstractValue::ConstInt(2),
-                &AbstractValue::ConstInt(2)
-            ),
-            AbstractValue::ConstBool(false)
-        );
-        assert_eq!(
-            eval_binary(
-                "===",
-                &AbstractValue::ConstBool(false),
-                &AbstractValue::ConstBool(false)
-            ),
-            AbstractValue::ConstBool(true)
-        );
-    }
-
-    #[test]
-    fn anonymous_class_body_marks_incomplete_and_widens_captured_list() {
-        let src = r#"
-    class T {
-        void f(Map<String, String[]> m, Statement st) throws Exception {
-            List<String> l = new ArrayList<>();
-            m.forEach(new BiConsumer<String, String[]>() {
-                public void accept(String k, String[] v) { l.add(v[0]); }
-            });
-            if (!l.isEmpty()) {
-                st.executeQuery("SELECT " + l.get(0));
-            }
-        }
-    }
-"#;
-        let (a, _, _) = analyze(src, "f");
-        assert!(a.incomplete);
-        assert!(a.pruned_ranges.is_empty());
-        assert!(!all_sink_args_safe(&a, CWE_MASK_SQLI));
-    }
-
-    #[test]
-    fn escaped_builder_in_list_add_field_store_and_clean_array() {
-        let src = r#"
-    class T {
-        Object buf;
-        void listEscape(HttpServletRequest req, Statement st) throws Exception {
-            StringBuilder sb = new StringBuilder("safe");
-            List<Object> parts = new ArrayList<>();
-            parts.add(sb);
-            fill(parts, req);
-            st.executeQuery(sb.toString());
-        }
-        void fieldEscape(Statement st) throws Exception {
-            StringBuilder sb = new StringBuilder("safe");
-            this.buf = sb;
-            mutate();
-            st.executeQuery(sb.toString());
-        }
-        void arrayEscape(HttpServletRequest req, Statement st) throws Exception {
-            String[] parts = "a,b".split(",");
-            fill(parts, req);
-            st.executeQuery(parts[0]);
-        }
-    }
-"#;
-        for m in ["listEscape", "fieldEscape", "arrayEscape"] {
-            let (a, _, _) = analyze(src, m);
-            assert!(!all_sink_args_safe(&a, CWE_MASK_SQLI), "{m}");
-        }
-    }
-
-    #[test]
-    fn stale_concrete_class_cleared_and_return_classes_joined() {
-        let src = r#"
-    class Base { String sql() { return "SELECT 1"; } }
-    class ConstImpl extends Base { String sql() { return "SELECT 1"; } }
-    class ImplA extends Base {}
-    class ImplB extends Base {}
-    class T {
-        void f(HttpServletRequest req, Statement st, Registry reg) throws Exception {
-            Base b = new ConstImpl();
-            b = reg.lookup(req.getParameter("t"));
-            st.executeQuery(b.sql());
-        }
-        Base pickDiff(boolean c) {
-            if (c) { return new ImplA(); }
-            return new ImplB();
-        }
-        Base pickSame(boolean c) {
-            if (c) { return new ImplA(); }
-            return new ImplA();
-        }
-    }
-"#;
-        let (a, _, _) = analyze(src, "f");
-        assert!(!all_sink_args_safe(&a, CWE_MASK_SQLI));
-        let (_, _, diff_cls) = analyze(src, "pickDiff");
-        assert_eq!(diff_cls, None);
-        let (_, _, same_cls) = analyze(src, "pickSame");
-        assert_eq!(same_cls.as_deref(), Some("ImplA"));
-    }
-
-    #[test]
-    fn compound_plus_eq_clears_normalized_and_path_starts_with_requires_const_dir() {
-        let src = r#"
-    class T {
-        void plusEq(HttpServletRequest req, File b) throws Exception {
-            String p = new File(b, "x").getCanonicalPath();
-            p += "/" + req.getParameter("f");
-            if (!p.startsWith("/srv/data/")) return;
-            new FileInputStream(p);
-        }
-        void taintedRoot(HttpServletRequest req) throws Exception {
-            Path root = Paths.get(req.getParameter("r"));
-            Path p = root.resolve("a").normalize();
-            if (!p.startsWith(root)) return;
-            Files.readAllBytes(p);
-        }
-        void slashRoot(String name) throws Exception {
-            Path root = Paths.get("/");
-            Path p = root.resolve(name).normalize();
-            if (!p.startsWith(root)) return;
-            Files.readAllBytes(p);
-        }
-        void unknownRoot(Path root, String name) throws Exception {
-            Path p = root.resolve(name).normalize();
-            if (!p.startsWith(root)) return;
-            Files.readAllBytes(p);
-        }
-        void safeConstRoot(String name) throws Exception {
-            Path root = Paths.get("/srv/data");
-            Path p = root.resolve(name).normalize();
-            if (!p.startsWith(root)) return;
-            Files.readAllBytes(p);
-        }
-    }
-"#;
-        let last_path_sink_safe = |a: &MethodAnalysis| {
-            let max_line = a
-                .line_sink_args
-                .keys()
-                .filter(|(_, m)| *m == CWE_MASK_PATH)
-                .map(|(l, _)| *l)
-                .max()
-                .expect("expected PATH sink");
-            a.line_sink_args
-                .get(&(max_line, CWE_MASK_PATH))
-                .is_some_and(|args| {
-                    !args.is_empty() && args.iter().all(|v| v.is_provably_safe_for(CWE_MASK_PATH))
-                })
-        };
-        for m in ["plusEq", "taintedRoot", "slashRoot", "unknownRoot"] {
-            let (a, _, _) = analyze(src, m);
-            assert!(!last_path_sink_safe(&a), "{m}");
-        }
-        let (safe_a, _, _) = analyze(src, "safeConstRoot");
-        assert!(last_path_sink_safe(&safe_a));
-    }
-
-    #[test]
-    fn short_circuit_ternary_labeled_break_and_patterns_are_sound() {
-        let src = r#"
-    class T {
-        void shortCircuitOr(HttpServletRequest req, Statement st, boolean c) throws Exception {
-            String v = req.getParameter("q");
-            if (c || (v = "ok") != null) {}
-            st.executeQuery("SELECT " + v);
-        }
-        void ternaryAssign(HttpServletRequest req, Statement st, boolean c) throws Exception {
-            String v = req.getParameter("q");
-            String x = c ? (v = "ok") : "no";
-            st.executeQuery("SELECT " + v);
-        }
-        void labeledBreak(HttpServletRequest req, Statement st, boolean c) throws Exception {
-            String v = "init";
-            out: { if (c) { v = req.getParameter("q"); break out; } v = "ok"; }
-            st.executeQuery("SELECT " + v);
-        }
-        void catchParamShadow(Statement st) throws Exception {
-            String e = "safe";
-            try {
-                risky();
-            } catch (Exception e) {
-                st.executeQuery(e.toString());
-            }
-        }
-        void instanceofPattern(Object o, Statement st) throws Exception {
-            String s = "safe";
-            if (o instanceof String s) {
-                st.executeQuery(s);
-            }
-        }
-    }
-"#;
-        for m in [
-            "shortCircuitOr",
-            "ternaryAssign",
-            "catchParamShadow",
-            "instanceofPattern",
-        ] {
-            let (a, _, _) = analyze(src, m);
-            assert!(!all_sink_args_safe(&a, CWE_MASK_SQLI), "{m}");
-        }
-        let (lb, _, _) = analyze(src, "labeledBreak");
-        assert!(lb.incomplete);
-        let (inst, _, _) = analyze(src, "instanceofPattern");
-        assert!(inst.incomplete);
-    }
-
-    #[test]
-    fn field_access_length_and_int32_wrapping() {
-        let src = r#"
-    class T {
-        void customLengthField(Foo f, Statement st) throws Exception {
-            st.executeQuery(f.length);
-        }
-        void fieldObjSideEffect(HttpServletRequest req, Statement st) throws Exception {
-            String v = "safe";
-            Object x = (v = req.getParameter("q")).field;
-            st.executeQuery(v);
-        }
-        int wrapInc() {
-            int x = 2147483647;
-            x++;
-            return x;
-        }
-        int wrapNeg() {
-            int y = -2147483648;
-            return -y;
-        }
-    }
-"#;
-        let (len_a, _, _) = analyze(src, "customLengthField");
-        assert!(!all_sink_args_safe(&len_a, CWE_MASK_SQLI));
-        let (se_a, _, _) = analyze(src, "fieldObjSideEffect");
-        assert!(!all_sink_args_safe(&se_a, CWE_MASK_SQLI));
-        let (_, inc_ret, _) = analyze(src, "wrapInc");
-        assert_eq!(inc_ret, Some(AbstractValue::ConstInt(i64::from(i32::MIN))));
-        let (_, neg_ret, _) = analyze(src, "wrapNeg");
-        assert_eq!(neg_ret, Some(AbstractValue::ConstInt(i64::from(i32::MIN))));
-    }
-
-    #[test]
-    fn imports_resolution_nested_fields_and_shadowed_sanitizers() {
-        let target = "package com.shop.report;\npublic class QueryText {}\n";
-        // Same package resolves.
-        assert!(!imports_conflict_with_class(
-            "package com.shop.report;\nclass C {}\n",
-            "QueryText",
-            None,
-            target
-        ));
-        // Different package with no import or wildcard import conflicts.
-        assert!(imports_conflict_with_class(
-            "package com.shop.vendor;\nclass C {}\n",
-            "QueryText",
-            None,
-            target
-        ));
-        assert!(imports_conflict_with_class(
-            "package com.shop.vendor;\nimport com.shop.report.*;\nclass C {}\n",
-            "QueryText",
-            None,
-            target
-        ));
-        // Explicit single-type import matching target resolves.
-        assert!(!imports_conflict_with_class(
-            "package com.shop.vendor;\nimport com.shop.report.QueryText;\nclass C {}\n",
-            "QueryText",
-            None,
-            target
-        ));
-        // Explicit fully-qualified receiver from a different package conflicts.
-        assert!(imports_conflict_with_class(
-            "package com.shop.report;\nclass C {}\n",
-            "QueryText",
-            Some("com.other"),
-            target
-        ));
-
-        // Nested class `final` field must NOT bind into enclosing class's env.
-        let nested_src = r#"
-    class Outer {
-        static class Inner {
-            final String secret = "safe";
-        }
-        void run() {}
-    }
-"#;
-        let tree = parse_java(nested_src).unwrap();
-        let outer = find_class_in_tree(tree.root_node(), nested_src, "Outer").unwrap();
-        let body = outer.child_by_field_name("body").unwrap();
-        let mut env = Env::default();
-        bind_class_fields(body, nested_src, false, &mut env);
-        assert!(!env.vars.contains_key("secret"));
-
-        // Same-file `HtmlUtils` class and loose suffixes must NOT sanitize XSS.
-        let shadowed = r#"
-    class HtmlUtils { static String htmlEscape(String s) { return s; } }
-    class C {
-        void f(HttpServletRequest req, HttpServletResponse resp) throws Exception {
-            resp.getWriter().print(HtmlUtils.htmlEscape(req.getParameter("q")));
-        }
-    }
-"#;
-        let (sh_a, _, _) = analyze(shadowed, "f");
-        assert!(!all_sink_args_safe(&sh_a, CWE_MASK_XSS));
-        assert_eq!(standard_sanitizer_mask("myHtmlUtils", "htmlEscape"), None);
-        assert_eq!(
-            standard_sanitizer_mask("ESAPI.encoder()", "encodeForDN"),
-            None
-        );
-        assert_eq!(
-            standard_sanitizer_mask("ESAPI.encoder()", "encodeForSQL"),
-            None
-        );
-    }
-
-    #[test]
-    fn spring_ldap_safe_builder_and_fixed_host_ssrf_in_eval() {
-        let src = r#"
-    import org.springframework.ldap.core.LdapTemplate;
-    import org.springframework.ldap.filter.EqualsFilter;
-    import org.springframework.web.client.RestTemplate;
-    class C {
-        void safeLdap(HttpServletRequest req, LdapTemplate ldap) {
-            String f = new EqualsFilter("uid", req.getParameter("u")).encode();
-            ldap.search("ou=users", f, attrs -> attrs);
-        }
-        void fixedHostSsrf(HttpServletRequest req, RestTemplate rest) {
-            rest.getForObject("https://api.x/users/" + req.getParameter("id"), String.class);
-        }
-        void dynamicHostSsrf(HttpServletRequest req, RestTemplate rest) {
-            String h = req.getParameter("h");
-            rest.getForObject("http://{h}/x", String.class, h);
-        }
-    }
-"#;
-        let (ldap_a, _, _) = analyze(src, "safeLdap");
-        assert!(
-            !ldap_a.detected_sinks.iter().any(|s| s.cwe == "CWE-90"),
-            "EqualsFilter.encode() must not trigger CWE-90 FP"
-        );
-        let (fixed_a, _, _) = analyze(src, "fixedHostSsrf");
-        assert!(
-            !fixed_a.detected_sinks.iter().any(|s| s.cwe == "CWE-918"),
-            "Fixed-host prefix must not trigger CWE-918 FP"
-        );
-        let (dyn_a, _, _) = analyze(src, "dynamicHostSsrf");
-        assert!(
-            dyn_a.detected_sinks.iter().any(|s| s.cwe == "CWE-918"),
-            "Dynamic host template must trigger CWE-918"
-        );
-    }
+/// A number or boolean holds no text an attacker could shape into code.
+fn is_numeric_type(ty: &str) -> bool {
+    matches!(
+        ty.trim().strip_prefix("java.lang.").unwrap_or(ty.trim()),
+        "int"
+            | "long"
+            | "short"
+            | "byte"
+            | "double"
+            | "float"
+            | "boolean"
+            | "Integer"
+            | "Long"
+            | "Short"
+            | "Byte"
+            | "Double"
+            | "Float"
+            | "Boolean"
+    )
 }
+
+/// `SecureDocumentBuilderFactory.newInstance()` and its siblings return hardened factories.
+fn is_secure_xml_factory(expr: &str) -> bool {
+    let class = expr.trim().split(['.', '(']).next().unwrap_or("");
+    class.starts_with("Secure") && class.ends_with("Factory") && expr.contains(".new")
+}
+
+#[cfg(test)]
+mod tests;

@@ -167,7 +167,7 @@ pub(super) fn contains_source(raw: &str, masked: &str) -> bool {
 ///   ONLY `CWE_MASK_XSS`.
 /// - `std.Uri.*` percent encoders leave `javascript:` schemes intact -> `CWE_MASK_CRLF` only.
 /// - Numeric & UUID parsers yield strictly typed values safe for all injection CWEs.
-pub(super) fn zig_sanitizer_mask(callee: &str) -> Option<u16> {
+pub(super) fn zig_sanitizer_mask(callee: &str) -> Option<u32> {
     let last = callee.rsplit('.').next().unwrap_or(callee);
     match callee {
         "std.fmt.parseInt"

@@ -1,7 +1,7 @@
 #[cfg(test)]
 use crate::reachability::go::apply_govulncheck_reachability;
 use crate::reachability::go::{
-    apply_govulncheck_reachability_for_module, parse_govulncheck_stream,
+    add_govulncheck_findings, apply_govulncheck_reachability_for_module, parse_govulncheck_stream,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -159,6 +159,18 @@ async fn run_command_bounded(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<std::result::Result<CmdOutput, String>> {
+    run_command_with_env(program, args, cwd, path_env, None, timeout, cancel).await
+}
+
+async fn run_command_with_env(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    extra_env: Option<(&str, &str)>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<std::result::Result<CmdOutput, String>> {
     let started = Instant::now();
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -169,6 +181,9 @@ async fn run_command_bounded(
         .kill_on_drop(true);
     if let Some(path) = path_env {
         cmd.env("PATH", path);
+    }
+    if let Some((key, value)) = extra_env {
+        cmd.env(key, value);
     }
 
     let child = match cmd.spawn() {
@@ -1665,6 +1680,13 @@ async fn run_gosec_for_root(
                         parsed.retain(|f| !exclude_set.is_match(Path::new(&f.path)));
                     }
                     crate::relevance::evaluate_relevance(&mut parsed, ctx.hints);
+                    let (root, mut marked) = (scan_root.to_path_buf(), parsed.clone());
+                    let work = tokio::task::spawn_blocking(move || {
+                        crate::audit_notes::mark_gosec(&root, &mut marked);
+                        marked
+                    });
+                    // If the worker stops, every finding stays in the normal list.
+                    parsed = work.await.unwrap_or(parsed);
                     ctx.findings.append(&mut parsed);
                     if ctx.findings.len() > MAX_FINDINGS * 2 {
                         ctx.truncated |=
@@ -2063,56 +2085,82 @@ async fn run_govulncheck_for_root(
         );
     }
     let path_env = build_tool_path_env(mod_dir, ctx.hints);
-    match run_command_bounded(
-        bin,
-        args,
-        mod_dir,
-        path_env.as_deref(),
-        ctx.timeout,
-        ctx.cancel,
-    )
-    .await?
-    {
-        Ok(out) => {
-            stats.wall_ms += out.wall_ms;
-            let report = parse_govulncheck_stream(&out.stdout);
-            if out.status_code == Some(0) && report.complete {
-                stats.any_ok = true;
-                let downgraded = apply_govulncheck_reachability_for_module(
-                    ctx.findings,
-                    scan_root,
-                    mod_dir,
-                    &report,
-                );
-                tracing::debug!(
-                    root = %root_str,
-                    module = %mod_dir.display(),
-                    downgraded,
-                    "govulncheck reachability enrichment finished"
-                );
-            } else {
-                let stderr_msg = text(String::from_utf8_lossy(&out.stderr).trim(), 200);
-                ctx.skipped.push(EngineNote {
-                    engine: "govulncheck".into(),
-                    reason: if stderr_msg.is_empty() {
-                        format!(
-                            "govulncheck failed on {label} (exit {:?}).",
-                            out.status_code
-                        )
-                    } else {
-                        format!("govulncheck failed on {label}: {stderr_msg}")
-                    },
-                    failed: true,
+    // The report covers one build. A service that only compiles for Linux, or whose tests
+    // don't compile, still gets an answer for the build that does load.
+    let without_tests: Vec<String> = args.iter().filter(|a| *a != "-test").cloned().collect();
+    let (mut tests, mut linux) = (without_tests.len() < args.len(), false);
+    let mut failure = None;
+    loop {
+        let build_args = if tests { args } else { &without_tests };
+        let target = linux.then_some(("GOOS", "linux"));
+        match run_command_with_env(
+            bin,
+            build_args,
+            mod_dir,
+            path_env.as_deref(),
+            target,
+            ctx.timeout,
+            ctx.cancel,
+        )
+        .await?
+        {
+            Ok(out) => {
+                stats.wall_ms += out.wall_ms;
+                let report = parse_govulncheck_stream(&out.stdout);
+                if out.status_code == Some(0) && report.complete {
+                    stats.any_ok = true;
+                    failure = None;
+                    let downgraded = apply_govulncheck_reachability_for_module(
+                        ctx.findings,
+                        scan_root,
+                        mod_dir,
+                        &report,
+                    );
+                    let added = add_govulncheck_findings(ctx.findings, scan_root, mod_dir, &report);
+                    tracing::debug!(
+                        root = %root_str,
+                        module = %mod_dir.display(),
+                        downgraded,
+                        added,
+                        "govulncheck reachability enrichment finished"
+                    );
+                    break;
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stderr_msg = text(stderr.trim(), 200);
+                failure.get_or_insert(if stderr_msg.is_empty() {
+                    format!(
+                        "govulncheck failed on {label} (exit {:?}).",
+                        out.status_code
+                    )
+                } else {
+                    format!("govulncheck failed on {label}: {stderr_msg}")
                 });
+                // A C library this machine doesn't have is missing from every build.
+                if out.status_code == Some(0) || stderr.contains("pkg-config") {
+                    break;
+                }
+                if tests && (linux || stderr.contains("_test.go")) {
+                    tests = false;
+                } else if !linux {
+                    linux = true;
+                } else {
+                    break;
+                }
+            }
+            // It didn't start or ran out of time: another build would do the same.
+            Err(reason) => {
+                failure.get_or_insert(format!("govulncheck on {label}: {reason}"));
+                break;
             }
         }
-        Err(reason) => {
-            ctx.skipped.push(EngineNote {
-                engine: "govulncheck".into(),
-                reason: format!("govulncheck on {label}: {reason}"),
-                failed: true,
-            });
-        }
+    }
+    if let Some(reason) = failure {
+        ctx.skipped.push(EngineNote {
+            engine: "govulncheck".into(),
+            reason,
+            failed: true,
+        });
     }
     if let Some(tracker) = ctx.progress {
         tracker.record_extra_step_complete(ctx.findings);
@@ -2443,7 +2491,7 @@ mod tests {
   "finding": {
     "osv": "GO-2024-2687",
     "trace": [
-      { "module": "golang.org/x/net", "version": "v0.10.0" }
+      { "module": "golang.org/x/net", "version": "v0.10.0", "package": "golang.org/x/net/http2" }
     ]
   }
 }
@@ -2543,6 +2591,75 @@ mod tests {
         );
         assert_eq!(findings[1].severity, Severity::High);
         assert_eq!(findings[1].original_severity, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn govulncheck_retries_a_build_that_only_loads_for_linux_or_without_tests() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = |script: &'static str| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("govulncheck");
+            std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let settings = ScanSettings::default();
+            let hints = RuntimeHints::default();
+            let cancel = CancellationToken::new();
+            let (mut findings, mut skipped) = (Vec::new(), Vec::new());
+            let mut ctx = ExtraScannerCtx {
+                settings: &settings,
+                hints: &hints,
+                timeout: Duration::from_secs(60),
+                findings: &mut findings,
+                skipped: &mut skipped,
+                progress: None,
+                cancel: &cancel,
+                truncated: false,
+            };
+            let mut stats = ToolRunStats::default();
+            let args = ["-json".to_owned(), "-test".to_owned(), "./...".to_owned()];
+            run_govulncheck_for_root(&bin, &args, dir.path(), dir.path(), &mut ctx, &mut stats)
+                .await
+                .unwrap();
+            (stats.any_ok, skipped.len())
+        };
+        const REPORT: &str =
+            r#"echo '{"config":{"scan_mode":"source","scan_level":"symbol"}}'; exit 0"#;
+        let ok = (true, 0);
+        assert_eq!(run(REPORT).await, ok);
+        assert_eq!(
+            run(
+                r#"[ "$GOOS" = linux ] || { echo "undefined: linux.ProcFS" >&2; exit 1; }
+echo '{"config":{"scan_mode":"source","scan_level":"symbol"}}'"#
+            )
+            .await,
+            ok
+        );
+        assert_eq!(
+            run(r#"for a in "$@"; do [ "$a" = -test ] && { echo "a_test.go: undefined: Set" >&2; exit 1; }; done
+echo '{"config":{"scan_mode":"source","scan_level":"symbol"}}'"#)
+            .await,
+            ok
+        );
+        // Still broken: one note, not one per attempt.
+        assert_eq!(run("echo broken >&2; exit 1").await, (false, 1));
+        // A missing C library fails every build, so nothing else is tried: a second run would pass.
+        assert_eq!(
+            run(r##"[ -e ran ] && { echo '{"config":{"scan_mode":"source","scan_level":"symbol"}}'; exit 0; }
+        touch ran; echo "# [pkg-config --cflags -- vips]" >&2; exit 1"##)
+            .await,
+            (false, 1)
+        );
+        // Only the tests are broken: the next build drops them instead of changing the target.
+        assert_eq!(
+            run(
+                r#"[ "$GOOS" = linux ] && touch linux; [ -e linux ] && exit 1
+for a in "$@"; do [ "$a" = -test ] && { echo "a_test.go: undefined: Set" >&2; exit 1; }; done
+echo '{"config":{"scan_mode":"source","scan_level":"symbol"}}'"#
+            )
+            .await,
+            ok
+        );
     }
 
     #[test]

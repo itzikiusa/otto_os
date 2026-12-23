@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -24,6 +24,7 @@ struct Cache {
     findings: Vec<Finding>,
 }
 
+#[derive(Clone)]
 pub(crate) enum Selection {
     Full,
     Files(Vec<String>),
@@ -59,7 +60,7 @@ impl<'a> CacheContext<'a> {
     ) -> Result<Plan> {
         let current = snapshot(root, self.settings, cancel).await?;
         let cached: Option<Cache> = read_json(&self.path(root)).await;
-        Ok(plan(cached, current, self.key, kind))
+        Ok(plan(cached, current, self.key, kind, root))
     }
 
     pub(crate) async fn finish(
@@ -113,7 +114,13 @@ impl<'a> CacheContext<'a> {
     }
 }
 
-fn plan(cached: Option<Cache>, files: Option<Snapshot>, key: &str, kind: EngineKind) -> Plan {
+fn plan(
+    cached: Option<Cache>,
+    files: Option<Snapshot>,
+    key: &str,
+    kind: EngineKind,
+    root: &Path,
+) -> Plan {
     if let (Some(cache), Some(current)) = (cached.filter(|cache| cache.key == key), &files) {
         if &cache.files == current {
             return Plan {
@@ -124,11 +131,26 @@ fn plan(cached: Option<Cache>, files: Option<Snapshot>, key: &str, kind: EngineK
             };
         }
         if kind == EngineKind::Opengrep {
-            let changed: Vec<_> = current
+            let mut changed: Vec<_> = current
                 .iter()
                 .filter(|(path, hash)| cache.files.get(*path) != Some(*hash))
                 .map(|(path, _)| path.clone())
                 .collect();
+            // Opengrep also scans folders the snapshot leaves out (`vendor`, `build`, …), so an
+            // edit there goes unnoticed. Rescan those files instead of dropping their findings.
+            let unhashed: BTreeSet<_> = cache
+                .findings
+                .iter()
+                .map(|finding| &finding.path)
+                .filter(|path| {
+                    !current.contains_key(*path)
+                        && !cache.files.contains_key(*path)
+                        && root.join(path).is_file()
+                })
+                .cloned()
+                .collect();
+            changed.extend(unhashed.iter().cloned());
+            changed.sort();
             // An ignore file can include an alias under an arbitrary name.
             let has_ignore_file = current.keys().any(|path| path.ends_with(".semgrepignore"));
             let scope_input = |path: &str, hash: &str| {
@@ -170,7 +192,9 @@ fn plan(cached: Option<Cache>, files: Option<Snapshot>, key: &str, kind: EngineK
                 && changed.len() <= 64
                 && changed.iter().all(|path| {
                     include_safe(path)
-                        && !scope_input(path, &current[path])
+                        && !current
+                            .get(path)
+                            .is_some_and(|hash| scope_input(path, hash))
                         && !cache
                             .files
                             .get(path)
@@ -203,7 +227,8 @@ fn plan(cached: Option<Cache>, files: Option<Snapshot>, key: &str, kind: EngineK
     }
 }
 
-fn include_safe(path: &str) -> bool {
+/// Whether Opengrep reads `path` in an include or exclude option as exactly that file.
+pub(crate) fn include_safe(path: &str) -> bool {
     path.len() < 512 && !path.contains(['*', '?', '[', ']', '{', '}', '\\', '\n', '\r'])
 }
 
@@ -527,7 +552,7 @@ fn hash_single_file(
     Some(hex::encode(hash.finalize()))
 }
 
-fn open_file(path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn open_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(target_os = "macos")]
@@ -567,13 +592,13 @@ mod tests {
         };
         for kind in [EngineKind::Trivy, EngineKind::Opengrep] {
             assert_eq!(
-                plan(Some(cached()), take(), "k", kind).mode,
+                plan(Some(cached()), take(), "k", kind, &root).mode,
                 ScanMode::Cached
             );
         }
 
         fs::write(root.join("real.go"), "package two").unwrap();
-        let changed = plan(Some(cached()), take(), "k", EngineKind::Opengrep);
+        let changed = plan(Some(cached()), take(), "k", EngineKind::Opengrep, &root);
         assert!(
             matches!(changed.selection, Selection::Files(files) if files == ["alias.go", "real.go"])
         );
@@ -581,6 +606,39 @@ mod tests {
         fs::remove_file(root.join("alias.go")).unwrap();
         symlink("other.go", root.join("alias.go")).unwrap();
         assert_ne!(take(), Some(initial));
+    }
+
+    /// Opengrep scans folders the snapshot leaves out (`vendor`, `build`, …). Editing another
+    /// file must not drop what it found there.
+    #[test]
+    fn findings_outside_the_snapshot_are_rescanned_not_dropped() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("build/gen.go"), "package gen").unwrap();
+        fs::write(root.join("main.go"), "package one").unwrap();
+        let take = || collect(&root, GlobSet::empty(), &CancellationToken::new());
+        let finding = |path: &str| -> Finding {
+            serde_json::from_value(serde_json::json!({
+                "fingerprint": path, "engine": "opengrep", "check": "sast", "severity": "high",
+                "root": root, "path": path, "line": 1, "rule": "r", "title": "t",
+                "description": "d", "fix": ""
+            }))
+            .unwrap()
+        };
+        let cache = Cache {
+            key: "k".into(),
+            files: take().unwrap(),
+            findings: vec![finding("build/gen.go"), finding("build/gone.go")],
+        };
+        fs::write(root.join("main.go"), "package two").unwrap();
+        let next = plan(Some(cache), take(), "k", EngineKind::Opengrep, &root);
+        assert!(
+            matches!(next.selection, Selection::Files(files) if files == ["build/gen.go", "main.go"])
+        );
+        assert!(next.previous.is_empty());
     }
 
     #[cfg(unix)]
@@ -602,12 +660,12 @@ mod tests {
         };
         fs::write(root.join("ignore-patterns"), "another.go\n").unwrap();
         assert_eq!(
-            plan(Some(cached()), take(), "k", EngineKind::Opengrep).mode,
+            plan(Some(cached()), take(), "k", EngineKind::Opengrep, &root).mode,
             ScanMode::Full
         );
         fs::remove_file(root.join(".semgrepignore")).unwrap();
         assert_eq!(
-            plan(Some(cached()), take(), "k", EngineKind::Opengrep).mode,
+            plan(Some(cached()), take(), "k", EngineKind::Opengrep, &root).mode,
             ScanMode::Full
         );
 
@@ -621,7 +679,14 @@ mod tests {
             findings: Vec::new(),
         };
         assert_eq!(
-            plan(Some(cache), take(), "k", EngineKind::Opengrep).mode,
+            plan(
+                Some(cache),
+                take(),
+                "k",
+                EngineKind::Opengrep,
+                Path::new("")
+            )
+            .mode,
             ScanMode::Full
         );
     }
@@ -723,7 +788,14 @@ mod tests {
                     .to_vec(),
             });
             assert_eq!(
-                plan(Some(traced), Some(after.clone()), "k", EngineKind::Opengrep).mode,
+                plan(
+                    Some(traced),
+                    Some(after.clone()),
+                    "k",
+                    EngineKind::Opengrep,
+                    Path::new("")
+                )
+                .mode,
                 ScanMode::Full
             );
         }
@@ -732,12 +804,20 @@ mod tests {
             Some(after.clone()),
             "k",
             EngineKind::Opengrep,
+            Path::new(""),
         );
         assert!(matches!(selected.selection, Selection::Files(files) if files == ["edit.go"]));
         assert_eq!(selected.previous[0].path, "same.go");
         assert_eq!(selected.previous.len(), 1);
         assert_eq!(
-            plan(Some(create()), Some(after), "k", EngineKind::Trivy).mode,
+            plan(
+                Some(create()),
+                Some(after),
+                "k",
+                EngineKind::Trivy,
+                Path::new("")
+            )
+            .mode,
             ScanMode::Full
         );
         assert_eq!(
@@ -745,13 +825,21 @@ mod tests {
                 Some(create()),
                 Some(before.clone()),
                 "new DB",
-                EngineKind::Trivy
+                EngineKind::Trivy,
+                Path::new("")
             )
             .mode,
             ScanMode::Full
         );
         assert_eq!(
-            plan(Some(create()), Some(before.clone()), "k", EngineKind::Trivy).mode,
+            plan(
+                Some(create()),
+                Some(before.clone()),
+                "k",
+                EngineKind::Trivy,
+                Path::new("")
+            )
+            .mode,
             ScanMode::Cached
         );
 
@@ -806,7 +894,14 @@ mod tests {
                 findings: vec![],
             };
             assert_eq!(
-                plan(Some(java_cache), Some(after), "k", EngineKind::Opengrep).mode,
+                plan(
+                    Some(java_cache),
+                    Some(after),
+                    "k",
+                    EngineKind::Opengrep,
+                    Path::new("")
+                )
+                .mode,
                 ScanMode::Full,
                 "case `{label}` must promote Opengrep to Full scan"
             );

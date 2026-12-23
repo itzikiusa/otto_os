@@ -233,6 +233,10 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
             )
         };
 
+    let unresolved = check == Check::Vulnerability
+        && installed_version
+            .as_deref()
+            .is_some_and(is_unresolved_version);
     Finding {
         fingerprint,
         engine: "trivy".into(),
@@ -258,8 +262,8 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
         fixed_version,
         references,
         original_severity: None,
-        relevance: None,
-        mitigation_reason: None,
+        relevance: unresolved.then_some(FindingRelevance::LowConfidence),
+        mitigation_reason: unresolved.then(|| UNRESOLVED_VERSION_REASON.into()),
         reachability: (check == Check::Vulnerability).then_some(crate::Reachability {
             state: crate::ReachState::DependencyOnly,
             steps: Vec::new(),
@@ -267,6 +271,15 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
         }),
         suppressions: Vec::new(),
     }
+}
+
+const UNRESOLVED_VERSION_REASON: &str =
+    "The manifest has a template or placeholder instead of a version, so the installed version is unknown.";
+
+/// A manifest template (`@project.version@`, `${avro.version}`, `\\1.2.3`) that a scanner
+/// compared as if it were a version number.
+fn is_unresolved_version(version: &str) -> bool {
+    version.starts_with(['\\', '@']) || version.contains("${") || version.contains("{{")
 }
 
 pub(crate) fn text(raw: &str, max: usize) -> String {
@@ -516,6 +529,47 @@ mod tests {
         assert!(!serde_json::to_string(&findings)
             .unwrap()
             .contains("RAW_SAMPLE"));
+    }
+
+    #[test]
+    fn a_dependency_without_a_real_version_is_low_confidence() {
+        let relevance = |version: &str| {
+            let data = serde_json::json!({"Results":[{"Target":"pom.xml","Vulnerabilities":[
+                {"VulnerabilityID":"CVE-2024-47561","PkgName":"org.apache.avro:avro",
+                 "InstalledVersion":version,"Severity":"CRITICAL"}]}]});
+            let raw = serde_json::to_vec(&data).unwrap();
+            let found = parse_report(&raw, Path::new("/repo")).unwrap();
+            assert_eq!(found.len(), 1, "{version}");
+            (found[0].relevance, found[0].mitigation_reason.is_some())
+        };
+        for template in [
+            "\\",
+            "\\1.2.3",
+            "@project.version@",
+            "${avro.version}",
+            "${revision}-SNAPSHOT",
+        ] {
+            assert_eq!(
+                relevance(template),
+                (Some(FindingRelevance::LowConfidence), true),
+                "{template}"
+            );
+        }
+        for real in [
+            "1.2.3",
+            "v0.47.0",
+            "9.4.56.v20240826",
+            "2.0.0-beta.1",
+            "1:2.3-4",
+            "31.1-jre",
+            "",
+        ] {
+            assert_ne!(
+                relevance(real).0,
+                Some(FindingRelevance::LowConfidence),
+                "{real}"
+            );
+        }
     }
 
     #[test]

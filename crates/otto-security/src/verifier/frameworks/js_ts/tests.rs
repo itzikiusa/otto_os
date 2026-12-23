@@ -44,11 +44,11 @@ fn src_call(func: &str) -> bool {
     is_jsts_source_call(func, mname(func))
 }
 
-fn san(func: &str) -> Option<u16> {
+fn san(func: &str) -> Option<u32> {
     jsts_sanitizer_mask(func, mname(func), &HashSet::new())
 }
 
-fn san_with(func: &str, imports: &[&str]) -> Option<u16> {
+fn san_with(func: &str, imports: &[&str]) -> Option<u32> {
     let set: HashSet<String> = imports.iter().map(|s| (*s).to_owned()).collect();
     jsts_sanitizer_mask(func, mname(func), &set)
 }
@@ -180,6 +180,13 @@ fn nextjs_sources_and_sinks() {
         Some("CWE-601")
     );
     assert_eq!(fires("redirect", &[t()], "(next)"), Some("CWE-601"));
+    // TanStack Router: `to` is a route of the app, `href` can be any site.
+    let route = "({ to: '/$owner', params: { owner }, replace: true })";
+    assert_eq!(fires("redirect", &[t()], route), None);
+    assert_eq!(
+        fires("redirect", &[t()], "({ href: next })"),
+        Some("CWE-601")
+    );
     assert_eq!(
         fires("permanentRedirect", &[t()], "(next)"),
         Some("CWE-601")
@@ -537,7 +544,16 @@ fn fastify_sources_and_sinks() {
         ),
         Some("CWE-79")
     );
-    assert_eq!(fires("reply.sendFile", &[t()], "(name)"), Some("CWE-22"));
+    // `@fastify/static` refuses names that leave its folder.
+    assert_eq!(fires("reply.sendFile", &[t()], "(name)"), None);
+    assert_eq!(
+        fires("reply.sendFile", &[t(), s("/srv")], "(name, dir)"),
+        None
+    );
+    assert_eq!(
+        fires("reply.sendFile", &[s("a.txt"), t()], "('a.txt', dir)"),
+        Some("CWE-22")
+    );
     assert_eq!(fires("reply.raw.end", &[t()], "(x)"), Some("CWE-79"));
 }
 
@@ -669,6 +685,9 @@ fn orm_sql_sinks_only_check_sql_text() {
     assert_eq!(fires("db.exec", &[t()], "(sql)"), Some("CWE-89"));
     assert_eq!(fires("sql.unsafe", &[t()], "(q)"), Some("CWE-89"));
     assert_eq!(fires("db.any", &[t()], "(q)"), Some("CWE-89"));
+    let runner = ["queryRunner.query", "jobRunner.run", "queryClient.query"];
+    let found = runner.map(|callee| fires(callee, &[t()], "(x)"));
+    assert_eq!(found, [Some("CWE-89"), None, None]);
     // Drizzle / postgres.js tagged templates and config objects are never flagged.
     assert_eq!(
         fires(
@@ -713,8 +732,30 @@ fn node_core_command_and_code() {
         fires("child_process.spawnSync", &[t()], "(bin, ['-a'])"),
         Some("CWE-78")
     );
+    // An argument list handed to a fixed program without a shell is not command injection.
+    assert_eq!(fires("spawn", &[s("ls"), t()], "('ls', [dir])"), None);
     assert_eq!(
-        fires("spawn", &[s("ls"), t()], "('ls', [dir])"),
+        fires(
+            "cp.execFile",
+            &[s("ls"), t()],
+            "('ls', [d], { shell: false })"
+        ),
+        None
+    );
+    for raw in [
+        "('ls', [dir], { shell: true })",
+        "('ls', [dir], { shell: '/bin/sh' })",
+        "('ls', [dir], options)",
+    ] {
+        assert_eq!(
+            fires("spawn", &[s("ls"), t(), t()], raw),
+            Some("CWE-78"),
+            "{raw}"
+        );
+    }
+    // Programs that run other programs named in their arguments.
+    assert_eq!(
+        fires("spawn", &[s("/usr/bin/git"), t()], "('/usr/bin/git', args)"),
         Some("CWE-78")
     );
     assert_eq!(
@@ -1208,6 +1249,15 @@ fn db_orm_nosql_expansion() {
     );
     assert_eq!(fires("db.all", &[t()], "(q)"), Some("CWE-89"));
     assert_eq!(fires("db.get", &[t()], "(q)"), Some("CWE-89"));
+    for key in ["(key)", "(sessionId)"] {
+        assert_eq!(fires("db.get", &[t()], key), None, "{key}");
+    }
+    let script = [s("worker.js"), t()];
+    let raw = "('worker.js', [x])";
+    assert_eq!(fires("child_process.fork", &script, raw), None);
+    let raw = "('worker.js', [x], { execPath: x })";
+    assert_eq!(fires("child_process.fork", &script, raw), Some("CWE-78"));
+    assert_eq!(fires("child_process.fork", &[t()], "(x)"), Some("CWE-78"));
     assert_eq!(
         fires(
             "db.get",
@@ -1261,6 +1311,20 @@ fn db_orm_nosql_expansion() {
         Some("CWE-94")
     );
     assert_eq!(fires("User.findOne", &[t()], "(req.body)"), Some("CWE-943"));
+    for store in ["db.users", "userModel", "this.usersCollection"] {
+        let call = format!("{store}.updateMany");
+        assert_eq!(
+            fires(&call, &[t()], "(req.body)"),
+            Some("CWE-943"),
+            "{store}"
+        );
+    }
+    for own in ["service", "this.usersRepository", "store.users"] {
+        let call = format!("{own}.updateMany");
+        assert_eq!(fires(&call, &[t()], "(req.body.keys)"), None, "{own}");
+    }
+    assert_eq!(fires("UserService.updateMany", &[t()], "(req.body)"), None);
+    assert_eq!(fires("User.findOne", &[t()], "(req.params)"), None);
     assert_eq!(
         fires("User.find", &[t()], "(ctx.request.body)"),
         Some("CWE-943")
@@ -1389,7 +1453,9 @@ fn meta_framework_expansion() {
         fires("response.redirect().toPath", &[t()], "(to)"),
         Some("CWE-601")
     );
-    assert_eq!(fires("response.attachment", &[t()], "(p)"), Some("CWE-22"));
+    // It only names the file in a header.
+    assert_eq!(fires("response.attachment", &[t()], "(p)"), None);
+    assert_eq!(fires("response.download", &[t()], "(p)"), Some("CWE-22"));
     assert_eq!(fires("view.renderRaw", &[t()], "(src)"), Some("CWE-94"));
     assert_eq!(
         fires("view.render", &[s("home"), t()], "('home', { q })"),
@@ -1727,7 +1793,7 @@ fn prefilter_covers_sinks() {
         "serialize(d, { unsafe: true })",
         "fs.readFileSync(p)",
         "env.BUCKET.get(k)",
-        "response.attachment(p)",
+        "response.download(p)",
         "c.html(p)",
         "html(p)",
         "$('#x').after(h)",

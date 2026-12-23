@@ -300,6 +300,15 @@ Latest; every installed copy would update to it.
 ## 0. Pre-flight
 
 - [ ] On a clean tree (`git status` shows nothing unexpected) and the right branch.
+- [ ] In the release PR, refresh the CVE list the security scanner ships with
+      (`crates/otto-security/data/cve-packages.json.gz`), so new CVEs are matched offline:
+
+      ```sh
+      gh release download --repo CVEProject/cvelistV5 --pattern '*_all_CVEs_at_midnight.zip.zip' -D /tmp/cve
+      python3 scripts/build-cve-packages.py /tmp/cve/*_all_CVEs_at_midnight.zip.zip
+      cargo test -p otto-security --lib cve_packages
+      ```
+
 - [ ] For a new version, update the three shipping version fields in
       `crates/ottod/Cargo.toml` (`[package].version`),
       `apps/desktop/src-tauri/Cargo.toml`, and

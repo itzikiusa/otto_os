@@ -194,9 +194,15 @@ fn match_go_client_sink_raw(f: &str, mname: &str, args_txt: &[&str]) -> Option<F
         "requests.URL" | "chromedp.Navigate" | "grpc.Dial" | "grpc.NewClient" => {
             return Some(ssrf(Index(0)))
         }
-        "websocket.Dial" | "grpc.DialContext" | "httptransport.NewClient" => {
-            return Some(ssrf(Index(1)))
+        // golang.org/x/net takes the URL first, nhooyr.io a context.
+        "websocket.Dial" | "ws.Dial" => {
+            let first = args_txt.first().copied().unwrap_or("");
+            return Some(ssrf(Index(usize::from(looks_like_context(first)))));
         }
+        "websocket.NewConfig" | "gowebsocket.New" | "gowebsocket.BuildProxy" => {
+            return Some(ssrf(Index(0)))
+        }
+        "grpc.DialContext" | "httptransport.NewClient" => return Some(ssrf(Index(1))),
         "websocket.DefaultDialer.Dial" => return Some(ssrf(Index(0))),
         "websocket.DefaultDialer.DialContext" => return Some(ssrf(Index(1))),
         _ => {}
@@ -255,7 +261,15 @@ fn match_go_client_sink_raw(f: &str, mname: &str, args_txt: &[&str]) -> Option<F
     // gorilla/websocket custom dialer (`wsDialer.Dial(url, hdr)`).
     if contains_any(&lower_recv, &["dialer", "wsdialer"]) && matches!(mname, "Dial" | "DialContext")
     {
-        return Some(ssrf(Index(usize::from(mname == "DialContext"))));
+        let context_first = mname == "DialContext" || looks_like_context(first);
+        return Some(ssrf(Index(usize::from(context_first))));
+    }
+    // `w.Header().Set("Location", url)` with a 3xx status.
+    if matches!(mname, "Set" | "Add")
+        && recv.ends_with(".Header()")
+        && first.trim_matches('"').eq_ignore_ascii_case("location")
+    {
+        return Some(redirect(Index(1), "Tainted URL set as Location header."));
     }
     // gojek/heimdall HTTP client.
     if lower_recv.contains("heimdall") && HTTP_VERBS.contains(&mname) {
@@ -267,7 +281,14 @@ fn match_go_client_sink_raw(f: &str, mname: &str, args_txt: &[&str]) -> Option<F
             recv,
             "client" | "httpClient" | "hc" | "cli" | "c.client" | "s.client"
         );
+    // Other clients with these names take other arguments: `client.Get(env, body, length)`.
+    let arity = match mname {
+        "Get" | "Head" => 1,
+        "PostForm" => 2,
+        _ => 3,
+    };
     if http_client
+        && args_txt.len() == arity
         && matches!(mname, "Get" | "Head" | "Post" | "PostForm")
         && !first.starts_with('&')
         && !looks_like_context(first)
@@ -279,11 +300,11 @@ fn match_go_client_sink_raw(f: &str, mname: &str, args_txt: &[&str]) -> Option<F
 
 /// `fmt.Fprint*` / `io.WriteString` / `w.Write` / `resp.WriteErrorString` ONLY on HTTP writers.
 fn match_go_output_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
-    use SinkArgScope::{All, Index};
+    use SinkArgScope::{From, Index};
     let to_http = args_txt.first().is_some_and(|w| is_response_writer(w));
     if to_http && matches!(f, "fmt.Fprintf" | "fmt.Fprint" | "fmt.Fprintln") {
         return Some(xss(
-            All,
+            From(1),
             "Tainted data written unescaped to the HTTP response writer.",
         ));
     }
@@ -294,6 +315,9 @@ fn match_go_output_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Frame
         ));
     }
     let (recv, _) = split_callee(f);
+    if mname == "Write" && !writes_bytes(args_txt) {
+        return None;
+    }
     if matches!(mname, "Write" | "WriteString") && is_response_writer(recv) {
         return Some(xss(
             Index(0),
@@ -308,6 +332,12 @@ fn match_go_output_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Frame
         ));
     }
     None
+}
+
+/// `Write(b)` of a response takes one byte slice. `csv.Writer` takes `[]string` and a zap log
+/// entry takes `zap.String(…)` fields.
+fn writes_bytes(args_txt: &[&str]) -> bool {
+    matches!(args_txt, [only] if !only.starts_with("[]string") && !only.starts_with("zap."))
 }
 
 /// True ONLY when `arg` is a pure HTTP status literal or status constant (`200`, `http.StatusOK`),
@@ -372,16 +402,18 @@ fn match_go_ctx_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framewor
         "HTML" | "Writef" => xss(All, "Tainted HTML reaches Iris context writer."),
         "Data" => {
             if args_txt.get(1).is_some_and(|a| {
-                is_literal_arg(a)
-                    && contains_any(
-                        &a.to_ascii_lowercase(),
-                        &["json", "octet-stream", "image/", "protobuf", "plain"],
-                    )
+                matches!(a.trim(), "gin.MIMEJSON" | "gin.MIMEPlain" | "gin.MIMEYAML")
+                    || is_literal_arg(a)
+                        && contains_any(
+                            &a.to_ascii_lowercase(),
+                            &["json", "octet-stream", "image/", "protobuf", "plain"],
+                        )
             }) {
                 return None;
             }
             xss(Index(2), "Tainted bytes written raw via Gin c.Data.")
         }
+        "Write" if !writes_bytes(args_txt) => return None,
         "WriteString" | "Write" | "RenderHTML" | "RenderHtml" => xss(
             Index(0),
             "Tainted data written raw to the framework response.",
