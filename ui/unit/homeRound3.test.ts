@@ -150,6 +150,6 @@ test('the seed never touches a Home the person already arranged', () => {
 });
 
 test('⌘K snip is registered only in the desktop app and for Agents:edit', () => {
-  const sources = read('shell/paletteSources.svelte.ts');
+  const sources = read('shell/paletteSources/core.ts');
   assert.match(sources, /\.\.\.\(isDesktopApp && auth\.can\('agents', 'edit'\) \? \[\{ id: 'core\.snip'/);
 });

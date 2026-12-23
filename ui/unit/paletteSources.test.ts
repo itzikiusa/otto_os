@@ -4,6 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { repoCommands } from '../src/shell/paletteSources/repos.ts';
+import { RIGHT_TABS } from '../src/lib/rightTabs.ts';
+import { workspaceLooks } from '../src/lib/workspaceLooks.ts';
+import { lookDescriptions } from '../src/lib/workspaceLookDescriptions.ts';
+import { loadSource } from './sourceHarness.ts';
 
 test('one "Open repository" command per repo, routed to its git page', () => {
   const went: string[] = [];
@@ -24,6 +28,52 @@ test('App.svelte installs the sources once from onMount instead of registering t
   assert.match(app, /onMount\(\(\) =>\s*installShell\(/);
   const sources = readFileSync(new URL('../src/shell/paletteSources.svelte.ts', import.meta.url), 'utf8');
   assert.match(sources, /loadConnectionCommands\(wsId\)/, 'connections come from modules/connections/paletteCommands.ts');
+});
+
+test('the core verbs load after the first paint, keep their place and are tried again on ⌘K', () => {
+  const sources = readFileSync(new URL('../src/shell/paletteSources.svelte.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(sources, /from '\.\/paletteSources\/core'/, 'the shell never imports them statically');
+  assert.match(sources, /void registry\.wanted;\s*if \(!untrack\(\(\) => coreCommands\)\) void import\('\.\/paletteSources\/core'\)/);
+  // An empty query lists rows in registration order: the slot comes first.
+  assert.ok(sources.indexOf("registry.register('core', [])") < sources.indexOf("registry.register('keep-awake'"));
+});
+
+test('every core verb is in the lazy set, by role and window', () => {
+  const ids = (edit: boolean, desktop: boolean): string[] => {
+    const none = new Proxy({}, { get: () => () => {} });
+    const { coreCommands } = loadSource(new URL('../src/shell/paletteSources/core.ts', import.meta.url), {
+      '../../lib/workspaceLookDescriptions': { lookDescriptions },
+      '../../lib/workspaceLooks': { workspaceLooks },
+      '../../lib/slackSend.svelte': { slackSend: none },
+      '../../lib/sidebar': { moduleLabel: (m: string) => m },
+      '../../lib/router.svelte': { router: none },
+      '../../lib/stores/ui.svelte': { ui: none, isDesktopApp: desktop },
+      '../../lib/rightTabs': { RIGHT_TABS, SIDE_PANEL: 'Side panel' },
+      '../../lib/stores/rightPanel.svelte': { rightPanel: none },
+      '../../lib/desktop': { openPopout: () => {}, currentRoute: () => '' },
+      '../../lib/stores/workspace.svelte': { ws: none },
+      '../../lib/stores/auth.svelte': { auth: { can: (_f: string, level: string) => level === 'view' || edit, logout: () => {} } },
+      '../../lib/toast.svelte': { toasts: none },
+      '../../lib/toastError': { toastError: () => {} },
+      '../../lib/snip': { startSnip: () => {} },
+      '../triage.svelte': { triage: none },
+      '../../lib/stores/viewport.svelte': { viewport: {} },
+    });
+    return coreCommands({ moduleName: () => 'agents', openShortcuts: () => {}, updateAllCLIs: async () => {} }).map((c: { id: string }) => c.id);
+  };
+  const fixed = [
+    'new-session', 'new-session-scratch', 'ask-otto', 'triage', 'broadcast', 'close-tab', 'reopen-tab', 'next-session', 'prev-session',
+    'split-v', 'split-h', 'scratch-mockups', 'new-workspace', 'slack-send', 'update-clis', 'go-settings', 'go-back', 'go-forward',
+    'toggle-rail', 'toggle-right', 'scheme-auto', 'scheme-light', 'scheme-dark', 'theme-native', 'theme-pro-dark', 'theme-warm', 'shortcuts', 'logout',
+  ].map((id) => `core.${id}`);
+  const looks = workspaceLooks.map((l) => `look.${l.id}`);
+  const all = ids(true, true);
+  for (const id of [...fixed, ...looks, 'core.new-scratch', 'core.snip', 'core.open-in-window', 'core.git-panel', 'core.notes']) assert.ok(all.includes(id), id);
+  assert.equal(all.length, fixed.length + looks.length + RIGHT_TABS.length + 3);
+  assert.equal(new Set(all).size, all.length, 'no id twice');
+  assert.equal(all[0], 'core.new-session');
+  const viewer = ids(false, false);
+  for (const id of ['core.new-scratch', 'core.snip', 'core.open-in-window']) assert.ok(!viewer.includes(id), id);
 });
 
 test('the saved-connection names, the Connections page and the workbench each own their commands', () => {
