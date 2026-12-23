@@ -15,6 +15,8 @@ otto-core.workspace = true
 otto-state.workspace = true
 otto-keychain.workspace = true
 otto-server.workspace = true
+# `ottod repo-reader`: reads a repository in a process of its own.
+otto-apirepo.workspace = true
 # `ottod lsp jenkinsfile`: the Jenkinsfile language server.
 otto-jenkins.workspace = true
 # The control-plane catalog (`otto_mcp::outward`) the native tool listing is

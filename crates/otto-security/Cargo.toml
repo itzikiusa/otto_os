@@ -15,6 +15,7 @@ flate2 = { workspace = true }
 globset = "0.4.22"
 ignore = { workspace = true }
 hex = { workspace = true }
+otto-apispec = { workspace = true }
 otto-core = { workspace = true }
 otto-netguard = { workspace = true }
 otto-sandbox = { workspace = true }

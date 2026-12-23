@@ -1100,7 +1100,7 @@ fn check_override_vars(vars: &Value) -> Result<(), String> {
 /// omitted `headers` to `[]` silently rewrote the request. `docs_md` merges
 /// into the stored `extras` instead of replacing its scripts/settings.
 fn merge_upsert(args: &Value, parsed_curl: Option<&Value>, stored: Option<&Value>) -> Value {
-    const STORED_FIELDS: [&str; 9] = [
+    const STORED_FIELDS: [&str; 10] = [
         "name",
         "method",
         "url",
@@ -1110,6 +1110,7 @@ fn merge_upsert(args: &Value, parsed_curl: Option<&Value>, stored: Option<&Value
         "body",
         "collection_id",
         "ssh_connection_id",
+        "k8s_route",
     ];
     const CURL_FIELDS: [&str; 7] = [
         "method",
