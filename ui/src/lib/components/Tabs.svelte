@@ -326,6 +326,10 @@
     gap: 2px;
     flex: 0 1 auto;
     min-width: 0;
+    /* The light part's edge is drawn just outside its tab, and what scrolls
+       also clips: room for it on every side, taken back so nothing moves. */
+    padding: 2px;
+    margin: -2px;
     overflow-x: auto;
     scrollbar-width: none;
   }

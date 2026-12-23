@@ -642,6 +642,9 @@ textarea,
   flex: 1;
   min-width: 0;
   display: flex;
+  /* What scrolls also clips: room for the selected tab's edge, as in <Tabs>. */
+  padding: 2px;
+  margin: -2px;
   overflow-x: auto;
   scrollbar-width: none;
 }

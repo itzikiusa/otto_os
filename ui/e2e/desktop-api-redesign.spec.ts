@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Locator } from '@playwright/test';
 import { taskEvidence, taskTheme } from './task-evidence';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport, expectNoHorizontalOverflow, openApiEditor, openApiRequestName, openPage } from './helpers';
@@ -11,7 +11,8 @@ import { expectFullyInViewport, expectNoHorizontalOverflow, openApiEditor, openA
 //   • ⋯ → Variables used says what each {{var}} resolves to (value / not set)
 //   • ⌘S on a new request opens the save sheet with a collection picker;
 //     ⌘D duplicates into a new unsaved tab
-//   • phone width: no horizontal page scroll, push navigation list ↔ editor
+//   • phone width: no horizontal page scroll, push navigation list ↔ editor;
+//     the frame of the first and the last part tab is whole, in RTL too
 // Desktop-browser project only.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -127,6 +128,40 @@ test('phone: no horizontal scroll, and the list is one tap away', async ({ page 
   await page.locator('.req-open', { hasText: itemName('Get invoice') }).click();
   await expect(page.getByLabel('Request URL')).toHaveValue(invoiceUrl());
   await expectNoHorizontalOverflow(page);
+});
+
+/** What cuts off the light part of a selected tab, whose edge is drawn 1 px around it. */
+const cutBy = (tab: Locator): Promise<string[]> => tab.evaluate((el) => {
+  const box = el.getBoundingClientRect();
+  const middle = (box.top + box.bottom) / 2;
+  const half = parseFloat(getComputedStyle(el, '::before').blockSize) / 2;
+  const edge = { left: box.left - 1, right: box.right + 1, top: middle - half - 1, bottom: middle + half + 1 };
+  const cut: string[] = [];
+  for (let up = el.parentElement; up && up !== document.body; up = up.parentElement) {
+    if (getComputedStyle(up).overflowX === 'visible') continue;
+    const clip = up.getBoundingClientRect();
+    if (edge.left < clip.left || edge.right > clip.right || edge.top < clip.top || edge.bottom > clip.bottom) cut.push(up.className);
+  }
+  return cut;
+});
+
+test('phone: the first and the last part tab keep their whole frame', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), wsFull);
+  await openApiEditor(page);
+  const parts = page.getByRole('tablist', { name: 'Request parts' }).getByRole('tab');
+  for (const dir of ['ltr', 'rtl']) {
+    await page.evaluate((d) => { document.documentElement.dir = d; }, dir);
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      for (const tab of [parts.first(), parts.last()]) {
+        await tab.click();
+        await expect(tab).toHaveAttribute('aria-selected', 'true');
+        await expect.poll(() => cutBy(tab), `${dir}, ${width} px`).toEqual([]);
+      }
+      await expectNoHorizontalOverflow(page);
+    }
+  }
 });
 
 test('phone: coming from another list page, the list has its views and its request a way back', async ({ page }) => {
