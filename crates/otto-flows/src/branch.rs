@@ -173,6 +173,11 @@ pub(crate) async fn create(checkout: &Path, path: &Path, name: &str, base: &str)
     let target = path
         .to_str()
         .ok_or_else(|| fail("the path is not UTF-8".into()))?;
+    let commit = format!("{base}^{{commit}}");
+    let base = git(checkout, &["rev-parse", "--verify", "-q", &commit])
+        .await
+        .map_err(|e| fail(e.public_message()))?;
+    let base = text(&base);
     for n in 1..=50 {
         let branch = match n {
             1 => name.to_string(),
@@ -181,13 +186,26 @@ pub(crate) async fn create(checkout: &Path, path: &Path, name: &str, base: &str)
         if exists(checkout, &branch).await {
             continue;
         }
-        let add = ["worktree", "add", "-q", "-b", &branch, "--", target, base];
-        match git_slow(checkout, &add).await {
-            Ok(_) => return Ok(branch),
+        // The name is claimed on its own: `worktree add -b` keeps the branch
+        // when the checkout fails, which looks like a name that is taken.
+        match git(checkout, &["branch", "--no-track", &branch, &base]).await {
+            Ok(_) => {}
             // Another run took the name since.
-            Err(_) if checked_out(path).await.is_none() && exists(checkout, &branch).await => {}
+            Err(_) if exists(checkout, &branch).await => continue,
             Err(error) => return Err(fail(error.public_message())),
         }
+        let add = ["worktree", "add", "-q", "--", target, &branch];
+        let Err(error) = git_slow(checkout, &add).await else {
+            return Ok(branch);
+        };
+        let reference = format!("refs/heads/{branch}");
+        // Cut off in the middle: the half-made folder still holds the branch.
+        if checked_out(path).await.as_deref() == Some(&reference) {
+            let _ = crate::token_opt::remove_worktree(checkout, path).await;
+        }
+        // Git deletes it only while it is where this call put it.
+        let _ = git(checkout, &["update-ref", "-d", &reference, &base]).await;
+        return Err(fail(error.public_message()));
     }
     Err(Error::Conflict(format!(
         "branches {name} to {name}-50 all exist already"

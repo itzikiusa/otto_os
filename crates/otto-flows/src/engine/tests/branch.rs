@@ -236,6 +236,40 @@ async fn runs_that_cut_the_same_branch_at_once_get_one_each() {
     }
 }
 
+/// As when Git LFS has no credentials: the branch can be made, its files not.
+#[tokio::test]
+async fn a_checkout_that_fails_says_why_and_leaves_no_branch() {
+    let fs = tempfile::tempdir().unwrap();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    std::fs::write(repo.join(".gitattributes"), "a.txt filter=big\n").unwrap();
+    sh(&repo, &["add", "."]).await;
+    sh(&repo, &["commit", "-qm", "filter"]).await;
+    sh(&repo, &["config", "filter.big.required", "true"]).await;
+    sh(&repo, &["config", "filter.big.smudge", "false"]).await;
+    let branches = ["for-each-ref", "--format=%(refname:short)", "refs/heads"];
+    let before = sh(&repo, &branches).await;
+    let path = fs.path().join("wt");
+    let cut = || crate::branch::create(&repo, &path, "factory/one", "HEAD");
+    for _ in 0..2 {
+        let error = cut().await.unwrap_err().public_message();
+        assert!(error.contains("filter"), "{error}");
+        assert_eq!(sh(&repo, &branches).await, before);
+    }
+    // A folder in the way is not ours to clear.
+    let full = fs.path().join("full");
+    std::fs::create_dir(&full).unwrap();
+    std::fs::write(full.join("mine.txt"), "x").unwrap();
+    let made = crate::branch::create(&repo, &full, "factory/one", "HEAD").await;
+    assert!(made.is_err());
+    assert_eq!(sh(&repo, &branches).await, before);
+    assert!(full.join("mine.txt").exists());
+
+    sh(&repo, &["config", "filter.big.smudge", "cat"]).await;
+    assert_eq!(cut().await.unwrap(), "factory/one");
+    assert!(path.join("a.txt").exists());
+}
+
 #[tokio::test]
 async fn a_caller_named_branch_gets_a_suffix_when_taken_and_a_bad_name_is_refused() {
     let executor = MockFlowExecutor::new(|_, _| json!({"summary":"done"}));
