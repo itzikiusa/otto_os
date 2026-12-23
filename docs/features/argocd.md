@@ -76,7 +76,7 @@ too (one minted without a scope has it): the grant that lets such a token
 skip the card for other writes does not cover `argocd_action`; it asks
 unless a rule covers the call.
 
-**Auto-approve.** MCP → Auto-approve → a per-tool rule for
+**Auto-approve.** MCP → Access → Rules → New rule → a per-tool rule for
 `argocd_action` with *allow irreversible*. Narrow it with `args_match`
 (API) to a connection, an application and/or an action, e.g.
 `{"connection_id": "<id>", "app": "shop", "action": "refresh"}`. A rule that

@@ -88,7 +88,7 @@ workspace is active. Switching the active workspace reloads and resets nothing.
 
 | Surface | File | What you get |
 |---|---|---|
-| **Full page** | `ui/src/modules/api/ApiPage.svelte` | Page header with the **environment switcher**, **Import…**, **Sync with Git…** and **New request**; a left pane that *lists* (Collections · Automations · History); a main area for request tabs, **Environments** or an **automation** editor. The address and Send button span the editor and response. Otto stacks the two panes when the available space is narrow. |
+| **Full page** | `ui/src/modules/api/ApiPage.svelte` | Page header with the **environment button** beside the title, **New request** and ⋯ (Automations, Import, Sync with Git, Customize view); a left pane that *lists* (Requests · Automations · History); a main area for request tabs, **Environments** or an **automation** editor. The address and Send button span the editor and response. Otto stacks the two panes when the available space is narrow. |
 | **Right-side panel** | `ui/src/modules/api/ApiPanel.svelte` | A compact version: a "Load…" dropdown (saved requests + recent history), the same editor (compact), a foldable environment section, and the response viewer. Reuses the same store, so the page and panel edit the *same* draft. |
 
 An API client with nothing in it (no saved requests, collections, history or
@@ -98,17 +98,23 @@ Paste a URL or curl command and choose **New request** to review the draft.
 A multiline curl paste opens the draft directly. Leave the field blank to
 start from scratch. None of these actions sends a request.
 On a phone the list and the editor are two screens (a back button in the
-header returns to the list).
+header returns to the list); **Requests | Automations | History** is the row
+under the page's title.
 
 Header:
 
-- **Environment ▾** — always visible; shows the active environment. The menu
-  switches environments, opens **Manage environments…** (the Environments
-  editor in the main area) and creates a new one. With eight or more
+- **Environment ▾** — beside the title; shows the active environment, with a
+  *prod* badge when it is a production one. The menu switches environments,
+  **Look inside “X”…** shows its variables and the session overrides without
+  leaving the request, **Manage environments…** opens the Environments editor
+  in the main area, and **New environment…** creates one. With eight or more
   environments, type to narrow the menu. Management actions remain visible.
-- **Import…** — one sheet for a pasted `curl` command, a Postman / OpenAPI /
+- **⋯** — Automations, Import…, Sync with Git… and **Customize view**, which
+  pins any of them (and Quick look and Environments) to the toolbar and picks
+  the view the page opens on. Pins saved earlier are kept.
+- **⋯ → Import…** — one sheet for a pasted `curl` command, a Postman / OpenAPI /
   HAR file, or a whole Postman account.
-- **Sync with Git…** — the git sync sheet (see [Import / export](#import--export)).
+- **⋯ → Sync with Git…** — the git sync sheet (see [Import / export](#import--export)).
 - **New request** (`⌘T` on this page) opens an unsent draft.
 
 Main area (full page):
@@ -116,7 +122,8 @@ Main area (full page):
 - **Tabs** — open many drafts at once; `+` (or `⌘T`) opens a new one (an
   untouched blank tab is reused), `×` closes one. Each tab shows the method + a
   label (the saved name, else `METHOD /path`, else `New Request`) and a dot
-  while it has unsaved changes. The Environments editor and an open automation
+  while it has unsaved changes. Double-click a tab, or its ⋯ → **Rename…**, to
+  rename the request. The Environments editor and an open automation
   appear as an extra tab. Clicking a request tab returns to it. When three
   or more requests are open, choose the count beside **+** to find a tab
   by name, method, host or path.
@@ -133,12 +140,14 @@ Main area (full page):
   debounced, flushed on page hide) and restored by `loadAll()` — so reopening
   Otto brings back the calls you had open, not only History. Device-local:
   tabs don't roam to other machines; two windows are last-write-wins.
+- **End of the tab strip** — where the open request is saved, **Save** and its
+  ⋯ (see [Request actions](#request-actions)).
 - **Builder pane** — `RequestBuilder.svelte`.
 - **Response pane** — `ResponseViewer.svelte`.
 
 Left pane (a three-way segmented control that never wraps):
 
-- **Collections** — `CollectionsTree.svelte`
+- **Requests** — `CollectionsTree.svelte`
 - **Automations** — `AutomationsView.svelte` (the list; the editor is
   `AutomationEditor.svelte` in the main area)
 - **History** — `HistoryList.svelte`
@@ -166,11 +175,12 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
 
 ### Collections tree (`CollectionsTree.svelte`)
 
-- **Search** matches each word against the method, name, URL and ancestor
-  folders. Combine a folder name with a path, then choose a method under
-  **All methods**. Enter opens the first matching request, Down focuses it
+- **Find** matches each word against the method, name, URL and ancestor
+  folders. Combine a folder name with a path, then choose a method with the
+  filter button beside it (*Filter by method*); while one is chosen the pane
+  says "POST only" with the number of matches. Enter opens the first matching request, Down focuses it
   and Escape clears the filters. Searching leaves your folder layout intact.
-- **Collections actions → New collection…** is available to editors.
+- **⋯ → New collection…** (beside Find) is available to editors.
 - **Row menu** (`⋯` on hover, or right-click) on a collection/folder: **New
   request here** (opens a tab the save sheet files into that folder), **New
   folder…**, **Export as OpenAPI**, **Rename…**, **Delete…** — deleting removes
@@ -179,15 +189,15 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
   **Delete…**.
 - **Ungrouped** — requests with no `collection_id` are listed under an "Ungrouped"
   header at the bottom.
-- **Request rows** show the name above the address without credentials,
-  query or fragment. Selecting an open request returns to its tab. Otto
+- **Request rows** take one line: the method and the name. Hovering shows the
+  full address without credentials, query or fragment. Selecting an open request returns to its tab. Otto
   reuses the active tab unless you’re editing it or a request is in flight.
 - Collections sort by `position` then name; requests likewise. Folder counts
   include nested requests.
 
 ### Saving a request
 
-**Save** (`⌘S`) in the request header row:
+**Save** (`⌘S`) at the end of the tab strip:
 
 1. A request that is already saved is saved in place (name edits included).
 2. A new request opens the **Save request** sheet: a **Name** and **Save to** —
@@ -230,7 +240,7 @@ the saved request.
 
 ### Import / export
 
-- **Import…** (header) — one sheet with three ways in: a pasted **curl
+- **Import…** (the page's ⋯) — one sheet with three ways in: a pasted **curl
   command** (opens as a new unsaved tab), a **File** (Editor only), or a
   **Postman account** (every collection and environment via the Postman API).
   The file picker accepts `.json/.har/.yaml/.yml`. The
@@ -244,7 +254,7 @@ the saved request.
 - **Export as OpenAPI** — in a collection's row menu. Calls
   `GET …/collections/{id}/openapi` and saves the returned OpenAPI 3 JSON as
   `<name>.openapi.json`.
-- **Sync with Git…** (header, Editor only) — pull/push Postman collection
+- **Sync with Git…** (the page's ⋯, Editor only) — pull/push Postman collection
   files to/from a git repo connected to the workspace. The sheet states which
   repository and branch the commit goes to and that secrets export as `***`:
   - **Pull** imports every recognized collection file (stored under
@@ -264,18 +274,20 @@ the saved request.
 On the full page, the method, URL and **Send** span the request and response
 panes. The request stays editable while you inspect the last response.
 Use **⌘Enter** or **Ctrl+Enter** to send. On a phone, **Response** jumps to
-the result and **Edit request** returns to the fields. **Collections** takes
+the result and **Edit request** returns to the fields. **Requests** takes
 you back to your saved requests.
 
-### Header row
+### Request actions
 
-- **Name** — edit it in place (placeholder: `METHOD /path`), next to where the
-  request is saved (`Payments API / Customers`, *Ungrouped*, or *Not saved*)
-  and an *Edited* marker.
+`RequestActions.svelte`, at the end of the tab strip (in the compact panel, in
+the name row):
+
+- **Where it is saved** — `Payments API / Customers`, *Ungrouped*, or *Not
+  saved*. The tab itself carries the name and the unsaved dot.
 - **Save** (`⌘S`) — see [Saving a request](#saving-a-request).
-- **⋯** — Duplicate (`⌘D` on this page), Save as a copy…, Copy as curl,
-  Generate code…, Import from curl…, Session variables…, Cookie jar…, Delete
-  request….
+- **⋯** — Rename…, Duplicate (`⌘D` on this page), Save as a copy…, Move to…,
+  Copy as curl, Generate code…, Import from curl…, Variables used, Session
+  variables…, Cookie jar…, Delete request….
 
 ### Transport kind
 
@@ -295,14 +307,20 @@ with a one-line explanation of what the tab does. ←/→ move between them.
 ### URL bar
 
 - **Method** — `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS` (HTTP/SSE only).
-- **URL** — `{{var}}` tokens are highlighted live (amber when the variable is
-  not set). Placeholder hints differ by kind (`https://…`, `wss://…`,
-  `https://grpc…:443`).
-- **Variables line** — under the URL, every `{{variable}}` the request uses
-  (URL, params, headers, body, auth) with what it resolves to, in the daemon's
-  order: *generated* (built-ins), a session value, the active environment's
-  value, *secret* (Keychain, never shown), or *not set* (sent literally). Each
-  chip's tooltip says where the value comes from.
+- **URL** — `{{var}}` tokens are coloured in place: green when the variable has
+  a value, amber when it doesn't. Hovering one shows the value and where it
+  comes from (*secret* values are never shown). Placeholder hints differ by
+  kind (`https://…`, `wss://…`, `https://grpc…:443`).
+- **Missing value** — while a `{{variable}}` the request uses (URL, params,
+  headers, body, auth) has no value, one line under the URL names it with a
+  field and **Set**. The value goes into the active environment, or into this
+  session when there is none or you can't edit it. A missing variable is sent
+  literally.
+- **⋯ → Variables used** lists every variable with what it resolves to, in the
+  daemon's order: *generated* (built-ins), a session value, the active
+  environment's value, *secret* (Keychain, never shown), or *not set*. Each
+  opens its own menu: copy the value, set or clear a session override, edit it
+  in the environment.
   - **Paste a `curl …` command into the URL field** and it is imported
     automatically (parsed by the daemon). Besides `-X/-H/-d/-u/-G`, the parser
     understands attached forms (`-XPOST`, `-HAccept:…`), `-F`/`--form`
@@ -465,7 +483,7 @@ every reachable workspace. Exactly one can be **active** at a time, app-wide.
 - **Find an environment** by its name or a variable name in the environment
   editor. Search excludes values. Press Enter to inspect the first match.
   Opening an environment for editing leaves your active environment in place.
-- **Switch** — the header's **Environment ▾** menu (always visible) or **Make
+- **Switch** — the **Environment ▾** menu beside the page title or **Make
   active** in the editor (`POST …/environments/{id}/activate`).
 - **New environment** / **⋯ → Rename…, Delete…** — Editor only, and a
   person's credential only: an environment's variables decide where its bound
@@ -508,11 +526,13 @@ client, records a history entry, and returns the response.
 
 ### Response header
 
-- **Status chip** — toned by class (2xx success / 3xx info / 4xx warning / 5xx
+- **Status** — toned by class (2xx success / 3xx info / 4xx warning / 5xx
   danger) with the status text; the tooltip names the class in words.
-- **Time** and **size** chips, then the **Content-Type**.
+- **Time** and **size** (`142 ms, 180 B`). The **Content-Type** is the last line
+  of the body's view menu.
 - **Copy** — the body as shown (pretty, raw or filtered).
-- **⋯** — **Add to Docs as example** (appends the status and body to the
+- **⋯** — **Pin as baseline** (compare later responses in the Diff tab), **Add
+  to Docs as example** (appends the status and body to the
   request's Docs; kept once the request is saved), **Download response…** (the
   original bytes when available, with a suggested name from `Content-Disposition`
   or `response.<ext>`), **Send to an agent…** (the context-packet dialog).
@@ -526,7 +546,8 @@ client, records a history entry, and returns the response.
 
 ### Body tab
 
-- **Pretty · Raw · Tree · Preview**. JSON is pretty-printed (memoized,
+- **Pretty ▾** — one menu for **Pretty · Raw · Tree · Preview** and **Wrap
+  lines**. JSON is pretty-printed (memoized,
   size-gated: bodies over **256 KB** are shown raw to avoid blocking the UI)
   by re-indenting the text, so numbers read exactly as sent
   (`12345678901234567890`, `1.10`); Tree and a JSONPath result parse it, so
@@ -539,7 +560,8 @@ client, records a history entry, and returns the response.
   request offers them in `Accept-Encoding` unless you set that header), and
   text is decoded in the `charset` its `Content-Type` names (ISO-8859-1,
   Shift_JIS…), else as UTF-8.
-- **JSONPath filter** — in Pretty view, a `$.a.b[0].c`-style filter narrows the
+- **Search** — the magnifier beside the view menu opens the search field;
+  Escape closes and clears it. In Pretty view, a `$.a.b[0].c`-style filter narrows the
   view (debounced).
 - **Truncation** — text display is capped at **512 KB**; a notice says "Showing
   the first 512 KB… Download the response from ⋯ to get all of it."
@@ -559,9 +581,11 @@ client, records a history entry, and returns the response.
   the jar: it reads it again after a send or a clear, from any window.
 - **Timeline** — per-phase steps: Request → Sent → Waiting (TTFB, incl. connect +
   TLS) → Redirected (if any) → Downloaded → Completed, each with timings.
-- **Tests** — present when a post-response script ran: per-test *Passed* /
+- **Tests** — for HTTP requests. When a post-response script ran: per-test *Passed* /
   *Failed* with a `passed/total` count, plus a **Console** of `console.*` +
   `[pre]`/`[test]` logs.
+- **Diff** — this response against the pinned one, or against the previous
+  send. Nothing to compare yet: the tab offers to pin this response.
 
 ### Streaming (SSE / WebSocket)
 
@@ -1067,7 +1091,7 @@ scripts it did not intend to change.
 | Area | File(s) |
 |---|---|
 | UI page / panel | `ui/src/modules/api/ApiPage.svelte`, `ApiPanel.svelte` |
-| Editor / response / left pane | `RequestBuilder.svelte`, `ResponseViewer.svelte` (+ `JsonTree.svelte`), `CollectionsTree.svelte`, `HistoryList.svelte`, `AutomationsView.svelte` |
+| Editor / response / left pane | `ApiTabBar.svelte` (+ `RequestActions.svelte`), `EnvironmentButton.svelte`, `RequestBuilder.svelte` (+ `MissingVariable.svelte`), `ResponseViewer.svelte` (+ `ResponseBodyTools.svelte`, `JsonTree.svelte`), `CollectionsTree.svelte`, `HistoryList.svelte`, `AutomationsView.svelte` |
 | Main-area editors / sheets | `EnvironmentsView.svelte`, `AutomationEditor.svelte`, `SaveRequestDialog.svelte`, `ImportDialog.svelte`, `GitSyncDialog.svelte`, `RetentionDialog.svelte` (compact panel: `EnvSelector.svelte`) |
 | Plain-language helpers | `ui/src/lib/api/apiVars.ts` (variable resolution, method/status tones), `ui/src/lib/api/jsonTree.ts` |
 | UI store / scripts / import / codegen | `ui/src/lib/stores/apiClient.svelte.ts` (façade over `ui/src/lib/stores/apiClient/{model,revisions,tabs.svelte,drafts.svelte,saves,execute.svelte,curl,cookies.svelte,collectionsSync,automations.svelte}.ts`), `apiStream.svelte.ts`, `ui/src/lib/api/scripts.ts`, `importers.ts`, `codegen.ts` |

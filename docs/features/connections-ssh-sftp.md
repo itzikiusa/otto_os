@@ -2,10 +2,15 @@
 
 A **Connection** is a saved, reusable profile for reaching a remote endpoint —
 an SSH host, a MySQL / PostgreSQL / Redis / MongoDB / ClickHouse server, or any
-custom CLI. **Connections** opens the saved library at `#/connections`.
-The list groups profiles and Kafka clusters by section. Press **/** to search.
-Use **Filter** for kind or section. The environment buttons match the saved
-environment, even when the name or host mentions another environment.
+custom CLI. **Connections** opens one list at `#/connections`: **Open now**
+first, then **Pinned**, then your sections, with Kafka clusters among the rest.
+A connection is listed once. **All | Open** in the header moves between the list
+and what is open, and the search button beside it finds an open session.
+Each row says how long it has been connected, when you last used it, or why its
+last test failed. Press **/** to search.
+Use **More filters** beside the environments for kind, section and sorting. The
+environment buttons match the saved environment, even when the name or host
+mentions another environment.
 Choose **⋯ → Compact view** to fit
 more rows on this device. **⋯ → Customize view** lets you pin toolbar actions
 and set the default filter.
@@ -22,7 +27,7 @@ When those labels also match, Otto adds part of the saved identifier.
 Renaming the entry keeps its identity.
 
 If your last CI connection or Kafka cluster disappears, choose a replacement
-in the switcher or cluster list. When the active database profile is missing
+in the switcher or the list. When the active database profile is missing
 after a restart, the other saved tabs stay disconnected until you pick one.
 On a narrow screen, use **Choose connection** to see those tabs.
 
@@ -30,12 +35,13 @@ On a narrow screen, use **Choose connection** to see those tabs.
 
 Click or tap a row once to open it. Choose the info button or **⋯ → Show details**
 to inspect the target, environment and last check without starting a connection.
-Select a column heading to sort within sections. On smaller screens, use
-**Filter → Sort by**. **Pinned** and **Recent** keep the folder path visible.
-Choose **Show in folder** in Details to reveal the original profile in the library.
+Use **More filters → Sort by** to sort by last use, name, engine, destination,
+environment or session. Sorted by last use, the list has no sections.
+Choose **Show in folder** in Details to see the profile among its section's rows.
 
 A database opens in the workbench. SSH and custom profiles start a terminal,
-and Kafka clusters open the broker view.
+and Kafka clusters open the broker view. ⌘K **Connect to …** goes to the
+connection too. A row that is already open says **Go to** and returns to its tab.
 
 Press **/** or type in **Search connections** and use ↑ or ↓ to highlight a match.
 Direct matches take priority. Otto tries fuzzy matches if none match directly.
@@ -93,7 +99,7 @@ download/upload read and write *your* real local disk.
 | Authoritative contract | `docs/contracts/api.md` (§ Connections #25–30, § SFTP, § sections, § MCP) |
 
 > **One hub, governed actions.** `#/connections` shows all profile kinds and
-> Kafka clusters in one tree. DB profiles open the workbench; SSH/custom profiles
+> Kafka clusters in one list. DB profiles open the workbench; SSH/custom profiles
 > open a terminal only when the current identity has `shell` authority. Governed
 > database/custom profiles cannot bypass native restrictions through terminal
 > clients. Root provisions identities and passwords, then delegates individual
@@ -298,12 +304,13 @@ restarting the daemon forgets them.
 ### Pinning & recency
 
 Use **Pin** in the details pane or **⋯ → Pin connection** on a row.
-The profile stays in its section and also appears in **Pinned**. **Recent**
-sorts by last use by default. Returning from the workbench preserves your
-position. Reopening **Recent** refreshes the list and keeps your chosen sort.
+The profile keeps its section and is listed under **Pinned** instead, or under
+**Open now** while it is open. Returning from the workbench preserves your
+position and your chosen sort.
 A connection opened anywhere (a terminal, or the Database page on another
-device) updates *opened … ago* on every open list and moves up in **Recent**, as
-soon as the pointer and the keyboard focus are off the list.
+device) updates *Used …* on every open list. Sorted by **Last used**, it moves up
+as soon as the pointer and the keyboard focus are off the list. For a Kafka
+cluster the last use is remembered on this device.
 
 A saved profile pin is shared with everyone who sees that connection. It uses
 `PATCH /connections/{id}/pin` with `{pinned: bool}` and requires edit access.
@@ -476,6 +483,10 @@ both pages render one tree).
   **Move into → Top level** takes a nested section out of its parent.
 - In a profile or cluster's **⋯** menu, choose **Move to section** and a
   destination. Choose **Ungrouped** to take it out of its current section.
+- With a pointer, drag a section's heading onto another section to nest it, or
+  onto **Ungrouped** for the top level. Kafka clusters can be dragged onto a
+  section the same way; other profiles move with **Move to section**.
+- Editors can add Kafka clusters and sections. The other kinds need the owner.
 - Root-managed global connections use the same global section tree.
 - **Search connections** ranks matching names, hosts, environments, kinds and
   section paths together. **Filter** narrows the list by kind or section.
@@ -534,7 +545,7 @@ symlink_target? }`.
 ### Workspace MCP servers (`.mcp.json` entries)
 
 Per-workspace, user-configured MCP servers that run **natively** (the agent CLI
-launches them; Otto governs nothing). They are managed on the MCP Control Plane's
+launches them; Otto governs nothing). They are managed on MCP's
 Servers page beside the governed ones — see
 [Native and governed servers](./mcp-control-plane.md#311-native-and-governed-servers);
 the old Settings ▸ MCP servers page redirects there. *Enabled* native servers are

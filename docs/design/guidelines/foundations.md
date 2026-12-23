@@ -30,7 +30,7 @@ The token definitions are in [tokens.css](../../../ui/src/lib/tokens.css). Share
 | `--bg` | Window and page background, content behind cards (and the base under the toolbar glass) |
 | `--bg-sidebar` | Sidebar tint (see [§7 Translucency](#7-translucency-vibrancy-and-the-ambient-backdrop)) |
 | `--surface` | Cards, sheets (Modal), popovers, menus, toasts, list panes |
-| `--surface-2` | Inputs, wells, code blocks, hovered buttons, segmented-control track, empty-state icon tile |
+| `--surface-2` | Inputs, wells, code blocks, hovered buttons, empty-state icon tile |
 | `--surface-3` | Pressed or nested wells, a selected cell inside a `--surface-2` well. Use sparingly. |
 | `--term-bg` | Terminal and log panes only |
 
@@ -66,8 +66,8 @@ The token definitions are in [tokens.css](../../../ui/src/lib/tokens.css). Share
 
 | Token | Use for |
 |---|---|
-| `--sel-fill` + `--sel-edge` | The one selection pill: Navigator, Rail, list-pane and inbox rows, trees, the Side-panel strip. Always with weight 600 |
-| `--field-fill` | The quiet search field: a filled, borderless input (the shared searchRow shapes get it without module CSS) |
+| `--sel-fill` + `--sel-edge` | The one selection pill: Navigator, Rail, list-pane and inbox rows, trees, the Side-panel strip, the selected part of tabs and switches. Always with weight 600 |
+| `--field-fill` | The quiet search field: a filled, borderless input with a magnifier (`.side-search`, `.input-group` and a bare `<input class="input" type="search">` get it without module CSS), and the track of tabs and switches |
 | `--tint-<group>` | Navigator / Rail group icon tints — graphics only |
 | `--knock` | The mark knocked out of a `StatusGlyph` disc (✓ ✕ ! ? shield) |
 | `--run-track` | The running ring's track (its arc is `--status-working`) |
@@ -264,8 +264,8 @@ There are three levels, each with one token:
 - Floating layers share one family: `--glass-border` + `--glass-shadow`, whether
   the surface is glass (menus, palette) or opaque (Modal). The legacy
   `--shadow` alias is retired; toasts and popovers use `--glass-shadow` too.
-- A selected segment in `.segmented` has a 1 px micro-shadow. That is the only
-  other in-flow shadow.
+- The selected row, tab or segment has the hairline of `--sel-edge`. That is
+  the only other in-flow shadow.
 
 Don't stack shadows, add coloured glows, or invent a fourth level.
 

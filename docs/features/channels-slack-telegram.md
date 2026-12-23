@@ -693,7 +693,7 @@ code: `crates/otto-channels/src/slack_api.rs` + `slack_tools.rs` +
 | `slack_mark_unread` | as you: leave a message (and later ones) unread | approval-gated |
 
 "Opt-in" reads carry message content (your DMs, as=user) and stay off until
-you enable them in the **MCP Control Plane** (Channels group).
+you enable them in **MCP** (Channels group).
 Enabling a tool lets an agent request a call. Bot posts and reactions ask
 by default. An auto-approve rule can cover bot calls in one thread, one
 workspace or everywhere. Acting as you asks by default, whatever the bot
@@ -706,10 +706,10 @@ Otto resolves the Slack team ID before asking. Changing the default cannot
 move that approval to another team. If an `@handle` matches several members
 or the directory is incomplete, choose a member ID with `slack_find_user`
 and retry. Looking up the recipient does not open a DM.
-Check **MCP → Audit** for the rule applied to a call.
+Check **MCP → Requests → History** for the rule applied to a call.
 A provider's own tool permission prompt is separate from Otto's approval.
 
-**Send a file as yourself.** Enable **MCP → Channels → slack_upload_file**.
+**Send a file as yourself.** Enable **MCP → Access → Channels → slack_upload_file**.
 Your connected Slack user token needs `files:write`. Give the agent the
 workspace file and destination. For an existing DM, use the conversation ID
 beginning with `D`. A request can look like this.
@@ -793,7 +793,7 @@ the tool returns `ratelimited (retry after Ns)`. Message text is decoded
 (mentions named, links unfolded) and capped at 4,000 chars per message.
 
 **Slack's own MCP server** (Slack's hosted MCP / the Slack Claude connector)
-can be registered in the MCP Control Plane instead: it covers search, reading
+can be registered in MCP instead: it covers search, reading
 channels / threads, user profiles and sending messages as the connected user.
 At the time of writing it does not cover marking messages unread
 (`conversations.mark`), works through Slack's OAuth app approval per

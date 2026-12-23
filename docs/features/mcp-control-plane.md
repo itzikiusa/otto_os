@@ -1,4 +1,4 @@
-# MCP Control Plane
+# MCP
 
 A **governed path** between agents and MCP (Model Context Protocol) tools, plus a way
 to expose **Otto itself** as an MCP server to external agents. Otto becomes an
@@ -15,11 +15,11 @@ token**, itself governed by the same pipeline.
 
 ## Code Mode (v2)
 
-In **MCP → Tools → Tool access**, turn on **Use Code Mode (v2) by default in all workspaces** once. Otto saves this choice across restarts. New sessions in existing and future workspaces follow it wherever Otto’s tools are attached. The initial default is Classic v1. Earlier workspace choices remain overrides. Under **Tool mode for this workspace**, select **Use default** to follow the global choice again, or select a specific mode to pin it.
+In **MCP → Access**, under **For every tool → Code Mode**, turn on **Use Code Mode (v2) by default in all workspaces** once. Otto saves this choice across restarts. New sessions in existing and future workspaces follow it wherever Otto’s tools are attached. The initial default is Classic v1. Earlier workspace choices remain overrides. Under **Sessions here → Tool mode for this workspace**, select **Use default** to follow the global choice again, or select a specific mode to pin it.
 
 Connection snippets follow the global default until you make a separate choice on this device. For external clients choose Code Mode in the connection snippets, add `--code-mode` to `ottod mcp-server`, or append `?mode=code` to `/api/v1/mcp/http`. To return to v1, undo that choice and reconnect. Existing clients keep their connection mode.
 
-To locate a switch, open **MCP → Tools → Find a tool by task** and describe the action. For example, enter `create a PR | file a Jira story`. Narrow the results to UI control, session tools or REST APIs as needed. Choose a result to jump to its individual switch. The settings search includes disabled tools, uses Code Mode ranking and makes no permission changes. A session sees only the tools it may discover.
+To locate a switch, open **MCP → Access** and describe the action in the search field, which finds tools by name and by task. For example, enter `create a PR | file a Jira story`. Narrow the results to UI control, session tools or REST APIs as needed. Choose a result under **For what you want to do** to jump to its individual switch. The settings search includes disabled tools, uses Code Mode ranking and makes no permission changes. A session sees only the tools it may discover.
 
 The model first sees **otto_search** and **otto_execute**. The full catalog, token selection and activity still use individual tools. Search returns only the operations visible on that connection. For example, send this to `otto_search` on an external connection.
 
@@ -45,7 +45,7 @@ The interpreter accepts JSON values, unquoted identifier keys, `let`, `.field`, 
 
 **UI control** stays with the owner of each session. An agent can search for “open the pull request screen.” If allowed by the tool switches and profile, the first step before consent is `return call("otto_ui_request_control", {});` on its own. Once the owner chooses **Allow for this session**, search again. The visible command is `otto_ui_git_tab` with `tab: "prs"`. This opens the Pull requests tab. It does not publish a PR. To narrow discovery, use `{"groups":["ui"],"query":"pull request screen"}`. **Stop** removes the commands immediately. The person's write confirmations are separate. See [Agent UI control](./agent-ui-control.md) for scope and headless behavior.
 
-**Additional REST operations** start off. Open **Code Mode · REST API** to find and enable specific method/path pairs. This setting applies across workspaces. A scoped MCP token needs explicit operation names, no workspace pin and write permission for changes. Even a read requires a person in **Activity** to approve that specific request. A pending operation can be retried with identical arguments after approval. Turning off Code Mode in one workspace leaves these global settings intact.
+**Additional REST operations** start off. In **MCP → Access → For every tool**, open **REST API** to find and enable specific method/path pairs. This setting applies across workspaces. A scoped MCP token needs explicit operation names, no workspace pin and write permission for changes. Even a read requires a person in **Requests** to approve that specific request. A pending operation can be retried with identical arguments after approval. Turning off Code Mode in one workspace leaves these global settings intact.
 
 Approval authorizes one attempt with those exact arguments. Otto still treats the caller as an agent. For example, approving a workflow rename allows a permitted rename, while an edit to the workflow graph can require a person even on the same route. The [additional exclusions](../../crates/otto-mcp/src/code_mode/excluded.tsv) identify operations that need a person, credentials, root access for changes or an unsupported transport. The [verification report](../reviews/mcp-code-mode/index.html) includes discovery results, successful calls, denials and instructions to repeat the checks.
 
@@ -53,12 +53,12 @@ Discovery provides path parameters and short contract hints where available. Use
 
 ## Select tools in bulk
 
-**Overview** shows enabled tools, how many can make changes and any
-approvals waiting for you. Open **Tools** to review access.
+**Requests** shows what waits for you and, when nothing does, how many tools
+agents may use. Open **Access** to review them.
 
-- In the catalog, **All** and **None** apply to the current search, or to
-  the whole catalog when search is empty. Expand a category to change just
-  that group. Confirm the number of changes before applying them across
+- In **Access**, **Turn on all** / **Turn off all** and the matching items in ⋯
+  apply to the current search, or to the whole list when search is empty. Pick a
+  category to change just that group. Confirm the number of changes before applying them across
   workspaces. Existing approval rules stay in place.
 - In a profile, **All** selects the listed tools. The separate **All tools**
   switch covers future additions. **None** clears the profile selection,
@@ -104,7 +104,7 @@ the token kind, and the routes.
 | **Gateway** | `ottod mcp-tools` surfaces governed downstream tools (namespaced `mcp__<server>__<tool>`) and proxies them through the same pipeline. |
 | **Persistence** | SQLite (migration **0077**): augmented `mcp_servers` + `mcp_tools`, `mcp_allowlist`, `mcp_policies`, `mcp_call_log`, `mcp_approvals`. |
 | **RBAC** | `Feature::Mcp` (`mcp`): reads = **View**, mutations/invoke = **Edit**, posture (policy writes/import, outward config, approvals) = **Admin**; stdio registration = **Admin** in-handler. |
-| **UI** | **Overview** is the default (`#/mcp`): the approvals waiting for you as inbox rows (who asks, the request, what it will do; **Approve** the one primary, **Deny** beside it; a bottom sheet on a phone), and when nothing waits four sentences — servers connected · tools agents may use · what asks first · recent denials — each with one link. **Tools** (`#/mcp/otto`) is Otto's own server: session attach, external clients, auto-approve rules and the tool catalog (collapsed by category, searchable, windowed; full descriptions behind Details). **External servers** (`#/mcp/servers`) holds every MCP server — *Direct* and *Through Otto* (§3.1.1) — and **Activity** (`#/mcp/activity`) holds the approval history, audit and per-tool stats. An outage is one notice line with one Retry. Approvals refresh on the `mcp_approval_changed` event (every approval write emits it); the poll runs only while the event socket is down. The four sentences, the audit, the stats, the servers' tools and health, the auto-approve rules and Otto's own server settings follow changes made anywhere (`resource_changed`, one quiet read per burst); a denial reason or a filter being typed stays. |
+| **UI** | Three tabs. **Requests** (`#/mcp`, the default) shows what waits for you, one card per request: the decision in words, who asks, and **Raw arguments** one click away, with **Approve** and **Deny**; when nothing waits, four sentences — servers connected · tools agents may use · what asks first · recent denials — each with one link. The history (audit log and per-tool stats) sits under it (`#/mcp/audit` shows it alone). **Access** (`#/mcp/access`) has one line per Otto tool: its switch, what happens when an agent calls it, and why. Categories and the profile menu are beside it, and the picked tool’s pane holds its rules and, under **For every tool**, session attach, outside clients, Code Mode, session tools and the REST API. **Connections** (`#/mcp/connections`) holds **Connect a client** (setup, tokens, network access, troubleshooting) and every MCP server — *Direct* and *Through Otto* (§3.1.1) — each on its own page with its tools, allowlist and policies. Older addresses (`#/mcp/home`, `/activity`, `/approvals`, `/audit`, `/otto`, `/tools`, `/profiles`, `/servers`, `/servers/rules`) keep opening the part they named. An outage is one notice line with one Retry. Approvals refresh on the `mcp_approval_changed` event (every approval write emits it); the poll runs only while the event socket is down. The four sentences, the audit, the stats, the servers' tools and health, the auto-approve rules and Otto's own server settings follow changes made anywhere (`resource_changed`, one quiet read per burst); a denial reason or a filter being typed stays. |
 | **Defaults** | Outward server **off**; dangerous-tool approval **on**; health sweep every **300 s**. |
 
 ---
@@ -147,11 +147,11 @@ the token kind, and the routes.
 | **Capability endpoints** | `crates/otto-server/src/mcp_capabilities.rs` | `code-search`, `context-packet`, `proof-pack` (injection-safe). |
 | **stdio binaries** | `crates/ottod/src/{mcp_server,mcp_tools}.rs` | The outward (`ottod mcp-server`) + inward (`ottod mcp-tools`) servers. |
 | **Persistence** | `crates/otto-state/migrations/0077_mcp_control_plane.sql` + `mcp_control.rs` | The six tables + repos. |
-| **UI** | `ui/src/modules/mcp/` | `McpHome` (Overview: waiting approvals, else the four sentences of `mcpHome.ts`), `OttoServerHome` + `ToolCatalog` (Tools; rows from `toolCatalog.ts`), external servers, profiles, and activity with approvals/audit/stats. |
+| **UI** | `ui/src/modules/mcp/` | `mcpRoutes.ts` (addresses → tab and part), `RequestsTab` (`ApprovalsTab`, `McpHome` for the four sentences, `AuditTab`), `OttoServerHome` + `ToolCatalog` + `ToolDetail` + `EveryTool` (Access; the words come from `toolEffect.ts` / `ruleWords.ts`), `ServersTab` + `ServerPage` + `ClientsPane` (Connections), `ProfilesTab`. |
 
-The **External servers** section is workspace-scoped: with no workspace selected it
-asks you to select one before managing governed servers and tools. The default Otto
-server home and Activity remain available without a selected workspace; session
+The servers in **Connections** are workspace-scoped: with no workspace selected the
+page asks you to select one before managing governed servers and tools. Requests,
+Access and **Connect a client** remain available without a selected workspace; session
 attachment controls appear once a workspace is selected. Servers are registered
 **per workspace**.
 
@@ -164,13 +164,14 @@ attachment controls appear once a workspace is selected. Servers are registered
 
 ## 3. Setup
 
-Open **MCP Control Plane** in the sidebar (it requires the `mcp` feature capability).
-The default `#/mcp` route opens Otto's built-in server. Use `#/mcp/servers` for the
-external-server registry and `#/mcp/activity` for approvals, audit, and stats.
+Open **MCP** in the sidebar (it requires the `mcp` feature capability).
+The default `#/mcp` route opens Requests: what waits for you, and the history under
+it. Use `#/mcp/access` for Otto's own tools and `#/mcp/servers` for the external
+servers.
 
 ### 3.1 Register a server (control plane)
 
-Open `#/mcp/servers` (**External servers**) → **Add server**. Choose a transport:
+Open **MCP → Connections** (`#/mcp/servers`) → **Add server**. Choose a transport:
 
 - **`stdio`** — a local command Otto spawns (`command`, `args`, `env`). **Registering
   a stdio server requires MCP Admin**, because it runs an arbitrary command *as the
@@ -184,7 +185,7 @@ Open `#/mcp/servers` (**External servers**) → **Add server**. Choose a transpo
 Secret env values / auth headers go in the **`secret_env` / `secret_headers`** fields
 — these are written to the macOS Keychain (`mcp-{id}`) and **never** stored in the DB
 or returned by the API (responses list only `secret_env_keys` / mask them). The
-Control Plane and the workspace MCP-servers page each own one half of that blob
+MCP page and the workspace MCP-servers page each own one half of that blob
 (`headers` / `env`); both saves hold one per-server lock from reading it through
 writing the row's secret key list, so neither reverts the other.
 
@@ -195,9 +196,11 @@ form flags it inline. A server name may be any text: Codex sessions attach a nam
 that isn't a bare key ("Linear MCP") under a codex-safe key (`Linear_MCP`), and skip
 it (with a daemon warning) only when that key collides with another server's.
 
-Expand a server row to inspect its discovered tools and use the tester. Per-server
-actions include **Discover**, **Health**, and **Delete**. Open **Rules** for the
-allowlists and policy-as-code controls.
+Select a server to open its page (`#/mcp/servers/<id>`): how it runs, its health, its
+discovered tools with what a call to each leads to and why, the tester, and its own
+**Allowlist** and **Policies**. Per-server actions include **Discover**, **Check
+health**, and **Delete**. **Policies** in the page header opens the allowlists and
+policies of every server at once, with import, export and the evaluator.
 
 On create/enable Otto **discovers** the server's tools (`initialize` + `tools/list`),
 labels each (§6), and upserts the catalog. A background **health sweep** runs
@@ -205,7 +208,7 @@ every `mcp_health_interval_secs` (default **300 s**; `0` disables it). A server
 — **stdio** (probing one means starting its process) or **HTTP** (a fresh
 connection, DNS + TLS + `initialize`) — is only checked when a governed call
 used it in the last 6 hours, over its parked session when one is live; unused
-servers keep their last health until used or until you press **Health**.
+servers keep their last health until used or until you press **Check health**.
 Each client parks up to **two** sessions: a call that finds both busy waits up
 to 250 ms for one before opening a throwaway session, so parallel calls to one
 `npx` server rarely pay a fresh spawn. Governed calls
@@ -255,7 +258,7 @@ an unmanaged Legacy server).
     through the row's `secret_ref`; no value is copied into SQLite or a log.
   - Sessions already running keep what they started with until they restart.
 - The per-workspace `otto` server switch (Settings' "Connections MCP") is
-  **Give sessions … Otto's read-only tools** on the Tools page (§3.2); there is one copy.
+  **Sessions here → Give sessions … Otto's read-only tools** in Access (§3.2); there is one copy.
 
 **Upgrading.** Every row used to be `managed`, so a stdio server without an
 Enforced access policy (one added under Settings before access policies) ran
@@ -340,11 +343,20 @@ or change them. A server shared into the workspace you are in shows a
 
 ### 3.2 Enable the outward Otto MCP server
 
-At `#/mcp`, use **Attach to sessions in _workspace_** to control whether newly
-started sessions in that workspace receive Otto's built-in MCP server. Toggle
-**Expose to external clients** and choose which `otto.*` tools external clients may
-use from the **Otto tools** catalog on the Tools page — one row per feature category, collapsed, searchable and windowed; each tool says Off · Allowed · Asks first · Runs without asking, grouped by feature
-category with per-group **All/None**.
+At `#/mcp/access`, under **For every tool**, use **Sessions here** to control whether
+newly started sessions in that workspace receive Otto's built-in MCP server, and
+**Outside clients** to let external clients in. The table chooses which `otto.*` tools
+agents may use: one line per tool with its switch, **When an agent calls it** and
+**Why**. The categories beside it narrow the list, the search looks in all of them,
+and **Turn on all** / **Turn off all** change what is listed after one confirmation.
+
+The two answers are computed from the rules in force, never from the tool's name:
+the server's approval default, the tool's risk, every auto-approve rule that covers
+it, and the access tokens that skip approval (only while outside clients are let in).
+For example **Runs · Read-only**, **Asks you · Default**, **Always asks you · Can’t be
+undone**, **Runs for 1 session · Rule: Release check**, or **Asks you · Default · 2
+tokens skip it**. A registered server's tool says the same on that server's page, as
+decided by the pipeline of §2 (`when_called`, CP8).
 
 Session tools come from the inward `ottod mcp-tools` catalog, which **also** offers
 every tool enabled here that it doesn't serve natively (e.g. `otto_create_pr`),
@@ -362,10 +374,11 @@ names **what** and **where**:
 | **What** | one mutating tool (`create_pr`), or every mutating tool of a catalog **category** (`Git`, `Issues`, `Sessions`, `Message Brokers`, …) — a category rule also covers tools added to it later |
 | **Where** | **Everywhere** (global) · **one workspace** (the workspace the call lands in — for git tools, the repo's workspace) · **one agent session** (a PTY session or a structured thread, only for its own credential, deleted with the session) |
 
-Manage rules in **MCP → Tools → Auto-approve** (**New rule**; on/off switch and
-delete per rule) — MCP Admin, signed in as a person: an agent session's own credential
-(or any MCP token) is refused, so an agent can never auto-approve its own calls. The **Otto tools** catalog shows the effect: **Scoped rules** means the call must match a workspace, session or argument filter.
-**Details** shows the name, scope and exact arguments for each rule beside the separate all-workspaces switch. Select a rule to inspect it. Use its **Audit** button to view calls covered by that rule, then **Back to tools** to return to the same search.
+Manage rules beside the tool they affect: select it in **MCP → Access**, then **Add a
+rule**, or **Edit rule** on a card (on/off, name, note, delete). **Rules** above the
+table lists every rule (**New rule**; on/off switch and delete per rule) — MCP Admin, signed in as a person: an agent session's own credential
+(or any MCP token) is refused, so an agent can never auto-approve its own calls. The tool's line shows the effect: **Runs for 1 session**, **Runs in 2 workspaces** or **Runs for some calls** (an argument filter).
+The tool's pane shows where each rule holds and its exact arguments beside the separate **Run without asking in all workspaces** switch; its **⋯ → What it does** adds the tool's description. In the rules list, **Audit** shows the calls a rule covered, then **Back to tools** returns to the same search.
 A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a global category rule).
 
 - **Off by default.** No rule ⇒ the call is gated exactly as before.
@@ -393,7 +406,7 @@ A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a glob
 - **Slack identity matters.** Agent posts and reactions as the bot can match a rule.
   Agent calls acting as you (`as=user` or `as=me`) ask by default, even when the bot
   runs without asking. Bot rules never grant personal access. A Slack tool's
-  **Details** has one switch for each sender.
+  pane has one switch for each sender.
   - **As the bot: send without asking** covers the workspace's Slack bot.
   - **As you: send without asking** covers every channel and direct message, from every
     Otto workspace, for your own connected Slack account. It is off by default. Only you
@@ -406,13 +419,13 @@ A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a glob
     Otto workspace, including future replies there.
 
   The tool's state names who still asks, for example **Bot won’t ask · posts as you still
-  ask**. It says **Runs without asking** only when both are covered. File uploads
+  ask**. It says **Runs** only when both are covered. File uploads
   (`slack_upload_file`) and `slack_mark_unread` always ask. A personal agent's own rules
   and allowed Slack workspaces still apply, and so do read-only sessions and token scopes.
   A message that starts with a link or path to a sharing, password or members page counts as a
   sensitive action and still asks, for the bot too. Disconnecting the Slack account stops
   the calls, but the permission stays until you turn it off.
-  To check either sender, open the Slack tool's **Details → Check Slack approval rules**.
+  To check either sender, open the Slack tool's pane → **Check Slack approval rules**.
   Choose the sender, channel and optional session, then **Check policy**. This can read
   Slack's directory but sends no message and creates no approval or rule.
   Exact rules distinguish an omitted sender from `as=bot`, and `daily` from `#daily`.
@@ -424,13 +437,13 @@ A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a glob
 Upgrading: migration 0146 turned each tool of the old per-tool **Ask before each
 call** switch (`mcp_approval_exempt_tools`) into a global per-tool rule (keeping an
 irreversible one — it was an explicit per-tool choice). Policies and per-tool server
-rules (§7, **Servers → Tools**) govern registered external servers only; they never
+rules (§7, on the server's page) govern registered external servers only; they never
 re-impose an approval on an `otto.*` tool, and auto-approve rules never lift a gate on
 an external server's tool (use that tool's **Require approval** switch and risk label
 there — a `dangerous` external tool stays gated while `mcp_require_approval_dangerous`
 is on).
 
-Open **Connect an external client** to see
+Open **MCP → Connections → Connect a client** to see
 the HTTP URL, install commands, network-access controls, and **Access tokens**. A new
 restricted `kind='mcp'` token is shown **once**; only its 12-character prefix is shown
 thereafter. The disclosure includes this install snippet for an external agent's
@@ -457,7 +470,7 @@ sessions calling with their per-session token): they reach every tool turned on 
 
 ### 3.2.1 Reach it over HTTP, not only locally — the Streamable-HTTP transport
 
-In **MCP → Tools → Connect an external client → Connection troubleshooting**,
+In **MCP → Connections → Connect a client → Connection troubleshooting**,
 select the client transport and the message you saw. For a client on another
 Mac, `localhost` and `127.0.0.1` refer to that other Mac. Use the active HTTPS
 address shown by **Daemon settings** on the Otto host. A direct HTTP client
@@ -503,7 +516,7 @@ claude mcp add --transport http otto http://127.0.0.1:7700/api/v1/mcp/http \
   self-signed TLS cert) it works for **remote** clients at
   `https://<host>:<port>/api/v1/mcp/http` — *MCP over HTTP, not only locally*.
 
-The **Connect an external client** disclosure surfaces the loopback URL and an
+**Connections → Connect a client** surfaces the loopback URL and an
 advanced **Allow network access** toggle (it writes the `network_listener` setting;
 a daemon restart applies it). A
 `kind='mcp'` token is route-confined by the feature guard to `/mcp/http` (+ the legacy
@@ -529,7 +542,7 @@ shows tools the scope permits (a read-only token never even sees a mutating tool
 *before* the global-enable and approval gates. The scope can never *widen* access — it
 is always intersected with the server's enabled set and the owner's RBAC.
 
-Manage tokens under **Tools → Connect an external client → Access tokens**, or
+Manage tokens under **Connections → Connect a client → Access tokens**, or
 over the API (`mcp:admin`):
 
 ```
@@ -943,8 +956,8 @@ for every write, on every connection.
 ## 6. Tool discovery & risk labeling
 
 On **Discover**, Otto runs `initialize` + `tools/list` and labels each tool
-(`risk.rs`). Expand a server in **External servers** to see **Tool, Risk, Injection,
-Enabled, Approval, Override risk**, plus a progressively disclosed **dry-run/invoke
+(`risk.rs`). Open a server in **Connections** to see **Tool, Risk, Injection,
+Enabled, Approval, Override risk** and what a call leads to, plus a progressively disclosed **dry-run/invoke
 tester** (run a tool with JSON args, toggle **Dry run**, see the governed decision).
 
 - **Risk label** (`read` / `write` / `dangerous`) — from MCP `toolAnnotations` when
@@ -975,8 +988,8 @@ tester** (run a tool with JSON args, toggle **Dry run**, see the governed decisi
 
 ## 7. Policy-as-code
 
-The **Rules** drawer in External servers manages `mcp_policies` rules (global +
-per-workspace), with **Export** / **Import** of the full ruleset as one JSON document
+The **Policies** button in Connections opens every `mcp_policies` rule (global +
+per-workspace; a server's page shows those that can decide a call to it), with **Export** / **Import** of the full ruleset as one JSON document
 and a **Preview decision** evaluator. Columns: **Name, Scope, Prio, Effect, Match,
 On**. Each rule is a `match` object + an `effect` (`allow` / `deny` /
 `require_approval` / `require_dry_run`).
@@ -998,14 +1011,17 @@ global rules) are cleared; other workspaces keep their rules, and a failure leav
 the old ruleset untouched.
 
 All policy **mutations** (create/update/delete/import) require **MCP Admin**; export
-and evaluate are read-only (View).
+and evaluate are read-only (View). **Preview decision** shows the final verdict and
+each stage. Its auto-approve stage is always skipped for a registered server, as in a
+real call: auto-approve rules cover only Otto's own tools.
 
 ---
 
 ## 8. Approvals, audit & stats
 
-- **Approvals** (`mcp_approvals`) — the first panel in **Activity** is the queue for
-  dangerous-tool calls and `otto.ask_human_approval` requests. Each card shows the
+- **Approvals** (`mcp_approvals`) — the first part of **Requests** is the queue for
+  dangerous-tool calls and `otto.ask_human_approval` requests. Each card says
+  the decision in words and shows, under **Raw arguments**, the
   **redacted** args (never full/secret values), a risk pill, and **Approve** / **Deny**
   with an optional note; a *"Show decided too"* toggle reveals history. A decision
   requires **MCP Admin**, and the repo enforces **approver ≠ requester** (separation
@@ -1022,7 +1038,7 @@ and evaluate are read-only (View).
   auto-approve rule form prefilled with that tool and the requesting session (else
   the call's workspace); **Create rule & approve** saves the rule and approves this
   request. Irreversible tools still need the form's second toggle.
-- **Audit** (`mcp_call_log`) — the second **Activity** panel is the ledger of **every**
+- **Audit** (`mcp_call_log`) — **History**, under the queue, is the ledger of **every**
   governed call (UI tester, gateway, inbound `otto.*`, outbound downstream). Its
   server / tool / decision filters are collapsed by default. The **Log** view shows
   **Time, Server, Tool, Decision, Dir, OK, Latency, Bytes**. Args and error text are
@@ -1116,7 +1132,7 @@ candidates. When the daemon cannot be reached at all the reference is passed
 through untouched, so the call's own checks report the real problem.
 
 **Control-plane parity.** The inward server *also* mirrors the operator's
-MCP → Otto server checklist: every `otto.*` tool enabled there (`GET /mcp/otto-server`)
+MCP → Access list: every `otto.*` tool enabled there (`GET /mcp/otto-server`)
 that the inward server does not already serve natively is advertised under the
 stdio naming (`otto.create_pr` → `otto_create_pr`, `otto.open_pr_draft` →
 `otto_open_pr_draft`, `otto.run_workflow` → `otto_run_workflow`, …) and each
@@ -1190,7 +1206,7 @@ They do not use this watcher.
 
 ### Recover a local MCP connection
 
-In **MCP → Tools → Connect an external client → Connection troubleshooting**,
+In **MCP → Connections → Connect a client → Connection troubleshooting**,
 choose **Local stdio bridge** if the client starts a helper to reach Otto
 on the same Mac. Check the affected client before
 changing anything. A successful catalog read in Otto only describes Otto's
@@ -1201,7 +1217,7 @@ own view. A timeout or a missing tool alone cannot tell you the helper exited.
 | Otto is updating or unavailable, and the helper is still running | Leave the client open. When Otto is ready, check the connection and tool list in the client. An updated session helper can retry catalog reads. |
 | Tools are listed but the connection failed | The list can be cached. Check the connection in the affected thread. A different client can have its own working helper. |
 | The client reports that the helper exited or its standard stream ended (EOF) | Choose **Bridge closed after update**. The client that launched the helper needs to start a fresh one. Refreshing the catalog cannot reopen a closed pipe. |
-| A tool was in progress when the connection failed | Check **Activity** and the destination for its outcome before deciding whether to repeat it. Reconnecting cannot establish whether the action completed. |
+| A tool was in progress when the connection failed | Check **Requests** and the destination for its outcome before deciding whether to repeat it. Reconnecting cannot establish whether the action completed. |
 
 #### Helper exited or its stream closed
 
@@ -1332,11 +1348,11 @@ reads can change the totals. Display filters and grouping leave them unchanged.
 
 1. In IDE → Security, open **Saved views → Compare CI policies**.
    The line below the earlier report selector shows the current totals.
-2. With **MCP Control Plane → View**, expand **Compare these counts with MCP**.
+2. With **MCP → View**, expand **Compare these counts with MCP**.
    This is a local preview. Choose **Show report IDs** to reveal the current
    report’s `project_id` and `scan_id`, even if you selected an earlier
    comparison. Choose **Hide report IDs** before sharing a screenshot.
-3. Check **MCP → Tools → Otto tools** for `otto.security_review_status`.
+3. Check **MCP → Access** for `otto.security_review_status`.
    From your MCP client, call that tool with the two displayed arguments.
    Compare the result’s content with the preview. Only this step calls MCP.
    A workspace-pinned client can use the export workflow below instead.
@@ -1593,7 +1609,7 @@ applies.
 **A tool call returns `pending_approval`.** It hit the risk/approval gate (a
 `dangerous` tool with approval on, a `require_approval` policy, or a per-tool
 require-approval) and nobody answered within 5 minutes. From a thread the card
-waits in the thread's attention dock (and in **Activity → Approvals** / the
+waits in the thread's attention dock (and in **MCP → Requests** / the
 Triage bar); answered in time, the agent's call runs on it. Answered later,
 re-invoke — the approval is **single-use** and bound to the exact arguments, so
 changing the args invalidates it.
@@ -1615,8 +1631,8 @@ stored profile while the default is Full.
 
 **`otto_create_pr` still asks for approval although I enabled it.** Enabling a
 mutating `otto.*` tool only makes it callable; the per-call approval is a separate,
-opt-in setting. Turn on **Auto-approve everywhere** under that tool, or add a rule in
-**MCP → Otto server → Auto-approve** for the `Git` category or just this workspace /
+opt-in setting. Select it in **MCP → Access** and turn on **Run without asking in all
+workspaces**, or add a rule there for the `Git` category or just this workspace /
 session (MCP Admin). Calls stay audited (`auto_approved`). If it still asks, a
 workspace rule only covers calls landing in that workspace (for PRs, the repo's
 workspace), a session rule only that session's own calls, and `merge_pr` is
@@ -1648,7 +1664,7 @@ swarm tasks, improvement-edit actions): use a token without a workspace pin for
 those. Everything else is checked against the target's real workspace.
 
 **New tools don't appear for an external client.** An install that saved its
-MCP → Otto server checklist keeps that list — tick the new tools
+MCP → Access list keeps it — tick the new tools
 (`list_workspaces`, `list_issue_accounts`, …) there. Otto's own sessions have
 native twins of the discovery tools regardless.
 
@@ -1662,8 +1678,8 @@ off? Does a **policy** deny it? The **Audit** row's `decision_reason` names the 
 `ottod mcp-server` forwards to the invoke route), not by calling other API routes
 directly.
 
-**The outward server "isn't there".** It is **off by default** — enable it in **Otto
-server**, open **Connect an external client**, mint a token, paste the snippet into
+**The outward server "isn't there".** It is **off by default** — enable it in **MCP →
+Access → Outside clients**, open **Connections → Connect a client**, mint a token, paste the snippet into
 the external agent's `.mcp.json`, and confirm `OTTO_API_TOKEN` is set and
 `OTTO_MCP_BASE` (if used) points at the daemon. A disabled server returns `denied` to
 every invoke from an outside client (Otto's own sessions keep the enabled tools).
