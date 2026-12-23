@@ -24,6 +24,8 @@ mod permission;
 mod repositories;
 #[path = "factory_queue/safety.rs"]
 mod safety;
+#[path = "factory_queue/upgrade.rs"]
+mod upgrade;
 #[path = "factory_queue/waits.rs"]
 mod waits;
 
@@ -167,6 +169,9 @@ fn build(turn: &FlowTurn, second: Second) -> Value {
     if second == Second::None {
         return small(turn);
     }
+    // A run that may add repositories works beside its checkouts.
+    let own = turn.cwd.join("app");
+    let own = if own.is_dir() { own } else { turn.cwd.clone() };
     match turn.role {
         AgentRole::Planner if turn.label.contains("list") || has("owned_files") => json!({
         "checklist": [{"title": "It works"}],
@@ -181,14 +186,14 @@ fn build(turn: &FlowTurn, second: Second) -> Value {
             if second != Second::Works {
                 return Value::Null;
             }
-            std::fs::write(turn.cwd.join("second.txt"), "2\n").unwrap();
+            std::fs::write(own.join("second.txt"), "2\n").unwrap();
             json!({"summary": "done"})
         }
         AgentRole::Implementer => {
-            std::fs::write(turn.cwd.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
-            std::fs::write(turn.cwd.join("new.txt"), "a\nb\n").unwrap();
-            std::fs::remove_file(turn.cwd.join("gone.txt")).unwrap();
-            std::fs::rename(turn.cwd.join("old.txt"), turn.cwd.join("moved.txt")).unwrap();
+            std::fs::write(own.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
+            std::fs::write(own.join("new.txt"), "a\nb\n").unwrap();
+            std::fs::remove_file(own.join("gone.txt")).unwrap();
+            std::fs::rename(own.join("old.txt"), own.join("moved.txt")).unwrap();
             json!({"summary": "done"})
         }
         AgentRole::Skeptic if has("Independently validate") => {
@@ -327,6 +332,31 @@ impl Host {
         home();
         let dir = temp.path().canonicalize().unwrap();
         let pool = otto_state::open(&dir.join("f.db")).await.unwrap();
+        let owner = otto_state::UsersRepo::new(pool.clone())
+            .create("owner", "x", "Owner", true)
+            .await
+            .unwrap();
+        git_repo(&dir.join("ws/app"));
+        let ws = otto_state::WorkspacesRepo::new(pool.clone())
+            .create("Factory", dir.join("ws").to_str().unwrap(), &owner.id)
+            .await
+            .unwrap();
+        let repo = register(&pool, &ws.id, &dir.join("ws/app")).await;
+        let (host, flows) = Self::over(temp, pool, owner, ws, repo).await;
+        flows.spawn_recover_stale_runs();
+        host
+    }
+
+    /// The daemon over a database that has its owner, workspace and
+    /// repository, not recovered yet.
+    async fn over(
+        temp: tempfile::TempDir,
+        pool: DbPool,
+        owner: User,
+        ws: Workspace,
+        repo: Repo,
+    ) -> (Self, Arc<FlowsService>) {
+        let dir = temp.path().canonicalize().unwrap();
         let agent = Arc::new(Agent {
             permits: Semaphore::new(0),
             turns: Mutex::default(),
@@ -342,22 +372,11 @@ impl Host {
             answers: Mutex::default(),
         });
         let (base, flows, server) = serve(&pool, &dir, &agent).await;
-        flows.spawn_recover_stale_runs();
-        let owner = otto_state::UsersRepo::new(pool.clone())
-            .create("owner", "x", "Owner", true)
-            .await
-            .unwrap();
-        git_repo(&dir.join("ws/app"));
-        let ws = otto_state::WorkspacesRepo::new(pool.clone())
-            .create("Factory", dir.join("ws").to_str().unwrap(), &owner.id)
-            .await
-            .unwrap();
-        let repo = register(&pool, &ws.id, &dir.join("ws/app")).await;
         let me = otto_rbac::AuthRepo::new(pool.clone())
             .issue(&owner.id)
             .await
             .unwrap();
-        Self {
+        let host = Self {
             base,
             http: reqwest::Client::new(),
             pool,
@@ -369,7 +388,8 @@ impl Host {
             server,
             dir,
             _temp: temp,
-        }
+        };
+        (host, flows)
     }
 
     async fn send(&self, who: &str, method: Method, path: &str, body: Value) -> (u16, Value) {
