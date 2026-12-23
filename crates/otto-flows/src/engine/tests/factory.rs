@@ -358,7 +358,7 @@ async fn five_passes_keep_all_hundred_candidates_through_planning_review_and_han
             let slice = slice.parse::<usize>().unwrap();
             if pass > 1 {
                 assert!(t.prompt.contains("refuted"));
-                assert!(t.prompt.contains("needs 100 more"));
+                assert!(t.prompt.contains("at least 100 more"));
                 let prior_start = (pass - 2) * 20;
                 assert!(t.prompt.contains(&format!("route{prior_start}.ts")));
             }
