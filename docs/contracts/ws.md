@@ -2381,10 +2381,11 @@ workspace with the Agents View grant. A client can subscribe to that topic and m
 the full changed row for `step`, `task`, `question`, `finding`, `agent` and
 `check` (a `ThreadFlowCheck`).
 The example abbreviates the task row. The `run` payload is a lean header: the
-`ThreadFlowRun` without `prompt`, `config`, `context_digest`,
+`ThreadFlowRun` without `prompt`, `permissions`, `config`, `context_digest`,
 `summary_markdown`, `comparison` and `metrics` (status, current step, error,
-timestamps, `directions` and `review_scores` stay); when `prompt`, `config` or `context_digest`
-changed it carries `"_clipped": true`, so clients refetch the snapshot. The `metrics` payload is `FlowRunMetrics`. The `summary`
+timestamps, `directions` and `review_scores` stay); when `prompt`, `permissions`, `config` or
+`context_digest` changed it carries `"_clipped": true`, so clients refetch the snapshot. No event
+carries the command of a permission request: the snapshot shows it to those who may read it. The `metrics` payload is `FlowRunMetrics`. The `summary`
 payload is
 `{summary_markdown: string | null, comparison: ComparisonMetric[] | null}`.
 The `run` header carries `outcome` (a stopped run's deterministic result, see

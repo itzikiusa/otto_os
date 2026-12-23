@@ -201,10 +201,11 @@ struct Run {
     svc: Arc<FlowsService>,
     fs: tempfile::TempDir,
     id: Id,
+    events: tokio::sync::broadcast::Receiver<Event>,
 }
 
 async fn run(executor: &Arc<Asking>, delegate: bool) -> Run {
-    let (svc, _, fs) = setup(executor.clone()).await;
+    let (svc, events, fs) = setup(executor.clone()).await;
     let repo = repos_at(fs.path(), &["app"]).await.remove(0);
     std::fs::create_dir(repo.join("dist")).unwrap();
     std::fs::write(repo.join("dist/old.js"), "12345").unwrap();
@@ -217,7 +218,12 @@ async fn run(executor: &Arc<Asking>, delegate: bool) -> Run {
     ];
     let patch = json!({"delegate_questions_to_ai": delegate, "planner_picks_repos": false});
     let id = started(&svc, &repo, steps, patch, Default::default()).await;
-    Run { svc, fs, id }
+    Run {
+        svc,
+        fs,
+        id,
+        events,
+    }
 }
 
 impl Run {
@@ -628,6 +634,7 @@ async fn a_restart_drops_the_pending_request_and_the_worker_asks_again() {
         svc: before,
         fs,
         id,
+        events: events.subscribe(),
     };
     let (_, first) = r.waiting().await;
     let after = service();
@@ -642,7 +649,12 @@ async fn a_restart_drops_the_pending_request_and_the_worker_asks_again() {
         panic!("a request of the time before the restart cannot be allowed");
     };
     // The first daemon's turn ends; the second one's asks again.
-    let Run { svc, fs, id } = r;
+    let Run {
+        svc,
+        fs,
+        id,
+        events,
+    } = r;
     for _ in 0..500 {
         if svc.jobs.lock().await.is_empty() {
             break;
@@ -656,10 +668,36 @@ async fn a_restart_drops_the_pending_request_and_the_worker_asks_again() {
         adopt_reply: false,
     };
     after.control(&id, resume).await.unwrap();
-    let r = Run { svc: after, fs, id };
+    let r = Run {
+        svc: after,
+        fs,
+        id,
+        events,
+    };
     let (_, second) = r.waiting().await;
     assert_ne!(second.id, first.id);
     r.answer(&second, false, None).await.unwrap();
     r.done().await;
     drop(r.fs);
+}
+
+/// Every viewer of the workspace gets the run's events, and the worker's
+/// thread is not theirs: an event says that the requests changed, never what
+/// they are.
+#[tokio::test]
+async fn an_event_never_carries_a_command() {
+    let executor = Asking::new(builder("git push origin main"), never);
+    let mut r = run(&executor, false).await;
+    let (_, row) = r.waiting().await;
+    r.answer(&row, false, None).await.unwrap();
+    r.done().await;
+    let mut refetch = false;
+    while let Ok(event) = r.events.try_recv() {
+        let Event::ThreadFlowUpdated { kind, payload, .. } = event else {
+            continue;
+        };
+        assert!(!payload.to_string().contains("git push"), "{payload}");
+        refetch |= kind == "run" && payload["_clipped"] == json!(true);
+    }
+    assert!(refetch, "clients read the request again");
 }

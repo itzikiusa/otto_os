@@ -773,6 +773,12 @@ pub struct ThreadFlowRun {
     pub permissions: Vec<FlowPermission>,
 }
 
+impl ThreadFlowRun {
+    pub fn hide_permissions(&mut self) {
+        self.permissions.iter_mut().for_each(FlowPermission::hide);
+    }
+}
+
 // `Deciding`: by the fixed check and an AI. `Waiting`: for a person.
 // `Withdrawn`: nobody decided (the agent stopped, or Otto restarted).
 words!(PermissionStatus {
@@ -836,6 +842,15 @@ impl FlowPermission {
     pub fn waited_ms(&self, now: DateTime<Utc>) -> u64 {
         let end = self.decided_at.unwrap_or(now);
         (end - self.asked_at).num_milliseconds().max(0) as u64
+    }
+
+    /// Keeps that an agent asked, and how it went: what a reader who may not
+    /// open its thread sees.
+    fn hide(&mut self) {
+        self.command.clear();
+        self.reason = None;
+        self.why.clear();
+        self.holds.clear();
     }
 
     pub(crate) fn settle(&mut self, status: PermissionStatus, by: Option<&str>, why: &str) {

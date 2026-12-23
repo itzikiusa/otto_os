@@ -62,7 +62,11 @@ pub fn permission_log(
                 _ => "Permission request withdrawn",
             };
             let waited = p.waited_ms(at) / 1000;
-            let mut text = format!("{verb}: {}", p.command);
+            // Blank for a reader who may not open the thread.
+            let mut text = match p.command.as_str() {
+                "" => verb.to_string(),
+                command => format!("{verb}: {command}"),
+            };
             for (label, value) in [
                 ("Asked by", Some(p.asked_by.as_str())),
                 ("Why its CLI asked", p.reason.as_deref()),

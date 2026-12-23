@@ -1109,7 +1109,9 @@ impl Stage<'_> {
                         waiting_input = true;
                         work.hold();
                         asked.push(ask.request.clone());
-                        let text = format!("Waits for permission: {}", ask.asked.shown);
+                        // Everyone who may see the run reads this line; the
+                        // command is on the request.
+                        let text = "Waits for permission to run a command".to_string();
                         let _ = to_decide.send(*ask);
                         (AgentStatus::WaitingInput, text)
                     }

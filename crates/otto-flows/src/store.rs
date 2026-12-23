@@ -506,15 +506,18 @@ impl Store {
                 header.comparison = before.run.comparison.clone();
                 if header != before.run {
                     let mut event = run_header(&after.run);
-                    // The header leaves out the request, configuration and
-                    // digest (a run's repositories): a change to one of them
-                    // reaches clients as a snapshot refetch.
+                    // The header leaves out the request, permission requests,
+                    // configuration and digest (a run's repositories): a
+                    // change to one of them reaches clients as a snapshot
+                    // refetch.
                     if (
                         &after.run.prompt,
+                        &after.run.permissions,
                         &after.run.config,
                         &after.run.context_digest,
                     ) != (
                         &before.run.prompt,
+                        &before.run.permissions,
                         &before.run.config,
                         &before.run.context_digest,
                     ) {
@@ -634,6 +637,8 @@ fn run_header(run: &ThreadFlowRun) -> Value {
     if let Value::Object(map) = &mut value {
         for key in [
             "prompt",
+            // Not every receiver may read the commands.
+            "permissions",
             "config",
             "context_digest",
             "summary_markdown",

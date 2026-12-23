@@ -235,7 +235,9 @@ fn a_waiting_permission_is_a_gate_with_the_whole_command_and_never_running() {
     let d = derive(&ItemFacts::default(), &s, &stored);
     assert_eq!(d.state, FactoryState::NeedsYou);
     assert!(d.waiting_on.unwrap().contains("permission"));
-    assert!(d.now.starts_with("Permission needed: rm -rf /w/dist"));
+    // The status and the history are for every reader: no command.
+    assert!(d.now.starts_with("Permission needed: "), "{}", d.now);
+    assert!(!d.now.contains("rm -rf"), "{}", d.now);
     // One answered in Otto's approvals has no answer here.
     s.run.permissions[0].elsewhere = true;
     let wanted = wanted_gates(&ItemFacts::default(), &s, &HashMap::new(), &HashSet::new());

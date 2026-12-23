@@ -255,7 +255,8 @@ pub fn wanted_gates(
             key: format!("permission:{}", p.id),
             stage: permission_stage(snap, p).unwrap_or(stage),
             kind: GateKind::Permission,
-            title: format!("Permission needed: {}", one_line(&p.command, 160)),
+            // The item's status and history repeat it, for every reader.
+            title: format!("Permission needed: {} asks to run a command", p.asked_by),
             body: permission_body(p),
             reference: Some(GateRef {
                 kind: "permission".into(),
@@ -625,11 +626,6 @@ pub fn reconcile(stored: &[StoredGate], wanted: &[WantedGate]) -> (Vec<WantedGat
         .map(|g| g.id.clone())
         .collect();
     (insert, expire)
-}
-
-fn one_line(text: &str, most: usize) -> String {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    clip(&words.join(" "), most)
 }
 
 /// The stage of the agent that asked.

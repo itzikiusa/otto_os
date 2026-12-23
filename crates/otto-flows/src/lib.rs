@@ -20,7 +20,7 @@ mod token_opt;
 pub mod types;
 mod watchdog;
 
-pub use api::{FlowRepo, FlowsCtx, api_router};
+pub use api::{FlowRepo, FlowsCtx, api_router, opens_threads};
 pub use engine::CheckHost;
 pub use engine::outcome::plain_reason;
 pub use executor::{FlowAgentExecutor, RuntimeFlowExecutor};

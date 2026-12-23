@@ -248,6 +248,33 @@ pub(crate) async fn run_access(
     Ok(wid)
 }
 
+/// Whether `user` may open the threads of `run`: the person it works for, a
+/// workspace admin or root, as for the threads themselves.
+pub async fn opens_threads(roles: &dyn RoleChecker, user: &User, run: &ThreadFlowRun) -> bool {
+    user.is_root
+        || run.created_by == user.id
+        || (roles.check(user, &run.workspace_id, WorkspaceRole::Admin))
+            .await
+            .is_ok()
+}
+
+/// `run` as `user` may read it: what an agent asked permission for is in its
+/// thread, so it is for whoever may open that.
+async fn shown(ctx: &dyn FlowsCtx, user: &User, run: &mut ThreadFlowRun) {
+    if !run.permissions.is_empty() && !opens_threads(&**ctx.roles(), user, run).await {
+        run.hide_permissions();
+    }
+}
+
+async fn shown_snapshot(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    mut snap: FlowRunSnapshot,
+) -> Json<FlowRunSnapshot> {
+    shown(ctx, user, &mut snap.run).await;
+    Json(snap)
+}
+
 async fn scoped_run_access(
     ctx: &dyn FlowsCtx,
     user: &User,
@@ -409,7 +436,11 @@ async fn list_runs(
 ) -> ApiResult<Json<Value>> {
     workspace(&*ctx, &user, auth.as_deref(), &wid, WorkspaceRole::Viewer).await?;
     ctx.flows().initialize().await?;
-    Ok(Json(json!({"runs":ctx.flows().store.runs(&wid, q).await?})))
+    let mut runs = ctx.flows().store.runs(&wid, q).await?;
+    for run in &mut runs {
+        shown(&*ctx, &user, run).await;
+    }
+    Ok(Json(json!({"runs": runs})))
 }
 
 async fn start(
@@ -590,7 +621,8 @@ async fn snapshot(
         scope.workspace_id.as_ref(),
     )
     .await?;
-    Ok(Json(ctx.flows().snapshot(&run).await?))
+    let snap = ctx.flows().snapshot(&run).await?;
+    Ok(shown_snapshot(&*ctx, &user, snap).await)
 }
 
 /// A signed-in person's own credential. Steering a run and settling what it
@@ -625,7 +657,8 @@ async fn direct(
     )
     .await?;
     person_only(auth.as_deref(), "redirect a flow")?;
-    Ok(Json(ctx.flows().direct(&run, &user.id, req).await?))
+    let snap = ctx.flows().direct(&run, &user.id, req).await?;
+    Ok(shown_snapshot(&*ctx, &user, snap).await)
 }
 
 async fn control(
@@ -650,7 +683,8 @@ async fn control(
         let stored = ctx.flows().store.run(&run).await?;
         resume_scope(ctx.flows(), &stored).await?;
     }
-    Ok(Json(ctx.flows().control(&run, req).await?))
+    let snap = ctx.flows().control(&run, req).await?;
+    Ok(shown_snapshot(&*ctx, &user, snap).await)
 }
 
 async fn answer(

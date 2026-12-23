@@ -5,10 +5,7 @@
 
 use std::sync::Arc;
 
-use otto_core::{
-    Error, Result,
-    domain::{User, WorkspaceRole},
-};
+use otto_core::{Error, Result, domain::User};
 use otto_flows::types::*;
 
 use crate::machine::Mark;
@@ -138,18 +135,14 @@ impl Factory {
             }
             (GateKind::Permission, a @ ("allow" | "deny" | "deny_note")) => {
                 let run = run_of(item)?;
-                let owner = flows.snapshot(run).await?.run.created_by;
+                let asks = flows.snapshot(run).await?.run;
                 // As in the thread itself: its owner or a workspace admin.
-                if owner != user.id && !user.is_root {
-                    let roles = self.ctx.flows_ctx().roles().clone();
-                    let admin = WorkspaceRole::Admin;
-                    if roles.check(user, &item.workspace_id, admin).await.is_err() {
-                        return Err(Error::Forbidden(
-                            "only the person the run works for or a workspace admin can answer \
-                             a permission request"
-                                .into(),
-                        ));
-                    }
+                if !otto_flows::opens_threads(&**self.ctx.flows_ctx().roles(), user, &asks).await {
+                    return Err(Error::Forbidden(
+                        "only the person the run works for or a workspace admin can answer \
+                         a permission request"
+                            .into(),
+                    ));
                 }
                 let said = answer.as_deref().or(note.as_deref());
                 flows

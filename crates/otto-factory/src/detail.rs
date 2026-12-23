@@ -86,6 +86,10 @@ fn flow_name(item: &ItemRow, view: &QueueView) -> Option<String> {
         .cloned()
 }
 
+/// A permission gate's text for a reader who may not open the thread.
+const HIDDEN_REQUEST: &str =
+    "What it asks is shown to the person the run works for and to workspace admins.";
+
 impl Factory {
     /// The list row; `view` is its workspace's queue.
     pub(crate) fn summary(&self, item: &ItemRow, view: &QueueView) -> FactoryItemSummary {
@@ -227,10 +231,25 @@ impl Factory {
         }
     }
 
-    pub async fn detail(&self, item: &ItemRow) -> Result<FactoryItemDetail> {
-        let snap = self.snapshot(item).await?;
+    /// The item as `reader` may see it: a permission request's command is
+    /// for whoever may open the thread that asks.
+    pub async fn detail(&self, item: &ItemRow, reader: &User) -> Result<FactoryItemDetail> {
+        let mut snap = self.snapshot(item).await?;
+        let roles = self.ctx.flows_ctx().roles().clone();
+        let opens = match &snap {
+            Some(s) => otto_flows::opens_threads(&*roles, reader, &s.run).await,
+            None => false,
+        };
+        if let Some(snap) = snap.as_mut().filter(|_| !opens) {
+            snap.run.hide_permissions();
+        }
         let pull_request = self.pull_request_ready(item, snap.as_ref()).await?;
-        let gates = self.store.gates(&item.id).await?;
+        let mut gates = self.store.gates(&item.id).await?;
+        for g in gates.iter_mut().filter(|_| !opens) {
+            if g.gate.kind == GateKind::Permission {
+                g.gate.body = HIDDEN_REQUEST.into();
+            }
+        }
         let mut marks = self.store.marks(&item.id).await?;
         if let Some(snap) = &snap {
             marks = mapping::decisions(snap, marks);

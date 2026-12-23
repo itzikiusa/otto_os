@@ -1,7 +1,9 @@
 // The permission requests of a Thread Flow run (docs/contracts/api.md "Thread Flows").
 import type { Id } from './core';
 
-/** A command an agent's CLI would not run without permission. Allowed means once: this request only. */
+/** A command an agent's CLI would not run without permission. Allowed means once: this request only.
+ *  For a reader who may not open the run's threads (not the person it works for, a workspace admin
+ *  or root) `command` and `why` are '', `reason` is null and `holds` is []. */
 export interface FlowPermission {
   id: Id;
   request_id: Id;
