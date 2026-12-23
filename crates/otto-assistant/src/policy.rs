@@ -375,6 +375,48 @@ pub fn decide(read_only: bool, rules: &[AgentRule], bare: &str, args: &Value) ->
     AgentGate::Pass
 }
 
+/// The most rows a fact collector may read from a table.
+const COLLECTOR_ROWS: u64 = 100;
+
+/// Why a fact collector may not run this query, which nobody watches and may
+/// reach production: it must not count, scan or lock a table, nor run a
+/// statement to explain it. The server's own schema views are free to read.
+pub fn collector_refuses(bare: &str, args: &Value) -> Option<String> {
+    if bare != "query_db_readonly" {
+        return None;
+    }
+    let statement = args.get("statement")?.as_str()?.to_lowercase();
+    let words: Vec<&str> = statement
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |word: &str| words.contains(&word);
+    let pair = |a: &str, b: &str| words.windows(2).any(|w| w == [a, b]);
+    let counts = (statement.split("count").skip(1)).any(|rest| rest.trim_start().starts_with('('));
+    let schema = ["information_schema", "performance_schema", "pg_catalog"];
+    let limit = (words.windows(2).rev())
+        .find(|w| w[0] == "limit")
+        .and_then(|w| w[1].parse::<u64>().ok());
+    let why = match words.first().copied()? {
+        "explain" | "describe" | "desc" if has("analyze") || has("analyse") => {
+            "EXPLAIN ANALYZE runs the statement; use EXPLAIN"
+        }
+        "select" | "with" if pair("for", "update") || pair("for", "share") || has("lock") => {
+            "it would lock rows"
+        }
+        "select" | "with" if schema.iter().any(|s| has(s)) || !has("from") => return None,
+        "select" | "with" if counts => "COUNT reads the whole table; use the estimated row count",
+        "select" | "with" if !has("where") => "it has no WHERE on an indexed column",
+        "select" | "with" if limit.is_none_or(|n| n > COLLECTOR_ROWS) => {
+            "it needs a LIMIT of 100 or less"
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "a fact collector may not run this query: {why}. If the answer needs more, list it under not_found"
+    ))
+}
+
 /// Is a session confined read-only? (`meta.read_only = true`, set by the
 /// personal-agents engine for proactive and read-only-schedule runs.)
 pub fn meta_is_read_only(meta: &Value) -> bool {
@@ -479,6 +521,8 @@ pub struct SessionBinding {
     pub agent_id: Option<String>,
     pub workspace_id: String,
     pub unattended: bool,
+    /// A fact collector of a flow: reads within [`collector_refuses`]' limits.
+    pub otto_reads: bool,
 }
 
 impl SessionBinding {
@@ -492,6 +536,7 @@ impl SessionBinding {
                 .map(str::to_string),
             workspace_id: session.workspace_id.to_string(),
             unattended: unattended_automation(&session.meta),
+            otto_reads: session.meta[otto_core::agent_runtime::OTTO_READS_META_KEY] == true,
         }
     }
 }

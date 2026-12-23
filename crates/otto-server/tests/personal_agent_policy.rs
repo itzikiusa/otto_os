@@ -518,6 +518,46 @@ fn pr_args(title: &str) -> Value {
            "source_branch": "fix/report", "target_branch": "main"})
 }
 
+/// A flow's fact collector (the meta its thread gets) reads and nothing else,
+/// whatever the person allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fact_collector_only_reads_and_never_asks_for_more() {
+    let d = boot(&["create_pr", "query_db", "query_db_readonly", "list_repos"]).await;
+    d.rule_for("create_pr").await;
+    let token = d
+        .agent_session(json!({
+            "flow_worker": true, "read_only": true, "project_settings": false,
+            "otto_reads": true,
+        }))
+        .await;
+    let sql = |statement: &str| json!({"connection_id": "c", "statement": statement});
+    for (tool, args, why) in [
+        ("create_pr", pr_args("Fix"), "read-only"),
+        ("query_db", sql("DELETE FROM t"), "read-only"),
+        (
+            "query_db_readonly",
+            sql("SELECT COUNT(*) FROM t"),
+            "fact collector",
+        ),
+    ] {
+        let env = d.invoke(&token, tool, args).await;
+        assert_eq!(env["decision"], "denied", "{env}");
+        assert_eq!(env["executed"], false, "{env}");
+        assert!(env["reason"].as_str().unwrap().contains(why), "{env}");
+    }
+    assert!(d.pending().await.is_empty(), "nothing waits for approval");
+    let env = d.invoke(&token, "list_repos", json!({})).await;
+    assert_ne!(env["decision"], "denied", "{env}");
+    let env = d
+        .invoke(
+            &token,
+            "query_db_readonly",
+            sql("SELECT a FROM t WHERE id = 1 LIMIT 1"),
+        )
+        .await;
+    assert!(!env.to_string().contains("fact collector"), "{env}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_session_is_refused_mutations_at_the_tool_and_http_layers() {
     let d = boot(&["create_pr", "comment_pr", "list_repos", "room_post"]).await;

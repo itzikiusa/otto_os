@@ -26,9 +26,10 @@ use serde_json::Value;
 use crate::state::ServerCtx;
 
 pub use otto_assistant::policy::{
-    bound_session, decide, derive_enforcement, meta_is_read_only, read_only_denies,
-    read_only_route_allowed_method, rule_verdict, sensitive_reason, session_binding,
-    session_read_only, unattended_automation, AgentGate, CallingAgent, SessionBinding,
+    bound_session, collector_refuses, decide, derive_enforcement, meta_is_read_only,
+    read_only_denies, read_only_route_allowed_method, rule_verdict, sensitive_reason,
+    session_binding, session_read_only, unattended_automation, AgentGate, CallingAgent,
+    SessionBinding,
 };
 
 /// Resolve the calling session (if the credential is session-bound) and the
@@ -95,6 +96,11 @@ pub async fn evaluate_with(
         None => Vec::new(),
     };
     let mut gate = decide(read_only, &rules, bare, args);
+    if binding.otto_reads && gate == AgentGate::Pass {
+        if let Some(why) = collector_refuses(bare, args) {
+            gate = AgentGate::Deny(why);
+        }
+    }
     // A scheduled-task / workflow session runs unattended on a schedule the
     // operator already configured (its results are delivered by the engine,
     // never through this gate): the sensitive-action gate would park it on an
@@ -145,6 +151,37 @@ mod tests {
             text: text.into(),
             enforce: derive_enforcement(text),
         }
+    }
+
+    #[test]
+    fn a_collector_reads_the_database_within_its_limits() {
+        let refused = |statement: &str| {
+            collector_refuses("query_db_readonly", &json!({"statement": statement})).is_some()
+        };
+        for statement in [
+            "SELECT * FROM t WHERE id = 1 LIMIT 100",
+            "select a from t where id in (select 1) limit 5",
+            "SELECT table_rows FROM information_schema.tables WHERE table_name = 't'",
+            "SELECT COUNT(*) FROM information_schema.partitions WHERE table_name = 't'",
+            "EXPLAIN SELECT * FROM t WHERE id = 1",
+            "SHOW CREATE TABLE t",
+            "SELECT @@version",
+            "SELECT count FROM t WHERE id = 1 LIMIT 1",
+        ] {
+            assert!(!refused(statement), "{statement}");
+        }
+        for statement in [
+            "SELECT * FROM t LIMIT 10",
+            "SELECT * FROM t WHERE id > 1",
+            "SELECT * FROM t WHERE id > 1 LIMIT 5000",
+            "SELECT COUNT(*) FROM t WHERE a = 1 LIMIT 1",
+            "select count (1) from t where a = 1 limit 1",
+            "EXPLAIN ANALYZE SELECT * FROM t WHERE id = 1",
+            "SELECT * FROM t WHERE id = 1 LIMIT 1 FOR UPDATE",
+        ] {
+            assert!(refused(statement), "{statement}");
+        }
+        assert!(collector_refuses("search_issues", &json!({"query": "x"})).is_none());
     }
 
     #[test]
