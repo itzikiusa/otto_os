@@ -157,6 +157,25 @@ async fn readers_of_the_same_code_start_as_copies_of_one_neutral_context() {
     assert!(began[1..].iter().all(|b| *b == AgentStart::Forked));
 }
 
+/// Asked again for its report, the reader answers from what it has read: a
+/// fresh agent would have read nothing, and nobody could start as its copy.
+#[tokio::test]
+async fn the_reader_of_a_shared_context_corrects_its_report_in_the_same_conversation() {
+    let lenses = ["correctness", "tests", "performance"];
+    let executor = Arc::new(Sized::new(90_000, |_, n| match n {
+        1 => json!("read, but no report"),
+        _ => json!({"summary": "read"}),
+    }));
+    let (calls, _) = reviewed(executor, &lenses).await;
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[1].role, AgentRole::Conductor);
+    assert!(calls[1].prompt.contains("FORMAT CORRECTION"));
+    assert_eq!(calls[1].thread.as_deref(), Some("worker-1"));
+    for turn in &calls[2..] {
+        assert_eq!(turn.copy_of.as_deref(), Some("worker-1"));
+    }
+}
+
 #[tokio::test]
 async fn a_shared_context_is_used_only_where_it_saves_something() {
     let read = |_: &FlowTurn, _| json!({"summary": "read"});

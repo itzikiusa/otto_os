@@ -1175,7 +1175,7 @@ impl Stage<'_> {
                     {
                         from = reuse::reusable_thread(&agent, &s.agents).into();
                     }
-                    let from = from.independent(job.role, &s.agents);
+                    let from = from.independent(&agent, &s.agents);
                     agent.began = Some(from.began());
                     // A copy gets a thread of its own once it runs.
                     let copy = match from {

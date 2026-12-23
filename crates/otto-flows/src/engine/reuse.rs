@@ -46,7 +46,9 @@ impl Origin {
 
     /// Whoever judges work never starts from the conversation that made it,
     /// nor the other way round: such a turn starts fresh, whatever asked for it.
-    pub(super) fn independent(self, role: AgentRole, history: &[ThreadFlowAgent]) -> Self {
+    /// In a shared context only its own reader goes on, asked again for its report.
+    pub(super) fn independent(self, who: &ThreadFlowAgent, history: &[ThreadFlowAgent]) -> Self {
+        let role = who.role;
         let made_by = |id: &Id| {
             let theirs = |a: &&ThreadFlowAgent| a.session_id.as_ref() == Some(id);
             history.iter().filter(theirs).collect::<Vec<_>>()
@@ -54,7 +56,7 @@ impl Origin {
         let ok = match &self {
             Self::Fresh => true,
             Self::Thread(id) => {
-                (made_by(id).iter()).all(|a| may_share(a.role, role) && !neutral(a))
+                (made_by(id).iter()).all(|a| may_share(a.role, role) && neutral(a) == neutral(who))
             }
             Self::Copy(id) => {
                 let made = made_by(id);
@@ -274,7 +276,7 @@ mod tests {
                 assert!(!may_share(judge, maker), "{maker:?} from {judge:?}");
                 let made = [agent(maker, "Build · task")];
                 for origin in [Origin::Thread("s".into()), Origin::Copy("s".into())] {
-                    let started = origin.independent(judge, &made);
+                    let started = origin.independent(&agent(judge, "Review"), &made);
                     assert_eq!(
                         started.began(),
                         AgentStart::Fresh,
@@ -291,13 +293,21 @@ mod tests {
     fn everybody_may_copy_neutral_facts_and_nothing_else() {
         let facts = [agent(AgentRole::Conductor, "Scan · shared-context")];
         for role in JUDGES.into_iter().chain(MAKERS) {
-            let copied = Origin::Copy("s".into()).independent(role, &facts);
+            let who = agent(role, "Review");
+            let copied = Origin::Copy("s".into()).independent(&who, &facts);
             assert_eq!(copied.began(), AgentStart::Forked);
             // It stays neutral: nobody goes on in it.
-            let went_on = Origin::Thread("s".into()).independent(role, &facts);
+            let went_on = Origin::Thread("s".into()).independent(&who, &facts);
             assert_eq!(went_on.began(), AgentStart::Fresh);
         }
-        let unknown = Origin::Copy("s".into()).independent(AgentRole::Scanner, &[]);
+        // Its own reader does, asked again; in another conversation it does not.
+        let asked_again = Origin::Thread("s".into()).independent(&facts[0], &facts);
+        assert_eq!(asked_again.began(), AgentStart::Continued);
+        let judged = [agent(AgentRole::Conductor, "Plan · decide")];
+        let elsewhere = Origin::Thread("s".into()).independent(&facts[0], &judged);
+        assert_eq!(elsewhere.began(), AgentStart::Fresh);
+        let who = agent(AgentRole::Scanner, "Scan");
+        let unknown = Origin::Copy("s".into()).independent(&who, &[]);
         assert_eq!(unknown.began(), AgentStart::Fresh);
     }
 
