@@ -1957,6 +1957,16 @@ async fn an_item_a_restart_paused_keeps_its_slot() {
     let why = "Otto restarted while it ran. Resume it to go on.";
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(told(&h).await, [(needs.to_string(), why.to_string())]);
+    // It waits for its person: a later restart does not take that over.
+    h.sql(CARRIED_ON_LONG_AGO, cut).await;
+    h.restart().await.spawn_recover_stale_runs();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let item = h.item(cut).await;
+    assert_eq!(
+        (&item["state"], said(&item)),
+        (&json!("paused"), 1),
+        "{item}"
+    );
     // A person carries it on and pauses it: that frees the slot.
     assert_eq!(h.control(cut, "resume").await.0, 200);
     h.until_state(cut, "running").await;
@@ -1986,6 +1996,10 @@ async fn an_item_a_restart_paused_keeps_its_slot() {
 /// A restart carried this item's run on a moment ago.
 const CARRIED_ON: &str = "UPDATE factory_items SET extras_json = json_set(extras_json,
      '$.carried_on_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) WHERE id = ?";
+
+/// The same, longer ago than two cuts in a row are apart.
+const CARRIED_ON_LONG_AGO: &str = "UPDATE factory_items SET extras_json =
+     json_set(extras_json, '$.carried_on_at', '2026-01-01T00:00:00Z') WHERE id = ?";
 
 /// What Otto does not carry on by itself after a restart, and why.
 #[tokio::test]
