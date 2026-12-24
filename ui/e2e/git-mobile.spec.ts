@@ -461,7 +461,7 @@ test('shell: repo tab strip + new-tab + sub-route nav + toolbar fit', async ({ p
     await expect(fetch).toBeInViewport();
     await page.keyboard.press('Escape');
   } else {
-    await expect(page.getByTestId('git-verbs-row').or(page.getByTestId('git-sync')).first()).toBeVisible();
+    await expect(page.getByTestId('git-verbs-row').or(page.locator('.git-bar [data-verb="fetch"]')).first()).toBeVisible();
   }
   await expectFitsWidth(page);
 });

@@ -49,7 +49,7 @@ test('Git keeps each destination and the branch list accessible beside Files', a
   await taskEvidence(page, 'history-after-files');
 });
 
-test('the uncommitted files stay one step from History without covering it after narrowing', async ({ page }) => {
+test('the uncommitted files open beside History, and in Changes once the pane is narrow', async ({ page }) => {
   await taskTheme(page);
   await page.setViewportSize({ width: 1360, height: 844 });
   await page.addInitScript(() => localStorage.setItem('otto_mock', '1'));
@@ -57,7 +57,6 @@ test('the uncommitted files stay one step from History without covering it after
   const views = page.locator('.git-views');
   const wip = page.locator('.gitpage .wip-row');
   await wip.click();
-  await expect(views.getByRole('tab', { name: /^Changes/ })).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('.wip-panel')).toBeVisible();
   await views.getByRole('tab', { name: 'Review' }).click();
   await expect(wip).toBeHidden();

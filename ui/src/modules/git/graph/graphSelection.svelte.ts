@@ -1,11 +1,11 @@
 // The git graph's selection (arch-1-09: split out of GraphView.svelte): the
-// selected commit, the deferred diff load behind the detail pane,
+// selected commit or WIP row, the deferred diff load behind the detail pane,
 // the first-parent "branch line" highlight, and the reveal that pages history
 // in, selects a ref's commit and scrolls it into view (sidebar rows, the
 // `gitBridge.focus` request and the `#/git/<repo>/graph/<branch>` deep link).
 
 import { tick, untrack } from 'svelte';
-import type { CommitInfo, RefBranch, RefTag, RefsResp, StashInfo } from '../../../lib/api/types';
+import type { CommitInfo, RefBranch, RefTag, RefsResp, RepoStatusResp, StashInfo } from '../../../lib/api/types';
 import { toasts } from '../../../lib/toast.svelte';
 import { router } from '../../../lib/router.svelte';
 import { gitBridge } from '../../../lib/diff/gitBridge.svelte';
@@ -15,6 +15,7 @@ import type { RefChip } from '../ref-menus';
 
 export interface GraphSelectionHost {
   readonly repoId: string;
+  readonly status: RepoStatusResp;
   /** The detail pane would cover the graph (a sheet: a phone, a narrow
    *  tablet): History doesn't land on it, and a ref picked in the Branches
    *  list only shows its commit on the graph (a tap on the row opens it). */
@@ -36,12 +37,12 @@ export interface GraphSelectionHost {
   chipsFor(c: CommitInfo): RefChip[];
   branchTipCommit(b: RefBranch): CommitInfo | null;
   scrollToCommit(sha: string): void;
-  /** Focus the commit row for `sha` (null: the uncommitted-files row) once it renders. */
+  /** Focus the commit row for `sha` (null: the WIP row) once it renders. */
   focusRow(sha: string | null): void;
   isHeadCommit(c: CommitInfo): boolean;
   /** Optional restored selection from GraphSnapshot. */
-  initialSelection?: { selectedSha?: string | null; summaryOnly?: boolean };
-  onselectionchange?: (state: { selectedSha: string | null; summaryOnly: boolean }) => void;
+  initialSelection?: { selectedSha?: string | null; wipSelected?: boolean; summaryOnly?: boolean };
+  onselectionchange?: (state: { selectedSha: string | null; wipSelected: boolean; summaryOnly: boolean }) => void;
 }
 
 export type GraphSelection = ReturnType<typeof createGraphSelection>;
@@ -63,10 +64,34 @@ export function createGraphSelection(h: GraphSelectionHost) {
   let summaryOnly = $state(false);
   let diffTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // ── WIP (working tree) row selection ──────────────────────────────────────
+  // GitKraken-style: a dirty working tree renders as a dashed row pinned above
+  // the graph; selecting it opens the staging/commit panel in the detail pane,
+  // beside the history. The Changes view shows the same files full width.
+  let wipSelected = $state(false);
   /** A compact branch jump or restored row stays marked without opening a sheet. */
   let quiet = $state(false);
-  /** The detail pane is open for the selected commit. */
-  const detailOpen = $derived(selectedSha !== null && !quiet);
+  /** The detail pane is open for EITHER a commit or the WIP row. */
+  const detailOpen = $derived((selectedSha !== null || wipSelected) && !quiet);
+
+  function selectWip(): void {
+    if (wipSelected && !quiet) clearSelection();
+    else openWip();
+  }
+  function openWip(markOnly = false): void {
+    revealSeq++;
+    quiet = markOnly;
+    summaryOnly = false;
+    wipSelected = true;
+    selectedSha = null;
+    selectedCommit = null;
+    cancelDiff();
+  }
+
+  // A commit (or an outside `git commit`) can leave the tree clean while the
+  // WIP panel is open — close it so the pane doesn't show a stale empty WIP.
+  const dirty = $derived(h.status.changes.length > 0);
+  $effect(() => { if (!dirty) wipSelected = false; });
 
   /** Select the checked-out commit (HEAD; the newest loaded one without it). */
   function selectHead(landing = false): void {
@@ -74,7 +99,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
     if (head && selectedSha !== head.sha) selectCommit(head, { landing });
   }
 
-  // After a commit in Changes: select it once the graph has it (the
+  // After a commit from the WIP panel: select it once the graph has it (the
   // next step — Create pull request — sits on the checked-out commit).
   let committedSha = $state<string | null>(null);
   $effect(() => {
@@ -84,18 +109,22 @@ export function createGraphSelection(h: GraphSelectionHost) {
     untrack(() => selectedSha !== c.sha && selectCommit(c));
   });
 
-  /** Open the detail on the checked-out commit (⌥⌘B on a closed pane). */
+  /** Open the detail on the work: the WIP row with uncommitted changes, else
+   *  the checked-out commit (⌥⌘B on a closed pane). */
   function reopen(): void {
-    selectHead();
+    if (h.status.changes.length > 0) openWip();
+    else selectHead();
   }
 
   // The cached selection may come from a much wider window. Wait for the
   // detail pane to choose inline vs sheet before restoring, as on first
   // landing. Never cover the tablet graph or replace a newer user action.
-  function restore(commit: CommitInfo): void {
+  function restore(commit?: CommitInfo): void {
     untrack(() => void tick().then(() => {
-      if (selectedSha || revealSeq) return;
-      selectCommit(commit, { quiet: h.phone || h.sheetOnOpen(), landing: h.initialSelection?.summaryOnly });
+      if (wipSelected || selectedSha || revealSeq) return;
+      const markOnly = h.phone || h.sheetOnOpen();
+      if (commit) selectCommit(commit, { quiet: markOnly, landing: h.initialSelection?.summaryOnly });
+      else if (dirty) openWip(markOnly);
     }));
   }
 
@@ -105,6 +134,11 @@ export function createGraphSelection(h: GraphSelectionHost) {
     if (landed) return;
     const init = h.initialSelection;
     if (init) {
+      if (init.wipSelected && dirty) {
+        landed = true;
+        restore();
+        return;
+      }
       if (init.selectedSha) {
         if (h.commitsLoading && !h.bySha.has(init.selectedSha)) return;
         landed = true;
@@ -112,22 +146,23 @@ export function createGraphSelection(h: GraphSelectionHost) {
         if (c) restore(c);
         return;
       }
-      if (init.selectedSha === null) {
+      if (init.selectedSha === null && init.wipSelected === false) {
         landed = true; // the reader deliberately closed the pane
         return;
       }
     }
     if (h.commitsLoading || h.commits.length === 0) return;
     landed = true;
-    // History always starts at HEAD. Never open a sheet over the graph on entry.
+    // History always starts at HEAD. Never open a sheet over the graph on
+    // entry. Explicit Changes / composer requests win, including on phones.
     untrack(() => void tick().then(() => {
-      if (selectedSha || revealSeq || h.phone || h.sheetOnOpen()) return;
+      if (wipSelected || selectedSha || revealSeq || h.phone || h.sheetOnOpen()) return;
       selectHead(true);
     }));
   });
 
   $effect(() => {
-    h.onselectionchange?.({ selectedSha, summaryOnly });
+    h.onselectionchange?.({ selectedSha, wipSelected, summaryOnly });
   });
 
   /** Select a commit (opens the detail, lights its spine). `deferDiff` holds the
@@ -143,6 +178,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
       return;
     }
     summaryOnly = !!opts.landing;
+    wipSelected = false;
     quiet = !!opts.quiet;
     selectedSha = commit.sha;
     selectedCommit = commit;
@@ -206,15 +242,16 @@ export function createGraphSelection(h: GraphSelectionHost) {
 
   function clearSelection(): void {
     revealSeq++;
+    wipSelected = false;
     quiet = false;
     selectedSha = null;
     selectedCommit = null;
     cancelDiff();
   }
 
-  /** The detail pane's close (✕, the phone's diff header): the control removes
-   *  itself, so focus moves to the commit row it described, never down to
-   *  <body>. */
+  /** The detail pane's close (✕, the phone's diff header, WIP's close): the
+   *  control removes itself, so focus moves to the row it described — the
+   *  commit row, or the WIP row — never down to <body>. */
   function closeDetail(): void {
     const sha = selectedSha;
     clearSelection();
@@ -382,10 +419,12 @@ export function createGraphSelection(h: GraphSelectionHost) {
     get diffSha() { return diffSha; },
     get summaryOnly() { return summaryOnly; },
     get diffHeld() { return diffHeld; },
+    get wipSelected() { return wipSelected; },
     get detailOpen() { return detailOpen; },
     get highlightSpine() { return highlightSpine; },
     get selectedBranch() { return selectedBranch; },
     get revealBusy() { return revealBusy; },
+    selectWip,
     reopen,
     /** A commit just made: select it once the graph has loaded it. */
     selectWhenLoaded(sha: string) { committedSha = sha; },

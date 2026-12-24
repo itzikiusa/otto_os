@@ -77,11 +77,4 @@ export const EXPECT: Record<VerbState, Record<'Fetch' | 'Pull' | 'Push' | 'Stash
   ahead: { Fetch: { enabled: true }, Pull: { enabled: true }, Push: { enabled: true, text: /↑\s*2/ }, Stash: { enabled: false }, Pop: { enabled: false } },
   behind: { Fetch: { enabled: true }, Pull: { enabled: true, text: /↓\s*3/ }, Push: { enabled: false }, Stash: { enabled: false }, Pop: { enabled: true, text: /2/ } },
 };
-/** The header's one sync button in each state: the next step and its count. */
-export const SYNC: Record<VerbState, { verb: 'fetch' | 'pull' | 'push'; text: RegExp }> = {
-  synced: { verb: 'fetch', text: /^\s*Fetch\s*$/ },
-  dirty: { verb: 'fetch', text: /^\s*Fetch\s*$/ },
-  ahead: { verb: 'push', text: /^\s*Push\s*2\s*$/ },
-  behind: { verb: 'pull', text: /^\s*Pull\s*3\s*$/ },
-};
 export const VERBS = ['Fetch', 'Pull', 'Push', 'Stash', 'Pop'] as const;

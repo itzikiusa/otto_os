@@ -1,12 +1,12 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
-import { EXPECT, SYNC, VERB_BRANCH, VERB_STATES, seedVerbRepos, type VerbState } from './git-header-verbs-fixture';
+import { EXPECT, VERB_BRANCH, VERB_STATES, seedVerbRepos, type VerbState } from './git-header-verbs-fixture';
 import { taskEvidence, taskTheme } from './task-evidence';
 import { execFileSync } from 'node:child_process';
 import { openView, pickCommit, pickSync, seedCardRepo, stubForge, remoteSubject } from './git-commit-card-fixture';
 import { expectFullyInViewport, expectNoHorizontalOverflow, openPage } from './helpers';
 
-// One sync button names the branch's next step and its arrow holds the rest;
-// the row under the header switches branch and view, and keeps New branch and Stash.
+// The header has the repositories; the row under it has the branch, the views
+// and every verb as its own button: Fetch, Pull, Push, New branch, Stash, Pop.
 
 test.use({ serviceWorkers: 'block' });
 const SHOTS = process.env.OTTO_E2E_SHOTS;
@@ -18,8 +18,8 @@ test.beforeAll(async () => {
 
 const header = (page: Page): Locator => page.locator('.git-header .ph-actions');
 const bar = (page: Page): Locator => page.locator('.git-bar');
-const sync = (page: Page): Locator => header(page).getByTestId('git-sync');
 const verb = (page: Page, name: string): Locator => bar(page).getByRole('button', { name: new RegExp(`^${name}\\b`) }).first();
+const NET = ['Fetch', 'Pull', 'Push'] as const;
 
 async function open(page: Page, state: VerbState, view = 'graph'): Promise<void> {
   // Every repo open as a tab (the strip a daily user has), this one active.
@@ -31,7 +31,7 @@ async function open(page: Page, state: VerbState, view = 'graph'): Promise<void>
   await expect(page.getByTestId('git-state')).toBeAttached({ timeout: 15_000 });
 }
 
-test('the sync button names the next step and every verb is enabled by state at 1440', async ({ page }) => {
+test('every verb is one click on the second row, enabled by state, at 1440', async ({ page }) => {
   test.setTimeout(120_000);
   await page.addInitScript(() => {
     window.addEventListener('error', (event) => {
@@ -43,29 +43,27 @@ test('the sync button names the next step and every verb is enabled by state at 
   for (const s of VERB_STATES) await open(page, s);
   for (const s of VERB_STATES) {
     await open(page, s);
-    // The label is the branch's own next step, and never cut to an icon.
-    const main = sync(page);
-    await expect(main, `${s}: next step`).toHaveText(SYNC[s].text, { timeout: 20_000 });
-    await expect(main).toHaveAttribute('data-verb', SYNC[s].verb);
-    await expect(main).toBeEnabled({ timeout: 15_000 });
-    await expect(header(page).locator('[data-verb]')).toHaveCount(1);
-    // Push is the accent only with something to push and nothing to commit.
-    if (s === 'ahead') await expect(main).toHaveClass(/primary/);
-    else await expect(main).not.toHaveClass(/primary/);
-    // The arrow holds every sync action, whichever one the button names.
+    // Each has its own button with its word and count; none is in the header.
     const menu = page.locator('.ctx-menu');
-    await header(page).getByRole('button', { name: 'Sync options', exact: true }).click();
-    const items = { Fetch: /^Fetch\b/, Pull: /^Pull(?! \()/, Push: /^Push\b/ };
-    for (const v of ['Fetch', 'Pull', 'Push'] as const) {
-      const item = menu.getByRole('menuitem', { name: items[v] });
-      await expect(item, `${s}: ${v} listed`).toHaveCount(1);
-      if (EXPECT[s][v].enabled) await expect(item, `${s}: ${v} enabled`).toBeEnabled();
+    for (const v of NET) {
+      const button = bar(page).locator(`[data-verb="${v.toLowerCase()}"]`);
+      const want = EXPECT[s][v];
+      await expect(button, `${s}: ${v}`).toHaveText(want.text ?? new RegExp(`^\\s*${v}\\s*$`), { timeout: 20_000 });
+      await expect(button).toContainText(v);
+      if (want.enabled) await expect(button, `${s}: ${v} enabled`).toBeEnabled({ timeout: 15_000 });
       else {
-        await expect(item, `${s}: ${v} disabled`).toBeDisabled();
-        await expect(item, `${s}: disabled ${v} says why`).toHaveAccessibleName(/Nothing to push/);
+        await expect(button, `${s}: ${v} disabled`).toBeDisabled();
+        await expect(button, `${s}: disabled ${v} says why`).toHaveAttribute('title', /Nothing to push/);
       }
     }
-    await page.keyboard.press('Escape');
+    await expect(header(page).locator('[data-verb]')).toHaveCount(0);
+    // Push is the accent only with something to push and nothing to commit.
+    const push = bar(page).locator('[data-verb="push"]');
+    if (s === 'ahead') await expect(push).toHaveClass(/primary/);
+    else await expect(push).not.toHaveClass(/primary/);
+    const popButton = verb(page, 'Pop');
+    if (EXPECT[s].Pop.enabled) await expect(popButton).toBeEnabled({ timeout: 15_000 });
+    else await expect(popButton).toBeDisabled();
     const stash = verb(page, 'Stash');
     await expect(stash).toBeVisible();
     if (EXPECT[s].Stash.enabled) await expect(stash, `${s}: Stash enabled`).toBeEnabled({ timeout: 15_000 });
@@ -88,16 +86,13 @@ test('the sync button names the next step and every verb is enabled by state at 
     expect(Math.round(second.height)).toBeLessThanOrEqual(46);
     const centers = await bar(page).locator('[data-verb]:visible, [role="tab"]:visible').evaluateAll(controls =>
       controls.map(control => { const b = control.getBoundingClientRect(); return b.y + b.height / 2; }));
-    expect(centers.length).toBeGreaterThanOrEqual(7);
+    expect(centers.length).toBeGreaterThanOrEqual(11);
     expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(1.5);
     await expect(bar(page).getByRole('button', { name: /^Switch branch/ })).toContainText(VERB_BRANCH);
     await page.locator('.git-header .ph-more').click();
     await expect(menu.getByRole('menuitemcheckbox', { name: 'Compact view' })).toHaveAttribute('aria-checked', 'true');
-    // What the page already shows is not repeated in ⋯; Pop, which it doesn't, is there.
-    await expect(menu.getByRole('menuitem', { name: /^(Fetch|Pull|Push|Publish|Stash)$/ })).toHaveCount(0);
-    const pop = menu.getByRole('menuitem', { name: /^Pop\b/ });
-    if (EXPECT[s].Pop.enabled) await expect(pop).toBeEnabled();
-    else await expect(pop).toBeDisabled();
+    // What the page already shows is not repeated in ⋯.
+    await expect(menu.getByRole('menuitem', { name: /^(Fetch|Pull|Pull options|Push|Publish|Stash|Pop)$/ })).toHaveCount(0);
     await page.keyboard.press('Escape');
     if (SHOTS) {
       for (const scheme of ['light', 'dark'] as const) {
@@ -118,7 +113,7 @@ test('the sync button names the next step and every verb is enabled by state at 
   expect(await page.evaluate(() => sessionStorage.getItem('gitResizeError'))).toBeNull();
 });
 
-test('a running fetch shows Cancel in the toolbar without breaking the page', async ({ page }) => {
+test('a running fetch shows Cancel on the row without breaking the page', async ({ page }) => {
   // The Cancel button once read a removed `busy` and threw on render (G-517).
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -127,7 +122,7 @@ test('a running fetch shows Cancel in the toolbar without breaking the page', as
   await page.route(/\/fetch(\?|$)/, () => { requests++; }); // hold the fetch open
   await open(page, 'behind');
   await pickSync(page, 'Fetch');
-  const fetch = header(page).locator('[data-verb=fetch]');
+  const fetch = bar(page).locator('[data-verb=fetch]');
   await expect(fetch).toHaveAttribute('aria-busy', 'true');
   await expect(fetch).toBeDisabled();
   await fetch.evaluate(button => (button as HTMLButtonElement).click());
@@ -136,11 +131,11 @@ test('a running fetch shows Cancel in the toolbar without breaking the page', as
   expect(errors).toEqual([]);
 });
 
-test('the sync arrow keeps the pull modes; Stashes lists every stash', async ({ page }) => {
+test('the arrow beside Pull has its modes; Stashes lists every stash', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, 'behind');
   const menu = page.locator('.ctx-menu');
-  const caret = header(page).getByRole('button', { name: 'Sync options', exact: true });
+  const caret = bar(page).getByRole('button', { name: 'Pull options', exact: true });
   await caret.press('Enter');
   await expectFullyInViewport(page, menu);
   const bounds = (await caret.boundingBox())!;
@@ -160,18 +155,16 @@ test('the sync arrow keeps the pull modes; Stashes lists every stash', async ({ 
   await page.keyboard.press('Escape');
 });
 
-test('narrow window: the sync button keeps its words and the row its verbs as labels collapse', async ({ page }) => {
+test('narrow window: every verb stays on the row as labels collapse', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   for (const s of VERB_STATES) await open(page, s);
   await open(page, 'behind');
   for (const w of [1440, 1280, 1100, 1030]) {
     await page.setViewportSize({ width: w, height: 900 });
     if (w >= 1280) await expect.poll(() => page.locator('.git-header .ph-actions-wrap').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
-    await expect(sync(page), `${w}: next step`).toHaveText(SYNC.behind.text);
-    await expectFullyInViewport(page, sync(page));
-    await expectFullyInViewport(page, header(page).getByRole('button', { name: 'Sync options', exact: true }));
-    // An icon-only verb keeps its name.
-    for (const v of ['Switch branch', 'New branch', 'Stash', 'Stashes']) await expectFullyInViewport(page, verb(page, v));
+    // The count stays at every width; an icon-only verb keeps its name.
+    await expect(verb(page, 'Pull'), `${w}: incoming commits`).toContainText('↓3');
+    for (const v of ['Switch branch', 'Fetch', 'Pull', 'Pull options', 'Push', 'New branch', 'Stash', 'Pop', 'Stashes']) await expectFullyInViewport(page, verb(page, v));
     for (const tab of await bar(page).getByRole('tab').all()) await expect(tab).toBeInViewport();
     const row = await page.locator('.git-header .ph-row').boundingBox();
     expect(Math.round(row!.height)).toBeLessThanOrEqual(46);
@@ -290,7 +283,7 @@ test('push review shows every group, cancels safely and keeps the approved desti
     return route.fulfill({ status: 409, json: { code: 'conflict', message } });
   });
   await open(page, 'ahead');
-  const push = header(page).locator('[data-verb="push"]');
+  const push = bar(page).locator('[data-verb="push"]');
   await expect(push).toBeEnabled();
   await expect(page.locator('.graph-row[data-sha]').first()).toBeVisible();
   await taskEvidence(page, 'toolbar');
@@ -354,7 +347,7 @@ test('a refused commit separates the full report from the draft, and only a deli
     return route.fulfill({ status: 400, json: { code: 'bad_request', message: report } });
   });
   await open(page, 'dirty');
-  await page.locator('.wip-row').click();
+  await openView(page, 'Changes');
   const card = page.getByTestId('commit-card');
   const summary = card.getByLabel('Commit summary');
   const body = card.getByLabel('Commit description (optional)');
@@ -438,7 +431,7 @@ for (const push of [false, true]) {
     const action = card.locator('.wc-commit');
     await expect(action).toHaveText('Commit 2 files');
     const large = page.getByRole('dialog', { name: 'Large commit · check incomplete' });
-    const toolbar = header(page).locator('[data-verb=push]');
+    const toolbar = bar(page).locator('[data-verb=push]');
     await expect(toolbar).toBeEnabled();
     if (push) await pickCommit(page, 'Commit and push');
     else await action.click();

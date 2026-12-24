@@ -45,11 +45,11 @@ async function openRepo(page: Page) {
   await expect(page.locator('.rv-tabs')).toBeVisible();
 }
 
-test('the header "Browse stashes…" dialog is visible and leaves the sync button in place', async ({ page }) => {
+test('the header "Browse stashes…" dialog is visible and leaves the verbs in place', async ({ page }) => {
   await openRepo(page);
-  // The sync button stays visible; the stash list rides Stash's caret.
-  const sync = page.getByTestId('git-sync');
-  await expect(sync).toBeVisible();
+  // The verbs stay visible; the stash list rides Stash's caret.
+  const fetch = page.locator('.git-bar [data-verb="fetch"]');
+  await expect(fetch).toBeVisible();
   await page.locator('.git-bar').getByRole('button', { name: 'Stashes', exact: true }).click();
   await page.locator('.ctx-menu').getByRole('menuitem', { name: /^Browse stashes/ }).click();
   const dialog = page.getByRole('dialog', { name: 'Stashes' });
@@ -57,7 +57,7 @@ test('the header "Browse stashes…" dialog is visible and leaves the sync butto
   const box = await dialog.boundingBox();
   expect(box && box.width > 200 && box.height > 200).toBeTruthy();
   await expect(dialog.getByRole('button', { name: /Wave two stash/ })).toBeVisible();
-  await expect(sync).toBeVisible();
+  await expect(fetch).toBeVisible();
 });
 
 test('a file history takes the Detail pane; Escape gives the commit back', async ({ page }) => {

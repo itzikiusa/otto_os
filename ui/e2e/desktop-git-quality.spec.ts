@@ -67,14 +67,10 @@ test('Git destinations stay visible before pinned commands', async ({ page }) =>
       })).toBeTruthy();
     }
     if (width === 834) {
-      // Stash is on the views' row; Pop is in ⋯, which lists what is there when it opens.
-      await expectFullyInViewport(page, page.locator('.git-bar').getByRole('button', { name: 'Stash', exact: true }));
-      await expect(async () => {
-        await page.keyboard.press('Escape');
-        await page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }).click({ timeout: 2_000 });
-        await expect(page.getByRole('menuitem', { name: 'Pop', exact: true })).toBeVisible({ timeout: 1_000 });
-      }).toPass({ timeout: 20_000 });
-      await page.keyboard.press('Escape');
+      // Every verb keeps its place on the views' row, as an icon.
+      for (const name of ['Fetch', 'Pull', 'Push', 'New branch', 'Stash', 'Pop']) {
+        await expectFullyInViewport(page, page.locator('.git-bar').getByRole('button', { name: new RegExp('^' + name + '( |$)') }).first());
+      }
     }
     await expectNoHorizontalOverflow(page);
   }

@@ -79,10 +79,23 @@ test('WIP row → stage → commit, all on the graph', async ({ page }) => {
   await expect(wipRow).toBeVisible({ timeout: 15_000 });
   await expect(wipRow).toHaveAccessibleName(/2 uncommitted files/);
 
-  // It opens Changes, with the first file's diff beside the list.
+  // It opens the files beside the graph, with the first file's diff; the graph stays.
+  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
   await wipRow.click();
+  await expect(wipRow).toHaveAttribute('aria-pressed', 'true');
+  await expect(tabs.filter({ hasText: 'History' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('.graph-row[data-sha]').first()).toBeVisible();
+  const panel = page.getByTestId('git-detail').locator('.wip-panel');
+  // A commit takes the pane, and the row gives the files back.
+  await page.locator('.graph-row[data-sha] .graph-select').first().click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator('.detail-subject')).toBeVisible();
+  await wipRow.click();
+  // The same files, full width, are one click away; History keeps the row open.
+  await page.getByTestId('git-detail').getByRole('button', { name: 'Open in Changes' }).click();
   await expect(tabs.filter({ hasText: 'Changes' })).toHaveAttribute('aria-selected', 'true');
-  const panel = page.locator('.wip-panel');
+  await tabs.filter({ hasText: 'History' }).click();
+  await expect(wipRow).toHaveAttribute('aria-pressed', 'true');
   await expect(panel).toBeVisible();
   await expectFullyInViewport(page, panel, 'WIP staging panel');
   await expect(panel.locator('.wp-diff')).toContainText('app.txt');
@@ -120,7 +133,7 @@ test('WIP row → stage → commit, all on the graph', async ({ page }) => {
   await expect(commitBtn).toBeEnabled();
   await commitBtn.click();
 
-  // Commit lands: History opens with the first row gone (tree clean) and the
+  // Commit lands: the first row is gone (tree clean) and the
   // new commit on top of the graph, selected.
   await expect(tabs.filter({ hasText: 'History' })).toHaveAttribute('aria-selected', 'true', { timeout: 15_000 });
   await expect(page.locator('.wip-row')).toHaveCount(0, { timeout: 15_000 });
@@ -257,6 +270,7 @@ test('discard a whole untracked folder from Included and undo it', async ({ page
   // A clean tree unmounts the panel. Undo from there must repopulate the
   // original repository's changes.
   await expect(page.locator('.rv-tabs [role="tab"]', { hasText: 'Changes' })).toContainText('2');
+  await page.locator('.wip-row').click();
   await expect(discard).toBeAttached();
   await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+2\s*−0/);
   expect(readFileSync(sibling, 'utf8')).toBe('leave me\n');

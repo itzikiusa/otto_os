@@ -30,7 +30,6 @@ test('a deep link to an unknown repo id: "Repository not found", not the previou
   await page.goto('/#/git/00000000-0000-0000-0000-00000000dead/graph');
   await expect(page.getByRole('heading', { name: 'Repository not found' })).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.refs-panel')).toHaveCount(0);
-  await expect(page.getByTestId('git-sync')).toHaveCount(0);
   await expect(page.locator('.git-bar')).toHaveCount(0);
   await page.getByRole('button', { name: 'Show repositories' }).click();
   await expect(page).toHaveURL(/#\/git$/);

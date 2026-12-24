@@ -9,7 +9,6 @@
   import { git } from '../../lib/stores/git.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
-  import { focusAppContent } from '../../lib/announce.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { detailFit, LIST_PANE, type PaneRange } from '../../lib/components/side/paneKeys';
@@ -36,6 +35,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import CommitDetailPane from './graph/CommitDetailPane.svelte';
+  import FileToolPane from './graph/FileToolPane.svelte';
 
   interface Props {
     repoId: string;
@@ -52,7 +52,7 @@
     onmergerequest?: (source: string, target: string) => void;
     /** Open the parent's conflict-resolver view. */
     onresolveconflicts?: () => void;
-    /** The uncommitted-files row: show the Changes view. */
+    /** Show the uncommitted files full width: the Changes view. */
     onopenchanges?: () => void;
     /** The commit just made in Changes, once: History opens on it. */
     takeCommitted?: () => string | null;
@@ -116,12 +116,14 @@
     initialScrollTop: cachedUi?.scrollTop,
     onscrolltop: (scrollTop) => graphCache.patchUi(repoId, { scrollTop }),
   });
+  const sheetOnOpen = (): boolean => detailSheet || detailFit(graph?.clientWidth ?? 0, DETAIL.default, DETAIL, GRAPH_MIN + 1).sheet;
   const sel = createGraphSelection({
     get repoId() { return repoId; },
+    get status() { return status; },
     get compact() { return detailSheet; },
     // At initial selection the closed pane may not have reported its fit.
     // Use the rendered graph width, allowing for the inline divider.
-    sheetOnOpen: () => detailSheet || detailFit(graph?.clientWidth ?? 0, DETAIL.default, DETAIL, GRAPH_MIN + 1).sheet,
+    sheetOnOpen,
     get phone() { return viewport.navDrawer; },
     showGraph: () => {
       if (!viewport.navDrawer) return Promise.resolve();
@@ -140,7 +142,7 @@
     scrollToCommit: (sha) => vp.scrollToCommit(sha),
     focusRow: (sha) => void vp.focusRow(sha),
     isHeadCommit: (c) => index.isHeadCommit(c),
-    initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, summaryOnly: cachedUi.summaryOnly } : undefined,
+    initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, wipSelected: cachedUi.wipSelected, summaryOnly: cachedUi.summaryOnly } : undefined,
     onselectionchange: (s) => graphCache.patchUi(repoId, s),
   });
   untrack(() => { const made = takeCommitted?.(); if (made) sel.selectWhenLoaded(made); });
@@ -154,8 +156,15 @@
       if (commit.sha !== sel.selectedSha) sel.selectCommit(commit, { quiet: detailSheet });
       void vp.focusRow(commit.sha, true);
     } else if (next === -1 && status.changes.length) {
-      void vp.focusRow(null, true); // Enter opens Changes
+      if (!sel.wipSelected && !wipCovers()) sel.selectWip();
+      void vp.focusRow(null, true);
     }
+  }
+  /** The files would cover the graph (a sheet): they open in Changes instead. */
+  const wipCovers = (): boolean => viewport.navDrawer || (sel.detailOpen ? detailSheet : sheetOnOpen());
+  function openWipRow(): void {
+    if (onopenchanges && wipCovers()) onopenchanges();
+    else sel.selectWip();
   }
 
   // ── Actions and context menus (graph/graphActions, graph/graphMenus) ──────
@@ -238,30 +247,13 @@
   }
 
   // A file's history / blame or a compare (through `gitBridge`) takes the Detail pane while open.
-  const FileHistoryLazy = lazyComponent(() => import('./FileHistoryPanel.svelte'));
-  const BlameLazy = lazyComponent(() => import('./BlamePanel.svelte'));
-  const CompareLazy = lazyComponent(() => import('./graph/ComparePane.svelte'));
   const fileTool = $derived(gitBridge.fileTool?.repoId === repoId ? gitBridge.fileTool : null);
   const detailTitle = $derived(
-    fileTool ? { history: 'File history', blame: 'Blame', compare: 'Compare' }[fileTool.kind] : 'Commit detail',
+    fileTool ? { history: 'File history', blame: 'Blame', compare: 'Compare' }[fileTool.kind] : sel.wipSelected ? 'Changes' : 'Commit detail',
   );
   function closeDetail(): void {
     if (fileTool) gitBridge.closeFileTool();
     else sel.closeDetail();
-  }
-  /** Move focus into the file tool on open and back to its opener (the diff
-   *  header's ⋯, still mounted under it) on close, never down to <body>. */
-  function toolFocus(el: HTMLElement): () => void {
-    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    el.focus({ preventScroll: true });
-    return () => {
-      const hadFocus = el.contains(document.activeElement);
-      requestAnimationFrame(() => {
-        if (!hadFocus && document.activeElement && document.activeElement !== document.body) return;
-        if (prev?.isConnected) prev.focus({ preventScroll: true });
-        else void focusAppContent();
-      });
-    };
   }
 </script>
 
@@ -340,9 +332,11 @@
           <button
             class="graph-row wip-row"
             style:height="{rowH}px"
-            onclick={() => onopenchanges?.()}
+            class:graph-row-selected={sel.wipSelected}
+            onclick={openWipRow}
             onkeydown={(e) => moveGraphSelection(e, null)}
-            title="Open Changes"
+            title="Show the uncommitted files"
+            aria-pressed={sel.wipSelected}
           >
             <div class="branch-cell">
               <span class="wip-chip" title={status.branch}><Icon name="branch" size={12} /><bdi>{status.branch}</bdi></span>
@@ -350,6 +344,9 @@
             <svg class="gutter" width={vp.gutterWidth} height={rowH} style="flex-shrink: 0; width: {vp.gutterWidth}px;">
               <!-- dashed stub hanging toward the HEAD commit's lane -->
               <line x1={cx} y1={rowH / 2 + NODE_R} x2={cx} y2={rowH} stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="2 2" opacity="0.7" />
+              {#if sel.wipSelected}
+                <circle cx={cx} cy={rowH / 2} r={NODE_R + 3} fill="none" stroke="var(--accent)" stroke-width="1.5" opacity="0.55" />
+              {/if}
               <circle cx={cx} cy={rowH / 2} r={NODE_R} fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="2.5 1.8" />
             </svg>
             <div class="commit-info">
@@ -359,7 +356,7 @@
               <div class="ci-meta">
                 <span class="dim">now{wipStagedCount > 0 ? ` · ${wipStagedCount} staged` : ''}</span>
                 {#if wipConflictCount > 0}
-                  <span class="wip-conflicts" title="{plural(wipConflictCount, 'conflicted file')} — open Changes to resolve">
+                  <span class="wip-conflicts" title="{plural(wipConflictCount, 'conflicted file')} — open the row to resolve">
                     <Icon name="warning" size={12} /> {wipConflictCount} conflicted
                   </span>
                 {/if}
@@ -414,22 +411,23 @@
       bind:sheet={detailSheet}
       testid="git-detail"
     >
+      {#snippet action()}
+        {#if !fileTool && sel.wipSelected && onopenchanges}
+          <button type="button" class="btn small ghost" title="Show these files full width" onclick={onopenchanges}>Open in Changes</button>
+        {/if}
+      {/snippet}
       {#if fileTool}
-        <div class="file-tool" tabindex="-1" {@attach toolFocus}>
-          {#if fileTool.kind === 'history'}
-            <LazyMount lazy={FileHistoryLazy} what="the file history" variant="panel" props={{ repoId, path: fileTool.path }} />
-          {:else if fileTool.kind === 'blame'}
-            <LazyMount lazy={BlameLazy} what="the blame view" variant="panel" props={{ repoId, path: fileTool.path, rev: fileTool.rev, line: fileTool.line }} />
-          {:else}
-            <LazyMount lazy={CompareLazy} what="the comparison" variant="panel" props={{ repoId, base: fileTool.base ?? '', rev: fileTool.rev ?? '' }} />
-          {/if}
-        </div>
+        <FileToolPane {repoId} tool={fileTool} />
       {/if}
       <!-- Stays mounted under the file tool: closing it returns to the same diff. -->
       <div class="detail-host" hidden={!!fileTool}>
         <CommitDetailPane
           {repoId}
           {status}
+          {onstatus}
+          onresolve={onresolveconflicts}
+          compact={detailSheet}
+          wipSelected={sel.wipSelected}
           selectedSha={sel.selectedSha}
           selectedCommit={sel.selectedCommit}
           chips={sel.selectedCommit ? index.chipsFor(sel.selectedCommit) : []}
@@ -440,6 +438,7 @@
           onresume={() => sel.selectedSha && sel.scheduleDiff(sel.selectedSha, 0)}
           onfiletools={fileToolsMenu}
           oncommitmenu={commitMenu}
+          oncommitted={(sha) => { sel.selectWhenLoaded(sha); void data.refreshAfter(); }}
         />
       </div>
     </DetailPane>
@@ -603,16 +602,12 @@
       --branch-col-w: 136px; /* fits ▾+N and HEAD side by side (History opens on HEAD) */
     }
   }
-  /* The Detail pane's body: the file tool, or the commit under it. */
-  .file-tool,
+  /* The Detail pane's body: the file tool, or the commit / the uncommitted files under it. */
   .detail-host {
     flex: 1;
     min-height: 0;
     display: flex;
     flex-direction: column;
-  }
-  .file-tool:focus {
-    outline: none;
   }
   .detail-host[hidden] {
     display: none;

@@ -41,7 +41,7 @@ test('an on-disk edit, a new file and a CLI `git add` appear without waiting for
   const menu = page.locator('.ctx-menu');
   await menu.locator('.ctx-search-input').fill(name);
   await menu.getByRole('menuitem', { name }).first().click();
-  // Open Changes from History's first row; its tab carries the live count.
+  // Open the files from History's first row; the Changes tab carries the live count.
   const wipRow = page.locator('.wip-row');
   await expect(wipRow).toContainText('1 uncommitted file', { timeout: 15_000 });
   await wipRow.click();

@@ -72,19 +72,19 @@
     ...v,
     count: (v.id === 'changes' ? activeStatus && changeCount(activeStatus) : v.id === 'prs' ? activeRepo && prTabs?.openCount[activeRepo.id] : 0) || undefined,
   })));
+  const SYNC_ACTIONS = [{ id: 'fetch', label: 'Fetch' }, { id: 'pull', label: 'Pull' }, { id: 'push', label: 'Push' }];
   const STASH_ACTIONS = [{ id: 'stash', label: 'Stash' }, { id: 'pop', label: 'Pop' }];
-  // Sync, the branch button and the Changes tab are always on the page, so a
-  // desktop only chooses among the quiet verbs. Ids an older version saved for
-  // the others stay in the saved list and still pick a phone's verbs.
+  // The branch button and the Changes tab are always on the page; every other
+  // verb has its own button until it is unpinned here (then it is in ⋯).
   const customization = {
     pageId: 'git',
     get actions() {
       return viewport.navDrawer
-        ? [{ id: 'fetch', label: 'Fetch' }, { id: 'pull', label: 'Pull' }, { id: 'push', label: 'Push' }, ...STASH_ACTIONS]
-        : [{ id: 'branch', label: 'New branch' }, ...STASH_ACTIONS];
+        ? [...SYNC_ACTIONS, ...STASH_ACTIONS]
+        : [...SYNC_ACTIONS, { id: 'branch', label: 'New branch' }, ...STASH_ACTIONS];
     },
     get defaultActions() {
-      return viewport.navDrawer ? ['pull', 'push', 'stash', 'pop'] : ['branch', 'stash', 'pull', 'push'];
+      return viewport.navDrawer ? ['pull', 'push', 'stash', 'pop'] : ['fetch', 'pull', 'push', 'branch', 'stash', 'pop'];
     },
     views: VIEWS,
     fallbackView: 'graph',
@@ -118,8 +118,12 @@
   // destinations visible without unpinning commands or changing phone routing.
   const narrowPane = $derived(pageWidth > 0 && pageWidth <= PHONE_MAX);
   const compactToolbar = $derived(viewport.navDrawer || (pageWidth > 0 && pageWidth <= TABLET_MAX));
-  /** A phone-width pane keeps its row for the branch and the views: the verbs are in ⋯. */
-  const rowActions = $derived(narrowPane ? [] : pinnedActions);
+  /** Between a tablet's width and this, only Fetch, Pull and Push keep their words. */
+  const ROW_WORDS_MIN = 1180;
+  const tightRow = $derived(pageWidth > 0 && pageWidth < ROW_WORDS_MIN);
+  /** Below this the row has room for the branch and the views: the verbs are in ⋯. */
+  const ROW_VERBS_MIN = 740;
+  const rowActions = $derived(pageWidth > 0 && pageWidth < ROW_VERBS_MIN ? [] : pinnedActions);
   const FocusViewLazy = lazyComponent(() => import('./FocusView.svelte'));
   // The Add repository sheet loads on first open.
   const AddRepoSheetLazy = lazyComponent(() => import('./AddRepoSheet.svelte'));
@@ -407,7 +411,7 @@
   <div class="git-bar-{part}">
     {#if activeRepo && activeStatus && toolbar && GitRepoBarLazy.component}
       {@const GitRepoBar = GitRepoBarLazy.component}
-      <GitRepoBar {part} status={activeStatus} {toolbar} pinned={rowActions} compact={compactToolbar} onmanageremotes={() => repoView?.openRemotes()} />
+      <GitRepoBar {part} status={activeStatus} {toolbar} pinned={rowActions} compact={compactToolbar} tight={tightRow} onmanageremotes={() => repoView?.openRemotes()} />
     {/if}
   </div>
 {/snippet}
@@ -569,7 +573,7 @@
     min-inline-size: 0;
     align-items: center;
   }
-  /* The repository tabs take what the title and the sync button leave: their
+  /* The repository tabs take what the title and the last fetch leave: their
      fit (repoTabFit.ts) needs a width that doesn't depend on what it hides. */
   .gitpage :global(.git-header .ph-tabs-inline) { flex: 1 1 0; max-width: none; }
   .gitpage :global(.git-header:has(.ph-tabs-inline) .ph-actions-wrap) { flex: 0 0 auto; }
@@ -583,15 +587,18 @@
     padding-inline: 12px;
     border-block-end: 1px solid var(--separator);
   }
-  .git-bar .git-views { flex: 1 1 0; }
+  /* The views keep their width: the branch name gives way first. */
+  .git-bar .git-views { flex: 1 0 auto; }
   .git-bar .git-views :global(.otabs) { padding-inline: 0; }
   .git-bar-branch, .git-bar-verbs { display: flex; align-items: center; gap: 4px; min-inline-size: 0; }
   /* The branch keeps its place while the verbs load, so the views don't jump. */
-  .git-bar-branch { flex: 0 1 auto; min-inline-size: 96px; max-inline-size: 45%; }
+  .git-bar-branch { flex: 0 1 auto; min-inline-size: 96px; max-inline-size: 20%; }
+  .git-bar-branch:has(:global(.rb-hint)) { max-inline-size: 45%; }
   .git-bar-verbs { flex: none; }
   /* A phone-width pane: the four views stay whole, the branch name gives way. */
   .git-bar.narrow { gap: 4px; padding-inline: 8px; }
   .git-bar.narrow .git-bar-branch { min-inline-size: 64px; max-inline-size: 22%; }
+  .git-bar.narrow .git-views { flex: 1 1 0; }
   .git-bar.narrow .git-views :global(.otab) { padding-inline: 6px; }
   /* Touch: the header's ⋯ is finger-sized (44 px). */
   @media (pointer: coarse) {

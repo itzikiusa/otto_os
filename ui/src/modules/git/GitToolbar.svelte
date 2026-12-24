@@ -3,10 +3,10 @@
   import { needResolution } from '../../lib/api/git';
   import { toastError } from '../../lib/toastError';
   // The open repository's verbs, with their guards and confirmations. The
-  // desktop header draws them as ONE sync button (its label is the next step);
-  // the page's second row runs New branch, Stash and the branch menu through
-  // the exports below; a phone keeps its row and ⋯ menu, and commit cards
-  // their compact Pull and Push.
+  // desktop page's second row (GitRepoBar) draws each as its own button and
+  // runs it through the exports below; the header itself only says when the
+  // repository was last fetched. A phone keeps its row and ⋯ menu, and commit
+  // cards their compact Pull and Push.
   import { untrack } from 'svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { api } from '../../lib/api/client';
@@ -30,9 +30,7 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { stateWords } from '../../lib/gitNextStep';
   import { nowMinute, rel } from '../../lib/stores/now.svelte';
-  import GitSyncButton from './GitSyncButton.svelte';
   import type { GitBarState } from './gitToolbarHandle';
-  import { runningStep, syncStep, type SyncVerb } from './syncStep';
   import { toastStashDropped } from './stashUndo';
   import { useSideLists } from './sideLists.svelte';
   import { refNameProblem } from '../../lib/gitRefName';
@@ -63,7 +61,7 @@
     pinnedActions?: readonly string[];
     compact?: boolean;
   }
-  let { repoId, status, onstatus, onrefresh, variant = 'row', accent = false, oncompose, push = true, pinnedActions = [], compact = false, onbrowsestashes }: Props = $props();
+  let { repoId, status, onstatus, onrefresh, variant = 'row', accent = false, oncompose, push: withPush = true, pinnedActions = [], compact = false, onbrowsestashes }: Props = $props();
 
   // G-517: shared with every toolbar of this repo (lib/stores/gitBusy.svelte.ts).
   const held = $derived(gitBusy[repoId] ?? {});
@@ -73,8 +71,8 @@
   const running = (v: string): boolean => held.remote === v || held.local === v;
   const header = $derived(variant === 'header');
   const menuOnly = $derived(variant === 'menu');
-  /** Always on the page: the sync button, the branch button and the Changes tab. */
-  const FIXED = ['fetch', 'pull', 'push', 'switch', 'changes'];
+  /** Always on the page: the branch button and the Changes tab. */
+  const FIXED = ['switch', 'changes'];
   const showVerb = (action: string): boolean => variant === 'sync' || (header && FIXED.includes(action)) ||
     (pinnedActions.includes(action) && (header || ['fetch', 'pull', 'push', 'stash', 'pop'].includes(action)));
 
@@ -119,14 +117,9 @@
     return `Publish ${status.branch} to ${effectivePushDest}`;
   });
 
-  // The header's one sync button: the verb that is running, else the next step.
-  const netVerb = $derived(held.remote && held.remote !== 'commit' ? (held.remote as SyncVerb) : null);
-  const step = $derived(netVerb ? runningStep(netVerb, status.upstream) : syncStep(status, noRemote));
+  const netVerb = $derived(held.remote && held.remote !== 'commit' ? (held.remote as 'fetch' | 'pull' | 'push') : null);
   const fetchTitle = $derived(noRemote ? NO_REMOTE : git.fetchAuthRefused[repoId] ? 'Auto-fetch paused: the remote refused the sign-in — Fetch to try again' : 'Fetch from remote');
   const pullTitle = $derived(syncWhy ?? (status.behind > 0 ? `Pull ${plural(status.behind, 'commit')} from ${status.upstream}` : 'Pull from upstream using the repo’s configured mode'));
-  function runStep(): void {
-    void (step.verb === 'fetch' ? doFetch() : step.verb === 'pull' ? doPull() : doPush());
-  }
   /** "Fetched 2m ago": only a fetch this window saw. */
   const fetchedAgo = $derived.by(() => {
     const at = git.fetchedAt[repoId];
@@ -244,15 +237,11 @@
   const fetchItem = (): MenuItem => ({ label: 'Fetch', icon: 'fetch', disabled: remoteBusy || noRemote, title: noRemote ? NO_REMOTE : undefined, action: () => void doFetch() });
   const pullItem = (): MenuItem => ({ label: 'Pull', icon: 'gitPull', disabled: remoteBusy || localBusy || !!syncWhy, title: syncWhy, action: () => void doPull() });
   const pushItem = (): MenuItem => ({ label: status.upstream ? 'Push' : 'Publish', icon: 'gitPush', disabled: pushBusy || nothingToPush || !!syncWhy, title: pushTitle, action: () => void doPush() });
-  /** Every sync action, whichever one the button names. */
-  function syncItems(): MenuItem[] {
-    return [fetchItem(), { separator: true }, pullItem(), ...pullModeItems(), { separator: true }, pushItem()];
-  }
-  function pullMenu(e: MouseEvent): void {
+  export function pullMenu(e: MouseEvent): void {
     if (noRemote) return;
-    ctxMenu.showAt(e.currentTarget as HTMLElement, syncItems());
+    ctxMenu.showAt(e.currentTarget as HTMLElement, pullModeItems());
   }
-  // The sync menu marks the repo's default mode: read it with the repo.
+  // The caret marks the repo's default mode: read it with the repo.
   $effect(() => {
     if (variant !== 'sync') void loadPullMode(repoId);
   });
@@ -415,10 +404,10 @@
     const verbs: MenuItem[] = [
       ...(inMenu('fetch') ? [fetchItem()] : []),
       ...(inMenu('pull') ? [pullItem()] : []),
-      ...(!header ? [
+      ...(!header || inMenu('pull') ? [
         { label: 'Pull options', icon: 'chevronDown', disabled: remoteBusy || localBusy || !!syncWhy, title: syncWhy, children: pullModeItems() },
       ] : []),
-      ...(push && inMenu('push') ? [pushItem()] : []),
+      ...(withPush && inMenu('push') ? [pushItem()] : []),
       ...(inMenu('stash') ? [
         { label: 'Stash', icon: 'gitStash', disabled: localBusy || clean, action: () => void stashOp('save') },
       ] : []),
@@ -455,8 +444,25 @@
 
   // ── The page's second row (GitRepoBar) runs these ──
   export function barState(): GitBarState {
-    return { busy: localBusy, running: held.local, noRemote, stashes: stashCount, words };
+    return {
+      busy: localBusy, running: held.local, net: netVerb, noRemote, stashes: stashCount, words,
+      fetch: { label: netVerb === 'fetch' ? 'Fetching…' : 'Fetch', count: null, title: fetchTitle, disabled: remoteBusy || noRemote },
+      pull: { label: netVerb === 'pull' ? 'Pulling…' : 'Pull', count: status.behind > 0 ? `↓${status.behind}` : null, title: pullTitle, disabled: remoteBusy || localBusy || !!syncWhy },
+      push: {
+        label: netVerb === 'push' ? (status.upstream ? 'Pushing…' : 'Publishing…') : status.upstream ? 'Push' : 'Publish',
+        count: status.ahead > 0 && status.upstream ? `↑${status.ahead}` : null,
+        title: outlookTitle(pushTitle, outlook?.key === outlookKey && !syncWhy ? outlook.o : null),
+        disabled: pushBusy || nothingToPush || !!syncWhy,
+      },
+      pushFirst: pushPrimary,
+      refused: !!git.fetchAuthRefused[repoId],
+    };
   }
+  export function fetch(): void { void doFetch(); }
+  export function pull(): void { void doPull(); }
+  export function push(): void { void doPush(); }
+  export function peekPush(): void { peekOutlook(); }
+  export function cancel(): void { cancelNetwork(); }
   export function switchBranch(anchor: HTMLElement, filter: boolean): void { void chooseBranchMenu(anchor, filter); }
   export function newBranch(): void { void doCreateBranch(); }
   export function stash(): void { void stashOp('save'); }
@@ -519,7 +525,7 @@
     >{@render glyph('pull', 'gitPull')}{@render label(running('pull') ? 'Pulling…' : 'Pull', status.behind > 0 ? `↓${status.behind}` : null)}</button>
   {/if}
 
-  {#if push && showVerb('push')}
+  {#if withPush && showVerb('push')}
   <button
     data-verb="push" aria-busy={running('push')}
     class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
@@ -583,20 +589,8 @@
 {/if}
 {#if header}
   {@render paused(compact)}
-  {#if fetchedAgo && !compact}<span class="git-fetched" data-testid="git-fetched">{fetchedAgo}</span>{/if}
-  <GitSyncButton
-    {step}
-    busy={!!netVerb}
-    disabled={step.verb === 'fetch' ? remoteBusy || noRemote : step.verb === 'pull' ? remoteBusy || localBusy || !!syncWhy : pushBusy || !!syncWhy}
-    title={step.verb === 'fetch' ? fetchTitle : step.verb === 'pull' ? pullTitle : outlookTitle(pushTitle, outlook?.key === outlookKey && !syncWhy ? outlook.o : null)}
-    primary={pushPrimary && step.verb === 'push'}
-    refused={!!git.fetchAuthRefused[repoId]}
-    onrun={runStep}
-    onpeek={step.verb === 'push' ? peekOutlook : undefined}
-    onmenu={pullMenu}
-    noMenu={noRemote ? NO_REMOTE : undefined}
-    oncancel={netVerb ? cancelNetwork : undefined}
-  />
+  <!-- Its room is kept before the first fetch, so the repository tabs don't refit when it comes. -->
+  {#if !compact && !noRemote}<span class="git-fetched" data-testid="git-fetched">{fetchedAgo}</span>{/if}
 {:else if !menuOnly}
   <div class="verbs" class:phone-row={variant === 'row'} class:sync={variant === 'sync'} role="group" aria-label="Git" data-testid={variant === 'row' ? 'git-verbs-row' : 'git-verbs-sync'}>
     {@render verbs()}
@@ -614,7 +608,7 @@
     line-height: 16px;
   }
   .verb-caption .num { font-weight: 600; font-variant-numeric: tabular-nums; }
-  .git-fetched { flex: none; color: var(--text-dim); font-size: var(--fs-s); white-space: nowrap; }
+  .git-fetched { flex: none; min-inline-size: 104px; text-align: end; color: var(--text-dim); font-size: var(--fs-s); white-space: nowrap; }
   .git-autofetch-paused {
     flex: none;
     color: var(--warning);

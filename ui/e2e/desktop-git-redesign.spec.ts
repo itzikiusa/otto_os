@@ -18,37 +18,41 @@ test.beforeEach(({}, info) => {
 });
 
 const git = (r: CardRepo, ...a: string[]): string => execFileSync('git', ['-C', r.dir, ...a], { encoding: 'utf8' });
-const sync = (page: Page) => page.locator('.git-header').getByTestId('git-sync');
+const verb = (page: Page, id: 'fetch' | 'pull' | 'push') => page.locator(`.git-bar [data-verb="${id}"]`);
 
-test('the sync button follows the branch from Push to Pull to Publish', async ({ page }) => {
+test('Fetch, Pull and Push follow the branch, down to Publish', async ({ page }) => {
   const r = await seedCardRepo('e2e-redesign-sync');
   await stubForge(page);
   await openPage(page, 'git/' + r.id + '/graph');
-  // In step with its upstream: look for news.
-  await expect(sync(page)).toHaveText('Fetch', { timeout: 30_000 });
+  // In step with its upstream: nothing to push.
+  await expect(verb(page, 'fetch')).toHaveText('Fetch', { timeout: 30_000 });
+  await expect(verb(page, 'pull')).toHaveText('Pull');
+  await expect(verb(page, 'push')).toBeDisabled();
 
   git(r, 'commit', '--allow-empty', '-qm', 'one ahead');
   await page.reload();
-  await expect(sync(page)).toHaveText('Push 1', { timeout: 30_000 });
+  await expect(verb(page, 'push')).toHaveText('Push ↑1', { timeout: 30_000 });
+  await expect(verb(page, 'push')).toBeEnabled();
 
-  // The upstream moved too: incoming commits come first.
+  // The upstream moved too: both counts are there.
   const incoming = git(r, 'commit-tree', 'HEAD~1^{tree}', '-p', 'HEAD~1', '-m', 'theirs').trim();
   git(r, 'update-ref', 'refs/remotes/origin/' + r.branch, incoming);
   await page.reload();
-  await expect(sync(page)).toHaveText('Pull 1', { timeout: 30_000 });
-  // The rest is behind the arrow, with the pull modes.
-  await page.locator('.git-header').getByRole('button', { name: 'Sync options', exact: true }).click();
+  await expect(verb(page, 'pull')).toHaveText('Pull ↓1', { timeout: 30_000 });
+  await expect(verb(page, 'push')).toHaveText('Push ↑1');
+  // The pull modes are behind the arrow beside it.
+  await page.locator('.git-bar').getByRole('button', { name: 'Pull options', exact: true }).click();
   const menu = page.locator('.ctx-menu');
-  for (const name of [/^Fetch\b/, /^Pull(?! \()/, /^Pull \(rebase\)/, /^Push\b/]) await expect(menu.getByRole('menuitem', { name }).or(menu.getByRole('menuitemradio', { name }))).toHaveCount(1);
+  for (const name of [/^Pull \(merge\)/, /^Pull \(rebase\)/, /^Pull \(fast-forward only\)/]) await expect(menu.getByRole('menuitem', { name }).or(menu.getByRole('menuitemradio', { name }))).toHaveCount(1);
   await page.keyboard.press('Escape');
 
   git(r, 'checkout', '-q', '-b', 'feat/unpublished');
   await page.reload();
-  await expect(sync(page)).toHaveText('Publish', { timeout: 30_000 });
-  // A failed fetch from the arrow says so and leaves the button's step alone.
+  await expect(verb(page, 'push')).toHaveText('Publish', { timeout: 30_000 });
+  // A failed fetch says so and leaves the others alone.
   await pickSync(page, 'Fetch');
   await expect(page.locator('.toast').first()).toBeVisible();
-  await expect(sync(page)).toHaveText('Publish');
+  await expect(verb(page, 'push')).toHaveText('Publish');
 });
 
 test('one row switches branch and view; Changes gives the diff the page', async ({ page }) => {
@@ -68,9 +72,11 @@ test('one row switches branch and view; Changes gives the diff the page', async 
   await expect(bar.getByRole('button', { name: 'New branch', exact: true })).toBeVisible();
   await expect(bar.getByRole('button', { name: 'Stash', exact: true })).toBeVisible();
 
-  // History's first row is the way in.
+  // The tab, or History's first row and then Open in Changes.
   await expect(page.locator('.wip-row')).toContainText('3 uncommitted files');
   await page.locator('.wip-row').click();
+  await expect(page.getByTestId('git-detail').locator('.wip-panel')).toBeVisible();
+  await page.getByTestId('git-detail').getByRole('button', { name: 'Open in Changes' }).click();
   await expect(bar.getByRole('tab', { name: /^Changes/ })).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('.refs-panel, .graph-row')).toHaveCount(0);
 

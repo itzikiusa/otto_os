@@ -129,19 +129,13 @@ test('auto-fetch: on by default (a checked ⋯ item); pausing it persists and sa
   await boot(page);
   await page.goto(`/#/git/${upstreamRepoId}/graph`);
   await expect(page.locator('.gitpage')).toBeVisible({ timeout: 30_000 });
-  // Fetch is available in the sync button's menu, on a phone in overflow. The automatic toggle is a separate item.
+  // Fetch has its own button, on a phone it is in ⋯. The automatic toggle is a separate item.
   await expect(page.getByTestId('git-state')).toBeAttached({ timeout: 15_000 });
   await expect(page.getByTestId('git-autofetch-paused')).toHaveCount(0);
   const fetch = page.getByRole('menuitem', { name: 'Fetch', exact: true });
-  const options = page.locator('.git-header').getByRole('button', { name: 'Sync options', exact: true });
-  const inHeader = await options.count() > 0;
-  if (inHeader) {
-    await options.click();
-    await expect(fetch).toHaveCount(1);
-    await page.keyboard.press('Escape');
-  }
+  const onRow = await page.locator('.git-bar [data-verb="fetch"]').count() > 0;
   await page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }).click();
-  await expect(fetch).toHaveCount(inHeader ? 0 : 1);
+  await expect(fetch).toHaveCount(onRow ? 0 : 1);
   const item = page.getByRole('menuitemcheckbox', { name: /Auto-fetch/ });
   await expect(item).toHaveAttribute('aria-checked', 'true');
 

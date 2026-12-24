@@ -14,7 +14,7 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 
 1. In **Git**, choose **Add repository** for your first repository. Choose **Local folder** for an existing checkout, **Browse remote** for an account's repositories or **Clone URL** for a repository address.
 2. To work with pull requests or push over HTTPS, choose **Settings → Git accounts → Add account**. Pick GitHub, Bitbucket or GitLab, enter your username and token, and use **Test connection** to check it.
-3. Open the repository and choose **Changes** to see your working changes. The first row in **History** opens the same view.
+3. Open the repository and choose **Changes** to see your working changes. The first row in **History** opens the same files beside the graph.
 4. Review the included files and write a message or choose **Draft with agent**. The commit button names how many files go in and commits on this computer. To publish too, check the destination, then choose **Commit and push** from the arrow beside it. Otto remembers that choice for the repository.
 5. To propose a merge, choose **Pull requests → New pull request**. Check the source and target branches. **Draft message with agent** can fill in the title and description from your branch diff.
 
@@ -51,8 +51,8 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 - After you choose **Commit and push**, the button reads, for example, **Commit 2 files and push**. Choose **Commit only** from its arrow to stop pushing.
 - The shortcut hint shows whether ⌘ Enter or Ctrl Enter will also push. If the reviewed commit or destination changed, review the updated target before retrying.
 - If a commit fails, choose **View report** beside **Commit failed** for the full output. **Back to draft** returns to your message. If you already switched away, look for a notification and return to the original branch.
-- The sync button names the next step: **Publish** for a branch with no upstream, **Pull** with the number of incoming commits, **Push** with the number of outgoing ones, or **Fetch**. Check the destination before sending your commits.
-- Use the arrow beside it (**Sync options**) for the other sync actions, and to choose fast-forward only, merge or rebase for a pull. **Stash** sets changes aside; its arrow restores the newest stash or lists them all. Look in **More actions** for commands that don't fit in the toolbar.
+- The row under the repositories has a button for each action: **Fetch**, **Pull** with the number of incoming commits, **Push** with the number of outgoing ones (**Publish** for a branch with no upstream), **New branch**, **Stash** and **Pop**. Check the destination before sending your commits.
+- Use the arrow beside **Pull** to pull once with fast-forward only, merge or rebase. The arrow after **Pop** lists every stash. **More actions → Customize view** chooses which buttons stay on the row; the others are in **More actions**.
 - When a dirty working tree blocks a pull or a branch switch, Otto offers to stash, retry and restore your changes.
 
 **Conflicts**

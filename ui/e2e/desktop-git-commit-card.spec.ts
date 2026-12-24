@@ -108,7 +108,7 @@ test('clean main: History opens on HEAD and asks the forge only for the tab’s 
 });
 
 // Only committing on a branch with no upstream: Publish is the next step, so
-// the header's Publish carries the accent (it stayed a plain verb).
+// the row's Publish carries the accent (it stayed a plain verb).
 test('unpublished branch: after Commit only, Publish is the primary', async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -119,7 +119,7 @@ test('unpublished branch: after Commit only, Publish is the primary', async ({ p
   await openChangesAndDraft(page);
   await page.getByTestId('commit-card').locator('.wc-commit').click();
   await expect(page.locator('.wip-row')).toHaveCount(0, { timeout: 15_000 });
-  await expect(page.locator('.git-header .ph-actions').getByRole('button', { name: /^Publish/ })).toHaveClass(/primary/, { timeout: 15_000 });
+  await expect(page.locator('.git-bar').getByRole('button', { name: /^Publish/ })).toHaveClass(/primary/, { timeout: 15_000 });
 });
 
 // 1100 px with the right panel open: the diff's layout switch wraps into view
