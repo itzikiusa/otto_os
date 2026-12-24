@@ -144,7 +144,7 @@ test('the folder of a new thread follows the last thread only until the page has
   await expect(folder).toHaveText('orders-api');
   // From here on an agent that prints elsewhere moves nothing.
   await works(page, { ...ORDERS, id: 'rt_root', title: 'Refactor retries', cwd: '/Users/dev/otto', last_active_at: '2099-01-01T00:00:00Z' });
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(500); // ui-guards: allow (proves that nothing moves)
   await expect(folder).toHaveText('orders-api');
 });
 
@@ -158,9 +158,9 @@ test('typed text and its folder stay while threads arrive and other agents print
   await expect(folder).toHaveText('otto', { timeout: 15_000 });
   await input.fill('Rank exact matches first');
   await release();
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(500); // ui-guards: allow (proves that nothing moves)
   await works(page, ORDERS);
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(500); // ui-guards: allow (proves that nothing moves)
   await expect(folder).toHaveText('otto');
   await expect(input).toHaveValue('Rank exact matches first');
 
