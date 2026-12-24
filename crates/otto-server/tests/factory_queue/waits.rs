@@ -34,8 +34,11 @@ async fn what_runs_long_is_decided_on_the_item_or_the_run() {
     let item = h.until_state(&id, "running").await;
     let run = item["flow_run_id"].as_str().unwrap().to_string();
     asks(&h, &run, "one").await;
-    let item = h.until(&id, "the question", |i| gate(i).is_some()).await;
-    assert_eq!(item["state"], "needs_you");
+    let item = h
+        .until(&id, "the question", |i| {
+            gate(i).is_some() && i["state"] == "needs_you"
+        })
+        .await;
     assert_eq!(item["waits"][0]["what"], "sleep 600 # secret-word");
 
     // Everybody sees that something is asked; what it is, only who may open

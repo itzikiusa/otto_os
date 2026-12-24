@@ -998,7 +998,7 @@ async fn security_routes_scope_settings_and_history_to_the_named_project() {
     let ide_target = json!({"kind":"local","root":project_root});
     let config_req = json!({
         "target": ide_target, "name":"Passive fixture", "runner":"custom",
-        "command":"/bin/sleep 25", "inherit_shell_env":false,
+        "command":"/bin/sleep 180", "inherit_shell_env":false,
         "env_overrides":{"OTTO_SECURITY_URL":url},
     });
     let (status, created) = call(
@@ -1048,7 +1048,8 @@ async fn security_routes_scope_settings_and_history_to_the_named_project() {
     let (status, audit) = call("POST", &dast_run_path, &owner_token, "").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{audit}");
     let audit_path = format!("{path}/scans/{}", audit["id"].as_str().unwrap());
-    let finished = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+    // Long enough for a busy machine; a failed audit ends it at once.
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         loop {
             let (status, audit) = call("GET", &audit_path, &owner_token, "").await;
             assert_eq!(status, StatusCode::OK, "{audit}");

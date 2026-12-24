@@ -89,11 +89,20 @@ impl ServerCtx {
     ) -> ServerCtx {
         let data_dir: PathBuf = data_dir.into();
         let (events, _rx) = broadcast::channel(256);
-        let manager = Arc::new(otto_sessions::SessionManager::new(
-            otto_state::SessionsRepo::new(pool.clone()),
-            events.clone(),
-            otto_sessions::ProviderRegistry::new(None),
-        ));
+        let manager = Arc::new(
+            otto_sessions::SessionManager::new(
+                otto_state::SessionsRepo::new(pool.clone()),
+                events.clone(),
+                otto_sessions::ProviderRegistry::new(None),
+            )
+            // Always a calm machine: security scans wait while the real one is busy.
+            .with_machine_sampler(Arc::new(
+                otto_sessions::machine_load::FixedSampler {
+                    load1: 0.0,
+                    pressure: otto_sessions::machine_load::MemoryPressure::Normal,
+                },
+            )),
+        );
         let orchestrator = Arc::new(otto_orchestrator::Orchestrator::new("claude"));
         let improve_engine = Arc::new(otto_improve::ImprovementEngine {
             improvements: otto_state::ImprovementsRepo::new(pool.clone()),
