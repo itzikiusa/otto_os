@@ -2218,7 +2218,7 @@ pub(super) fn valid_drafts(
 }
 
 /// What a worker should know beyond its task: the files to read first and
-/// the blueprint's notes.
+/// the blueprint's notes, whole: what is cut here nobody would know of.
 pub(super) fn task_context(read_first: &[String], notes: &str) -> String {
     let mut parts = Vec::new();
     if !read_first.is_empty() {
@@ -2227,5 +2227,5 @@ pub(super) fn task_context(read_first: &[String], notes: &str) -> String {
     if !notes.trim().is_empty() {
         parts.push(format!("Plan notes: {}", notes.trim()));
     }
-    clip(&parts.join("\n"), 8_000).to_string()
+    parts.join("\n")
 }

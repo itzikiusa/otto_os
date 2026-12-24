@@ -3,6 +3,43 @@
 
 use super::*;
 
+#[tokio::test]
+async fn a_builder_gets_every_word_of_the_notes_and_is_told_what_to_read_first() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => {
+            let mut plan = build_review::plan(&["user.txt"]);
+            plan["tasks"][0]["notes"] =
+                json!(format!("{}LASTWORD", "a known fact. ".repeat(2_000)));
+            plan
+        }
+        _ => json!({"summary": "done", "approved": true}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let req = request(&repo, build_review::steps(), json!({}));
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert!(end.tasks[0].context.ends_with("LASTWORD"));
+    let calls = executor.calls.lock().unwrap();
+    let mut read = 0;
+    for turn in calls
+        .iter()
+        .filter(|t| matches!(t.role, AgentRole::Implementer | AgentRole::TaskReviewer))
+    {
+        read += 1;
+        assert!(turn.prompt.contains("LASTWORD"), "{:?}", turn.role);
+        for rule in [
+            "Start with the files this task changes and their direct callers",
+            "Do not print many whole files at once",
+            "Test suites that start containers run one after another",
+        ] {
+            assert!(turn.prompt.contains(rule), "{:?}: {rule}", turn.role);
+        }
+    }
+    assert_eq!(read, 2);
+}
+
 #[test]
 fn a_conversation_is_compacted_by_its_role_and_the_window_of_its_model() {
     let limits = |provider: Option<&str>, model: Option<&str>| {

@@ -524,7 +524,8 @@ pub(crate) fn slice_brief(
     };
     format!(
         "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}{context}{linked}{shared}\n{owned}\n\
-         Where the repository supplies heavy.sh, apply it only to individual shared heavy commands. Keep the agent, source reads, edits and isolated focused checks independent.\n\
+         Start with the files this task changes and their direct callers, then read more when a question needs it. Do not print many whole files at once: search first and read the part you need.\n\
+         Where the repository supplies heavy.sh, apply it only to individual shared heavy commands. Keep the agent, source reads, edits and isolated focused checks independent. Test suites that start containers run one after another, never side by side.\n\
          Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n\
          User instructions: {}",
         run.id,
