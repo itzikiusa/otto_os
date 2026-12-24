@@ -27,9 +27,6 @@ pub const FORK_CONTEXT: std::ops::RangeInclusive<u64> = 25_000..=150_000;
 /// So many agents have to start from a shared context before one is made.
 pub const FORK_AGENTS: usize = 3;
 
-/// How an agent works with fewer calls and less text. The same for every role.
-pub const TURN_RULES: &str = "Work economically: put independent reads, searches and commands into one message, not one per message. Search first, then read the line ranges you need; read a whole file only when you need all of it, and do not read again what you already have. Economy never means checking less: look at everything your answer depends on.";
-
 /// For an agent that runs builds and tests. What it runs may be evidence, so
 /// the command and its exit code stay as they are.
 pub const OUTPUT_RULES: &str = "Run a build or test in its quiet form where the tool has one: failures in full and a summary, no line per passed test. While you fix something, run only the affected part; run the whole command once at the end. A command gets no input here: never start one that waits for it, such as a bare `cat` or a prompt. Report every failure with its file and line, also one you did not cause.";
@@ -123,8 +120,8 @@ pub fn goes_on(context: Option<u64>, idle: Duration, cache: CacheLifetime) -> bo
 }
 
 /// A prompt whose first part is byte for byte the same for all agents of a
-/// role, so the provider reads it from its cache for the second one: what is
-/// common first, what differs (step, task, paths, ids, times) after it.
+/// role: what is common first, what differs (step, task, paths, ids, times)
+/// after it. A conversation that holds the common part is not sent it again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Prompt {
     shared: String,
@@ -155,11 +152,6 @@ impl Prompt {
         &self.shared
     }
 
-    /// What is left for a conversation that already holds the common part.
-    pub fn rest(&self) -> &str {
-        &self.own
-    }
-
     /// A short name for the common part, to tell whether a conversation has it.
     pub fn shared_id(&self) -> String {
         use sha2::{Digest, Sha256};
@@ -167,22 +159,17 @@ impl Prompt {
         hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The whole text, and how many bytes of it are the common part.
-    pub fn text(&self) -> (String, usize) {
-        (format!("{}{}", self.shared, self.own), self.shared.len())
+    pub fn text(&self) -> String {
+        format!("{}{}", self.shared, self.own)
     }
 
     /// The text for a conversation that began with the common part named
-    /// `holds` (`None`: a new one). Only a new one has the part marked: the
-    /// mark stays in a conversation, and the provider allows few of them.
-    pub fn for_conversation(&self, holds: Option<&str>) -> (String, usize) {
-        match holds {
-            None => self.text(),
-            Some(id) if !self.shared.is_empty() && id == self.shared_id() => {
-                (self.own.trim_start().to_string(), 0)
-            }
-            Some(_) => (self.text().0, 0),
+    /// `holds` (`None`: a new one).
+    pub fn for_conversation(&self, holds: Option<&str>) -> String {
+        if !self.shared.is_empty() && holds == Some(self.shared_id().as_str()) {
+            return self.own.trim_start().to_string();
         }
+        self.text()
     }
 }
 
@@ -229,16 +216,15 @@ mod tests {
     fn the_common_part_comes_first_and_has_one_name() {
         let a = Prompt::new("rules ä".into(), " task 1".into());
         let b = Prompt::new("rules ä".into(), " task 2".into());
-        let (text, shared) = a.text();
-        assert_eq!(&text[..shared], a.shared());
-        assert_eq!(&text[shared..], a.rest());
+        let text = a.text();
+        assert_eq!(text, "rules ä task 1");
         assert_eq!(a.shared_id(), b.shared_id());
         assert_ne!(a.shared_id(), Prompt::own("rules ä".into()).shared_id());
-        assert_eq!(Prompt::split(&text, shared), a);
+        assert_eq!(Prompt::split(&text, a.shared().len()), a);
         // A conversation that holds the common part is not sent it again.
         let held = a.shared_id();
-        assert_eq!(b.for_conversation(Some(&held)), ("task 2".into(), 0));
-        assert_eq!(b.for_conversation(Some("other")), (b.text().0, 0));
+        assert_eq!(b.for_conversation(Some(&held)), "task 2");
+        assert_eq!(b.for_conversation(Some("other")), b.text());
         assert_eq!(b.for_conversation(None), b.text());
     }
 }

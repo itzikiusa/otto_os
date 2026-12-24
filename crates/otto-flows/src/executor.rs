@@ -610,7 +610,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                 .unwrap_or_default()
                 .to_string()
         });
-        let (prompt, shared_len) = shared.for_conversation(holds.as_deref());
+        let prompt = shared.for_conversation(holds.as_deref());
         let reuse = reuse.map(|session| session.id);
         let copied = copied.map(|session| session.id);
         // Not a fresh one in its place: `t.prompt` was written for an agent
@@ -683,7 +683,6 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             meta: self.turn_meta(&t, &slug),
             title: t.label,
             prompt,
-            shared_len,
             images,
             files,
             continue_thread: thread.clone(),

@@ -145,7 +145,6 @@ async fn agents_of_a_role_start_with_the_same_bytes_and_what_differs_comes_after
         assert_eq!(start, other, "{role:?}");
         assert_ne!(own, theirs);
         assert!(start.starts_with("Otto Thread Flow | "), "{start}");
-        assert!(start.contains(economy::TURN_RULES));
         assert_eq!(
             start.contains(economy::OUTPUT_RULES),
             role == AgentRole::Implementer

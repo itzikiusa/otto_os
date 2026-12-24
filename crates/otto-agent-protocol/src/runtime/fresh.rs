@@ -532,7 +532,6 @@ pub(super) fn with_handoff(st: &State, req: &RuntimePromptReq) -> Option<Runtime
     }
     Some(RuntimePromptReq {
         text: handoff::prompt_text(h, &req.text),
-        shared_len: 0,
         ..req.clone()
     })
 }

@@ -114,7 +114,6 @@ fn turn(root: &Path, prompt: &str) -> StepTurn {
         title: "WF t · step · run abc123".into(),
         meta: serde_json::json!({"source": "workflow", "run_id": "r1"}),
         prompt: prompt.into(),
-        shared_len: 0,
         images: Vec::new(),
         files: Vec::new(),
         continue_thread: None,

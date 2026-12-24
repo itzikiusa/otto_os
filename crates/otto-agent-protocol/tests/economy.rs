@@ -1,13 +1,12 @@
 //! What each driver does with `otto_core::economy::Tuning`: a copy of a
-//! conversation keeps its own rights, the common start of a prompt is marked
-//! for the cache once, and nothing asked for changes nothing.
+//! conversation keeps its own rights, and nothing asked for changes nothing.
 
 use otto_agent_protocol::acp::AcpDriver;
 use otto_agent_protocol::claude::ClaudeDriver;
 use otto_agent_protocol::codex::CodexDriver;
 use otto_agent_protocol::pi::PiDriver;
-use otto_agent_protocol::{DriverEvent, DriverStep, LaunchContext, StructuredDriver};
-use otto_core::agent_runtime::{RuntimeAccessMode, RuntimePromptReq};
+use otto_agent_protocol::{DriverStep, LaunchContext, StructuredDriver};
+use otto_core::agent_runtime::RuntimeAccessMode;
 use otto_core::economy::{CacheLifetime, Tuning};
 use serde_json::{json, Value};
 
@@ -143,63 +142,5 @@ fn only_drivers_with_a_real_copy_offer_one() {
         Box::new(PiDriver::with_program("pi")),
     ] {
         assert!(!driver.forks());
-    }
-}
-
-/// The user message Claude gets for `req` under `tuning`.
-fn said(tuning: &Tuning, req: &RuntimePromptReq) -> Value {
-    let ctx = ctx(None, RuntimeAccessMode::ApprovalRequired);
-    let mut driver = ClaudeDriver::new();
-    driver.tune(tuning);
-    driver.launch(&ctx);
-    let ok = |id: &Value| {
-        json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}}).to_string()
-    };
-    let init = parse(&driver.start(&ctx), 0);
-    let ready = driver.on_line(&ok(&init["request_id"]));
-    assert!(matches!(ready.events[0], DriverEvent::Ready { .. }));
-    let mut step = driver.prompt("t", req).unwrap();
-    for _ in 0..5 {
-        let line = parse(&step, 0);
-        if line["type"] == "user" {
-            return line["message"]["content"].clone();
-        }
-        step = driver.on_line(&ok(&line["request_id"]));
-    }
-    panic!("no user message");
-}
-
-#[test]
-fn the_common_start_is_one_marked_block_that_lives_as_long_as_the_clis_own() {
-    let text = "rules ä and task";
-    let mut req = RuntimePromptReq::of(text);
-    req.shared_len = "rules ä".len();
-    for (life, ttl) in [(CacheLifetime::Short, "5m"), (CacheLifetime::Long, "1h")] {
-        let tuning = Tuning {
-            cache: Some(life),
-            ..Tuning::default()
-        };
-        let content = said(&tuning, &req);
-        assert_eq!(content[0]["text"], "rules ä");
-        assert_eq!(
-            content[0]["cache_control"],
-            json!({"type": "ephemeral", "ttl": ttl})
-        );
-        assert_eq!(content[1], json!({"type": "text", "text": " and task"}));
-    }
-    let plain = json!([{"type": "text", "text": text}]);
-    assert_eq!(
-        said(&Tuning::default(), &req),
-        plain,
-        "the CLI's lifetime is unknown"
-    );
-    let short = Tuning {
-        cache: Some(CacheLifetime::Short),
-        ..Tuning::default()
-    };
-    // No common part, all of it, inside a character, past the end.
-    for shared_len in [0, text.len(), "rules ".len() + 1, 999] {
-        req.shared_len = shared_len;
-        assert_eq!(said(&short, &req), plain, "{shared_len}");
     }
 }

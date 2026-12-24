@@ -398,7 +398,6 @@ impl ThreadStepRunner {
             req.model = t.model.clone();
         }
         if first {
-            req.shared_len = t.shared_len;
             req.effort = t.effort.clone().filter(|e| !e.trim().is_empty());
         }
         if first && !(t.images.is_empty() && t.files.is_empty()) {

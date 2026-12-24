@@ -352,14 +352,7 @@ impl ClaudeDriver {
         }
     }
 
-    /// `mark`: the text's common start gets a cache entry of its own, which
-    /// the next agent of the role reads. The CLI uses three of the four the
-    /// API allows. A mark has to live as long as the CLI's own, so there is
-    /// none unless Otto chose that lifetime.
-    fn user_line(
-        req: &RuntimePromptReq,
-        mark: Option<otto_core::economy::CacheLifetime>,
-    ) -> String {
+    fn user_line(req: &RuntimePromptReq) -> String {
         let mut content: Vec<Value> = req
             .images
             .iter()
@@ -368,14 +361,8 @@ impl ClaudeDriver {
         content.extend(req.files.iter().map(|f| {
             json!({"type": "document", "title": f.name, "source": {"type": "base64", "media_type": f.mime, "data": f.data_base64}})
         }));
-        let shared = mark.zip(req.text.split_at_checked(req.shared_len));
-        match shared.filter(|(_, (start, rest))| !start.trim().is_empty() && !rest.is_empty()) {
-            Some((life, (start, rest))) => content.extend([
-                json!({"type": "text", "text": start, "cache_control": {"type": "ephemeral", "ttl": life.word()}}),
-                json!({"type": "text", "text": rest}),
-            ]),
-            None if !req.text.is_empty() => content.push(json!({"type": "text", "text": req.text})),
-            None => {}
+        if !req.text.is_empty() {
+            content.push(json!({"type": "text", "text": req.text}));
         }
         json!({
             "type": "user",

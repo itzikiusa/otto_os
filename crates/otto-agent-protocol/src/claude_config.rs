@@ -48,7 +48,7 @@ impl ClaudeDriver {
         self.delivery = Some(Delivery {
             turn: self.turn(),
             steer: step.pending_steer_id.clone(),
-            line: Self::user_line(req, self.tuning.cache),
+            line: Self::user_line(req),
             model,
             effort,
             mode,

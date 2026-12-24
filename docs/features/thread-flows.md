@@ -982,8 +982,8 @@ to that process. Otto reports its own lock waits separately.
 **What agents share.** Most tokens of a run are input that several agents read
 again. A run saves them where the result stays the same:
 
-- The prompts of one role start with the same bytes, so the provider's cache
-  serves them.
+- The prompts of one role start with the same bytes. An agent that goes on in
+  a conversation, or starts as a copy of one, is not sent that part again.
 - When three or more agents read the same code, one of them reads it first and
   judges nothing. The others start as copies of that conversation. Only Claude
   Code does this: a copy on Codex cannot use the cache of the conversation it

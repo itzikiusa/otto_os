@@ -142,7 +142,6 @@ async fn resume_row(
             title: row.name.clone(),
             meta,
             prompt,
-            shared_len: 0,
             images: Vec::new(),
             files: Vec::new(),
             continue_thread: None,

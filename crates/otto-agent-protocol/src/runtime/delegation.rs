@@ -96,14 +96,8 @@ fn with_rules(
     if plain {
         return None;
     }
-    let rules = format!("{RULES_OPEN}\n{RULES}\n{RULES_CLOSE}\n\n");
     Some(RuntimePromptReq {
-        text: format!("{rules}{}", req.text),
-        // The rules are the same for every thread: a common start grows by them.
-        shared_len: match req.shared_len {
-            0 => 0,
-            shared => rules.len() + shared,
-        },
+        text: format!("{RULES_OPEN}\n{RULES}\n{RULES_CLOSE}\n\n{}", req.text),
         ..req.clone()
     })
 }
