@@ -73,7 +73,11 @@ impl Stage<'_> {
         let turns: Vec<_> = (snap.agents.iter())
             .filter(|a| a.session_id.as_ref() == Some(&thread))
             .collect();
-        let open = turns.iter().any(|a| a.status == AgentStatus::Done)
+        // One whose last turn broke may break again: the prompt starts anew.
+        let broke = (turns.iter().max_by_key(|a| a.started_at))
+            .is_some_and(|a| a.status == AgentStatus::Failed);
+        let open = !broke
+            && turns.iter().any(|a| a.status == AgentStatus::Done)
             && turns.iter().all(|a| {
                 may_share(a.role, AgentRole::Planner)
                     && a.finished_at.is_some()
@@ -112,7 +116,14 @@ fn new_facts(old: &str, now: &str) -> String {
     let known: HashSet<&str> = old.lines().collect();
     let (mut out, mut collector, mut question) = (String::new(), None, None);
     for line in now.lines().filter(|l| !l.trim().is_empty()) {
-        if line.starts_with("## ") {
+        if line.starts_with("## ") && line.contains(": no facts.") {
+            // All it has to say is this line.
+            (collector, question) = (None, None);
+            if !known.contains(line) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else if line.starts_with("## ") {
             (collector, question) = (Some(line), None);
         } else if line.starts_with("Q: ") {
             question = Some(line);
@@ -143,5 +154,12 @@ mod tests {
             "## files\nQ: Who calls it?\n- b.rs [b.rs:2]\n- c.rs [c.rs:3]\n## settings\nQ: On?\n- NOT FOUND: the value\n"
         );
         assert_eq!(new_facts("", old).lines().count(), 5);
+        // A collector that brought nothing is one line.
+        let none = format!("{old}\n## settings: no facts. NOT FOUND: the value\n");
+        assert_eq!(
+            new_facts(old, &none),
+            "## settings: no facts. NOT FOUND: the value\n"
+        );
+        assert_eq!(new_facts(&none, &none), "");
     }
 }

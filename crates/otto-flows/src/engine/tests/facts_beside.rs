@@ -20,6 +20,8 @@ struct Gated {
     build: AtomicBool,
     /// The planner's turn fails once the settings are looked up.
     fails: bool,
+    /// The settings collector's provider is at its limit from this turn on.
+    limit: Option<usize>,
 }
 
 impl Gated {
@@ -30,6 +32,7 @@ impl Gated {
             settings: AtomicBool::new(false),
             build: AtomicBool::new(true),
             fails: false,
+            limit: None,
         }
     }
 
@@ -82,6 +85,15 @@ impl FlowAgentExecutor for Gated {
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+        }
+        if turn.prompt.contains(SETTINGS)
+            && (self.limit).is_some_and(|from| self.with(SETTINGS).len() > from)
+        {
+            return Ok(AgentOutput {
+                error: Some("weekly limit reached".into()),
+                error_class: Some("usage_limit".into()),
+                ..AgentOutput::default()
+            });
         }
         if self.fails && turn.role == AgentRole::Planner {
             while self.with(SETTINGS).is_empty() {
@@ -347,4 +359,79 @@ async fn a_run_of_one_agent_looks_the_facts_up_first() {
     let plan = executor.turns(|t| t.role == AgentRole::Planner);
     assert!(plan[0].prompt.contains("LIMIT is 5150") && plan[0].prompt.contains("REASON"));
     assert!(!plan[0].prompt.contains(OPEN));
+}
+
+/// The lenses read the code before the value was known: the Review step has
+/// them look at it again, with what came after.
+#[tokio::test]
+async fn a_fact_that_comes_after_the_review_in_build_is_held_against_the_code() {
+    let executor = Arc::new(Gated::new(script));
+    let mut steps = steps();
+    steps.truncate(4);
+    steps.extend([
+        step("verify", StepKind::VerifyGate),
+        step("deep", StepKind::FullReview),
+        step("claims", StepKind::VerifyFindings),
+        step("fix", StepKind::FixLoop),
+    ]);
+    let lens = json!({"review_lenses": ["correctness"]});
+    let (svc, id, _fs) = start(executor.clone(), steps, lens).await;
+    once(&svc, &id, |s| !s.run.review_scores.is_empty() && looking(s)).await;
+    executor.settings.store(true, SeqCst);
+    until(&svc, &id, RunStatus::Completed).await;
+    let read = executor.turns(|t| t.role == AgentRole::LensReviewer);
+    assert_eq!(read.len(), 2);
+    assert!(!read[0].prompt.contains("LIMIT is 5150"));
+    let (_, scope) = (read[1].prompt).split_once("came after").unwrap();
+    assert!(scope.contains("LIMIT is 5150"), "{}", read[1].prompt);
+    assert!(!scope.contains("REASON is known"), "{}", read[1].prompt);
+}
+
+#[tokio::test]
+async fn a_collector_at_its_providers_limit_does_not_pause_the_run() {
+    let gated = Gated {
+        limit: Some(0),
+        ..Gated::new(script)
+    };
+    gated.settings.store(true, SeqCst);
+    let executor = Arc::new(gated);
+    let (svc, id, _fs) = start(executor.clone(), steps(), json!({})).await;
+    until(&svc, &id, RunStatus::Completed).await;
+    let sheet = svc.store.checkpoint(&id, SHEET).await.unwrap().unwrap();
+    let sheet = sheet.to_string();
+    assert!(sheet.contains("weekly limit reached"), "{sheet}");
+    assert!(sheet.contains("REASON is known"), "{sheet}");
+}
+
+/// A second look that fails leaves its question on the sheet, unanswered.
+#[tokio::test]
+async fn a_question_whose_second_look_failed_reads_not_found() {
+    let gated = Gated {
+        limit: Some(1),
+        ..Gated::new(|turn, n| {
+            let mut reply = script(turn, n);
+            if turn.role == AgentRole::Planner {
+                reply["unknowns"] = json!([{"what": "The floor", "needed_by": "Cap it", "collector": "settings", "question": "What is save.floor?"}]);
+            }
+            reply
+        })
+    };
+    gated.settings.store(true, SeqCst);
+    let executor = Arc::new(gated);
+    let (svc, id, _fs) = start(executor.clone(), steps(), json!({})).await;
+    until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(executor.with(SETTINGS).len(), 2);
+    let sheet = svc.store.checkpoint(&id, SHEET).await.unwrap().unwrap();
+    let settings = (sheet["sections"].as_array().unwrap().iter())
+        .find(|s| s["collector"] == "settings")
+        .unwrap();
+    let floor = (settings["answers"].as_array().unwrap().iter())
+        .find(|a| a["question"] == "What is save.floor?")
+        .unwrap();
+    assert!(
+        floor["not_found"][0]
+            .as_str()
+            .unwrap()
+            .contains("weekly limit")
+    );
 }

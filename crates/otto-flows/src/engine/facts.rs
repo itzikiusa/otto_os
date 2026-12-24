@@ -974,6 +974,21 @@ impl Stage<'_> {
             return Ok(false);
         };
         self.on_sheet(|sheet| {
+            let mut section = section;
+            // Beside what it brought before, only its questions say that this
+            // look brought nothing.
+            if let Some(why) = &section.missing
+                && ask.look > 1
+                && section.answers.is_empty()
+            {
+                section.answers = (ask.questions.iter())
+                    .map(|question| SheetAnswer {
+                        question: question.clone(),
+                        not_found: vec![format!("{question} ({why})")],
+                        ..SheetAnswer::default()
+                    })
+                    .collect();
+            }
             sheet.close(ask);
             sheet.join(section);
         })
@@ -1038,6 +1053,39 @@ impl Stage<'_> {
             self.service.notify_root(self.run, &note).await;
         }
         Ok(true)
+    }
+
+    /// Every fact on the sheet, one line each, and whether more may come.
+    async fn every_fact(&self) -> Result<(Vec<String>, bool)> {
+        let Some(sheet) = self.sheet().await? else {
+            return Ok((Vec::new(), false));
+        };
+        let mut facts = Vec::new();
+        for section in &sheet.sections {
+            for answer in &section.answers {
+                facts.extend((answer.facts.iter()).map(|f| {
+                    format!(
+                        "- {} · {}: {} [{}]",
+                        section.collector, answer.question, f.fact, f.proof
+                    )
+                }));
+            }
+        }
+        Ok((facts, sheet.asking || !sheet.open.is_empty()))
+    }
+
+    /// The facts known now, for a reader who begins while others are still
+    /// looked up; `None` when the sheet is complete.
+    pub(super) async fn facts_so_far(&self) -> Result<Option<Vec<String>>> {
+        let (facts, more) = self.every_fact().await?;
+        Ok(more.then_some(facts))
+    }
+
+    /// The facts that are not among the `known` ones.
+    pub(super) async fn facts_since(&self, known: &[String]) -> Result<Vec<String>> {
+        let (mut facts, _) = self.every_fact().await?;
+        facts.retain(|fact| !known.contains(fact));
+        Ok(facts)
     }
 
     /// What a new plan does not know, to be looked up while the run goes on.

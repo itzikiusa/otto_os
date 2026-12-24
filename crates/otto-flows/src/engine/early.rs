@@ -46,6 +46,9 @@ struct Reviewed {
     covered: BTreeSet<String>,
     /// The review that is not over yet.
     open: Option<Open>,
+    /// What was known when the lenses first read it, while more was still
+    /// being looked up.
+    facts: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -393,6 +396,23 @@ impl Stage<'_> {
             .unwrap_or_default())
     }
 
+    /// The facts that came after the lenses began to read during Build.
+    pub(super) async fn late_facts(&self) -> Result<Vec<String>> {
+        let mut late: Vec<String> = Vec::new();
+        for rel in self.repo.repos.keys() {
+            if let Some(known) = self.reviewed(rel).await?.facts {
+                let since = self.facts_since(&known).await?;
+                late.extend(
+                    since
+                        .into_iter()
+                        .filter(|f| !late.contains(f))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        Ok(late)
+    }
+
     /// The fixes that go on with their repository's review, not as tasks.
     pub(super) async fn early_fixes(&self) -> Result<Vec<Id>> {
         let mut fixes = Vec::new();
@@ -451,10 +471,12 @@ impl Stage<'_> {
             if over == Some(false) {
                 return Ok(true);
             }
-            match self.due(rel).await? {
+            match self.due(rel, over.is_some()).await? {
                 Due::Stopped => return Ok(false),
                 Due::Now => {
-                    if !otto_core::heap(|| self.deep_review(rel, turns)).await? {
+                    let done = otto_core::heap(|| self.deep_review(rel, turns, &ended)).await?;
+                    // One that a request holds goes on once that is decided.
+                    if done == Some(false) {
                         return Ok(false);
                     }
                     continue;
@@ -489,7 +511,14 @@ impl Stage<'_> {
         }
     }
 
-    async fn due(&self, rel: &str) -> Result<Due> {
+    /// Whether an open request holds up the review of repository `rel`: one
+    /// that is about it, or, with the build `over`, any, which is applied next.
+    fn held_up(&self, run: &ThreadFlowRun, rel: &str, over: bool) -> bool {
+        (over && super::plan_change::open(run))
+            || self.repos_held(run).is_none_or(|held| held.contains(rel))
+    }
+
+    async fn due(&self, rel: &str, over: bool) -> Result<Due> {
         let state = self.reviewed(rel).await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
         if !self.live(&snap) {
@@ -504,7 +533,7 @@ impl Stage<'_> {
             Due::No
         } else if snap.run.status != RunStatus::Running {
             Due::Paused
-        } else if super::plan_change::open(&snap.run) {
+        } else if self.held_up(&snap.run, rel, over) {
             Due::Held
         } else {
             Due::Now
@@ -539,10 +568,17 @@ impl Stage<'_> {
 
     /// Have the lenses read repository `rel`, the skeptic judge what they
     /// found, and one task fix it. Each part is kept, so a stopped run goes
-    /// on where it was. `false` = the run stopped, or the lead decides first.
-    async fn deep_review(&self, rel: &str, turns: &Mutex<()>) -> Result<bool> {
+    /// on where it was. `false` = the run stopped, or the build `ended` without
+    /// its tasks; `None` = the lead decides first.
+    async fn deep_review(
+        &self,
+        rel: &str,
+        turns: &Mutex<()>,
+        ended: &watch::Receiver<Option<bool>>,
+    ) -> Result<Option<bool>> {
+        let broke = || *ended.borrow() == Some(false);
         let Some(open) = self.begin_review(rel, turns).await? else {
-            return Ok(true);
+            return Ok(Some(true));
         };
         // Without a verification step, blocker and major claims are fixed
         // unverified, as the Review step does.
@@ -552,31 +588,36 @@ impl Stage<'_> {
         if open.fix.is_none() {
             let read = async {
                 Ok(self.read_lenses(rel, &open, turns).await?
+                    && !broke()
                     && (unverified || self.judge_found(rel, open.round).await?))
             };
             let read: Result<bool> = read.await;
             match read {
                 Ok(true) => {}
-                Ok(false) => return Ok(false),
+                Ok(false) => return Ok(Some(false)),
                 // The Review step reads what was not read here.
                 Err(error) => {
                     tracing::warn!(run_id = %self.run.id, rel, %error, "reviewing a finished repository during Build");
-                    return self.close_review(rel).await;
+                    return self.close_review(rel).await.map(Some);
                 }
             }
         }
-        if super::plan_change::open(&self.service.store.run(&self.run.id).await?) {
-            return Ok(false);
+        let run = self.service.store.run(&self.run.id).await?;
+        if broke() {
+            return Ok(Some(false));
+        }
+        if self.held_up(&run, rel, ended.borrow().is_some()) {
+            return Ok(None);
         }
         if let Some(fix) = self.fix_found(rel, unverified).await? {
             let fixed = self.when_runnable().await?.is_some()
                 && otto_core::heap(|| self.run_task(&fix, true, false)).await?
                 && self.record_fixed(open.round).await?;
             if !fixed {
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
-        self.close_review(rel).await
+        self.close_review(rel).await.map(Some)
     }
 
     /// The review of repository `rel` that is open, or a new one. `None`
@@ -595,7 +636,7 @@ impl Stage<'_> {
             tree(Path::new(&repo.root)).await?
         };
         if let Some(open) = &state.open
-            && (open.found.is_some() || (open.tasks == tasks && open.tree == now))
+            && (open.found.is_some() || open.tasks == tasks)
         {
             return Ok(Some(open.clone()));
         }
@@ -613,6 +654,9 @@ impl Stage<'_> {
             together.clear();
         }
         together.push(rel.to_string());
+        if state.facts.is_none() {
+            state.facts = self.facts_so_far().await?;
+        }
         let open = Open {
             round,
             tree: now,

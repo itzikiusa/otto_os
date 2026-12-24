@@ -1,7 +1,7 @@
 //! The lenses read each repository as soon as it is written, during Build, and
 //! what they find is fixed there. The Review step reads only what is new.
 
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 use super::build_review::{Paced, about, plan, start_on};
 use super::multirepo::two_services;
@@ -405,4 +405,153 @@ fn only_a_task_whose_files_are_all_mockups_is_one() {
     assert!(!mockup("Mockup of the page", &["src/page.rs"]));
     assert!(!mockup("Screens", &["docs/mockups", "src/page.rs"]));
     assert!(!mockup("Mockup", &[]));
+}
+
+/// The mock, watched: how many agents write at once. With `breaks`, the
+/// builder of B fails while the lenses read A.
+struct Watched {
+    inner: Arc<MockFlowExecutor>,
+    breaks: bool,
+    reads: AtomicBool,
+    broke: AtomicBool,
+    writers: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl Watched {
+    fn new(inner: Arc<MockFlowExecutor>, breaks: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            breaks,
+            reads: AtomicBool::default(),
+            broke: AtomicBool::default(),
+            writers: AtomicUsize::default(),
+            most: AtomicUsize::default(),
+        })
+    }
+}
+
+async fn set(flag: &AtomicBool) {
+    for _ in 0..2_000 {
+        if flag.load(SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+#[async_trait]
+impl FlowAgentExecutor for Watched {
+    async fn resolve(&self, ws: &str, role: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
+        self.inner.resolve(ws, role).await
+    }
+    async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
+        self.inner.root(run).await
+    }
+    async fn execute(
+        &self,
+        turn: FlowTurn,
+        progress: mpsc::UnboundedSender<AgentProgress>,
+        cancel: CancelSignal,
+    ) -> Result<AgentOutput> {
+        if self.breaks && turn.role == AgentRole::Implementer && about(&turn, B) {
+            set(&self.reads).await;
+            self.broke.store(true, SeqCst);
+            return Err(Error::Upstream("the builder broke".into()));
+        }
+        if self.breaks && turn.role == AgentRole::LensReviewer {
+            self.reads.store(true, SeqCst);
+            set(&self.broke).await;
+        }
+        let writes = matches!(turn.role, AgentRole::Implementer | AgentRole::Fixer);
+        if writes {
+            let now = self.writers.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            let slow = if about(&turn, B) { 600 } else { 30 };
+            tokio::time::sleep(Duration::from_millis(slow)).await;
+        }
+        let out = self.inner.execute(turn, progress, cancel).await;
+        if writes {
+            self.writers.fetch_sub(1, SeqCst);
+        }
+        out
+    }
+}
+
+async fn start_watched(
+    executor: Arc<Watched>,
+    patch: Value,
+) -> (Arc<FlowsService>, Id, tempfile::TempDir) {
+    let (svc, _, fs) = setup(executor).await;
+    let folder = two_services(fs.path()).await;
+    let req = request(&folder, steps(), patch);
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    (svc, id, fs)
+}
+
+fn only_a(turn: &FlowTurn) -> Vec<Value> {
+    match turn.label.ends_with("lens-1-correctness-svc-a") {
+        true => vec![finding(A)],
+        false => Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_build_starts_no_fix_of_what_a_lens_was_reading() {
+    let executor = Watched::new(mock(&[A, B], only_a), true);
+    let (svc, id, _fs) = start_watched(executor.clone(), limits(2)).await;
+    let end = until(&svc, &id, RunStatus::Failed).await;
+    // What the lens found is kept for when the run goes on.
+    assert_eq!(end.findings.len(), 1);
+    let calls = executor.inner.calls.lock().unwrap();
+    let after =
+        |t: &&FlowTurn| t.role == AgentRole::Fixer || t.prompt.contains("Independently validate");
+    assert_eq!(calls.iter().filter(after).count(), 0);
+}
+
+#[tokio::test]
+async fn a_fix_during_build_keeps_the_limit_of_agents_that_write() {
+    let executor = Watched::new(mock(&[A, B], only_a), false);
+    let mut patch = limits(3);
+    patch["max_worktrees"] = json!(1);
+    let (svc, id, _fs) = start_watched(executor.clone(), patch).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(end.findings[0].status, FindingStatus::Reverified);
+    assert_eq!(executor.most.load(SeqCst), 1);
+}
+
+/// A request beside the finding is refused while B is still built: A is fixed
+/// then, not after the build.
+#[tokio::test]
+async fn a_refused_request_does_not_end_the_review_of_a_repository() {
+    let mock = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner if turn.prompt.contains("PLAN CHANGE") => {
+            json!({"summary": "Not needed", "change": {}})
+        }
+        AgentRole::Planner => plan(&[A, B]),
+        AgentRole::Implementer | AgentRole::Fixer => write(turn, &[A, B]),
+        AgentRole::LensReviewer => {
+            let mut read = json!({"summary": "read", "findings": only_a(turn)});
+            if turn.label.ends_with("lens-1-correctness-svc-a") {
+                read["plan_change"] = json!({"reason": "Something is missing", "evidence": "e", "tasks": ["Write it"]});
+            }
+            read
+        }
+        AgentRole::Skeptic => judged(turn),
+        _ => json!({"summary": "done", "approved": true}),
+    });
+    let gate = Arc::new(AtomicBool::new(false));
+    let slow = |t: &FlowTurn| t.role == AgentRole::Implementer && about(t, B);
+    let executor = Paced::gated(mock, slow, gate.clone());
+    let (svc, id, _fs) = start_two(executor.clone(), limits(3)).await;
+    let mid = when(&svc, &id, "the finding is fixed", |s| {
+        (s.findings.iter()).any(|f| f.status == FindingStatus::Fixed)
+    })
+    .await;
+    assert_eq!(task(&mid, B).status, TaskStatus::InProgress);
+    assert_eq!(mid.run.plan_changes[0].status, PlanChangeStatus::Refused);
+    gate.store(true, SeqCst);
+    until(&svc, &id, RunStatus::Completed).await;
+    assert!(executor.in_time.load(SeqCst));
 }

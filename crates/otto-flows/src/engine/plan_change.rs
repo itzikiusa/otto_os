@@ -510,6 +510,8 @@ struct Settled {
     repos: Vec<FlowPlanRepo>,
     notes: Vec<String>,
     agreed: Vec<String>,
+    /// The lead's turn broke; nobody decided.
+    broke: bool,
 }
 
 impl Settled {
@@ -758,6 +760,8 @@ impl Stage<'_> {
         let snap = store.snapshot(&self.run.id).await?;
         let (holds, decision) = match self.decided_on(&job, &batch, &snap, false, false).await {
             Ok(None) => return Ok(()),
+            // Asked again when nobody works: a busy moment refuses nothing.
+            Ok(Some(settled)) if settled.broke => (vec![ALL.to_string()], String::new()),
             Ok(Some(settled)) => {
                 let lines = self.lines(&snap, &settled);
                 let d = &settled.decision;
@@ -946,6 +950,7 @@ impl Stage<'_> {
                         clip(&error.public_message(), 300)
                     );
                     let mut settled = Settled {
+                        broke: true,
                         notes: vec![format!(
                             "{why}; only the repositories asked for were added."
                         )],
@@ -2142,6 +2147,7 @@ fn record(
         repos,
         mut notes,
         agreed,
+        broke: _,
     } = settled;
     notes.extend(done.notes);
     let changed = !(done.added.is_empty() && done.edited.is_empty() && done.dropped.is_empty());

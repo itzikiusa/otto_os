@@ -19,7 +19,7 @@
   import MockupFrame from '../ide/mockups/MockupFrame.svelte'; // ui-guards: allow — the one isolated mockup frame
   import type { Snippet } from 'svelte';
   import Self from './AssetPreview.svelte';
-  import { pageParts, type ShownFile } from './factoryDiff';
+  import { pageParts, viewedSig, type ShownFile } from './factoryDiff';
 
   let { itemId, file, files, revision, lead, onopen, onclose }: {
     itemId: string;
@@ -87,6 +87,8 @@
   const parts = $derived(pageParts(files, task));
   const pages = $derived([...parts.keys()].filter((p) => filePreviewKind(p) === 'html'));
   const manifest = $derived({ path, entry: path, pages, assets: [...parts.keys()].filter((p) => !pages.includes(p)), skipped: 0 });
+  /** Changes when a style, script or picture of the page did: it loads again. */
+  const look = $derived(files.filter((f) => parts.has(f.change.path)).map((f) => viewedSig(f.change)).join('\n'));
   /** A part that cannot be read leaves the rest of the page as it is. */
   async function read(part: string, signal: AbortSignal): Promise<Blob> {
     try {
@@ -148,7 +150,7 @@
     {:else if page && text !== null}
       <div class="stage" dir="ltr" bind:clientWidth={across} bind:clientHeight={down}>
         <div class="paper" style:width="{width}px" style:height="{down / scale}px" style:transform="scale({scale})">
-          {#key text}
+          {#key `${text}\n${look}`}
             <MockupFrame item={manifest} entry={path} source={text} {fragment} scripts placing={false} locate={null} {read}
               onlink={(to) => follow(to.entry, to.fragment)}
               onpin={() => {}}

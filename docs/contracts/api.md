@@ -9471,7 +9471,7 @@ agents build at once the lead decides a request while they work, and it is appli
 once no task is at work: `ahead` holds `{batch, holds}` until then, `batch` the first
 of the requests decided together and `holds[]` the ids of the tasks that start only
 after it is applied (`*` for all; null until the lead decided). An undecided request
-holds back only the tasks and repositories it names, or everything when it names none.
+holds back only the tasks, checks and reviews of what it names, or everything when it names none.
 
 **Governed runs.** The run budget is the one limit. At four fifths of it the
 root thread is told and, when tasks have not started, the lead is asked which

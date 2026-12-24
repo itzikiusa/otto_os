@@ -377,7 +377,11 @@ impl Stage<'_> {
                 // A provider limit outlasting the retries (or a usage limit
                 // with no known reset) pauses the flow, resumable once it
                 // resets, instead of failing a long run.
-                if let Some(limit @ ("rate_limit" | "usage_limit")) = class {
+                // Facts are looked up beside it, often by another provider:
+                // the sheet says what is missing, and the run goes on.
+                if self.spec.key != super::FACTS_STEP
+                    && let Some(limit @ ("rate_limit" | "usage_limit")) = class
+                {
                     let reason = format!(
                         "Provider {} ({} · {}): {error}. Resume when the limit resets.",
                         limit.replace('_', " "),
@@ -1149,7 +1153,8 @@ impl Stage<'_> {
     /// Collectors beside the other steps take free places too, but always one:
     /// a build that fills the limit would keep the facts until nobody needs
     /// them. `capacity`: the most threads that can be open for the run.
-    /// Build's workers and the reviewers beside them share it too. A turn that
+    /// Build's workers and the reviewers beside them share it too, and no more
+    /// of them write at once than the run has worktrees. A turn that
     /// answers another one's question or permission never waits for a place:
     /// that one holds its own meanwhile.
     fn has_room(
@@ -1160,7 +1165,8 @@ impl Stage<'_> {
         capacity: usize,
     ) -> bool {
         let role = job.role;
-        if super::facts::beside(snap) {
+        let builds = self.spec.kind == StepKind::Implement;
+        if builds || super::facts::beside(snap) {
             // The turn it looks after waits for it.
             if matches!(job.key, permission::JOB | waits::JOB) {
                 return true;
@@ -1175,7 +1181,15 @@ impl Stage<'_> {
                 return false;
             }
         }
-        if self.spec.kind == StepKind::Implement {
+        if builds {
+            // The fixes of a review are made beside the tasks still built.
+            let writes = |role| matches!(role, AgentRole::Implementer | AgentRole::Fixer);
+            let writing = (snap.agents.iter())
+                .filter(|a| a.finished_at.is_none() && writes(a.role))
+                .count();
+            if writes(role) && writing >= self.run.config.max_worktrees.max(1) {
+                return false;
+            }
             let works = |role| {
                 matches!(
                     role,
@@ -1301,11 +1315,16 @@ impl Stage<'_> {
             Some(_) => self.service.executor.linked_capacity().await.max(1),
             None => usize::MAX,
         };
+        let mut waited = false;
         let registered = loop {
             let claimed = self
                 .service
                 .store
                 .change(&self.run.id, |s, _| {
+                    // Another one's question does not end the wait for a place.
+                    if waited && self.live(s) && s.run.status == RunStatus::WaitingInput {
+                        return Ok(Err(()));
+                    }
                     if !self.live(s) || s.run.status != RunStatus::Running {
                         return Ok(Ok(None));
                     }
@@ -1358,7 +1377,7 @@ impl Stage<'_> {
             match claimed {
                 Ok(registered) => break registered,
                 Err(()) if self.cancel.sleep(ROOM_TICK).await => return Ok(None),
-                Err(()) => {}
+                Err(()) => waited = true,
             }
         };
         let Some((agent, copy_of)) = registered else {

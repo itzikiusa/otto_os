@@ -129,7 +129,8 @@ and the tickets.
 Planning does not wait for them. The plan starts at once, is told which
 questions are still open, and says what to do for either answer. Each answer
 goes on the fact sheet as soon as it is there, and the agents that start after
-it get it. Verify waits for the last one. A step that measures or scans waits
+it get it. Verify waits for the last one. When reviewers already read the code
+by then, the Review step holds it against what came after. A step that measures or scans waits
 for all facts, and so does the plan in a run of one agent at a time.
 
 - **Every fact has its proof**: a line of a file, a commit, or the query with
@@ -140,8 +141,9 @@ for all facts, and so does the plan in a run of one agent at a time.
   and never one that can show other people's queries or password hashes. No
   clock ends a slow query. What Otto cannot parse is refused, also when it is
   harmless; the fact is then not known.
-- **No access is no error.** A source the person cannot read is named as not
-  available, and the run goes on. Only Claude gets these tools: with another
+- **No access is no error.** A source the person cannot read, or a collector
+  whose provider is at its limit, is named as not available, and the run goes
+  on. Only Claude gets these tools: with another
   provider's collector the enabled Claude does it, or the facts are missing.
 - The **fact sheet** goes to the agents that scan, plan, build, review and fix.
   A long one is shortened in the prompt, and the complete one is a file beside
@@ -263,8 +265,8 @@ of machine time and no agent turn; the evidence says **Run by Otto · 6s**
   ran. A failed check is always run again, and so are **Fix it** and a
   reopened check.
 - **Finished repositories are checked during Build.** In a run over several
-  repositories, once every task in one is done, Otto runs its command checks
-  while the others are still built, so a problem shows early. Verify keeps the
+  repositories, once every task in one is done and what its reviewers found is
+  fixed, Otto runs its command checks while the others are still built, so a problem shows early. Verify keeps the
   result when nothing in the repositories of that check changed since: a pass
   stands, a failure goes straight to its fix. A check that names a repository
   still being built, and everything only a verifier agent or you can judge,
@@ -519,8 +521,8 @@ Review and flows that record behaviour first stay in one repository.
 
 **While the run is open** the plan can change as well. An agent that finds
 something missing asks for a repository, a task or a check in its result, at
-most ten times in a run. The lead decides all open requests in one turn between
-two tasks. Dropping a task, or dropping or weakening a check, also needs the
+most ten times in a run. The lead decides while the other tasks go on, and the
+change is applied once no task is at work. Dropping a task, or dropping or weakening a check, also needs the
 plan reviewer, and your own checks only you can change. Every change stays on
 the run (`plan_changes`) with who asked, what was decided and what it did.
 

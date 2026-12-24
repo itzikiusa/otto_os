@@ -104,7 +104,7 @@ impl Stage<'_> {
             FlowDepth::Deep => return Ok(()),
             FlowDepth::Quick => "Skipped at Quick depth: no plan reviewers.",
             FlowDepth::Standard => {
-                "Skipped at Standard depth: the plan review asks what has no proof."
+                "Skipped at Standard depth: what has no proof is asked before the tasks are written."
             }
         };
         if self.kept("task-list-coverage").await?.is_some() {

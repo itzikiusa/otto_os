@@ -137,7 +137,7 @@ none of that name. An item an agent created is held to repositories inside the
 workspace folder.
 
 The plan can still miss one. Any agent may ask for a repository, a task or a
-check when the work shows it, and the lead decides between two tasks. You can
+check when the work shows it, and the lead decides while the others work. You can
 do the same with **⋯ → Add a repository…**, also while the item is paused, and
 say what has to change there. The new work is built, verified and reviewed like
 the rest, and finished work stays. Some changes always wait for you: whatever
