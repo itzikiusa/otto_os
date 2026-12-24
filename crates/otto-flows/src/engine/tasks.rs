@@ -38,6 +38,11 @@ const OLD_ERRORS_RULE: &str = " When a check fails, run the one command that sho
 pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).
 pub(super) const MAX_CHECKS: usize = 200;
+/// How the blueprint asks for a mockup, a design or a screen.
+pub(crate) const MOCKUPS: &str = "MOCKUPS AND SCREENS: a task that makes a mockup, a design or a screen starts from the product as it is now. \
+     Its description names the screen the feature lives on and how a person gets there; its read_first names the current components, design tokens, game or product art and similar screens to build from; when the screen belongs to a product in another repository, name that repository. \
+     It shows the whole page around the feature, real-looking content, every state that matters, and phone and desktop. Never ask for a bare or generic page. \
+     Give it an inspect or ui check that puts it beside the current product and fails when it looks like another product or leaves the feature unclear; a check that only proves the page opens is not enough.";
 /// The answers to a file a task changed outside its list.
 pub(crate) const ALLOW_FILES: &str = "Allow the change";
 pub(crate) const RETRY_WITHOUT: &str = "Retry the task without it";
@@ -201,6 +206,7 @@ impl Stage<'_> {
              preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
              {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
+             {MOCKUPS}\n\
              {rules}\n\
              {preset_rule}{moonshot}{gaps}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
             self.run.config.review_lenses.join(", "),
@@ -1939,7 +1945,7 @@ impl Stage<'_> {
                 ""
             };
             let base_prompt = format!(
-                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.{outside}{}\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
+                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met and the result reaches the quality bar. For rejection return approved: false and concrete fixes in summary.{outside}{}\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
                 super::plan_change::said_about(self.run, id),
                 slice_brief(self.run, &task, &checks),
                 json!(task.skill_checks),

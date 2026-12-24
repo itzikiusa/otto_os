@@ -158,6 +158,43 @@ async fn agents_of_a_role_start_with_the_same_bytes_and_what_differs_comes_after
 }
 
 #[tokio::test]
+async fn every_agent_is_told_from_the_start_how_good_the_work_must_be() {
+    let files = ["user.txt"];
+    let executor = Arc::new(Sized::new(6, move |t, _| match t.role {
+        AgentRole::Planner => build_review::plan(&files),
+        AgentRole::TaskReviewer => json!({"summary": "ok", "approved": true}),
+        _ => json!({"summary": "done"}),
+    }));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let mut steps = build_review::steps();
+    steps.push(step("lenses", StepKind::FullReview));
+    let req = request(&repo, steps, json!({"review_lenses": ["correctness"]}));
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    until(&svc, &run, RunStatus::Completed).await;
+    for role in [
+        AgentRole::Planner,
+        AgentRole::Implementer,
+        AgentRole::TaskReviewer,
+        AgentRole::LensReviewer,
+    ] {
+        let turns = executor.of(role);
+        assert!(!turns.is_empty(), "{role:?}");
+        for turn in &turns {
+            let (start, _) = shared(turn);
+            assert!(start.contains(agents::QUALITY), "{role:?}: {start}");
+        }
+    }
+    // The tasks are cut with it in mind: a mockup starts from the product.
+    let planned = executor.of(AgentRole::Planner);
+    assert!(
+        (planned.iter()).any(|t| t.prompt.contains(tasks::MOCKUPS)),
+        "no blueprint turn has the mockup rule"
+    );
+}
+
+#[tokio::test]
 async fn readers_of_the_same_code_start_as_copies_of_one_neutral_context() {
     let lenses = ["correctness", "tests", "performance"];
     let executor = Arc::new(Sized::new(90_000, |_, _| json!({"summary": "read"})));
