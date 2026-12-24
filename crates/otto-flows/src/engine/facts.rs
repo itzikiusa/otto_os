@@ -830,7 +830,7 @@ impl Stage<'_> {
         self.service
             .store
             .change(&self.run.id, |snap, out| {
-                let live = self.live(snap);
+                let live = self.live(snap) && !self.cancel.is_cancelled();
                 if live {
                     checkpoint(out, SHEET, &sheet);
                 }
@@ -1023,7 +1023,7 @@ impl Stage<'_> {
         let note = format!("✓ {} done.\n{}", self.spec.title, clip(&summary, 1_500));
         let ended = (self.service.store)
             .change(&self.run.id, |snap, _| {
-                if !self.live(snap) {
+                if !self.live(snap) || self.cancel.is_cancelled() {
                     return Ok(false);
                 }
                 for step in snap.steps.iter_mut().filter(|s| s.id == self.step.id) {

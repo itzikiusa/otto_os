@@ -299,6 +299,13 @@ async fn a_failed_plan_stops_the_collectors_and_only_the_plan_failed() {
     assert_eq!(end.steps[0].status, StepStatus::Pending);
     assert_eq!(end.steps[1].status, StepStatus::Failed);
     assert!(end.agents.iter().all(|a| a.finished_at.is_some()));
+    // Stopped is not answered: a resumed run goes on with it.
+    let sheet = svc.store.checkpoint(&id, SHEET).await.unwrap().unwrap();
+    let open = sheet["open"].as_array().unwrap();
+    assert!(open.iter().any(|a| a["collector"] == "settings"), "{sheet}");
+    let held = |a: &&ThreadFlowAgent| a.session_id.as_deref() == Some("held");
+    let held = end.agents.iter().find(held).unwrap();
+    assert_eq!(held.status, AgentStatus::Cancelled);
 }
 
 /// A person who skips the step does not wait for what it still looks up.

@@ -1733,7 +1733,10 @@ impl Stage<'_> {
         self.service
             .store
             .change(&self.run.id, |snap, _| {
-                let accepted = self.live(snap);
+                // Looking up facts stops with the step it runs beside, which may
+                // fail before the run says so: this turn is not over then.
+                let stopped = self.spec.key == super::FACTS_STEP && self.cancel.is_cancelled();
+                let accepted = self.live(snap) && !stopped;
                 let Some(a) = snap.agents.iter_mut().find(|a| a.id == agent.id) else {
                     return Ok(false);
                 };
