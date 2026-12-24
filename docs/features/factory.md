@@ -48,7 +48,8 @@ that does the work.
    A step you added or changed in the flow always runs.
 2. **Follow it.** The item shows its stage, state and the one line of what
    is happening now. The detail shows each stage's summary and time, the
-   plan and tasks, the changed files with a per-file diff, the checks (with
+   plan and tasks, the changed files with a per-file diff
+   ([more](#what-build-shows)), the checks (with
    who ran them), the verify rounds, the review findings with the code at
    each line, the agents with their live activity, the log, the
    estimated cost, the tokens used (new ones apart from those the cache served)
@@ -146,6 +147,31 @@ Read-only, performance, refactor and port flows stay in the one repository. To
 keep any other item to it, turn off **The plan can add
 repositories** in **Customize… → Behavior**.
 
+## What Build shows
+
+- **Finished changes**: what is on the run's branch. With several repositories
+  each one is listed with its state, such as "6 files, +587 −0" or "No finished
+  changes yet".
+- **In progress**: for each task being built now, the files it has changed so
+  far in its own worktree, new ones included. They are not part of the branch
+  until the task is done, and you can open their diffs too. The list is as
+  fresh as the page's last update. A file that never joins the branch (`.env`,
+  a key, a new file above 10 MB) is not shown.
+- **Mockups and assets**: the HTML, SVG, PNG, JPEG, WebP, GIF and PDF files
+  among both, up to 10 MB each, listed at the top. A click shows the file as it
+  looks, also from the list of files; **Diff** beside it shows its change.
+  **Desktop** and **Phone** set the width of an HTML page (a desktop page is
+  drawn smaller in a narrow column), and **View large** fills the window. The
+  page's own scripts, buttons and links work. It loads the styles, scripts,
+  pictures and fonts this run changed, and nothing else: it runs in a sandboxed
+  frame without network or access to Otto, and a line above it names what is
+  missing. A finished mockup can still be opened after the run has ended.
+- **Open in IDE** opens the run's own copy, with all its repositories, while the
+  run is open. After that it opens your checkout, where the changes are on the
+  run's branch. The own copy is in Otto's data folder, which only the root user
+  can open in the IDE; anyone else gets the checkout. Without either folder
+  there is no button.
+
 ## Where an item works
 
 - **A repository of the workspace**, wherever its folder is.
@@ -239,8 +265,8 @@ The routes are under `/api/v1`:
 - `/workspaces/{wid}/factory/items`, `…/preview`, `…/repos`, `…/settings`
   and `…/runs` (flow runs started outside Factory)
 - `/factory/items/{id}`, with `…/control`, `…/gates/{gate_id}`,
-  `…/directions`, `…/repositories`, `…/diff`, `…/pull-request/preview` and
-  `…/pull-request`
+  `…/directions`, `…/repositories`, `…/diff`, `…/file`,
+  `…/pull-request/preview` and `…/pull-request`
 
 See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 `factory_item_updated` on `/ws/events`

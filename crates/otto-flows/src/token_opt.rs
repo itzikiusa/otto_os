@@ -61,6 +61,16 @@ pub(crate) async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     checked(output(command(cwd).args(args)).await?)
 }
 
+/// [`git`] that only looks, in a worktree an agent works in: it never takes
+/// the index lock the agent's own Git needs.
+pub(crate) async fn peek(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut cmd = command(cwd);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-c", "diff.autoRefreshIndex=false"])
+        .args(args);
+    checked(output(&mut cmd).await?)
+}
+
 pub(crate) async fn git_root(cwd: &Path) -> Result<Option<String>> {
     let out = output(command(cwd).args(["rev-parse", "--show-toplevel"])).await?;
     if !out.status.success() {
@@ -645,7 +655,7 @@ fn private_excludes() -> Vec<String> {
         .collect()
 }
 
-fn private_artifact(path: &str) -> bool {
+pub(crate) fn private_artifact(path: &str) -> bool {
     let leaf = path.rsplit('/').next().unwrap_or_default();
     leaf == ".env"
         || path.split('/').any(|part| part == ".otto-flow-evidence")

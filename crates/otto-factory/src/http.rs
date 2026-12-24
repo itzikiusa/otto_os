@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -58,6 +58,7 @@ pub fn router(factory: Arc<Factory>) -> Router {
         .route("/factory/items/{id}/directions", post(directions))
         .route("/factory/items/{id}/repositories", post(add_repository))
         .route("/factory/items/{id}/diff", get(diff))
+        .route("/factory/items/{id}/file", get(asset))
         .route("/factory/items/{id}/pull-request/preview", get(pr_preview))
         .route("/factory/items/{id}/pull-request", post(pr_create))
         .with_state(factory)
@@ -372,6 +373,8 @@ async fn directions(
 #[derive(Default, Deserialize)]
 struct DiffQuery {
     path: Option<String>,
+    /// A task being built: its unfinished changes instead of the branch's.
+    task: Option<Id>,
 }
 
 async fn diff(
@@ -382,7 +385,36 @@ async fn diff(
     Query(q): Query<DiffQuery>,
 ) -> ApiResult<Json<Value>> {
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Viewer).await?;
-    Ok(Json(f.diff(&row, q.path.as_deref()).await?))
+    let (path, task) = (q.path.as_deref(), q.task.as_deref());
+    Ok(Json(f.diff(&row, path, task).await?))
+}
+
+#[derive(Deserialize)]
+struct AssetQuery {
+    path: String,
+    task: Option<Id>,
+}
+
+/// An agent wrote it: opened directly it runs nothing, loads nothing and has
+/// no origin.
+const ASSET_CSP: &str = "default-src 'none'; sandbox";
+
+async fn asset(
+    State(f): S,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Auth,
+    Path(id): Path<Id>,
+    Query(q): Query<AssetQuery>,
+) -> ApiResult<Response> {
+    let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Viewer).await?;
+    let (bytes, kind) = f.asset(&row, &q.path, q.task.as_deref()).await?;
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::CONTENT_SECURITY_POLICY, ASSET_CSP),
+    ];
+    Ok((headers, bytes).into_response())
 }
 
 async fn add_repository(

@@ -11,6 +11,7 @@ GET /design/artifacts/{id}/preview	non-json
 GET /design/artifacts/{id}/preview/{page}	non-json
 GET /design/artifacts/{id}/versions/{v}/content	non-json
 GET /design/productions/{id}/items/{item_id}/preview	non-json
+GET /factory/items/{id}/file	non-json
 GET /k8s/clusters/{id}/logs	non-json
 GET /k8s/clusters/{id}/pods/{ns}/{name}/logs	non-json
 GET /product/attachments/{aid}	non-json

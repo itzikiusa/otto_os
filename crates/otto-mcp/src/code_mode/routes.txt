@@ -280,6 +280,7 @@ GET /email-sender	member (self-owned) · — · EmailSenderResp {gmail_address?,
 GET /eval-matrices/{id}	ws viewer · — · EvalMatrix (with live cell composites/proof)
 GET /factory/items/{id}
 GET /factory/items/{id}/diff
+GET /factory/items/{id}/file
 GET /factory/items/{id}/pull-request/preview
 GET /findings/{id}	ws viewer (Git) · — · FindingDetail {finding, events} (the finding + its full event timeline)
 GET /fs/browse	root, or Agents Edit · — · non-root callers get 403 inside Otto's data dir ($OTTO_DATA_DIR and the default ~/Library/Application Support/Otto), ~/.ssh/~/.aws/~/.gnupg/… and for key-like file names. FsBrowse {path, parent, is_git_repo, entries, truncated} lists directories and optionally files (files=true). An optional name_filter matches a case-ins…

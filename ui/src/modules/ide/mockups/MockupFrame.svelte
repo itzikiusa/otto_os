@@ -20,8 +20,10 @@
     onready: (scripts: boolean, missing: string[]) => void;
     onblocked: () => void;
     onerror: (msg: string) => void;
+    /** Reads another file of the mockup; by default one of the scratch file. */
+    read?: (file: string, signal: AbortSignal) => Promise<Blob>;
   }
-  let { item, entry, source, fragment, scripts, placing, locate, onlink, onpin, onescape, onready, onblocked, onerror }: Props = $props();
+  let { item, entry, source, fragment, scripts, placing, locate, onlink, onpin, onescape, onready, onblocked, onerror, read = (file, signal) => readMember(item.path, file, signal) }: Props = $props();
   let frame: HTMLIFrameElement;
   let port = $state.raw<MessagePort | null>(null);
   let ready = $state(false);
@@ -83,7 +85,7 @@
       port?.close();
     }
     void import('./mockupDocument').then(async ({ renderMockup }) => {
-      const result = await renderMockup(source, item, entry, scripts, file => readMember(item.path, file, request.signal), nonce);
+      const result = await renderMockup(source, item, entry, scripts, file => read(file, request.signal), nonce);
       if (request.signal.aborted) return;
       rendered = result.document;
       hasScripts = result.hasScripts;

@@ -7,6 +7,12 @@
     { id: 'ipad', label: 'iPad' },
     { id: 'desktop', label: 'Desktop' },
   ];
+  /** CSS px viewport sizes (logical points). */
+  export const DEVICE_SIZES: Record<Exclude<DeviceKind, 'none'>, { w: number; h: number; label: string }> = {
+    iphone: { w: 390, h: 844, label: 'iPhone 14 · 390×844' },
+    ipad: { w: 820, h: 1180, label: 'iPad · 820×1180' },
+    desktop: { w: 1280, h: 800, label: 'Desktop · 1280×800' },
+  };
 </script>
 
 <script lang="ts">
@@ -25,13 +31,7 @@
   }
   let { device, scheme = 'light', children }: Props = $props();
 
-  /** CSS px viewport sizes (logical points). */
-  const SIZES: Record<Exclude<DeviceKind, 'none'>, { w: number; h: number; label: string }> = {
-    iphone: { w: 390, h: 844, label: 'iPhone 14 · 390×844' },
-    ipad: { w: 820, h: 1180, label: 'iPad · 820×1180' },
-    desktop: { w: 1280, h: 800, label: 'Desktop · 1280×800' },
-  };
-  const size = $derived(device === 'none' ? null : SIZES[device]);
+  const size = $derived(device === 'none' ? null : DEVICE_SIZES[device]);
 </script>
 
 {#if size}

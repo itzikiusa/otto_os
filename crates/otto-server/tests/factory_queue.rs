@@ -183,6 +183,9 @@ fn build(turn: &FlowTurn, second: Second) -> Value {
         ]}),
         AgentRole::Planner => json!({"summary": "Change the kept file and move the old one."}),
         AgentRole::Implementer if has("do the second job") && !has("do the first job") => {
+            if second == Second::Hangs {
+                std::fs::write(own.join("sketch.html"), "<h1>Draft</h1>\n").unwrap();
+            }
             if second != Second::Works {
                 return Value::Null;
             }
@@ -2448,6 +2451,44 @@ async fn a_flow_run_without_an_item_tells_who_started_it() {
     expect(&[told(true), broke]).await;
 }
 
+/// The second task is being written: its files are listed apart from the
+/// branch's, and only they can be read.
+async fn looks_at_unfinished_work(h: &Host, id: &str) {
+    let listed = |i: &Value| i["changes"]["working"][0]["files"][0]["path"].is_string();
+    let item = h.until(id, "the unfinished file", listed).await;
+    let work = &item["changes"]["working"][0];
+    let (path, task) = (&work["files"][0]["path"], &work["task_id"]);
+    let (path, task) = (path.as_str().unwrap(), task.as_str().unwrap());
+    assert!(path.ends_with("sketch.html"), "{item}");
+    assert_eq!(work["title"], "Second");
+    let repos = item["changes"]["repos"].as_array().unwrap();
+    assert_eq!((repos.len(), &repos[0]["files"]), (1, &json!(5)), "{item}");
+    let folder = Path::new(item["work_folder"].as_str().unwrap());
+    let own = h.dir.join("otto-runs/thread-flow-worktrees");
+    assert!(folder.starts_with(own), "{folder:?}");
+
+    let read = async |rest: String| {
+        let path = format!("/factory/items/{id}/{rest}");
+        h.send(&h.me, Method::GET, &path, Value::Null).await
+    };
+    let (status, got) = read(format!("diff?path={path}&task={task}")).await;
+    assert_eq!(status, 200, "{got}");
+    let patch = got["patch"].as_str().unwrap();
+    assert!(patch.contains("+<h1>Draft</h1>"), "{patch}");
+    let (status, got) = read(format!("file?path={path}&task={task}")).await;
+    assert_eq!((status, got), (200, json!("<h1>Draft</h1>\n")));
+    for (rest, want) in [
+        (format!("file?path={path}"), 404),
+        (format!("file?path=other.html&task={task}"), 404),
+        (format!("file?path={path}&task=nobody"), 404),
+        (format!("diff?path=kept.txt&task={task}"), 404),
+        ("file?path=kept.txt".into(), 415),
+    ] {
+        let (status, got) = read(rest.clone()).await;
+        assert_eq!(status, want, "{rest}: {got}");
+    }
+}
+
 #[tokio::test]
 async fn a_settled_run_still_shows_what_it_changed() {
     let mut h = Host::new().await;
@@ -2576,6 +2617,7 @@ async fn a_settled_run_still_shows_what_it_changed() {
         let id = item["id"].as_str().unwrap().to_string();
         h.until(&id, "the first task", |i| listed(i) == first).await;
         if second == Second::Hangs {
+            looks_at_unfinished_work(&h, &id).await;
             assert_eq!(h.control(&id, "stop").await.0, 200);
         }
         let item = h.until_state(&id, state).await;
@@ -2586,6 +2628,8 @@ async fn a_settled_run_still_shows_what_it_changed() {
         }
         let item = settled(&h, &id).await;
         assert_eq!(listed(&item), first, "{state}: {item}");
+        assert_eq!(item["changes"]["working"], json!([]));
+        assert_eq!(item["work_folder"], json!(repo));
         // Without the branch there is nothing to read, and it says so.
         let branch = item["branch"].as_str().unwrap();
         git(&repo, &["branch", "-q", "-D", branch]);
