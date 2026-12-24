@@ -1,5 +1,5 @@
 //! What the daemon's `RuntimeFlowExecutor` answers when a turn's conversation
-//! is gone: a real `AgentRuntime` on the scripted fake Claude.
+//! is gone: a real `AgentRuntime` on the scripted fake Claude and Codex.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,9 +12,14 @@ use otto_flows::types::{AgentRole, RunStatus, StartThreadFlowReq, ThreadFlowRun}
 use otto_flows::{FlowAgentExecutor, FlowsService, RuntimeFlowExecutor};
 use serde_json::json;
 
+const PROVIDERS: [&str; 2] = ["claude", "codex"];
+
 struct Rig {
     runtime: AgentRuntime,
     executor: Arc<RuntimeFlowExecutor>,
+    /// The daemon after a restart: a runtime and executor on the same database.
+    start: Box<dyn Fn() -> (AgentRuntime, Arc<RuntimeFlowExecutor>) + Send + Sync>,
+    pool: otto_state::DbPool,
     run: ThreadFlowRun,
     /// The conversation of the run's only step.
     thread: String,
@@ -23,7 +28,7 @@ struct Rig {
 }
 
 impl Rig {
-    async fn new() -> Self {
+    async fn new(provider: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let pool = otto_state::open(&root.join("flows.db")).await.unwrap();
@@ -51,29 +56,39 @@ impl Rig {
                 Arc::new(|_| {}),
             ),
         };
-        let runtime = AgentRuntime::new(
-            otto_state::AgentRuntimeRepo::new(pool.clone()),
-            Arc::new(host),
-            scripted::drivers(),
-            RuntimeConfig {
-                attachments_dir: root.join("attachments"),
-                transport: Some(scripted::transport(Vec::new())),
-                ..RuntimeConfig::default()
-            },
-        );
-        let executor = Arc::new(RuntimeFlowExecutor::new(
-            runtime.clone(),
-            manager,
-            pool.clone(),
-            events.clone(),
-        ));
-        let svc = FlowsService::with_executor(pool, events, executor.clone(), root.join("trees"));
+        let host = Arc::new(host);
+        let start = {
+            let (pool, events, attachments) =
+                (pool.clone(), events.clone(), root.join("attachments"));
+            move || {
+                let runtime = AgentRuntime::new(
+                    otto_state::AgentRuntimeRepo::new(pool.clone()),
+                    host.clone(),
+                    scripted::drivers(),
+                    RuntimeConfig {
+                        attachments_dir: attachments.clone(),
+                        transport: Some(scripted::transport(Vec::new())),
+                        ..RuntimeConfig::default()
+                    },
+                );
+                let executor = RuntimeFlowExecutor::new(
+                    runtime.clone(),
+                    manager.clone(),
+                    pool.clone(),
+                    events.clone(),
+                );
+                (runtime, Arc::new(executor))
+            }
+        };
+        let (runtime, executor) = start();
+        let svc =
+            FlowsService::with_executor(pool.clone(), events, executor.clone(), root.join("trees"));
         let req = StartThreadFlowReq {
             preset_id: "/feat".into(),
             prompt: "Look".into(),
             cwd: root.display().to_string(),
             config_override: Some(json!({
-                "roles": {"planner": {"provider": "claude"}}, "min_free_disk_gb": 0, "max_ram_percent": 100,
+                "roles": {"planner": {"provider": provider}}, "min_free_disk_gb": 0, "max_ram_percent": 100,
                 "steps": [{"key": "one", "title": "one", "kind": "plan", "enabled": true, "skippable": true,
                     "delegate_to_ai": false, "multi_model": false, "budget_secs": 20,
                     "description": "\nOTTO_FAKE: reply {\"summary\":\"seen\"}\n"}],
@@ -101,6 +116,8 @@ impl Rig {
         Self {
             runtime,
             executor,
+            start: Box::new(start),
+            pool,
             thread: snap.agents[0].session_id.clone().unwrap(),
             run: snap.run,
             root,
@@ -137,11 +154,15 @@ impl Rig {
             .unwrap()
     }
 
-    /// The CLI's own record of every conversation is gone.
-    async fn forget(&self) {
-        tokio::fs::remove_dir_all(self.root.join(".fake-claude"))
+    /// Otto restarts, and the CLI knows the conversation no longer.
+    async fn forget(&mut self) {
+        self.runtime.shutdown().await;
+        sqlx::query("UPDATE agent_runtime_sessions SET native_thread_id = 'gone' WHERE id = ?")
+            .bind(&self.thread)
+            .execute(&self.pool)
             .await
             .unwrap();
+        (self.runtime, self.executor) = (self.start)();
     }
 }
 
@@ -153,37 +174,41 @@ fn needs_a_fresh_start(out: &AgentOutput) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conversation_that_cannot_be_resumed_asks_for_a_fresh_start() {
-    let rig = Rig::new().await;
-    let out = rig.turn(Some(&rig.thread), None).await;
-    assert!(
-        out.error.is_none() && out.reply.contains("went on"),
-        "{out:?}"
-    );
-    rig.forget().await;
-    let out = rig.turn(Some(&rig.thread), None).await;
-    needs_a_fresh_start(&out);
-    // The provider confirms the loss: the runtime starts no new one by itself.
-    let said = out.error.unwrap();
-    assert!(said.contains("could not resume the conversation"), "{said}");
-    rig.runtime.shutdown().await;
+    for provider in PROVIDERS {
+        let mut rig = Rig::new(provider).await;
+        let out = rig.turn(Some(&rig.thread), None).await;
+        assert!(
+            out.error.is_none() && out.reply.contains("went on"),
+            "{out:?}"
+        );
+        rig.forget().await;
+        let out = rig.turn(Some(&rig.thread), None).await;
+        needs_a_fresh_start(&out);
+        // The provider confirms the loss: the runtime starts no new one by itself.
+        let said = out.error.unwrap();
+        assert!(said.contains("could not resume the conversation"), "{said}");
+        rig.runtime.shutdown().await;
+    }
 }
 
 /// The copy never got the request, so it is not asked to go on either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_that_was_refused_is_never_asked_to_go_on() {
-    let rig = Rig::new().await;
-    rig.forget().await;
-    let refused = rig.turn(None, Some(&rig.thread)).await;
-    needs_a_fresh_start(&refused);
-    let empty = refused.session_id.expect("the copy's thread");
-    needs_a_fresh_start(&rig.turn(Some(&empty), None).await);
-    rig.runtime.shutdown().await;
+    for provider in PROVIDERS {
+        let mut rig = Rig::new(provider).await;
+        rig.forget().await;
+        let refused = rig.turn(None, Some(&rig.thread)).await;
+        needs_a_fresh_start(&refused);
+        let empty = refused.session_id.expect("the copy's thread");
+        needs_a_fresh_start(&rig.turn(Some(&empty), None).await);
+        rig.runtime.shutdown().await;
+    }
 }
 
 /// A deleted thread: a fresh one started quietly would not know that it is new.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thread_that_is_gone_asks_for_a_fresh_start() {
-    let rig = Rig::new().await;
+    let rig = Rig::new("claude").await;
     rig.runtime.delete(&rig.thread).await.unwrap();
     needs_a_fresh_start(&rig.turn(Some(&rig.thread), None).await);
     rig.runtime.shutdown().await;
