@@ -1727,7 +1727,6 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
         ]}),
         AgentRole::TaskReviewer => json!({"approved":false,"summary":"needs a fix"}),
         AgentRole::Fixer => json!({"summary":"claimed a fix without rerunning checks"}),
-        AgentRole::PlanReviewer => json!({"summary":"covered"}),
         role => panic!("unexpected role: {role:?}"),
     });
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -1749,11 +1748,11 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
     assert!(!crate::service::skills_passed(&failed.tasks[0], true));
     // The fix and its one skill-check repair go on where the code was written.
     let calls = executor.calls.lock().unwrap();
-    assert_eq!(calls.len(), 6);
-    assert_eq!(calls[5].role, AgentRole::Fixer);
-    assert_eq!(calls[4].thread.as_deref(), Some("worker-3"));
-    assert_eq!(calls[5].thread.as_deref(), Some("worker-3"));
-    assert!(calls[5].prompt.contains("SKILL CHECK CORRECTION"));
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[4].role, AgentRole::Fixer);
+    assert_eq!(calls[3].thread.as_deref(), Some("worker-2"));
+    assert_eq!(calls[4].thread.as_deref(), Some("worker-2"));
+    assert!(calls[4].prompt.contains("SKILL CHECK CORRECTION"));
 }
 
 #[tokio::test]
@@ -1772,7 +1771,6 @@ async fn a_skill_check_repair_turn_rescues_a_task_in_the_same_thread() {
             std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
             json!({"summary":"implemented without evidence"})
         }
-        AgentRole::PlanReviewer => json!({"summary":"covered"}),
         role => panic!("unexpected role: {role:?}"),
     });
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -1792,8 +1790,8 @@ async fn a_skill_check_repair_turn_rescues_a_task_in_the_same_thread() {
     assert!(crate::service::skills_passed(&done.tasks[0], true));
     assert_eq!(landed(repo.join("a.txt")).unwrap(), "worker change\n");
     let calls = executor.calls.lock().unwrap();
-    assert_eq!(calls.len(), 4);
-    assert_eq!(calls[3].thread.as_deref(), Some("worker-3"));
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].thread.as_deref(), Some("worker-2"));
 }
 
 #[tokio::test]
@@ -1803,11 +1801,10 @@ async fn interrupted_task_fix_is_retried_before_review() {
             json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]})
         }
         AgentRole::Implementer | AgentRole::Fixer => json!({"summary":"implemented"}),
-        AgentRole::TaskReviewer => json!({"approved": n != 4, "summary":"review"}),
-        AgentRole::PlanReviewer => json!({"summary":"covered"}),
+        AgentRole::TaskReviewer => json!({"approved": n != 3, "summary":"review"}),
         role => panic!("unexpected role: {role:?}"),
     });
-    Arc::get_mut(&mut executor).unwrap().hold_call = Some(5);
+    Arc::get_mut(&mut executor).unwrap().hold_call = Some(4);
     let (svc, mut events, fs) = setup(executor.clone()).await;
     let run = svc
         .start(
@@ -1863,7 +1860,6 @@ async fn interrupted_task_fix_is_retried_before_review() {
             .collect::<Vec<_>>(),
         [
             AgentRole::Planner,
-            AgentRole::PlanReviewer,
             AgentRole::Implementer,
             AgentRole::TaskReviewer,
             AgentRole::Fixer,
@@ -1882,7 +1878,7 @@ async fn a_task_patch_cannot_enqueue_review_for_unintegrated_work() {
         ]}),
         _ => json!({"summary":"implemented"}),
     });
-    Arc::get_mut(&mut executor).unwrap().hold_call = Some(3);
+    Arc::get_mut(&mut executor).unwrap().hold_call = Some(2);
     let (svc, mut events, fs) = setup(executor).await;
     let mut task = None;
     let run = svc
@@ -1907,7 +1903,7 @@ async fn a_task_patch_cannot_enqueue_review_for_unintegrated_work() {
                 if kind == "task" && payload["seq"] == 2 {
                     task = payload["id"].as_str().map(str::to_string);
                 }
-                if kind == "agent" && payload["session_id"] == "worker-3" {
+                if kind == "agent" && payload["session_id"] == "worker-2" {
                     break;
                 }
             }
@@ -4742,7 +4738,7 @@ async fn a_150_check_checklist_reaches_the_coverage_and_summary_agents_complete(
             step("tasks", StepKind::TaskList),
             step("summary", StepKind::FinalSummary),
         ],
-        json!({"max_checks_per_task":150}),
+        json!({"depth":"deep","max_checks_per_task":150}),
     );
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     until(&svc, &id, RunStatus::Completed).await;
@@ -6155,8 +6151,8 @@ async fn pause_after_planning_waits_for_the_person_then_resumes() {
     let question = &waiting.questions[0];
     assert_eq!(question.question, "Review the checklist, then continue");
     assert!(question.blocking);
-    // The blueprint and its coverage turn.
-    assert_eq!(executor.calls.lock().unwrap().len(), 2);
+    // The blueprint.
+    assert_eq!(executor.calls.lock().unwrap().len(), 1);
     svc.answer(
         id,
         &question.id,
@@ -6171,8 +6167,8 @@ async fn pause_after_planning_waits_for_the_person_then_resumes() {
     let done = until(&svc, id, RunStatus::Completed).await;
     assert_eq!(done.steps[0].status, StepStatus::Completed);
     assert_eq!(done.questions.len(), 1);
-    // The blueprint and coverage, then the check's verification before Summary.
-    assert_eq!(executor.calls.lock().unwrap().len(), 4);
+    // The blueprint, then the check's verification before Summary.
+    assert_eq!(executor.calls.lock().unwrap().len(), 3);
 }
 
 const IS_COVERAGE: &str = "CHECKLIST COVERAGE REVIEW";
@@ -6215,7 +6211,7 @@ async fn the_coverage_turn_adds_replaces_and_flags_checks_once_across_a_restart(
             step("tasks", StepKind::TaskList),
             step("summary", StepKind::FinalSummary),
         ],
-        json!({}),
+        json!({"depth":"deep"}),
     );
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -7363,8 +7359,8 @@ async fn an_inspect_pass_needs_a_citation_from_a_thread_that_did_not_build() {
                     vec![json!({"id":ids[0],"passed":true,"evidence":"See a.txt:1 for the guard"})];
                 let mut out = verifier_output(turn, n, rows, Vec::new());
                 if builder_thread {
-                    // The thread that built task 1 (the third call, after the coverage turn).
-                    out.session_id = Some("worker-3".into());
+                    // The thread that built task 1 (the second call, after the blueprint).
+                    out.session_id = Some("worker-2".into());
                 }
                 out
             }),
@@ -7508,11 +7504,11 @@ async fn a_result_for_a_check_edited_during_its_turn_is_dropped() {
             )
         }),
     );
-    // Blueprint, coverage, Build, then the first verifier turn is held.
-    *executor.hold.lock().unwrap() = Some(4);
+    // Blueprint, Build, then the first verifier turn is held.
+    *executor.hold.lock().unwrap() = Some(3);
     let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.calls.lock().unwrap().len() < 4 {
+        while executor.calls.lock().unwrap().len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -7605,13 +7601,13 @@ async fn a_tasks_own_failing_check_goes_back_to_its_thread_then_integrates() {
 async fn a_skip_during_the_tasks_own_fix_turn_holds() {
     let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
     let executor = checklist_executor(plan(checklist, true, json!({})), failing_first(1));
-    // Blueprint, coverage, Build, verification, then the own-check fix waits.
-    *executor.hold.lock().unwrap() = Some(5);
+    // Blueprint, Build, verification, then the own-check fix waits.
+    *executor.hold.lock().unwrap() = Some(4);
     let (svc, id, fs) = start_checklist_run(executor.clone(), json!({})).await;
     let task = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let snap = svc.snapshot(&id).await.unwrap();
-            if executor.calls.lock().unwrap().len() >= 5
+            if executor.calls.lock().unwrap().len() >= 4
                 && snap.tasks.first().map(|t| t.status) == Some(TaskStatus::NeedsFixes)
             {
                 return snap.tasks[0].id.clone();
@@ -7622,7 +7618,7 @@ async fn a_skip_during_the_tasks_own_fix_turn_holds() {
     .await
     .unwrap();
     assert!(
-        executor.calls.lock().unwrap()[4]
+        executor.calls.lock().unwrap()[3]
             .prompt
             .contains(IS_OWN_FIX)
     );
@@ -7885,17 +7881,17 @@ async fn a_restart_mid_task_verification_counts_it_once() {
     let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
     let blueprint = plan(checklist, true, json!({}));
     let before = checklist_executor(blueprint.clone(), failing_first(0));
-    // Blueprint, coverage, Build, then the task's verification never returns.
-    *before.hold.lock().unwrap() = Some(4);
+    // Blueprint, Build, then the task's verification never returns.
+    *before.hold.lock().unwrap() = Some(3);
     let (svc, id, fs) = start_checklist_run(before.clone(), json!({})).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while before.calls.lock().unwrap().len() < 4 {
+        while before.calls.lock().unwrap().len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(before.calls.lock().unwrap()[3].prompt.contains(IS_VERIFY));
+    assert!(before.calls.lock().unwrap()[2].prompt.contains(IS_VERIFY));
     let (events, _) = broadcast::channel(512);
     let after = checklist_executor(blueprint, failing_first(0));
     let restarted = FlowsService::with_executor(
@@ -7938,17 +7934,17 @@ async fn a_restart_mid_round_keeps_evidence_and_counts_the_round_once() {
     });
     let blueprint = plan(checklist, false, json!({}));
     let before = checklist_executor(blueprint.clone(), script.clone());
-    // Blueprint, coverage, Build, round 1 (fails), the fix, then round 2 never returns.
-    *before.hold.lock().unwrap() = Some(6);
+    // Blueprint, Build, round 1 (fails), the fix, then round 2 never returns.
+    *before.hold.lock().unwrap() = Some(5);
     let (svc, id, fs) = start_checklist_run(before.clone(), json!({})).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while before.calls.lock().unwrap().len() < 6 {
+        while before.calls.lock().unwrap().len() < 5 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(before.calls.lock().unwrap()[5].prompt.contains(IS_VERIFY));
+    assert!(before.calls.lock().unwrap()[4].prompt.contains(IS_VERIFY));
     // A new daemon on the same database and folders.
     let (events, _) = broadcast::channel(512);
     let after = checklist_executor(

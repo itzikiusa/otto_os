@@ -812,9 +812,6 @@ async fn steps_in_order(
         if !otto_core::heap(|| stage.plan_changes()).await? {
             return Ok(());
         }
-        if stage.spec.kind == StepKind::TaskList {
-            stage.skip_coverage_at_quick().await?;
-        }
         // Quick's unchanged Plan step is left to the blueprint after it.
         let one_step = crate::presets::one_step_plan(&snap.run.config);
         let ran = match one_step {
@@ -1237,8 +1234,8 @@ impl Stage<'_> {
                 otto_core::heap(|| self.security_scan()).await
             }
             Plan | Scan => otto_core::heap(|| self.plan_or_scan()).await,
-            PlanReview => otto_core::heap(|| self.one(AgentRole::PlanReviewer, "review-plan",
-                "Review the plan or diagnosis against the actual repository. Give a corrected plan and evidence.")).await,
+            PlanReview => otto_core::heap(|| async move { self.one(AgentRole::PlanReviewer, "review-plan",
+                &format!("Review the plan or diagnosis against the actual repository. Give a corrected plan and evidence. Then answer these questions from the code, each answer a numbered point that the blueprint has to answer: {}", tasks::PLAN_QUESTIONS)).await }).await,
             // On the heap: their nested task futures are deep enough to
             // overflow a thread's stack inline.
             TaskList => otto_core::heap(|| self.make_tasks()).await,

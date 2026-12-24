@@ -51,6 +51,19 @@ pub(crate) const MOCKUPS: &str = "MOCKUPS: a mockup lets a person see how the fe
      Either way it stays a small task, and leaves out what only the real screen needs: input validation, rare cases, clean code, a pixel-exact copy. No scripts, tests, comparison pictures or documents beside it, unless the person asked for them. \
      Give each mockup one check and no more, an inspect check: opened on desktop and phone, it looks like part of the product, and a newcomer understands the feature, its behaviour and its user's steps from it. A repository that changes only by a mockup gets no build, lint, type or test checks. \
      A task that builds a real screen starts from the current product in the same way, and covers all its states.";
+/// How a plan becomes tasks: one builder for each repository, who sees the
+/// whole of it and has its tests written before anybody reviews.
+const ONE_TASK: &str = "TASKS: Plan one task for each repository, with its tests, including the test of the whole flow. \
+     Split a repository only when the parts share no code, table or definition, or when the instructions or the inventory of this run ask for another split; a mockup stays a task of its own.";
+/// What a task tells its builder, and what it leaves to the builder.
+const TASK_TEXT: &str = "A task says what must be true for the user, which facts are known, and what is risky or still open. It contains no SQL, no code and no classification rules: the builder reads the code and decides those. \
+     Answer each point of the plan review, in notes of the task it concerns: what the task does about it, or why nothing. List every rule of the plan and every correction of the plan review that you changed or dropped, with the reason, in notes. \
+     Do not tell a task to run the full test suite or a full build: Otto runs them once for each repository; name the focused tests. Link the checks for the full test suite, the build, lint and types to no task.";
+/// What a plan is asked before it becomes tasks: each answer is a point the
+/// blueprint has to answer.
+pub(super) const PLAN_QUESTIONS: &str = "(1) Which behaviour that the request asks for would have no proof when this plan is done? \
+     (2) Which rule of the plan gives a wrong result for a case that is repeated, zero, empty, late, reordered or switched off? \
+     (3) Where does each value that is stored or shown come from? Name the source of each one, and say where the plan has none or a wrong one.";
 /// The answers to a file a task changed outside its list.
 pub(crate) const ALLOW_FILES: &str = "Allow the change";
 pub(crate) const RETRY_WITHOUT: &str = "Retry the task without it";
@@ -173,6 +186,40 @@ impl Stage<'_> {
             previous = previous.replacen(&format!("{}: {ONE_STEP}", snap.steps[step].title), "", 1);
         }
         let quick = self.run.config.depth == FlowDepth::Quick;
+        let (description, notes) = if quick {
+            (
+                "what to do and how to test it",
+                "the part of the plan this task implements (decisions, interfaces, pitfalls)",
+            )
+        } else {
+            (
+                "what must be true for the user when it is done, and the focused tests that show it",
+                "the facts that are known, what is risky or still open, each point of the plan review with its answer, and what of the plan was changed or dropped and why",
+            )
+        };
+        let split = if quick {
+            String::new()
+        } else {
+            // The tasks of a moonshot are bets, each measured by itself.
+            let one = if self.run.config.keep_only_measured_wins {
+                "TASKS:"
+            } else {
+                ONE_TASK
+            };
+            let reviewed = (snap.steps.iter().zip(&self.run.config.steps)).any(|(step, spec)| {
+                step.step_order < self.step.step_order
+                    && spec.enabled
+                    && spec.kind == StepKind::PlanReview
+            });
+            let questions = if reviewed {
+                String::new()
+            } else {
+                format!(
+                    " Nobody reviewed the plan, so answer these yourself, in notes: {PLAN_QUESTIONS}"
+                )
+            };
+            format!("{one} {TASK_TEXT}{questions}\n")
+        };
         let rules = if quick {
             let first = if plan.is_some() {
                 "The plan is yours to write too: read the code the request touches and its callers, and find the repository's own test, build and lint commands (never assume them). summary is the plan a person approves: the approach, the files that change and any risk, in at most 12 short lines of Markdown, with nothing the tasks or checks already say."
@@ -206,20 +253,24 @@ impl Stage<'_> {
             )
         };
         let gaps = self.gap_rules(&snap).await?;
-        let base_prompt = format!(
+        let head = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
-             tasks: [{{title (short, in the imperative: it becomes the commit subject), description (what to do and how to test it), owned_files: [string], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
+             tasks: [{{title (short, in the imperative: it becomes the commit subject), description ({description}), owned_files: [string], read_first: [files to read before editing], notes: {notes}, checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
              checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: {ONE_COMMAND}, how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it, expected_minutes: how long the command takes, only when something in the repository or the fact sheet tells (it is no limit), expected_why: what tells}}], \
              preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
-             {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
-             {MOCKUPS}\n\
+             {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. When there are several tasks, they run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
+             {split}{MOCKUPS}\n\
              {rules}\n\
-             {preset_rule}{moonshot}{gaps}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
+             {preset_rule}{moonshot}{gaps}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.",
             self.run.config.review_lenses.join(", "),
-            clip(&json!(findings).to_string(), 10000),
         );
+        let found = format!(
+            "\nVerified findings: {}",
+            clip(&json!(findings).to_string(), 10000)
+        );
+        let base_prompt = format!("{head}\n{previous}{found}");
         let mut accepted = None;
         let mut planned = String::new();
         // What was rejected, with why; its tasks, when only the checklist was
@@ -777,12 +828,14 @@ impl Stage<'_> {
     /// assignment (else the planner's): missing checks are added, unfalsifiable
     /// ones replaced, and checks a revert would not fail are flagged in `how`.
     /// Returns the checklist and, per check, the task indexes the turn linked.
+    /// Only Deep pays for it: else its receipt is a skip (`skip_coverage`).
     async fn coverage(
         &self,
         tasks: &[PlannedTask],
         mut checklist: Vec<CheckDraft>,
         presets: &str,
     ) -> Result<Option<(Vec<CheckDraft>, Vec<Vec<usize>>)>> {
+        self.skip_coverage().await?;
         let assignment = self.plan_reviewer();
         let rows: Vec<_> = (tasks.iter().enumerate())
             .map(|(i, t)| json!({"index": i, "title": t.task.title, "description": t.task.description, "owned_files": t.task.owned_files, "checks": t.checks}))

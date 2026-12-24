@@ -635,7 +635,7 @@ The blueprint derives checks; it does not pick a few. It must write:
   the other paths that share the changed code.
 
 There is no target number; a small change has few checks and a twenty-task
-change has dozens. Before the blueprint is accepted, one coverage turn by the
+change has dozens. At Deep depth, before the blueprint is accepted, one coverage turn by the
 plan reviewer (falling back to the planner's assignment) reads the request,
 tasks and checklist and returns only what is missing or unfalsifiable; the
 additions are merged. Checks stay one statement each and cheap to run:
@@ -699,7 +699,7 @@ How the flow uses it:
 - Every check records its rung: `method` is one of `shape`, `static`,
   `test`, `formal`, `runtime`, `loop`, `judgment`. A `judgment`
   check states why no tool can decide it.
-- The **coverage turn** also challenges the rungs: a `judgment` check that a
+- The **coverage turn** (Deep depth only) also challenges the rungs: a `judgment` check that a
   tool could decide is replaced by one that does, and tests that would pass
   with the change reverted are flagged (mutation testing where the
   repository has it; otherwise the verifier reverts the change in its

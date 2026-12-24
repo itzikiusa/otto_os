@@ -55,7 +55,7 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind, key: &str) -> &
         }
         (Plan | Scan, Refactor) => {
             "Keep the programming language and the public API unless the request says otherwise. Map the blast radius before planning: every caller, implementation and test of what will change, found by searching the code. \
-             Partition the work into independent changes that each keep the build green, and name the commands that prove behaviour is unchanged. \
+             Put the work in an order where every step keeps the build green, and name the commands that prove behaviour is unchanged. \
              Not acceptable: a plan that changes behaviour while claiming to preserve it."
         }
         (Plan | Scan, _) => {
@@ -68,7 +68,7 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind, key: &str) -> &
              Return a corrected plan with the evidence for each correction. Not acceptable: approving a plan you did not check against the code."
         }
         (TaskList, _) => {
-            "Write tasks a worker can finish without guessing: each names the files it owns, the files to read first, and the part of the plan it implements. \
+            "Write tasks a worker can finish without guessing: each names the files it owns, the files to read first, and what must be true when it is done. \
              Write checks that prove the goal, each falsifiable and verified by evidence the daemon can observe, on the highest rung of the verification ladder the repository supports; agent judgment only for what no tool can decide. \
              Not acceptable: checks that would still pass if the work were broken, or commands the repository does not have."
         }

@@ -601,7 +601,7 @@ async fn blueprint_keeps_the_record_check(preset: &str, every_task: bool) {
     let mut req = request(
         &repo,
         vec![record_step(), step("task_list", StepKind::TaskList)],
-        json!({}),
+        json!({"depth": "deep"}),
     );
     req.preset_id = preset.into();
     let started = svc.start("w".into(), "u".into(), req).await.unwrap();

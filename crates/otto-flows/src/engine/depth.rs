@@ -1,6 +1,6 @@
-//! What a run's depth changes in its pipeline: Quick plans in one step and
-//! skips the blueprint's coverage reviewer, and every depth caps the checks an
-//! agent has to judge.
+//! What a run's depth changes in its pipeline: Quick plans in one step, only
+//! Deep has a coverage reviewer for the blueprint, and every depth caps the
+//! checks an agent has to judge.
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::json;
@@ -96,17 +96,23 @@ impl Stage<'_> {
             })
     }
 
-    /// At Quick depth the blueprint's coverage turn replays a skip instead
-    /// of running a plan reviewer.
-    pub(super) async fn skip_coverage_at_quick(&self) -> otto_core::Result<()> {
-        if self.run.config.depth != FlowDepth::Quick
-            || self.prior("task-list-coverage").await?.is_some()
-        {
+    /// Only at Deep a plan reviewer covers the blueprint's checklist; at the
+    /// other depths that turn replays a skip. What it asks is asked before the
+    /// blueprint is written: the plan review has the questions.
+    pub(super) async fn skip_coverage(&self) -> otto_core::Result<()> {
+        let why = match self.run.config.depth {
+            FlowDepth::Deep => return Ok(()),
+            FlowDepth::Quick => "Skipped at Quick depth: no plan reviewers.",
+            FlowDepth::Standard => {
+                "Skipped at Standard depth: the plan review asks what has no proof."
+            }
+        };
+        if self.kept("task-list-coverage").await?.is_some() {
             return Ok(());
         }
         let receipt = Receipt {
             report: Report {
-                summary: "Skipped at Quick depth: no plan reviewers.".into(),
+                summary: why.into(),
                 ..Report::default()
             },
             session: None,

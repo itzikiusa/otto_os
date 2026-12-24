@@ -9484,9 +9484,9 @@ out, remove or delete a test or check, …), is outward-facing or
 irreversible (push, merge, deploy, publish, release, force, reset, revert,
 drop, production, credentials, secrets, tokens, …), or is the
 pause-after-planning gate never gets a deadline, even when delegated, and
-says so in its `context`. Quick depth skips the
-blueprint's coverage reviewer and, when the Plan step and the blueprint
-right after it are the built-in's own, does both in the blueprint: the Plan
+says so in its `context`. Only Deep depth has
+a coverage reviewer for the blueprint. At Quick depth, when the Plan step and the blueprint
+right after it are the built-in's own, the blueprint does both: the Plan
 step completes without an agent and its `output_summary` says so, followed by
 the plan. A Quick run of one task has no check of its own before Verify.
 The checklist is fitted to the depth before `pause_after_planning` asks, and

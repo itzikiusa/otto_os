@@ -322,9 +322,9 @@ async fn a_fix_and_its_review_go_on_in_their_own_conversations() {
     ];
     assert_eq!(roles, expected);
     let (built, review, fix, again) = (&calls[0], &calls[1], &calls[2], &calls[3]);
-    assert_eq!(fix.thread.as_deref(), Some("worker-3"));
+    assert_eq!(fix.thread.as_deref(), Some("worker-2"));
     assert_eq!(fix.cwd, built.cwd, "the folder its conversation knows");
-    assert_eq!(again.thread.as_deref(), Some("worker-4"));
+    assert_eq!(again.thread.as_deref(), Some("worker-3"));
     assert!(
         review.thread.is_none() && review.copy_of.is_none(),
         "never the worker's"
@@ -359,7 +359,7 @@ async fn a_conversation_that_is_gone_never_fails_the_run() {
             .filter(|t| t.role == AgentRole::Fixer)
             .collect();
         assert_eq!(fixers.len(), 2, "{mode}");
-        assert_eq!(fixers[0].thread.as_deref(), Some("worker-3"));
+        assert_eq!(fixers[0].thread.as_deref(), Some("worker-2"));
         assert!(fixers[1].thread.is_none(), "{mode}");
         let prompt = &fixers[1].prompt;
         for told in [

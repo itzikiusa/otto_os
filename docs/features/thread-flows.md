@@ -103,7 +103,7 @@ Understand with [Collect Facts](#collect-facts).
 |---|---|
 | Understand | A plan, a measured baseline, a reproduction, a scope or an audit, depending on the preset. Scans read and run commands without changing your files. Feature, bug-fix and refactor flows also challenge the plan here. Refactor, port and performance flows then record what the code does now (see [Record and replay](#record-and-replay)). |
 | Blueprint | The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
-| Build | Tasks run in parallel worktrees and are merged into your folder by the files each task owns. |
+| Build | One task for each repository, with its tests. A repository is split only when the parts have nothing in common; a mockup is a task of its own. Tasks run in worktrees and are merged into your folder by the files each task owns. |
 | Verify | Every open check is verified with evidence. Failing checks go back to agents to fix, a few rounds at most, then to you. |
 | Review | Reviewers look at the change through the lenses that fit it, a second agent confirms each finding, and fixers fix the confirmed ones (notes stay for you). Then the checklist is verified again. |
 | Summary | The final report, and the offer to open a pull request. |
@@ -209,9 +209,13 @@ to write mutation tests, or a check that a file is unchanged unless your
 request says so. Each check records the rung
 it stands on, strongest first: shape, static analysis, test, formal, runtime,
 feedback loop, and agent judgment, which is kept for what no tool can decide.
-Before the plan is accepted, one coverage turn by the plan reviewer adds what
-is missing, replaces checks that would still pass if the work were broken, and
-marks tests to confirm against a reverted change.
+The plan review also asks which requested behaviour would have no proof, which
+rule of the plan is wrong for a repeated, zero, empty, late, reordered or
+switched-off case, and where each stored or shown value comes from. The
+blueprint answers each point. At Deep, one more coverage turn by the plan
+reviewer adds the checks that are missing, replaces checks that would still
+pass if the work were broken, and marks tests to confirm against a reverted
+change.
 
 While the run is not finished you can change the checklist at any time:
 
@@ -365,8 +369,8 @@ it are one agent turn: the Plan step says so and shows the plan. A step you
 changed, or put between them, runs as usual. With a single task, Verify is the
 one that checks it; the task has no checker of its own before the merge.
 
-Quick also runs one lead (no extra planners, no Plan Review step, no
-blueprint coverage reviewer), one fix round and one review pass. Any value
+Quick also runs one lead (no extra planners, no Plan Review step), one fix
+round and one review pass. Only Deep has a blueprint coverage reviewer. Any value
 can be set on the preset (`run_budget_secs`, `run_budget_tokens`,
 `max_checks_per_task`).
 

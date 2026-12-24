@@ -157,7 +157,7 @@ const BUILTINS: &[Builtin] = &[
         id: "feature-implementation",
         name: "Feature Implementation",
         category: Feature,
-        description: "End-to-end feature delivery: plan and plan review, a blueprint with a verification checklist, parallel worktree implementation, verification with evidence, lens review and a verified fix loop.",
+        description: "End-to-end feature delivery: plan and plan review, a blueprint with a verification checklist, implementation in worktrees, verification with evidence, lens review and a verified fix loop.",
         icon: "sparkle",
         shortcut: "/feat",
         steps: &[FACTS, PLAN, PLAN_REVIEW],
