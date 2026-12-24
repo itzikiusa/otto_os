@@ -72,6 +72,9 @@ pub(crate) const QUALITY: &str = "QUALITY BAR: the person expects top-level work
 /// For a turn that goes on in its earlier conversation about the task.
 const GOES_ON: &str = "\nYou worked on this before, in this conversation. The branch has moved since and others may have changed files: look at the changes (git diff, git log) before you rely on what you read, and read again only those parts.";
 
+/// For a turn that goes on where a pause or a restart cut it off.
+const CUT_OFF: &str = "\nYou were already at work on this, in this conversation, when the run was stopped and your turn was cut off. Go on from there: use what you found and did so far, do not start over, and repeat only a command that was cut off before it answered. The job above is the current one; where it differs from before, it counts.";
+
 /// Wait before retry `attempt` of a transient failure: 5, 10, 20, 40 s.
 fn backoff(attempt: u32) -> Duration {
     let base = if cfg!(test) {
@@ -215,6 +218,12 @@ impl Stage<'_> {
         Box::pin(self.agent_turn(job))
     }
 
+    /// The conversation of `job` that a pause or a restart cut off.
+    fn cut_off(&self, job: &Call<'_>, snap: &FlowRunSnapshot) -> Option<Id> {
+        let label = format!("{} · {}", self.spec.title, job.key);
+        reuse::cut_off(job.role, &label, &self.assigned(job), job.cwd, &snap.agents)
+    }
+
     /// Where the first turn of `job` starts.
     async fn origin(
         &self,
@@ -277,7 +286,11 @@ impl Stage<'_> {
             }
             let mut prompt =
                 self.turn_prompt(&job, &snap, &facts, follow_up.as_ref(), thread.is_some());
-            let origin = match &thread {
+            let cut_off = (thread.is_none() && transient == 0)
+                .then(|| self.cut_off(&job, &snap))
+                .flatten();
+            let was_cut_off = cut_off.is_some();
+            let origin = match thread.as_ref().or(cut_off.as_ref()) {
                 Some(id) => Origin::Thread(id.clone()),
                 // What it was to start from did not come up.
                 None if transient > 0 => Origin::Anew,
@@ -285,6 +298,7 @@ impl Stage<'_> {
             };
             if thread.is_none() {
                 prompt.push(match &origin {
+                    _ if was_cut_off => CUT_OFF,
                     Origin::Thread(_) => GOES_ON,
                     _ => job.handoff.unwrap_or_default(),
                 });

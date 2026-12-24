@@ -129,6 +129,27 @@ pub(super) fn earlier(
         .flatten()
 }
 
+/// The conversation of `label`'s last turn when a pause or a restart cut it off:
+/// its agent goes on there. One that another turn followed is over.
+pub(super) fn cut_off(
+    role: AgentRole,
+    label: &str,
+    assignment: &FlowRoleAssignment,
+    cwd: Option<&Path>,
+    history: &[ThreadFlowAgent],
+) -> Option<Id> {
+    let last = (history.iter().rev()).find(|a| a.role == role && a.label == label)?;
+    let same = last.status == AgentStatus::Cancelled
+        && last.finished_at.is_some()
+        && last.worktree_path.as_deref().map(Path::new) == cwd
+        && last.provider == assignment.provider.as_deref().unwrap_or("claude")
+        && (assignment.model.is_none() || last.model == assignment.model);
+    let id = last.session_id.as_ref().filter(|_| same)?;
+    let busy =
+        (history.iter()).any(|a| a.session_id.as_ref() == Some(id) && a.finished_at.is_none());
+    (!busy).then(|| id.clone())
+}
+
 pub(super) fn reusable_thread(agent: &ThreadFlowAgent, history: &[ThreadFlowAgent]) -> Option<Id> {
     history.iter().rev().find_map(|prior| {
         let id = prior.session_id.as_ref()?;

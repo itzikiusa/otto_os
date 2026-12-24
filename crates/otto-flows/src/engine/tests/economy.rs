@@ -630,3 +630,39 @@ async fn a_saved_flow_names_only_accounts_of_the_person_who_saves_it() {
         (200, &json!("work"))
     );
 }
+
+/// A pause or a restart cuts a turn off: its agent goes on where it was, and
+/// does not read and work everything out a second time.
+#[tokio::test]
+async fn a_turn_that_was_cut_off_goes_on_in_its_conversation() {
+    let executor = MockFlowExecutor::with_held_first_turn();
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let steps = vec![step("summary", StepKind::FinalSummary)];
+    let req = request(fs.path(), steps, json!({}));
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    for _ in 0..200 {
+        let snap = svc.snapshot(&id).await.unwrap();
+        if snap.agents.iter().any(|a| a.session_id.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let control = |action| ControlFlowReq {
+        action,
+        step_key: None,
+        reason: None,
+        adopt_reply: false,
+    };
+    svc.control(&id, control(ControlAction::Pause))
+        .await
+        .unwrap();
+    until(&svc, &id, RunStatus::Paused).await;
+    svc.control(&id, control(ControlAction::Resume))
+        .await
+        .unwrap();
+    until(&svc, &id, RunStatus::Completed).await;
+    let calls = executor.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].thread.as_deref(), Some("worker-1"));
+    assert!(calls[1].prompt.contains("cut off"), "{}", calls[1].prompt);
+}
