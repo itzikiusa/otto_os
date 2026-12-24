@@ -33,7 +33,7 @@
     {#if repos.length}
       <section class="block" data-testid="plan-repos">
         <h2 class="h">Repositories</h2>
-        <ul class="checks">{#each repos as r (r.repo)}<li><span dir="auto">{r.repo}</span><code class="mono" dir="ltr">{shortenHomePath(r.checkout)}</code><span class="expect" dir="auto">{r.reason ?? 'The one you picked'}</span></li>{/each}</ul>
+        <ul class="checks">{#each repos as r (r.repo)}<li><span dir="auto">{r.repo}</span><code class="mono" dir="ltr">{shortenHomePath(r.checkout)}</code><span class="expect" dir="auto">{r.reason ?? (r.checkout === run?.run.cwd ? 'The one you picked' : '')}</span></li>{/each}</ul>
       </section>
     {/if}
     {#if item.plan.tasks.length}

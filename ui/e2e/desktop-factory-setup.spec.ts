@@ -443,3 +443,14 @@ test('a role can run on one of your own accounts; settings everyone shares offer
   await expect(page.getByTestId('settings-role-planner-model')).toBeVisible();
   await expect(page.getByTestId('settings-role-planner-account')).toHaveCount(0);
 });
+
+test('a flow everyone uses offers no account of yours', async ({ page }) => {
+  await setup(page);
+  await page.route(/\/auth\/provider-accounts$/, (r) => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ id: 'acc-1', provider: 'claude', label: 'Team', created_at: TS }]) }));
+  await page.goto('/#/factory/flows');
+  await page.getByTestId('flow-tab-models').click({ timeout: 20_000 });
+  const role = 'flow-role-planner';
+  await page.getByTestId(`${role}-provider`).selectOption('claude');
+  await expect(page.getByTestId(`${role}-model`)).toBeVisible();
+  await expect(page.getByTestId(`${role}-account`)).toHaveCount(0);
+});

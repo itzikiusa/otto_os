@@ -617,14 +617,15 @@ for (const scheme of ['light', 'dark'] as const) {
     const other = { ...wait, id: 'w2', what: 'cargo test', asks_person: false, asked_at: null, facts: '', last_line: 'Compiling', answers: [] };
     const gate = { id: 'g7', stage: 'verify', kind: 'wait', title: 'Something runs long: keep waiting?', body: 'npm run test:all\n\nIt printed nothing for 12 minutes.', ref: { type: 'wait', id: 'w1' },
       actions: [{ id: 'wait', label: 'Keep waiting', style: 'primary', effect: 'It runs on; Otto asks again later if it still runs' }, { id: 'again', label: 'Stop and try again', style: 'default', effect: 'Stops it and runs the same command again' }], status: 'open', created_at: TS, resolved_at: null, resolved_by: null, resolution: null };
-    const m = await setup(page, { run: snapshot({ run: { waits: [wait, other], branches: TWO, plan_changes: [] } }), items: { i9: {
+    const three = { cwd: '/work/api', branches: [...TWO, { ...TWO[0], repo: 'lib', checkout: '/work/lib' }], plan_changes: [] };
+    const m = await setup(page, { run: snapshot({ run: { ...three, waits: [wait, other] } }), items: { i9: {
       gates: [gate], waits: [wait, other], expected_secs: 10_800,
       spent: [{ step_id: null, role: 'planner', agents: 1, fresh_input: 1000, cache_write: 200_000, cache_write_1h: 0, cache_read: 4_000_000, output: 10_000, model_calls: 12 }],
     } }, more: true });
     const sent: unknown[] = [];
     await page.route(/\/thread-flows\/run1\/waits\/w2\/answer$/, (r) => {
       sent.push(r.request().postDataJSON());
-      return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(snapshot({ run: { waits: [wait], branches: TWO } })) });
+      return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(snapshot({ run: { ...three, waits: [wait] } })) });
     });
     await page.goto('/#/factory/i9');
     await expect(page.getByTestId('gate-card')).toContainText('Something runs long', { timeout: 20_000 });
@@ -642,6 +643,8 @@ for (const scheme of ['light', 'dark'] as const) {
     await expect.poll(() => m.gateCalls).toEqual([{ action: 'wait' }]);
     await page.getByTestId('stage-row-plan').click();
     await expect(page.getByTestId('plan-repos')).toContainText('Reads the new field');
+    // Only the picked one says so; `lib` was in the folder already.
+    await expect(page.getByTestId('plan-repos').getByRole('listitem').filter({ hasText: 'The one you picked' })).toHaveText(/^api/);
     await expectNoHorizontalOverflow(page);
   });
 
@@ -685,4 +688,3 @@ for (const scheme of ['light', 'dark'] as const) {
     await expect(sheet).toHaveCount(0);
   });
 }
-
