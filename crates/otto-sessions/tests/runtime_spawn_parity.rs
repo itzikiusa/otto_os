@@ -405,6 +405,139 @@ async fn an_untrusted_read_only_thread_gets_no_mcp_servers() {
     );
 }
 
+struct UserServer;
+
+impl otto_sessions::mcp::McpServerSource for UserServer {
+    fn enabled_servers(&self, _: &str) -> Result<Vec<otto_core::hooks::McpServerSpec>, String> {
+        Ok(vec![otto_core::hooks::McpServerSpec {
+            name: "theirs".into(),
+            command: "/usr/bin/true".into(),
+            args: Vec::new(),
+            env: Default::default(),
+        }])
+    }
+}
+
+/// A fact collector (`otto_reads`) gets the `otto` server and no other, and
+/// keeps the rest of an untrusted read-only thread's limits. Only Claude's shell
+/// and web access can be switched off, so no other CLI gets the server.
+#[tokio::test]
+async fn an_otto_reads_thread_gets_the_otto_server_only() {
+    let (dir, mgr, ws, cwd) = rig().await;
+    let pool = otto_state::open(&dir.path().join("state.db"))
+        .await
+        .unwrap();
+    let user = otto_state::UsersRepo::new(pool.clone())
+        .create("u", "x", "U", true)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO workspaces (id, name, root_path, created_at) VALUES ('ws-1', 'W', ?, ?)",
+    )
+    .bind(&cwd)
+    .bind(Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The credential is minted for a stored session of its owner only.
+    let stored = SessionsRepo::new(pool.clone());
+    let mut rows = Vec::new();
+    for provider in ["muse", "claude", "codex"] {
+        let row = stored.create(otto_state::NewSession {
+            workspace_id: "ws-1".into(),
+            kind: SessionKind::Agent,
+            provider: provider.into(),
+            title: "T".into(),
+            cwd: cwd.clone(),
+            provider_session_id: None,
+            connection_id: None,
+            created_by: user.id.clone(),
+            meta: json!({}),
+        });
+        rows.push(row.await.unwrap());
+    }
+    let mgr = mgr
+        .with_settings_repo(otto_state::SettingsRepo::new(pool.clone()))
+        .with_auth_repo(otto_rbac::AuthRepo::new(pool))
+        .with_mcp_servers(std::sync::Arc::new(UserServer));
+    let of = |provider: &str, reads: bool| {
+        let mut s = session(
+            provider,
+            &cwd,
+            json!({"runtime": "structured", "read_only": true, "project_settings": false,
+                "browser": true, "otto_reads": reads}),
+        );
+        s.id = rows
+            .iter()
+            .find(|r| r.provider == provider)
+            .unwrap()
+            .id
+            .clone();
+        s.created_by = user.id.clone();
+        s
+    };
+    let given = mgr
+        .prepare_runtime_spawn(
+            &ws,
+            &of("muse", true),
+            &mut spec("muse", &["acp"]),
+            Vec::new(),
+            RuntimeMcpDelivery::Protocol,
+        )
+        .await
+        .unwrap();
+    assert!(given.is_empty(), "{given:?}");
+
+    let mut claude = spec("claude", &["--output-format", "stream-json"]);
+    mgr.prepare_runtime_spawn(
+        &ws,
+        &of("claude", true),
+        &mut claude,
+        Vec::new(),
+        RuntimeMcpDelivery::Launcher,
+    )
+    .await
+    .unwrap();
+    let after = |flag: &str| {
+        let at = claude.args.iter().position(|a| a == flag);
+        at.and_then(|at| claude.args.get(at + 1)).cloned()
+    };
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(after("--mcp-config").unwrap()).unwrap())
+            .unwrap();
+    let servers: Vec<_> = config["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(servers, ["otto"]);
+    assert!(claude.args.iter().any(|a| a == "--strict-mcp-config"));
+    let denied = after("--disallowed-tools").unwrap();
+    for tool in ["Bash", "WebFetch", "WebSearch"] {
+        assert!(denied.contains(tool), "{denied}");
+    }
+
+    for (reads, collects) in [(true, true), (false, true), (false, false)] {
+        let mut codex = spec("codex", &["app-server"]);
+        let mut thread = of("codex", reads);
+        thread.meta["fact_collector"] = json!(collects);
+        mgr.prepare_runtime_spawn(
+            &ws,
+            &thread,
+            &mut codex,
+            Vec::new(),
+            RuntimeMcpDelivery::Launcher,
+        )
+        .await
+        .unwrap();
+        let has = |part: &str| codex.args.iter().any(|a| a.contains(part));
+        assert!(has("mcp_servers={}"));
+        // Only a flow's fact collector loses Codex's web index too.
+        assert_eq!(has(r#"web_search="disabled""#), collects);
+        assert!(
+            !has("mcp_servers.otto") && !has("theirs"),
+            "{reads}: {:?}",
+            codex.args
+        );
+    }
+}
+
 /// DR-030: the extra folders reach a runtime Claude spawn as `--add-dir`, and
 /// a read-only Codex thread loses `--search`.
 #[tokio::test]

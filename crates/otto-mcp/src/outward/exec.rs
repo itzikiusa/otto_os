@@ -53,20 +53,35 @@ pub const MULTI_REQUEST_WRITES: &[&str] = &[
 /// here because the Explorer's `/db/query` route honours the caller's cap.
 pub const QUERY_DB_MAX_ROWS: u64 = 200;
 
-/// `otto.query_db`'s statement deadline: a migration-sized write may run
-/// longer than a read's 15 s, but the engine still stops it before the
-/// governed self-call gives up ([`call_timeout`]).
-pub const QUERY_DB_TIMEOUT_MS: u64 = 60_000;
+/// The tools whose call is work, not one request: a statement on a person's
+/// database (also through the generic REST tools), and the tools that send
+/// several API requests, each with its own timeout. They take as long as they
+/// need: cutting a write halfway is worse than waiting for it.
+pub const UNLIMITED_TOOLS: &[&str] = &[
+    "query_db",
+    "query_db_readonly",
+    "rest_post_connections_by_id_db_query",
+    "rest_post_connections_by_id_db_mcp_query",
+    "rest_post_db_widgets_by_id_run",
+    "api_run_automation",
+    "run_flow_api_check",
+    "security_run_cases",
+];
 
 /// Wall-clock budget of one governed self-call. The flat 30 s cut off calls
 /// whose route legitimately runs longer: a saved API request may itself wait
-/// up to its `timeout_ms` (≤ 60 s), an automation runs several, pod logs shell
-/// out to kubectl with a 60 s budget. A multi-request write gets enough for
+/// up to its `timeout_ms` (≤ 60 s), pod logs shell out to kubectl with a 60 s
+/// budget. A multi-request write gets enough for
 /// every upstream request it makes (integrations-6-01): a timeout there told
 /// the agent "failed" after the issue/page/merge had landed, and its retry
-/// made a duplicate. Every value stays at or below `GOVERNED_RUN_BUDGET`.
-/// Pure — unit-tested.
+/// made a duplicate. Every value stays at or below `GOVERNED_RUN_BUDGET`,
+/// but for [`UNLIMITED_TOOLS`]: they have no budget and end when their caller
+/// is gone. The AWS queries only start one
+/// or ask how it is going. Pure — unit-tested.
 pub fn call_timeout(tool: &str, args: &Value) -> Duration {
+    if UNLIMITED_TOOLS.contains(&tool) {
+        return otto_core::mcp_budgets::NO_CALL_LIMIT;
+    }
     let secs = match tool {
         "api_execute" => {
             let ms = args
@@ -76,9 +91,6 @@ pub fn call_timeout(tool: &str, args: &Value) -> Duration {
                 .min(60_000);
             ms / 1000 + 15
         }
-        "api_run_automation" | "run_flow_api_check" | "security_run_cases" => 180,
-        // The statement's own engine deadline (`QUERY_DB_TIMEOUT_MS`) + margin.
-        "query_db" => QUERY_DB_TIMEOUT_MS / 1000 + 15,
         "k8s_logs" | "k8s_action" | "aws_athena_query" | "aws_athena_get_query" => 75,
         // ≤30 s per pod request + a pod list + proxy start-up.
         "k8s_pod_http" => 90,
@@ -645,8 +657,8 @@ fn db_query_call(args: &Value, write: bool) -> Result<SelfCall, Error> {
     // changes) and the read-only / production write-guard. The body never
     // carries `confirm_write` — and an agent credential's would not count
     // anyway (S6-304) — so a guarded connection refuses the write. Rows come
-    // back masked and capped like the read-only tool; the statement stops
-    // itself before the self-call budget.
+    // back masked and capped like the read-only tool. `0` is no time limit;
+    // one the caller asks for is kept.
     let max_rows = args
         .get("max_rows")
         .and_then(u64_lenient)
@@ -657,7 +669,7 @@ fn db_query_call(args: &Value, write: bool) -> Result<SelfCall, Error> {
         "max_rows": max_rows,
         "node": args.get("node").and_then(Value::as_str),
         "mask": true,
-        "timeout_ms": QUERY_DB_TIMEOUT_MS,
+        "timeout_ms": args.get("timeout_ms").and_then(u64_lenient).unwrap_or(0),
     });
     Ok(SelfCall::post(
         format!("/api/v1/connections/{}/db/query", seg(&conn)),

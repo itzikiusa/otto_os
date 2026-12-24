@@ -588,6 +588,105 @@ test('an item a restart paused has Resume on its row and is one that needs you; 
   await expect(needs.getByTestId('queue-row-F-7')).toContainText('Otto restarted while it ran. Resume it to go on.', { timeout: 20_000 });
   await expect(needs.getByTestId('queue-resume-F-7')).toHaveText('Resume');
   await expect(page.getByTestId('queue-row-F-9')).toContainText('1 working, 1 waiting for you (holds a slot)');
-  await expect(page.getByTestId('nav-factory').or(page.getByRole('button', { name: /^Factory/ })).first()).toContainText('1');
+  await expect(page.getByTestId('nav-factory').or(page.getByRole('button', { name: /^Factory(?!.*switch workspace)/ })).first()).toContainText('1');
   await shot(page, 'paused-by-restart');
 });
+
+/** A run over two repositories, as the daemon reports it. */
+const TWO = [
+  { repo: 'api', branch: 'factory/F-142', base_branch: 'main', base_sha: 'a1', checkout: '/work/api', worktree_path: null, reason: null },
+  { repo: 'web', branch: 'factory/F-142', base_branch: 'develop', base_sha: 'b1', checkout: '/work/web', worktree_path: null, reason: 'Reads the new field' },
+];
+test('a repository is offered only to a run that can take one', async ({ page }) => {
+  const run = snapshot({ run: { branches: [TWO[0]] } });
+  await setup(page, { run, items: { i2: { config: { planner_picks_repos: false } }, i1: { config: { planner_picks_repos: true } },
+    // Records how one repository behaves first, so it stays with that one.
+    i3: { config: { planner_picks_repos: true, steps: [{ key: 'record_cases', enabled: true }] } } } });
+  for (const [id, offered] of [['i2', 0], ['i1', 1], ['i3', 0]] as const) {
+    await page.goto(`/#/factory/${id}`);
+    await page.getByRole('button', { name: 'More actions' }).click({ timeout: 20_000 });
+    await expect(page.getByRole('menuitem', { name: 'Copy link' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Add a repository…' })).toHaveCount(offered);
+    await page.keyboard.press('Escape');
+  }
+});
+
+for (const scheme of ['light', 'dark'] as const) {
+  test(`what runs long: the item asks, says what runs, and takes the decision (${scheme})`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    const wait = { id: 'w1', owner: 'o', key: 'k', kind: 'command', what: 'npm run test:all', agent_id: null, task_id: null, started_at: TS, ended_at: null, expected_secs: 300, expected_from: 'the plan', asked_at: TS, facts: 'It printed nothing for 12 minutes.', last_line: 'running 212 tests', asks_person: true, look_again_secs: null, needed: false,
+      answers: [{ word: 'wait', reason: 'The suite is large', how: '', look_again_minutes: 10, by: 'ai', at: TS, elapsed_secs: 420, last_line: '' }] };
+    const other = { ...wait, id: 'w2', what: 'cargo test', asks_person: false, asked_at: null, facts: '', last_line: 'Compiling', answers: [] };
+    const gate = { id: 'g7', stage: 'verify', kind: 'wait', title: 'Something runs long: keep waiting?', body: 'npm run test:all\n\nIt printed nothing for 12 minutes.', ref: { type: 'wait', id: 'w1' },
+      actions: [{ id: 'wait', label: 'Keep waiting', style: 'primary', effect: 'It runs on; Otto asks again later if it still runs' }, { id: 'again', label: 'Stop and try again', style: 'default', effect: 'Stops it and runs the same command again' }], status: 'open', created_at: TS, resolved_at: null, resolved_by: null, resolution: null };
+    const three = { cwd: '/work/api', branches: [...TWO, { ...TWO[0], repo: 'lib', checkout: '/work/lib' }], plan_changes: [] };
+    const m = await setup(page, { run: snapshot({ run: { ...three, waits: [wait, other] } }), items: { i9: {
+      gates: [gate], waits: [wait, other], expected_secs: 10_800,
+      spent: [{ step_id: null, role: 'planner', agents: 1, fresh_input: 1000, cache_write: 200_000, cache_write_1h: 0, cache_read: 4_000_000, output: 10_000, model_calls: 12 }],
+    } }, more: true });
+    const sent: unknown[] = [];
+    await page.route(/\/thread-flows\/run1\/waits\/w2\/answer$/, (r) => {
+      sent.push(r.request().postDataJSON());
+      return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(snapshot({ run: { ...three, waits: [wait] } })) });
+    });
+    await page.goto('/#/factory/i9');
+    await expect(page.getByTestId('gate-card')).toContainText('Something runs long', { timeout: 20_000 });
+    await expect(page.getByTestId('item-tokens')).toHaveText('211k new, 4M cached');
+    const pane = page.getByTestId('agents-pane');
+    await expect(pane.getByTestId('flow-wait-w1')).toContainText('The lead at 7m: keep waiting. The suite is large');
+    // Decided on the gate, not twice on one page.
+    await expect(pane.getByTestId('flow-wait-w1').getByRole('button')).toHaveCount(0);
+    await shot(page, `item-waits-${scheme}`);
+    // A person may decide before anybody asks.
+    await pane.getByRole('button', { name: 'Decide about cargo test' }).click();
+    await page.getByRole('menuitem', { name: 'Stop and try again' }).click();
+    await expect.poll(() => sent).toEqual([{ word: 'again' }]);
+    await page.getByTestId('gate-action-wait').click();
+    await expect.poll(() => m.gateCalls).toEqual([{ action: 'wait' }]);
+    await page.getByTestId('stage-row-plan').click();
+    await expect(page.getByTestId('plan-repos')).toContainText('Reads the new field');
+    // Only the picked one says so; `lib` was in the folder already.
+    await expect(page.getByTestId('plan-repos').getByRole('listitem').filter({ hasText: 'The one you picked' })).toHaveText(/^api/);
+    await expectNoHorizontalOverflow(page);
+  });
+
+  test(`a run over two repositories: one pull request each, and one more repository (${scheme})`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    const prs = [
+      { repo: 'api', name: 'api', can_open: false, reason: null, pr: { number: 7, url: 'https://example.com/pr/7', state: 'open', title: 'Add the field' } },
+      { repo: 'web', name: 'web', can_open: true, reason: null, pr: null },
+    ];
+    await setup(page, { run: snapshot({ run: { status: 'completed', branches: TWO, pull_requests: [] } }), items: { i4: { branch: 'factory/F-142', pr: prs[0].pr, pr_repos: prs }, i2: { config: { read_only: false } } } });
+    const asked: string[] = [];
+    await page.route(/\/pull-request\/preview\?repo=/, (r) => {
+      asked.push(new URL(r.request().url()).searchParams.get('repo')!);
+      return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ repository: 'team/web', base: 'develop', head: 'factory/F-142', head_guard: 'w1', title: 'Show the field', body: 'Both', files: [{ path: 'src/view.ts', additions: 4, deletions: 1, status: 'modified', task_id: null }], visibility: 'Everyone with access to team/web', blocked_files: [], can_open: true, reason: null }) });
+    });
+    await page.goto('/#/factory/i4');
+    await page.getByTestId('stage-row-ship').click({ timeout: 20_000 });
+    await expect(page.getByTestId('ship-repo-api')).toContainText('#7 Add the field');
+    await shot(page, `ship-repositories-${scheme}`);
+    // The gate's button goes on with the one still missing.
+    await page.getByTestId('gate-action-open_pr').click();
+    await expect(page.getByTestId('pr-sheet')).toContainText('develop ← factory/F-142');
+    expect(asked).toEqual(['web']);
+    const [create] = await Promise.all([page.waitForRequest(/\/pull-request$/), page.getByTestId('pr-open').click()]);
+    expect(create.postDataJSON()).toMatchObject({ repo: 'web', head_guard: 'w1' });
+
+    // Another repository for an open run.
+    await page.route(/\/factory\/repos(\?.*)?$/, (r) => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ repos: [{ id: 'r9', name: 'docs', path: '/work/docs', source: 'workspace', branch: 'main', last_used_at: null }], roots: [], scanning: false, total: 1 }) }));
+    const added: unknown[] = [];
+    await page.route(/\/factory\/items\/i2\/repositories$/, (r) => { added.push(r.request().postDataJSON()); return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(detail(ROWS[1])) }); });
+    await page.goto('/#/factory/i2');
+    await page.getByRole('button', { name: 'More actions' }).click({ timeout: 20_000 });
+    await page.getByRole('menuitem', { name: 'Add a repository…' }).click();
+    const sheet = page.getByTestId('add-repository');
+    await sheet.getByRole('button').first().click();
+    await page.getByText('docs', { exact: true }).click();
+    await sheet.getByRole('textbox').fill('Describe the field');
+    await shot(page, `add-repository-${scheme}`);
+    await page.getByTestId('add-repository-submit').click();
+    await expect.poll(() => added).toEqual([{ repo_id: 'r9', note: 'Describe the field' }]);
+    await expect(sheet).toHaveCount(0);
+  });
+}

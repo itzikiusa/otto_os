@@ -368,14 +368,28 @@ impl Factory {
         let (flow, _) = self
             .flow_of(&item.workspace_id, &settings, &choices)
             .await?;
+        let cwd = self.item_folder(item, who.human).await?;
+        let layers = choices.layers(&settings);
+        let config = otto_flows::plan::fold(&flow.config, &layers)?;
+        let asks = item.folder.is_none() && otto_flows::factory_hooks::picks_repos(&config);
         let by = otto_flows::factory_hooks::StartBy {
             person: who.person,
             human: who.human,
             picked: item.picked().map(str::to_string),
             run_id: Some(run.to_string()),
-            layers: Some(Box::new(choices.layers(&settings))),
+            layers: Some(Box::new(layers)),
+            candidates: match asks {
+                true => {
+                    let asker = crate::place::Asker {
+                        user: &user,
+                        person: who.person,
+                        human: who.human,
+                    };
+                    self.candidates(asker, &item.workspace_id).await?
+                }
+                false => None,
+            },
         };
-        let cwd = self.item_folder(item, who.human).await?;
         let req = StartThreadFlowReq {
             base: self.start_base(item, &cwd).await?,
             preset_id: flow.id.clone(),

@@ -173,12 +173,18 @@ pub(crate) async fn measurable(
     Ok(())
 }
 
-/// Every model pick a run looks up before it starts. An empty verifier
-/// inherits the skeptic, so it is left out; an explicit one goes through the
-/// same provider and catalog checks as every role.
+/// Every model pick a run looks up before it starts. An empty verifier,
+/// scanner or collector takes another role's, so it is left out; an explicit
+/// one goes through the same provider and catalog checks as every role.
 pub(crate) fn picks(config: &mut FlowPresetConfig) -> Vec<&mut FlowRoleAssignment> {
     let roles = &mut config.roles;
-    let verifier = (roles.verifier != FlowRoleAssignment::default()).then_some(&mut roles.verifier);
+    let inheriting = [
+        &mut roles.verifier,
+        &mut roles.scanner,
+        &mut roles.collector,
+    ]
+    .into_iter()
+    .filter(|role| **role != FlowRoleAssignment::default());
     [
         &mut roles.planner,
         &mut roles.plan_reviewer,
@@ -190,16 +196,52 @@ pub(crate) fn picks(config: &mut FlowPresetConfig) -> Vec<&mut FlowRoleAssignmen
         &mut roles.summarizer,
     ]
     .into_iter()
-    .chain(verifier)
+    .chain(inheriting)
     .chain(&mut config.extra_planners)
     .collect()
 }
 
+/// Refuse an account in `config` that `owner` may not run under.
+pub(crate) async fn check_accounts(
+    service: &FlowsService,
+    owner: &Id,
+    config: &mut FlowPresetConfig,
+) -> Result<()> {
+    for role in picks(config) {
+        service.executor.check_account(owner, role).await?;
+    }
+    Ok(())
+}
+
+/// The lighter model that collects facts when nobody picked one: the one of
+/// `planner`'s provider, when it has one that a run may use.
+pub(crate) async fn collector(
+    service: &FlowsService,
+    workspace: &str,
+    planner: &FlowRoleAssignment,
+) -> Option<FlowRoleAssignment> {
+    let planner = service.executor.resolve(workspace, planner).await.ok()?;
+    let light = FlowRoleAssignment {
+        model: Some(
+            service
+                .executor
+                .lighter(planner.provider.as_deref()?)
+                .await?,
+        ),
+        provider: planner.provider,
+        effort: None,
+        account_id: planner.account_id,
+    };
+    service.executor.resolve(workspace, &light).await.ok()
+}
+
 /// The roles that work in a step, as the settings name them.
-pub fn step_roles(kind: StepKind) -> &'static [&'static str] {
+pub fn step_roles(step: &FlowStepSpec) -> &'static [&'static str] {
     use StepKind::*;
-    match kind {
-        Plan | Scan | TaskList => &["planner"],
+    match step.kind {
+        Scan if step.key == crate::engine::FACTS_STEP => &["collector"],
+        Scan => &["scanner"],
+        Plan | TaskList => &["planner"],
         PlanReview => &["plan_reviewer"],
         Implement => &["implementer", "fixer"],
         VerifyGate => &["verifier"],
@@ -287,6 +329,7 @@ mod tests {
             provider: Some("claude".into()),
             model: Some("opus".into()),
             effort: Some("max".into()),
+            account_id: None,
         };
         let fixer = |pick: Value| {
             let layers = Layers {

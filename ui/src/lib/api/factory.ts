@@ -3,6 +3,7 @@
 // them); these calls are the reads and the actions.
 import { api } from './client';
 import type {
+  AddFactoryRepositoryReq,
   BranchInfo,
   CreateFactoryItemReq,
   FactoryControlReq,
@@ -63,12 +64,17 @@ export function resolveFactoryGate(id: string, gateId: string, req: FactoryGateR
 export function directFactoryItem(id: string, req: FactoryDirectionReq): Promise<FactoryItemDetail> {
   return api.post(`${item(id)}/directions`, req);
 }
+/** One more repository for the item's open run; the lead gives it its tasks. */
+export function addFactoryRepository(id: string, req: AddFactoryRepositoryReq): Promise<FactoryItemDetail> {
+  return api.post(`${item(id)}/repositories`, req);
+}
 /** The changed files; with `path`, also that file's unified `patch`. */
 export function getFactoryDiff(id: string, path?: string, signal?: AbortSignal): Promise<FactoryDiffResp> {
   return api.get(`${item(id)}/diff${path ? `?path=${enc(path)}` : ''}`, signal);
 }
-export function previewFactoryPr(id: string, signal?: AbortSignal): Promise<FactoryPrPreview> {
-  return api.get(`${item(id)}/pull-request/preview`, signal);
+/** `repo`: the repository's folder in a run that changed several. */
+export function previewFactoryPr(id: string, repo = '', signal?: AbortSignal): Promise<FactoryPrPreview> {
+  return api.get(`${item(id)}/pull-request/preview${repo ? `?repo=${enc(repo)}` : ''}`, signal);
 }
 export function openFactoryPr(id: string, req: FactoryPullRequestReq): Promise<FactoryItemDetail> {
   return api.post(`${item(id)}/pull-request`, req);

@@ -47,6 +47,17 @@ pub struct StartBy {
     pub run_id: Option<Id>,
     /// Factory's settings over the flow, instead of `config_override`.
     pub layers: Option<Box<crate::plan::Layers>>,
+    /// The repositories the plan may add (`planner_picks_repos`): what who
+    /// asks may already work in. `None` = the workspace's own.
+    pub candidates: Option<Vec<RepoCandidate>>,
+}
+
+/// A repository a run's plan may add, stored with the run at its start.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RepoCandidate {
+    pub name: String,
+    /// Its root, canonical.
+    pub path: String,
 }
 
 /// The start request's size rule.
@@ -107,7 +118,7 @@ pub struct FlowsService {
     /// Set once the boot recovery is over (sessions adopted, interrupted runs
     /// settled): only then may something start a run by itself.
     booted: tokio::sync::watch::Sender<bool>,
-    jobs: Mutex<HashMap<Id, CancelSignal>>,
+    pub(crate) jobs: Mutex<HashMap<Id, CancelSignal>>,
     pub(crate) preset_writes: Mutex<()>,
     /// One integration gate per Git root (see [`Self::integrate`]).
     integration: otto_core::keyed_lock::KeyedLocks<String>,
@@ -119,6 +130,8 @@ pub struct FlowsService {
     /// The sandbox and login `PATH` Otto runs command checks with; without
     /// it every check goes to the verifier agent.
     checks: std::sync::OnceLock<Arc<dyn crate::engine::CheckHost>>,
+    /// When something that runs long is asked about.
+    pace: std::sync::OnceLock<crate::engine::Pace>,
 }
 
 impl FlowsService {
@@ -144,6 +157,7 @@ impl FlowsService {
             resource_notices: std::sync::Mutex::default(),
             security: std::sync::OnceLock::new(),
             checks: std::sync::OnceLock::new(),
+            pace: std::sync::OnceLock::new(),
         });
         service.watch_lock();
         service
@@ -428,6 +442,11 @@ impl FlowsService {
         )
         .await?;
         crate::plan::measurable(self, &cwd, &config).await?;
+        let candidates = match (crate::engine::repos::picks(&config), by.candidates) {
+            (false, _) => None,
+            (true, Some(given)) => Some(given),
+            (true, None) => Some(self.own_repositories(&workspace, &reach).await),
+        };
         let (branch, base_sha, base_branch) =
             own_branch_request(&cwd, config.read_only, req.branch.take(), req.base.take()).await?;
         let mut resolved = HashMap::new();
@@ -437,9 +456,22 @@ impl FlowsService {
                 *role = FlowRoleAssignment::clone(value);
             } else {
                 let value = self.executor.resolve(&workspace, role).await?;
+                self.executor.check_account(&user, &value).await?;
                 resolved.insert(key, value.clone());
                 *role = value;
             }
+        }
+        let facts = |s: &FlowStepSpec| s.enabled && s.key == crate::engine::FACTS_STEP;
+        if config.steps.iter().any(facts)
+            && config.roles.collector == FlowRoleAssignment::default()
+            && let Some(light) = Box::pin(crate::plan::collector(
+                self,
+                &workspace,
+                &config.roles.planner,
+            ))
+            .await
+        {
+            config.roles.collector = light;
         }
         let mut skills = config.skills.clone();
         skills.extend(req.skills);
@@ -494,20 +526,70 @@ impl FlowsService {
             worktree_path: None,
             branches: Vec::new(),
             branch_notice: None,
+            plan_changes: Vec::new(),
+            permissions: Vec::new(),
+            waits: Vec::new(),
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
         let service = self.clone();
-        let picked = by.picked;
-        tokio::spawn(async move { service.persist_start(run, picked).await })
+        let mut notes = Vec::new();
+        if let Some(folder) = by.picked {
+            checkpoint(&mut notes, PICKED_FOLDER, folder);
+        }
+        if let Some(candidates) = candidates {
+            checkpoint(&mut notes, crate::engine::repos::CANDIDATES, candidates);
+        }
+        tokio::spawn(async move { service.persist_start(run, notes).await })
             .await
             .map_err(|error| Error::Internal(format!("starting Thread Flow: {error}")))?
+    }
+
+    /// The repositories registered in workspace `wid` that a run started with
+    /// `reach` could work in: what its plan may add when the caller did not say.
+    async fn own_repositories(
+        &self,
+        wid: &Id,
+        reach: &crate::api::Reach<'_>,
+    ) -> Vec<RepoCandidate> {
+        let git = otto_state::GitStore::new(self.store.pool.clone());
+        let repos = git.list_repos(wid).await.unwrap_or_else(|error| {
+            tracing::warn!(%wid, %error, "listing the repositories a plan may add");
+            Vec::new()
+        });
+        let mut out: Vec<RepoCandidate> = Vec::new();
+        for repo in repos {
+            let scope = crate::api::checkout_scope(&self.store.pool, wid, &repo.path, reach);
+            if let Ok(path) = scope.await
+                && !out.iter().any(|c| c.path == path)
+            {
+                out.push(RepoCandidate {
+                    name: repo.name,
+                    path,
+                });
+            }
+        }
+        out
+    }
+
+    /// `command` of a check a person or an agent wrote for run `id`, as it runs
+    /// from the run's folder.
+    async fn homed(&self, id: &str, command: Option<String>) -> Result<Option<String>> {
+        let Some(command) = command else {
+            return Ok(None);
+        };
+        Ok(Some(match self.store.checkpoint(id, "repo").await? {
+            Some(repo) => {
+                serde_json::from_value::<crate::engine::RepoCheckpoint>(repo)?.homed(command)
+            }
+            None => command,
+        }))
     }
 
     async fn persist_start(
         self: &Arc<Self>,
         mut run: ThreadFlowRun,
-        picked: Option<String>,
+        notes: Vec<(&'static str, serde_json::Value)>,
     ) -> Result<FlowRunSnapshot> {
         let now = run.created_at;
         let created_root = run.root_session_id.is_none();
@@ -555,10 +637,6 @@ impl FlowsService {
             agents: Vec::new(),
             checks,
         };
-        let mut notes = Vec::new();
-        if let Some(folder) = picked {
-            checkpoint(&mut notes, PICKED_FOLDER, folder);
-        }
         if let Err(error) = self.store.insert(&snap, notes).await {
             if created_root && let Some(id) = &snap.run.root_session_id {
                 self.executor.discard_root(id).await;
@@ -701,7 +779,16 @@ impl FlowsService {
         };
         let repo: RepoCheckpoint = match self.store.checkpoint(id, "repo").await? {
             Some(repo) => serde_json::from_value(repo)?,
-            None => return Ok(()),
+            None => {
+                // Stopped before its plan chose the repositories: what that
+                // turn read may still be here.
+                if let Ok(run) = self.store.run(id).await {
+                    let copy = directory.join(crate::engine::READING);
+                    crate::branch::drop_read(Path::new(&run.cwd), &copy, &self.worktrees).await;
+                    let _ = tokio::fs::remove_dir(directory).await;
+                }
+                return Ok(());
+            }
         };
         if repo.repos.is_empty() {
             return Ok(());
@@ -780,9 +867,14 @@ impl FlowsService {
                     }
                 }
             }
-            // A stopped run always leaves a result.
+            // A stopped run always leaves a result; a failed one's is put in
+            // better words later, however long that takes.
             if let Err(error) = crate::engine::outcome::record(&self, &id, stop).await {
                 tracing::warn!(%id, %error, "writing a stopped Thread Flow's result");
+            }
+            // The engine's tests script every turn; this is a real summarizer's.
+            if !cfg!(test) {
+                tokio::spawn(crate::engine::outcome::rewrite(self.clone(), id.clone()));
             }
             self.lock.remove_run(&id);
             let _ = self.lock_metrics(&id).await;
@@ -1196,6 +1288,22 @@ impl FlowsService {
                             }
                             restore_answered_tasks(snap);
                         }
+                        // A plan change can send a review's open fix to Build: the
+                        // review makes it again. A fix it is building now goes on.
+                        let mut rows = snap.steps.iter().zip(&snap.run.config.steps);
+                        let fixing = rows.any(|(row, spec)| {
+                            spec.kind == StepKind::FixLoop && row.status == StepStatus::Running
+                        });
+                        if snap.run.config.steps[index].kind == StepKind::Implement && !fixing {
+                            for task in (snap.tasks.iter_mut()).filter(|t| {
+                                !matches!(t.status, TaskStatus::Done | TaskStatus::Skipped)
+                            }) {
+                                if crate::engine::stands_again(&mut snap.findings, &task.id) {
+                                    task.status = TaskStatus::Skipped;
+                                    task.updated_at = Utc::now();
+                                }
+                            }
+                        }
                         let step = &mut snap.steps[index];
                         step.status = StepStatus::Skipped;
                         step.output_summary = req.reason;
@@ -1330,7 +1438,8 @@ impl FlowsService {
             .await
     }
 
-    pub async fn add_check(&self, id: &str, req: AddFlowCheckReq) -> Result<ThreadFlowCheck> {
+    pub async fn add_check(&self, id: &str, mut req: AddFlowCheckReq) -> Result<ThreadFlowCheck> {
+        req.command = self.homed(id, req.command).await?;
         self.store
             .change(id, |snap, _| {
                 ensure_open(snap)?;
@@ -1358,6 +1467,8 @@ impl FlowsService {
                     evidence: Vec::new(),
                     triage: None,
                     decision: None,
+                    expected_secs: None,
+                    expected_why: None,
                     created_at: now,
                     updated_at: now,
                 };
@@ -1389,8 +1500,11 @@ impl FlowsService {
         id: &str,
         cid: &str,
         actor: &str,
-        req: UpdateFlowCheckReq,
+        mut req: UpdateFlowCheckReq,
     ) -> Result<ThreadFlowCheck> {
+        if let Some(command) = req.command.take() {
+            req.command = Some(self.homed(id, command).await?);
+        }
         let req_status = req.status.is_some();
         // Run again, even on the same code: Otto's earlier run is no answer.
         let again = req.status == Some(CheckStatus::Pending)
@@ -1637,6 +1751,119 @@ impl FlowsService {
             .await
     }
 
+    /// A person allows (once) or denies permission request `pid` of run `id`.
+    /// The caller checks that they may act in the thread that asks.
+    pub async fn answer_permission(
+        &self,
+        id: &str,
+        pid: &str,
+        by: &str,
+        allow: bool,
+        note: Option<&str>,
+    ) -> Result<()> {
+        let run = self.store.run(id).await?;
+        let asked = (run.permissions.iter())
+            .find(|p| p.id == pid)
+            .ok_or_else(|| Error::NotFound("permission request".into()))?;
+        if asked.status != PermissionStatus::Waiting {
+            return Err(Error::Conflict("the request is already decided".into()));
+        }
+        if asked.elsewhere {
+            return Err(Error::Conflict(
+                "this request is answered in Otto's approvals".into(),
+            ));
+        }
+        let why = match (allow, note) {
+            (true, _) => None,
+            (false, None) => Some("A person denied it. Go on without it.".to_string()),
+            (false, Some(note)) => Some(format!("A person denied it: {note}")),
+        };
+        (self.executor)
+            .answer_permission(&asked.thread_id, &asked.request_id, by, why.as_deref())
+            .await?;
+        let status = match allow {
+            true => PermissionStatus::Allowed,
+            false => PermissionStatus::Denied,
+        };
+        self.store
+            .change(id, |snap, _| {
+                if let Some(p) = snap.run.permissions.iter_mut().find(|p| p.id == pid) {
+                    p.settle(status, Some(by), note.unwrap_or_default());
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// A decision about wait `wid` of run `id`, by its lead or by a person,
+    /// who may also decide before anybody asked. What runs is told by the
+    /// engine that looks after it; the first decision that ends it counts.
+    /// The caller checks that a person may act in the run.
+    pub async fn answer_wait(&self, id: &str, wid: &str, answer: FlowWaitAnswer) -> Result<()> {
+        if answer.reason.trim().is_empty() {
+            return Err(Error::Invalid("a reason is required".into()));
+        }
+        self.store
+            .change(id, |snap, _| {
+                let wait = (snap.run.waits.iter_mut())
+                    .find(|w| w.id == wid)
+                    .ok_or_else(|| Error::NotFound("flow wait".into()))?;
+                let by_lead = matches!(answer.by.as_str(), BY_AI | BY_RULE);
+                if wait.ended_at.is_some()
+                    || wait.stopped().is_some()
+                    || (by_lead && wait.asked_at.is_none())
+                {
+                    return Err(Error::Conflict("this wait is already over".into()));
+                }
+                let now = Utc::now();
+                let elapsed = now.signed_duration_since(wait.started_at).num_seconds();
+                wait.answers.push(FlowWaitAnswer {
+                    at: now,
+                    elapsed_secs: elapsed.max(0) as u64,
+                    last_line: wait.last_line.clone(),
+                    ..answer
+                });
+                wait.asked_at = None;
+                wait.asks_person = false;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Person `by` decides about wait `wid` of run `id`. The caller checks
+    /// that they may act in the thread that waits.
+    pub async fn decide_wait(
+        &self,
+        id: &str,
+        wid: &str,
+        by: &str,
+        req: AnswerFlowWaitReq,
+    ) -> Result<()> {
+        let (reason, how) = (req.reason.trim(), req.how.trim());
+        if reason.len() > 2_000 || how.len() > 2_000 {
+            return Err(Error::Invalid("keep each text under 2000 bytes".into()));
+        }
+        if (req.look_again_minutes).is_some_and(|m| !m.is_finite() || m <= 0.0) {
+            return Err(Error::Invalid(
+                "`look_again_minutes` must be more than 0".into(),
+            ));
+        }
+        let answer = FlowWaitAnswer {
+            word: req.word,
+            reason: match reason {
+                "" => "A person decided it".into(),
+                reason => reason.into(),
+            },
+            how: how.into(),
+            look_again_minutes: req.look_again_minutes,
+            by: by.into(),
+            at: Utc::now(),
+            elapsed_secs: 0,
+            last_line: String::new(),
+        };
+        self.answer_wait(id, wid, answer).await
+    }
+
     /// `by` accepts finding `fid` of run `id`, settled or not, as a known
     /// issue.
     pub async fn accept_finding(&self, id: &str, fid: &str, by: &str) -> Result<()> {
@@ -1721,6 +1948,9 @@ impl FlowsService {
                         duplicate.updated_at = updated.updated_at;
                     }
                 }
+                if updated.status == FindingStatus::Refuted {
+                    crate::engine::review::reopen(&mut snap.findings, &updated.id);
+                }
                 Ok(updated)
             })
             .await
@@ -1737,17 +1967,19 @@ impl FlowsService {
         cancel: &CancelSignal,
     ) -> Result<HeavyLockLease> {
         let wait = Duration::from_secs(req.timeout_secs.unwrap_or(600).clamp(1, 86_400));
-        self.admit_heavy(req, cancel, Some(wait)).await
+        self.admit_heavy(req, cancel, Some(wait), None).await
     }
 
     /// `wait: None` is the engine's own heavy turn: it waits as long as the
     /// run lives and holds a lease with no expiry until its agent settles
-    /// (`remove_agent`), so a long build is never cut off.
+    /// (`remove_agent`), so a long build is never cut off. `step`: the
+    /// agent's own, which may run beside the current one.
     pub(crate) async fn admit_heavy(
         &self,
         req: AcquireHeavyLockReq,
         cancel: &CancelSignal,
         wait: Option<Duration>,
+        step: Option<Id>,
     ) -> Result<HeavyLockLease> {
         if req.command_label.trim().is_empty() || req.command_label.len() > 300 {
             return Err(Error::Invalid(
@@ -1774,7 +2006,7 @@ impl FlowsService {
             }
         });
         let mut ticket = self.lock.enqueue(req)?;
-        let step = snap.run.current_step_id;
+        let step = step.or(snap.run.current_step_id);
         let base = a.lock_wait_secs;
         let mut admission = LockAdmission {
             service: self,
@@ -1881,7 +2113,14 @@ impl FlowsService {
     /// stay), and the run's copy of the flow folder once they are gone.
     async fn retire_branches(&self, id: &str, repo: &crate::engine::RepoCheckpoint) {
         let mut gone = true;
-        for state in repo.repos.values() {
+        let left = match crate::engine::left_behind(self, id).await {
+            Ok(left) => left,
+            Err(error) => {
+                tracing::warn!(%id, %error, "reading what a plan change left");
+                return;
+            }
+        };
+        for state in repo.repos.values().chain(&left) {
             let (Some(branch), Some(checkout)) = (&state.branch, &state.checkout) else {
                 continue;
             };
@@ -1935,7 +2174,9 @@ impl FlowsService {
                 "this flow has no branch of its own: it worked in your checkout".into(),
             ));
         }
-        let rel = req.repo.clone().unwrap_or_default();
+        let rel = (req.repo.clone().filter(|r| !r.is_empty()))
+            .or_else(|| repo.only().map(str::to_string))
+            .unwrap_or_default();
         let Some(state) = repo.repos.get(&rel) else {
             let names: Vec<&str> = repo.repos.keys().map(String::as_str).collect();
             return Err(Error::Invalid(format!(
@@ -1997,7 +2238,13 @@ async fn own_branch_request(
         ));
     };
     let (sha, base_branch) = crate::branch::resolve_base(Path::new(&root), Some(&base)).await?;
-    Ok((branch, Some(sha), base_branch))
+    // Only origin has it: the branch it names all the same.
+    let origins = || {
+        base.strip_prefix("refs/remotes/origin/")
+            .or_else(|| base.strip_prefix("origin/"))
+            .map(str::to_string)
+    };
+    Ok((branch, Some(sha), base_branch.or_else(origins)))
 }
 
 struct LockAdmission<'a> {
@@ -2018,6 +2265,7 @@ impl LockAdmission<'_> {
             .store
             .change(&self.run, |snap, _| {
                 let state = self.service.lock.status();
+                let current = live_step(snap, self.step.as_ref());
                 let Some(agent) = snap.agents.iter_mut().find(|a| a.id == self.agent) else {
                     return Ok(false);
                 };
@@ -2025,7 +2273,7 @@ impl LockAdmission<'_> {
                     snap.run.status,
                     RunStatus::Running | RunStatus::WaitingInput
                 ) || agent.finished_at.is_some()
-                    || snap.run.current_step_id != self.step
+                    || !current
                 {
                     return Ok(false);
                 }
@@ -2071,6 +2319,15 @@ impl LockAdmission<'_> {
         self.charged = waited;
         Ok(active)
     }
+}
+
+/// Whether `step` is the run's current one, or under way beside it.
+fn live_step(snap: &FlowRunSnapshot, step: Option<&Id>) -> bool {
+    snap.run.current_step_id.as_ref() == step
+        || snap.steps.iter().any(|s| {
+            Some(&s.id) == step
+                && matches!(s.status, StepStatus::Running | StepStatus::WaitingInput)
+        })
 }
 
 /// The root-thread note for a run that stopped driving, if any.
@@ -2131,12 +2388,12 @@ fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
         });
     if resume {
         snap.run.status = RunStatus::Running;
-        if let Some(step) = snap
-            .steps
-            .iter_mut()
-            .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
-        {
-            step.status = StepStatus::Running;
+        for step in &mut snap.steps {
+            if Some(&step.id) == snap.run.current_step_id.as_ref()
+                || step.status == StepStatus::WaitingInput
+            {
+                step.status = StepStatus::Running;
+            }
         }
     }
     resume
@@ -2260,24 +2517,35 @@ pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option
     }
     for step in &mut snap.steps {
         if matches!(step.status, StepStatus::Running | StepStatus::WaitingInput) {
+            let current = snap.run.current_step_id.as_ref();
+            // A step beside the one that failed did not fail.
+            let beside = current.is_some_and(|id| id != &step.id);
             step.status = match status {
+                RunStatus::Failed if beside => StepStatus::Pending,
                 RunStatus::Failed => StepStatus::Failed,
                 RunStatus::Cancelled => StepStatus::Skipped,
                 _ => StepStatus::Pending,
             };
-            step.finished_at = status.terminal().then_some(now);
+            step.finished_at =
+                (status.terminal() && step.status != StepStatus::Pending).then_some(now);
         } else if status == RunStatus::Cancelled && step.status == StepStatus::Pending {
             step.status = StepStatus::Skipped;
             step.finished_at = Some(now);
         }
     }
-    let retry_task_fix = snap
+    let kind = snap
         .steps
         .iter()
         .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
         .and_then(|step| snap.run.config.steps.get(step.step_order))
-        .is_some_and(|step| step.kind == StepKind::TaskReview);
+        .map(|step| step.kind);
     for task in &mut snap.tasks {
+        // A fix a review asked for, in its own step or beside the build.
+        let retry_task_fix = match kind {
+            Some(StepKind::TaskReview) => true,
+            Some(StepKind::Implement) => task.fix_attempts > 0,
+            _ => false,
+        };
         if status == RunStatus::Cancelled
             && !matches!(task.status, TaskStatus::Done | TaskStatus::Skipped)
         {
@@ -2313,6 +2581,16 @@ pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option
             }
         }
     }
+    // The agents that asked are stopped: they ask again when they go on.
+    for p in snap.run.permissions.iter_mut().filter(|p| p.open()) {
+        p.settle(PermissionStatus::Withdrawn, None, "The run stopped first");
+    }
+    snap.run.waits.retain_mut(|w| {
+        if w.ended_at.is_none() {
+            crate::engine::end_wait(w);
+        }
+        !w.answers.is_empty()
+    });
     for agent in &mut snap.agents {
         if agent.finished_at.is_none()
             && matches!(
@@ -2420,6 +2698,8 @@ pub(crate) fn record_finding(
                         _ => true,
                     })
                 && (f.fingerprint == key || near_duplicate(f, &req))
+                // Nobody fixes that one: what is worse is judged on its own.
+                && !(f.left_alone() && (req.severity as u8) < f.severity as u8)
         })
         .map(|f| f.id.clone());
     // One finding stands for both: at the graver of the two severities.
@@ -2487,6 +2767,15 @@ impl FlowsService {
     /// Let Otto run command checks itself (`engine/check_runner.rs`).
     pub fn set_check_host(&self, host: Arc<dyn crate::engine::CheckHost>) {
         let _ = self.checks.set(host);
+    }
+
+    pub(crate) fn pace(&self) -> crate::engine::Pace {
+        self.pace.get().copied().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pace(&self, pace: crate::engine::Pace) {
+        let _ = self.pace.set(pace);
     }
 
     pub(crate) fn check_host(&self) -> Option<&Arc<dyn crate::engine::CheckHost>> {

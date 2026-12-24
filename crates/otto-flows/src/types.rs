@@ -3,6 +3,8 @@ use otto_core::{Id, new_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::command_rules::FlowPermissionTarget;
+
 macro_rules! words {
     ($name:ident { $($variant:ident),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +279,17 @@ pub struct FlowRoleAssignment {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The subscription account the role runs under, one of the person who
+    /// starts the run; none = the provider's default login.
+    #[serde(default)]
+    pub account_id: Option<Id>,
+}
+
+impl FlowRoleAssignment {
+    /// The account that was picked, if any.
+    pub fn account(&self) -> Option<&Id> {
+        self.account_id.as_ref().filter(|id| !id.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -292,12 +305,18 @@ pub struct FlowRoles {
     pub summarizer: FlowRoleAssignment,
     /// Runs as `AgentRole::Skeptic`; empty falls back to `skeptic`.
     pub verifier: FlowRoleAssignment,
+    /// Reads and measures before the plan; empty falls back to `planner`.
+    pub scanner: FlowRoleAssignment,
+    /// Collects facts (runs as `AgentRole::Scanner`); empty takes the lighter
+    /// model of the planner's provider, else falls back to `planner`.
+    pub collector: FlowRoleAssignment,
 }
 
 impl FlowRoles {
     pub(crate) fn get(&self, role: AgentRole) -> &FlowRoleAssignment {
         match role {
-            AgentRole::Conductor | AgentRole::Planner | AgentRole::Scanner => &self.planner,
+            AgentRole::Conductor | AgentRole::Planner => &self.planner,
+            AgentRole::Scanner => own_or(&self.scanner, &self.planner),
             AgentRole::PlanReviewer => &self.plan_reviewer,
             AgentRole::Implementer => &self.implementer,
             AgentRole::TaskReviewer => &self.task_reviewer,
@@ -306,6 +325,22 @@ impl FlowRoles {
             AgentRole::Fixer => &self.fixer,
             AgentRole::Summarizer => &self.summarizer,
         }
+    }
+
+    /// Who collects facts.
+    pub(crate) fn collecting(&self) -> &FlowRoleAssignment {
+        own_or(&self.collector, &self.planner)
+    }
+}
+
+fn own_or<'a>(
+    own: &'a FlowRoleAssignment,
+    other: &'a FlowRoleAssignment,
+) -> &'a FlowRoleAssignment {
+    if *own == FlowRoleAssignment::default() {
+        other
+    } else {
+        own
     }
 }
 
@@ -326,7 +361,8 @@ pub struct FlowStepSpec {
 #[serde(default)]
 pub struct FlowPresetConfig {
     pub steps: Vec<FlowStepSpec>,
-    pub roles: FlowRoles,
+    /// Boxed: a run's settings are copied into many futures.
+    pub roles: Box<FlowRoles>,
     pub extra_planners: Vec<FlowRoleAssignment>,
     pub review_lenses: Vec<String>,
     pub max_parallel_agents: usize,
@@ -367,17 +403,23 @@ pub struct FlowPresetConfig {
     /// the plan stays with the verifier. Off by default here; Factory turns
     /// it on for its items (`otto_factory::config`).
     pub checks_run_by_daemon: bool,
-    /// How much the run does: Quick, Standard (default) or Deep. Fills in
-    /// every budget below that is left `None`.
+    /// The person picks one repository and the plan names the others that must
+    /// change, now or while the run is open. Each works on its own branch in
+    /// its own worktree under `integration/<name>`. Off by default here;
+    /// Factory turns it on for its items. Nothing for a read-only flow, a
+    /// Moonshot, a flow that records behaviour first, a Security Review, or a
+    /// folder that is not a repository's root.
+    pub planner_picks_repos: bool,
+    /// How much the run does: Quick, Standard (default) or Deep.
     pub depth: FlowDepth,
-    /// Per-role turn budgets in seconds; `None` = the depth's default,
-    /// `Some(0)` = no budget.
+    /// How long a turn of each role is expected to take, in seconds.
     pub turn_budgets: TurnBudgets,
-    /// The run's wall-time budget in seconds; `None` = the depth's default,
-    /// `Some(0)` = none. Reaching it parks the run with its result.
+    /// The run's wall-time budget in seconds; `None` or `Some(0)` = none.
+    /// Reaching it parks the run with its result. Without one the depth only
+    /// says how long the run is expected to work.
     pub run_budget_secs: Option<u64>,
     /// The run's budget of fresh tokens (input not served from cache, plus
-    /// output); `None` = the depth's default, `Some(0)` = none.
+    /// output); `None` or `Some(0)` = none.
     pub run_budget_tokens: Option<u64>,
     /// Seconds a blocking question waits for a person before the lead
     /// answers it with its recommendation; `None` or `Some(0)` = wait for the
@@ -443,6 +485,8 @@ impl PresetCheck {
             evidence: Vec::new(),
             triage: None,
             decision: None,
+            expected_secs: None,
+            expected_why: None,
             created_at: now,
             updated_at: now,
         }
@@ -453,7 +497,7 @@ impl Default for FlowPresetConfig {
     fn default() -> Self {
         Self {
             steps: Vec::new(),
-            roles: FlowRoles::default(),
+            roles: Box::default(),
             extra_planners: Vec::new(),
             review_lenses: [
                 "correctness",
@@ -496,6 +540,7 @@ impl Default for FlowPresetConfig {
             checks: Vec::new(),
             security: None,
             checks_run_by_daemon: false,
+            planner_picks_repos: false,
             depth: FlowDepth::Standard,
             turn_budgets: TurnBudgets::default(),
             run_budget_secs: None,
@@ -547,7 +592,17 @@ pub struct FlowRunMetrics {
     /// Fresh tokens at the last budget hit: the next token cap is this plus
     /// one budget.
     pub budget_base_tokens: Option<u64>,
-    /// Agents whose turn reached its role's budget.
+    /// The budget (the first is 1) whose near end the run has told.
+    pub budget_near: u32,
+    /// How long the run is expected to work, when no budget says how long it
+    /// may. Longer pauses nothing.
+    pub expected_secs: Option<u64>,
+    /// The run has told that it works longer than that.
+    pub expected_passed: bool,
+    /// What the settled agents used, per step and role.
+    pub spent: Vec<FlowSpend>,
+    /// Agents whose turn reached its role's budget. Only builds that ended
+    /// turns by the clock wrote it.
     pub budget_exhausted_agents: Vec<Id>,
 }
 
@@ -642,6 +697,9 @@ pub struct SkillCheckResult {
     pub kind: Option<String>,
     pub passed: Option<bool>,
     pub detail: Option<String>,
+    /// The command that shows a failure: Otto compares it with the task's base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -727,6 +785,283 @@ pub struct ThreadFlowRun {
     /// changes in their checkout were not included.
     #[serde(default)]
     pub branch_notice: Option<String>,
+    /// Every change to the plan while the run was open, oldest first; the
+    /// first is the planner's choice of repositories (`planner_picks_repos`).
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub plan_changes: Vec<FlowPlanChange>,
+    /// What the run's agents asked permission for, oldest first, and who
+    /// decided it.
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub permissions: Vec<FlowPermission>,
+    /// What the run waits for now, and what it waited for longer than
+    /// expected, with every decision about it.
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub waits: Vec<FlowWait>,
+}
+
+impl ThreadFlowRun {
+    /// Leaves out what only a reader who may open its threads sees.
+    pub fn hide_permissions(&mut self) {
+        self.permissions.iter_mut().for_each(FlowPermission::hide);
+        self.waits.iter_mut().for_each(FlowWait::hide);
+    }
+}
+
+// `Command`: a check's command, which Otto runs. `Turn`: an agent's turn.
+// `Tool`: the command, database query or tool an agent waits for.
+words!(WaitKind {
+    Command,
+    Turn,
+    Tool
+});
+// `Look`: look closer, then decide. `Again`: stop it and run it again, also in
+// another way. `Without`: stop it and go on without it.
+words!(WaitWord {
+    Wait,
+    Look,
+    Again,
+    Without
+});
+
+/// Something a run waits for. It is never ended by a clock: once it takes
+/// longer than expected or shows no sign of life, the run's lead (or the
+/// person, in a run that asks them) decides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowWait {
+    pub id: Id,
+    /// The attempt that runs it: an agent's id, or one of Otto's own.
+    pub owner: Id,
+    /// The same thing in every attempt.
+    pub key: String,
+    pub kind: WaitKind,
+    pub what: String,
+    #[serde(default)]
+    pub agent_id: Option<Id>,
+    #[serde(default)]
+    pub task_id: Option<Id>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// `None`: unknown.
+    #[serde(default)]
+    pub expected_secs: Option<u64>,
+    /// Where the expected time comes from.
+    #[serde(default)]
+    pub expected_from: String,
+    /// The open question: since when, and what is known.
+    #[serde(default)]
+    pub asked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub facts: String,
+    /// The last line it had printed then.
+    #[serde(default)]
+    pub last_line: String,
+    /// The question waits for a person.
+    #[serde(default)]
+    pub asks_person: bool,
+    /// It is not asked about before it has run this long.
+    #[serde(default)]
+    pub look_again_secs: Option<u64>,
+    /// The run cannot go on without it: "without" runs it again.
+    #[serde(default)]
+    pub needed: bool,
+    #[serde(default)]
+    pub answers: Vec<FlowWaitAnswer>,
+}
+
+/// One decision about a [`FlowWait`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowWaitAnswer {
+    pub word: WaitWord,
+    pub reason: String,
+    /// How to run it again: another command, or what to do instead.
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub look_again_minutes: Option<f64>,
+    /// A person's id, [`BY_AI`] or [`BY_RULE`].
+    pub by: Id,
+    pub at: DateTime<Utc>,
+    /// How long it had run then, and the last line it had printed.
+    pub elapsed_secs: u64,
+    #[serde(default)]
+    pub last_line: String,
+}
+
+impl FlowWait {
+    /// Whether it was stopped by a decision, and which.
+    pub fn stopped(&self) -> Option<&FlowWaitAnswer> {
+        (self.answers.last()).filter(|a| matches!(a.word, WaitWord::Again | WaitWord::Without))
+    }
+
+    fn hide(&mut self) {
+        if self.kind == WaitKind::Tool {
+            self.what.clear();
+        }
+        self.facts.clear();
+        self.last_line.clear();
+        for answer in &mut self.answers {
+            answer.reason.clear();
+            answer.how.clear();
+            answer.last_line.clear();
+        }
+    }
+}
+
+// `Deciding`: by the fixed check and an AI. `Waiting`: for a person.
+// `Withdrawn`: nobody decided (the agent stopped, or Otto restarted).
+words!(PermissionStatus {
+    Deciding,
+    Waiting,
+    Allowed,
+    Denied,
+    Withdrawn
+});
+
+/// Who decided a [`FlowPermission`] that no person decided.
+pub const BY_RULE: &str = "otto";
+pub const BY_AI: &str = "ai";
+
+/// One permission request of a run's agent. Allowed means once: this request
+/// only, never the next one like it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowPermission {
+    pub id: Id,
+    /// The provider's request, in the thread that asked.
+    pub request_id: Id,
+    pub thread_id: Id,
+    pub agent_id: Id,
+    #[serde(default)]
+    pub task_id: Option<Id>,
+    /// Who asked, for a person to read (`Build · Add the endpoint`).
+    pub asked_by: String,
+    /// The whole command, or the tool and what it was given; known secrets
+    /// are masked.
+    pub command: String,
+    /// Why the agent's CLI asked, in its own words.
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub status: PermissionStatus,
+    /// Why it was decided so or, while it waits, why a person decides.
+    #[serde(default)]
+    pub why: String,
+    /// A person's id, [`BY_AI`] or [`BY_RULE`].
+    #[serde(default)]
+    pub decided_by: Option<Id>,
+    /// What it would delete or overwrite, counted before it was decided.
+    #[serde(default)]
+    pub holds: Vec<FlowPermissionTarget>,
+    /// It is answered in Otto's approvals, not here.
+    #[serde(default)]
+    pub elsewhere: bool,
+    pub asked_at: DateTime<Utc>,
+    #[serde(default)]
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+impl FlowPermission {
+    pub fn open(&self) -> bool {
+        matches!(
+            self.status,
+            PermissionStatus::Deciding | PermissionStatus::Waiting
+        )
+    }
+
+    /// How long the agent waited for the decision so far.
+    pub fn waited_ms(&self, now: DateTime<Utc>) -> u64 {
+        let end = self.decided_at.unwrap_or(now);
+        (end - self.asked_at).num_milliseconds().max(0) as u64
+    }
+
+    /// Keeps that an agent asked, and how it went: what a reader who may not
+    /// open its thread sees.
+    fn hide(&mut self) {
+        self.command.clear();
+        self.reason = None;
+        self.why.clear();
+        self.holds.clear();
+    }
+
+    pub(crate) fn settle(&mut self, status: PermissionStatus, by: Option<&str>, why: &str) {
+        self.status = status;
+        self.decided_by = by.map(str::to_string);
+        self.why = why.to_string();
+        self.decided_at = Some(Utc::now());
+    }
+}
+
+// `Requested`: decided at the run's next safe point. `Waiting`: decided, and
+// waits for the person.
+words!(PlanChangeStatus {
+    Requested,
+    Waiting,
+    Applied,
+    Refused
+});
+
+/// A change to a run's plan: who asked and why, what the lead decided, who
+/// agreed, and what it did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowPlanChange {
+    pub id: Id,
+    pub status: PlanChangeStatus,
+    /// Who asked, for a person to read (`Build · Add the endpoint`); several
+    /// when the same change was asked for more than once.
+    #[serde(default)]
+    pub asked_by: Vec<String>,
+    /// The person who asked; unset when an agent did.
+    #[serde(default)]
+    pub user: Option<Id>,
+    pub asked_at: DateTime<Utc>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub evidence: String,
+    /// The built tasks whose review still asks for changes and that go on
+    /// only after this is decided.
+    #[serde(default)]
+    pub waiting: Vec<Id>,
+    /// The repositories asked for, then the ones added.
+    #[serde(default)]
+    pub repos: Vec<FlowPlanRepo>,
+    /// The tasks and checks asked for, in the asker's words.
+    #[serde(default)]
+    pub wants: Vec<String>,
+    #[serde(default)]
+    pub decided_at: Option<DateTime<Utc>>,
+    /// What the lead decided, or why it refused.
+    #[serde(default)]
+    pub decision: String,
+    /// Who agreed to weaken a check or drop a task, when that was needed.
+    #[serde(default)]
+    pub agreed_by: Option<String>,
+    /// What changed, one line each.
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub edited: Vec<String>,
+    #[serde(default)]
+    pub dropped: Vec<String>,
+    /// The checks it added and the ones it dropped.
+    #[serde(default)]
+    pub checks_added: Vec<Id>,
+    #[serde(default)]
+    pub checks_dropped: Vec<Id>,
+    /// What was left out, and why.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// A repository of a [`FlowPlanChange`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowPlanRepo {
+    pub path: String,
+    /// Its folder in the run's layout, once it was added.
+    pub name: String,
+    pub reason: String,
+    /// What has to be done there.
+    pub work: String,
 }
 
 /// A repository's branch of an own-branch run.
@@ -743,6 +1078,10 @@ pub struct FlowBranch {
     pub checkout: String,
     /// The run's worktree of this repository; `None` once removed.
     pub worktree_path: Option<String>,
+    /// Why the plan works here too; unset for the repository the person
+    /// picked and for a folder that already held several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// A file the person attached to the flow's request, stored with the run's
@@ -778,6 +1117,9 @@ pub struct FlowPullRequest {
     pub url: String,
     pub branch: String,
     pub title: String,
+    /// Opened as a draft; Otto does not follow it afterwards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -982,6 +1324,9 @@ pub struct CheckTriage {
     pub risk: String,
 }
 
+/// How the note of a check begins whose command was given up while it ran.
+pub(crate) const NOT_VERIFIED: &str = "Not verified: ";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckDecision {
     pub decision: CheckDecisionKind,
@@ -1026,6 +1371,12 @@ pub struct ThreadFlowCheck {
     pub evidence: Vec<CheckEvidence>,
     pub triage: Option<CheckTriage>,
     pub decision: Option<CheckDecision>,
+    /// How long its command should take, as the planner knows it, and from
+    /// what. Never a limit.
+    #[serde(default)]
+    pub expected_secs: Option<u64>,
+    #[serde(default)]
+    pub expected_why: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1085,11 +1436,27 @@ pub struct ThreadFlowFinding {
     pub meta: serde_json::Map<String, Value>,
 }
 
+const LEFT_OUT: &str = "left_out";
+
 impl ThreadFlowFinding {
     /// A person accepted it as a known issue: nobody fixes it or asks again,
     /// and every report lists it.
     pub fn accepted(&self) -> bool {
         self.meta.contains_key("accepted")
+    }
+
+    /// Whether nobody fixes it: accepted, or left out by the plan for a reason
+    /// the plan reviewer accepted.
+    pub(crate) fn left_alone(&self) -> bool {
+        self.accepted() || self.meta.contains_key(LEFT_OUT)
+    }
+
+    /// Record whether the plan leaves it out for an accepted reason.
+    pub(crate) fn leave_out(&mut self, yes: bool) {
+        self.meta.remove(LEFT_OUT);
+        if yes {
+            self.meta.insert(LEFT_OUT.into(), true.into());
+        }
     }
 
     /// Record that `by` accepted it.
@@ -1138,6 +1505,63 @@ pub struct ThreadFlowAgent {
     /// `None` until it settles, and on rows from before it was kept.
     #[serde(default)]
     pub usage: Option<otto_core::agent_runtime::TurnTokenUsage>,
+    /// The step the agent worked for (`None` on rows from before it was kept).
+    #[serde(default)]
+    pub step_id: Option<Id>,
+    /// What its conversation began with.
+    #[serde(default)]
+    pub began: Option<AgentStart>,
+}
+
+/// What an agent's conversation began with: every request sends it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStart {
+    /// Nothing but its prompt.
+    Fresh,
+    /// A session of its own that went on.
+    Continued,
+    /// A copy of a session that had read the shared files.
+    Forked,
+}
+
+/// What the agents of one step and role used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowSpend {
+    pub step_id: Option<Id>,
+    pub role: AgentRole,
+    pub agents: u64,
+    /// Input that no cache served or kept.
+    pub fresh_input: u64,
+    /// Input written to the cache, and the part of it kept for an hour.
+    pub cache_write: u64,
+    pub cache_write_1h: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    /// Requests to the model, of the agents whose provider reports them.
+    pub model_calls: u64,
+    /// The first request's input, summed over those agents.
+    pub first_context: u64,
+    /// The largest input of one request.
+    pub peak_context: u64,
+}
+
+impl FlowSpend {
+    pub(crate) fn of(step_id: Option<Id>, role: AgentRole) -> Self {
+        Self {
+            step_id,
+            role,
+            agents: 0,
+            fresh_input: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+            cache_read: 0,
+            output: 0,
+            model_calls: 0,
+            first_context: 0,
+            peak_context: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1227,6 +1651,20 @@ pub struct ControlFlowReq {
     /// when resuming a failed flow (never done implicitly on plain Resume).
     #[serde(default)]
     pub adopt_reply: bool,
+}
+
+/// A person's decision about something the run waits for.
+#[derive(Debug, Deserialize)]
+pub struct AnswerFlowWaitReq {
+    pub word: WaitWord,
+    #[serde(default)]
+    pub reason: String,
+    /// With `again`: another command, or what the worker does instead.
+    #[serde(default)]
+    pub how: String,
+    /// With `wait`: when to ask again.
+    #[serde(default)]
+    pub look_again_minutes: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1355,10 +1793,8 @@ pub enum FlowDepth {
     Deep,
 }
 
-/// Per-role turn budgets in seconds (`None` = the depth's default,
-/// `Some(0)` = none). At 80% the agent is told to wrap up; at 100% to stop
-/// and report; a builder, plan reviewer or summarizer still running at
-/// 150% is ended and its work kept.
+/// How long a turn of each role is expected to take, in seconds (`None` or
+/// `Some(0)` = unknown). It ends nothing: past it somebody is asked.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TurnBudgets {

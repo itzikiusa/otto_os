@@ -1098,15 +1098,19 @@ and still remembered the image.
   the restart cut off tells its parent: "Codex was interrupted when Otto
   restarted: …" (`stopped` on its card) and, when the parent's agent asked
   it, one queued reply saying so — once, without respawning the parent.
-- **Stall watchdog.** Progress resets the inactivity clock. A turn can run
-  for hours while it makes progress. After 15 minutes of silence, or 45
-  minutes while a tool runs, the runtime interrupts it with
-  `turn.terminal reason: "stalled"` and a `system_notice`. An ACP terminal
-  command gets the tool allowance even when the provider omits its tool
-  card. Polling unchanged output cannot extend the deadline. A silent
-  file read cannot suspend it indefinitely. A pending approval or pending
-  background work suspends the check (`RuntimeConfig::stall_after` and
-  `stall_tool_after`).
+- **Silence** (`runtime/silence.rs`). A turn is never stopped while one of
+  its tools or an ACP terminal wait runs, however long that takes. When it has
+  printed nothing for 45 minutes the thread says so once, with **Stop** next
+  to it: a `system_notice` whose id is `{turn}:quiet:{tool item}`, open
+  (`running`) until the tool ends. Nothing is ended for it. Engines that wait
+  on a turn (scheduled agents, reviews, workflow steps) do not count this time
+  as "no progress" either. A turn with no tool, approval or background work
+  open can only wait for its model: after 15 minutes without output that
+  connection is lost, and the runtime interrupts the turn with
+  `turn.terminal reason: "stalled"` and a `system_notice` that says why. The
+  15 minutes count from the last output or the end of the last tool. Polling
+  unchanged output is no progress. A Thread Flow has neither: its lead decides
+  about a silent worker. (`RuntimeConfig::stall_after`, `stall_tool_after`)
 - **Revive and delete.** `POST /runtime-sessions/{id}/reopen` clears
   `closed` (in order with the close's own write) and respawns a closed or dormant agent with
   its resume key, without sending a prompt of its own (what waits in its
@@ -1355,8 +1359,11 @@ nothing queued or announced for the queue (a sub-thread's answer is noted on
 its parent before the child looks idle), no pending request, no busy
 agent-opened sub-thread at any depth, and at most 10 s after background work
 ends for the agent's own follow-up turn. It is event-driven (every `emit`
-wakes it); deadline, no progress, the 45-minute background limit, cancel, the
-loop guard and a restart that cut the turn end it with their own reason.
+wakes it); deadline, no progress, cancel, the loop guard and a restart that cut
+the turn end it with their own reason. Background work alone never does: after
+45 minutes the agent is asked whether it still needs it (`BACKGROUND_ASK`),
+then again after twice the time, and so on. Otto stops none of it, and the
+reply to that question is not the turn's answer.
 Requests waiting on a person come out as `NeedsYou` / `Resumed` events
 (a sub-thread's question only once its opener's agent left it pending).
 

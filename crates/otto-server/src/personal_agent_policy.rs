@@ -94,7 +94,7 @@ pub async fn evaluate_with(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    let mut gate = decide(read_only, &rules, bare, args);
+    let mut gate = binding.hold(decide(read_only, &rules, bare, args), bare);
     // A scheduled-task / workflow session runs unattended on a schedule the
     // operator already configured (its results are delivered by the engine,
     // never through this gate): the sensitive-action gate would park it on an
@@ -144,6 +144,35 @@ mod tests {
             id: "r".into(),
             text: text.into(),
             enforce: derive_enforcement(text),
+        }
+    }
+
+    #[test]
+    fn every_tool_of_a_collector_reads_and_passes_the_route_guard() {
+        use otto_assistant::policy::collector_refuses;
+        assert!(collector_refuses("search_issues").is_none());
+        assert!(collector_refuses("api_list").is_some());
+        // Every tool it has reads, and gets through the route guard.
+        for bare in otto_assistant::policy::COLLECTOR_TOOLS {
+            let spec = (crate::mcp_outward::otto_tool_specs().into_iter())
+                .find(|s| s["name"] == format!("otto.{bare}").as_str())
+                .unwrap_or_else(|| panic!("{bare}"));
+            assert!(!read_only_denies(bare), "{bare}");
+            let directory = otto_mcp::outward::refs::DIRECTORY_TOOLS;
+            if directory.iter().any(|(t, _)| t == bare) {
+                continue; // answered in the daemon, without a route
+            }
+            let mut args = sample_args(&spec["inputSchema"]);
+            args["account_id"] = json!(SAMPLE);
+            args["workspace_id"] = json!(SAMPLE);
+            let call = crate::mcp_outward::route_for(bare, &args).unwrap();
+            let get = call.method == crate::mcp_outward::Method::Get;
+            let method = if get { "GET" } else { "POST" };
+            assert!(
+                otto_assistant::policy::collector_route(method, &templated(&call.path)),
+                "{bare}: {}",
+                call.path
+            );
         }
     }
 

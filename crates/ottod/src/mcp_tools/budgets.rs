@@ -1,7 +1,7 @@
 //! Per-route upstream budgets for the stdio bridge (integrations-3-01) and the
 //! pure [`ReadCall`] descriptor `read_route` builds: a route that blocks by
-//! design (the `otto_wait_session` long-poll, the `browser_summarize` agent
-//! turn) states its own budget instead of inheriting [`CALL_TIMEOUT`].
+//! design (the `otto_wait_session` long-poll) states its own budget instead of
+//! inheriting [`CALL_TIMEOUT`].
 
 use std::time::Duration;
 
@@ -18,14 +18,6 @@ pub(super) const WAIT_SESSION_DEFAULT_SECS: u64 = 20;
 /// answer always lands before this bridge gives up (at 20 s it used to race
 /// the bridge's 20 s timer and lose — integrations-3-01).
 pub(super) const WAIT_SESSION_MARGIN: Duration = Duration::from_secs(5);
-/// Budget for `browser_summarize`: the route runs a whole agent turn (spawn
-/// the CLI, wait for the TUI, run the turn), and dropping the request kills
-/// that agent. The route's own idle backstop is the 10 h `STUCK_IDLE`, which
-/// is no useful bound for one tool call; a page summary is a single short
-/// turn, so 15 min covers a cold spawn and a slow model with wide margin.
-/// Shared with the spawner's client-side cap (`otto_core::mcp_budgets`).
-pub(super) const SUMMARIZE_CALL_TIMEOUT: Duration = otto_core::mcp_budgets::SUMMARIZE_CALL_TIMEOUT;
-
 /// The bridge budget for one `otto_wait_session` call: the wait the daemon
 /// will actually do (`timeout_secs` clamped to 1..=25, default 20) plus
 /// [`WAIT_SESSION_MARGIN`].

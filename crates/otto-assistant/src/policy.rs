@@ -375,6 +375,66 @@ pub fn decide(read_only: bool, rules: &[AgentRule], bare: &str, args: &Value) ->
     AgentGate::Pass
 }
 
+/// The tools of a flow's fact collector: reads of databases, tickets and logs.
+/// None of them sends what it read anywhere, and none needs an approval.
+pub const COLLECTOR_TOOLS: &[&str] = &[
+    "aws_list_accounts",
+    "aws_logs_filter",
+    "aws_logs_list_groups",
+    "db_schema_summary",
+    "get_issue",
+    "k8s_get_resources",
+    "k8s_list_clusters",
+    "k8s_logs",
+    "list_connections",
+    "list_issue_accounts",
+    "list_issue_projects",
+    "list_workspaces",
+    "query_db_readonly",
+    "search_issues",
+];
+
+/// The routes behind [`COLLECTOR_TOOLS`] and the bridge's own spellings of
+/// them, and what the tool bridge itself asks.
+const COLLECTOR_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/aws/accounts"),
+    ("GET", "/aws/accounts/{}/logs/events"),
+    ("GET", "/aws/accounts/{}/logs/groups"),
+    ("GET", "/connections/{}/db/schema"),
+    ("GET", "/connections/{}/db/schema-context"),
+    ("GET", "/issue/accounts"),
+    ("GET", "/issue/projects"),
+    ("GET", "/issue/search"),
+    ("GET", "/issue/{}/{}/full"),
+    ("GET", "/k8s/clusters"),
+    ("GET", "/k8s/clusters/{}/pods/{}/{}/logs"),
+    ("GET", "/k8s/clusters/{}/resources"),
+    ("GET", "/mcp/otto-server"),
+    ("GET", "/mcp/otto-server/enabled"),
+    ("GET", "/refs/directory"),
+    ("GET", "/workspaces"),
+    ("GET", "/workspaces/{}/connections"),
+    ("POST", "/connections/{}/db/mcp-query"),
+    ("POST", "/connections/{}/db/object"),
+    ("POST", "/connections/{}/db/schema/children"),
+    ("POST", "/mcp/otto-tools/invoke"),
+    ("POST", "/mcp/tool-calls"),
+];
+
+const COLLECTOR_ONLY: &str = "a fact collector only reads databases, tickets and logs";
+
+/// Why a fact collector may not make this call: it is not one of its tools. Its
+/// queries have limits of their own, where every query of an agent arrives
+/// ([`bounded_reads`]).
+pub fn collector_refuses(bare: &str) -> Option<String> {
+    (!COLLECTOR_TOOLS.contains(&bare)).then(|| {
+        format!(
+            "{COLLECTOR_ONLY}; its tools are: {}",
+            COLLECTOR_TOOLS.join(", ")
+        )
+    })
+}
+
 /// Is a session confined read-only? (`meta.read_only = true`, set by the
 /// personal-agents engine for proactive and read-only-schedule runs.)
 pub fn meta_is_read_only(meta: &Value) -> bool {
@@ -469,6 +529,12 @@ pub fn read_only_route_allowed_method(method: &str, template: &str) -> bool {
     READ_ONLY_POST_ALLOW.iter().any(|p| template_matches(p, t))
 }
 
+/// Is this request behind one of a fact collector's tools?
+pub fn collector_route(method: &str, template: &str) -> bool {
+    let t = template.strip_prefix("/api/v1").unwrap_or(template);
+    (COLLECTOR_ROUTES.iter()).any(|(m, p)| *m == method && template_matches(p, t))
+}
+
 /// What the policy needs from a calling session's row — all of it fixed when
 /// the session is created (`read_only`, the `personal_agent` binding and the
 /// automation `source` are written into the creation meta and no route or
@@ -479,6 +545,8 @@ pub struct SessionBinding {
     pub agent_id: Option<String>,
     pub workspace_id: String,
     pub unattended: bool,
+    /// A fact collector of a flow: see [`collector_refuses`], [`bounded_reads`].
+    pub otto_reads: bool,
 }
 
 impl SessionBinding {
@@ -492,6 +560,15 @@ impl SessionBinding {
                 .map(str::to_string),
             workspace_id: session.workspace_id.to_string(),
             unattended: unattended_automation(&session.meta),
+            otto_reads: session.meta[otto_core::agent_runtime::OTTO_READS_META_KEY] == true,
+        }
+    }
+
+    /// `gate`, or a denial of what a fact collector may not ask.
+    pub fn hold(&self, gate: AgentGate, bare: &str) -> AgentGate {
+        match self.otto_reads && !matches!(gate, AgentGate::Deny(_)) {
+            true => collector_refuses(bare).map_or(gate, AgentGate::Deny),
+            false => gate,
         }
     }
 }
@@ -563,4 +640,38 @@ pub async fn session_binding(
 /// on every non-GET request an agent session's token makes.
 pub async fn session_read_only(pool: &otto_state::DbPool, session_id: &str) -> Option<bool> {
     session_binding(pool, session_id).await.map(|b| b.read_only)
+}
+
+/// Why this agent session's own token may not make this request. A session
+/// whose row cannot be read may not write.
+pub async fn session_refuses(
+    pool: &otto_state::DbPool,
+    session_id: &str,
+    method: &str,
+    template: &str,
+) -> Option<&'static str> {
+    let binding = session_binding(pool, session_id).await;
+    if binding.as_ref().is_some_and(|b| b.otto_reads) && !collector_route(method, template) {
+        return Some(COLLECTOR_ONLY);
+    }
+    (binding.is_none_or(|b| b.read_only) && !read_only_route_allowed_method(method, template))
+        .then_some("this agent session is read-only: it may read but not change anything")
+}
+
+/// Are the calling session's queries held to a fact collector's limits
+/// (`otto_dbviewer::bounded`)? A session's credential is made for its row, so one
+/// whose row cannot be read gets no query rather than one without limits.
+pub async fn bounded_reads(
+    pool: &otto_state::DbPool,
+    auth: Option<&AuthContext>,
+) -> otto_core::Result<bool> {
+    let Some(sid) = auth.and_then(bound_session) else {
+        return Ok(false);
+    };
+    match session_binding(pool, &sid).await {
+        Some(binding) => Ok(binding.otto_reads),
+        None => Err(otto_core::Error::Forbidden(
+            "the calling session could not be resolved — refusing its query".into(),
+        )),
+    }
 }

@@ -180,6 +180,13 @@ impl TurnTokenUsage {
         }
     }
 
+    /// One more request to the model, with `context` tokens of input.
+    pub fn saw_call(&mut self, context: u64) {
+        self.model_calls = Some(self.model_calls.unwrap_or(0) + 1);
+        self.first_context_tokens.get_or_insert(context);
+        self.peak_context_tokens = self.peak_context_tokens.max(Some(context));
+    }
+
     /// Add `other` into `self` (optional counts stay `None` until one side has them).
     pub fn add(&mut self, other: &TurnTokenUsage) {
         fn opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -206,6 +213,9 @@ impl TurnTokenUsage {
             self.cost_usd = Some(self.cost_usd.unwrap_or_default() + cost);
         }
         self.session_cost_usd = other.session_cost_usd.or(self.session_cost_usd);
+        self.model_calls = opt(self.model_calls, other.model_calls);
+        self.first_context_tokens = self.first_context_tokens.or(other.first_context_tokens);
+        self.peak_context_tokens = self.peak_context_tokens.max(other.peak_context_tokens);
     }
 }
 
@@ -268,6 +278,23 @@ mod tests {
         assert_eq!(a.reasoning_tokens, Some(3));
         assert_eq!(a.cost_usd, None);
         assert_eq!(a.answered_by.as_deref(), Some("claude-opus-5-6"));
+    }
+
+    #[test]
+    fn usage_counts_requests_and_the_context_they_carried() {
+        let calls =
+            |u: &TurnTokenUsage| (u.model_calls, u.first_context_tokens, u.peak_context_tokens);
+        let mut turn = TurnTokenUsage::default();
+        assert_eq!(calls(&turn), (None, None, None), "unknown stays unknown");
+        for context in [50, 90, 70] {
+            turn.saw_call(context);
+        }
+        assert_eq!(calls(&turn), (Some(3), Some(50), Some(90)));
+        let mut both = TurnTokenUsage::default();
+        both.add(&turn);
+        turn.peak_context_tokens = Some(120);
+        both.add(&turn);
+        assert_eq!(calls(&both), (Some(6), Some(50), Some(120)));
     }
 
     #[test]

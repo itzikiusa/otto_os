@@ -2,6 +2,7 @@
 // check failed, and the commands that bring a finished branch home.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { nextPrRepo, picksRepos, planChangeRow, shipRepos } from '../src/modules/factory/factoryRun.ts';
 import { flowsOwn } from '../src/modules/factory/setup/roleDefaults.ts';
 import { attemptLine, bringHome, earlyResults, expected, prFailure, reviewEnd, reviewRoundRows, stageAttempt, taskAttempt, tasksDone, whyFailed } from '../src/modules/factory/factoryRun.ts';
 
@@ -9,6 +10,15 @@ const ev = (round: number, passed: boolean, o = {}) => ({ round, passed, summary
 const check = (id: string, title: string, o = {}) => ({ id, title, status: 'pending', attempts: 0, rounds_allowed: 3, task_ids: [], evidence: [], command: null, ...o });
 const run = (checks: object[], tasks: object[] = [], o = {}) => ({ run: { finished_at: null, ...o }, checks, tasks }) as never;
 const item = (stage: string, tasks: object[] = []) => ({ stage, plan: { approach: null, risks: [], tasks } }) as never;
+
+test('only a run that may grow is offered another repository', () => {
+  const config = { planner_picks_repos: true, read_only: false, keep_only_measured_wins: false, explore_on_miss: false, steps: [{ key: 'build', enabled: true }, { key: 'record_cases', enabled: false }] };
+  const picks = (o = {}) => picksRepos({ ...config, ...o } as never);
+  assert.equal(picks(), true);
+  for (const o of [{ planner_picks_repos: false }, { read_only: true }, { keep_only_measured_wins: true }, { explore_on_miss: true }, { security: {} }, { steps: [{ key: 'record_cases', enabled: true }] }])
+    assert.equal(picks(o), false, JSON.stringify(o));
+  assert.equal(picksRepos(null), false);
+});
 
 test('a task sent back by its own checks says which attempt and why', () => {
   const r = run([check('c', 'The tests pass', { task_ids: ['t'], evidence: [ev(0, true), ev(0, false), ev(0, false)] })], [{ id: 't', fix_attempts: 0 }]);
@@ -99,4 +109,32 @@ test('a retry no check explains is told in the daemon’s words', () => {
   const plan = { stage: 'plan', plan: { tasks: [] }, stage_info: [{ stage: 'plan', attempt: 3, retry_reason: 'Lost the connection' }] } as never;
   assert.equal(attemptLine(stageAttempt(run([]), plan, 'plan')!), 'Attempt 3: Lost the connection');
   assert.equal(stageAttempt(run([], [], { finished_at: 'x' }), plan, 'plan'), null);
+});
+
+test('Ship lists each repository only when the run changed several, and opens the next one that can', () => {
+  const pr = { number: 3, url: 'https://example.test/pr/3', state: 'open', title: 'Rate limit' };
+  const api = { repo: 'api', name: 'api', can_open: false, reason: null, pr };
+  const web = { repo: 'web', name: 'web', can_open: true, reason: null, pr: null };
+  assert.deepEqual(shipRepos({ pr_repos: [api, web] } as never).map((r) => r.repo), ['api', 'web']);
+  assert.deepEqual(shipRepos({ pr_repos: [api] } as never), []);
+  assert.deepEqual(shipRepos({} as never), []);
+  assert.equal(nextPrRepo({ pr_repos: [api, web] } as never), 'web');
+  // One repository still goes by its folder in the run; an older daemon names none.
+  assert.equal(nextPrRepo({ pr_repos: [{ ...web, repo: 'web' }] } as never), 'web');
+  assert.equal(nextPrRepo({} as never), '');
+});
+
+test('a change to the plan says who asked, what was decided and what it did', () => {
+  const change = {
+    id: 'c1', status: 'applied', asked_by: ['Build · Add the endpoint'], user: null, asked_at: '', reason: 'The client needs the new field', evidence: '', waiting: [],
+    repos: [{ path: '/work/web', name: 'web', reason: 'Reads the field', work: '' }], wants: [], decided_at: '', decision: 'Agreed', agreed_by: null,
+    added: ['Show the field'], edited: [], dropped: ['Old mock'], checks_added: ['k1'], checks_dropped: [], notes: [],
+  };
+  assert.deepEqual(planChangeRow(change as never), {
+    id: 'c1', word: 'Done', tone: 'success', who: 'Build · Add the endpoint', why: 'The client needs the new field', decision: 'Agreed',
+    did: ['Repository web: Reads the field', 'Added: Show the field', 'Dropped: Old mock', '1 check added'],
+  });
+  const asked = planChangeRow({ ...change, status: 'requested', repos: [{ path: '/work/web', name: '', reason: '', work: '' }], added: [], dropped: [], checks_added: [], wants: ['Task: show it'], decision: '' } as never);
+  assert.equal(asked.word, 'Asked for');
+  assert.deepEqual(asked.did, ['Repository web', 'Task: show it']);
 });

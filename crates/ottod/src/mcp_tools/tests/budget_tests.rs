@@ -46,10 +46,9 @@ async fn default_wait_session_returns_a_body_that_arrives_after_21s() {
 }
 
 /// integrations-4-01: a downstream gateway call (`mcp__<server>__<tool>`) uses
-/// `GATEWAY_CALL_TIMEOUT` (> 21 s), not the default 20 s `CALL_TIMEOUT`.
+/// no limit, not the default 20 s `CALL_TIMEOUT`.
 #[tokio::test]
 async fn gateway_call_returns_an_envelope_that_arrives_after_21s() {
-    assert!(otto_mcp::client::GATEWAY_CALL_TIMEOUT > Duration::from_secs(21));
     let app = axum::Router::new().fallback(
         |axum::extract::OriginalUri(uri): axum::extract::OriginalUri| async move {
             if uri.path().ends_with("/mcp/gateway/tools") {
@@ -74,17 +73,7 @@ async fn gateway_call_returns_an_envelope_that_arrives_after_21s() {
     assert_eq!(envelope["content"]["key"], json!("OT-1"));
     let used = ctx.last_budget.lock().unwrap().expect("budget recorded");
     assert!(
-        used >= otto_mcp::client::GATEWAY_CALL_TIMEOUT,
-        "gateway_call must use GATEWAY_CALL_TIMEOUT, got {used:?}"
-    );
-}
-
-/// integrations-4-03: the client-side cap the spawner hands codex covers the
-/// gateway budget too (it lives in otto-mcp, which otto-core can't see).
-#[test]
-fn the_client_tool_timeout_covers_the_gateway_budget() {
-    assert!(
-        Duration::from_secs(otto_core::mcp_budgets::CLIENT_TOOL_TIMEOUT_SECS)
-            > otto_mcp::client::GATEWAY_CALL_TIMEOUT
+        used >= otto_core::mcp_budgets::NO_CALL_LIMIT,
+        "a tool of a connected server has no limit, got {used:?}"
     );
 }

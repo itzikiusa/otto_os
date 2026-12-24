@@ -760,6 +760,10 @@ pub struct QueryRequest {
     /// guarded-connection typed confirm still applies). Wins over `confirm_write`.
     #[serde(default)]
     pub read_only: bool,
+    /// An agent asks: the statement ends on the server once nobody waits for
+    /// it. Set by the daemon, never by a client.
+    #[serde(skip)]
+    pub for_agent: bool,
 }
 
 impl QueryRequest {

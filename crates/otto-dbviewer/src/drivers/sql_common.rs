@@ -138,6 +138,22 @@ pub(crate) fn acquire_error(
     }
 }
 
+/// The pool an agent's read without a time limit runs on: one of its own once
+/// the shared one is nearly full, so that long reads never keep a person's
+/// pages waiting for a session.
+pub(crate) fn with_room<DB: sqlx::Database>(
+    pool: sqlx::Pool<DB>,
+    max_connections: u32,
+    req: &types::QueryRequest,
+) -> sqlx::Pool<DB> {
+    let busy = (pool.size() as usize).saturating_sub(pool.num_idle());
+    if req.timeout_ms != Some(0) || busy + 2 < max_connections as usize {
+        return pool;
+    }
+    let own = pool.options().clone().max_connections(1).min_connections(0);
+    own.connect_lazy_with((*pool.connect_options()).clone())
+}
+
 // --- Cell shaping -------------------------------------------------------------
 
 /// Pure shaping of an optional f64: Null only for SQL NULL. JSON has no

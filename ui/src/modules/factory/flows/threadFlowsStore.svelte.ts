@@ -9,7 +9,7 @@ import { withStepWords } from '../../../lib/flowWords';
 import { loadErrorText } from '../../../lib/loadError';
 import { syncResource } from '../../../lib/resourceSync';
 import * as flowsApi from '../../../lib/api/thread-flows';
-import type { AddFlowCheckReq, FlowControlAction, FlowPreset, FlowRunSnapshot, StartThreadFlowReq, ThreadFlowCheck, UpdateFlowCheckReq } from '../../../lib/api/types';
+import type { AddFlowCheckReq, AnswerFlowWaitReq, FlowControlAction, FlowPreset, FlowRunSnapshot, StartThreadFlowReq, ThreadFlowCheck, UpdateFlowCheckReq } from '../../../lib/api/types';
 import { applyFlowEvent, type FlowEvent, type MonitorTab } from './flowModel';
 
 /** The run page's views that share a tab with another one. */
@@ -235,6 +235,11 @@ class ThreadFlowsStore {
     const cur = this.snapshots[runId];
     const next = cur && applyFlowEvent(cur, { run_id: runId, kind: 'question', payload: q as unknown as Record<string, unknown> });
     if (next) this.put(next);
+  }
+
+  /** What to do about something the run waits for; the answer is the run as it is now. */
+  async decideWait(runId: string, waitId: string, req: AnswerFlowWaitReq): Promise<void> {
+    this.put(await flowsApi.answerFlowWait(runId, waitId, req));
   }
 
   /** Add a check (no id) or change one; the returned row is applied at once. */

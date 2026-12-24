@@ -120,6 +120,31 @@ pub(crate) async fn resolve_base(
     Ok((text(&head), branch))
 }
 
+/// Check commit `sha` of `checkout`'s repository out at `path` (under Otto's
+/// own folder `own`) for a turn that only reads, on no branch.
+pub(crate) async fn read_at(checkout: &Path, path: &Path, sha: &str, own: &Path) -> Result<()> {
+    drop_read(checkout, path, own).await;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| Error::Internal(format!("the flow's folder: {e}")))?;
+    }
+    let target = path
+        .to_str()
+        .ok_or_else(|| Error::Internal("worktree path is not UTF-8".into()))?;
+    let add = ["worktree", "add", "-q", "--detach", "--", target, sha];
+    git_slow(checkout, &add).await.map(|_| ())
+}
+
+/// Remove what [`read_at`] checked out: a copy nobody worked in.
+pub(crate) async fn drop_read(checkout: &Path, path: &Path, own: &Path) {
+    if inside_own(path, own).await {
+        let _ = crate::token_opt::remove_worktree(checkout, path).await;
+        let _ = tokio::fs::remove_dir_all(path).await;
+    }
+    prune_own(checkout, own).await;
+}
+
 /// Uncommitted entries (staged, unstaged, untracked) in `checkout`; read
 /// without taking the index lock.
 pub(crate) async fn dirty_count(checkout: &Path) -> Result<usize> {
@@ -134,20 +159,6 @@ pub(crate) async fn dirty_count(checkout: &Path) -> Result<usize> {
 /// Create branch `name` (or `name-2`, `name-3`… when taken) at `base` in
 /// `checkout`'s repository and check it out at `path`. Returns the name.
 pub(crate) async fn create(checkout: &Path, path: &Path, name: &str, base: &str) -> Result<String> {
-    let mut chosen = None;
-    for n in 1..=50 {
-        let candidate = match n {
-            1 => name.to_string(),
-            n => format!("{name}-{n}"),
-        };
-        if !exists(checkout, &candidate).await {
-            chosen = Some(candidate);
-            break;
-        }
-    }
-    let branch = chosen.ok_or_else(|| {
-        Error::Conflict(format!("branches {name} to {name}-50 all exist already"))
-    })?;
     let fail = |e: String| {
         Error::Conflict(format!(
             "could not create the flow's own worktree at {}: {e}",
@@ -162,13 +173,43 @@ pub(crate) async fn create(checkout: &Path, path: &Path, name: &str, base: &str)
     let target = path
         .to_str()
         .ok_or_else(|| fail("the path is not UTF-8".into()))?;
-    git_slow(
-        checkout,
-        &["worktree", "add", "-q", "-b", &branch, "--", target, base],
-    )
-    .await
-    .map_err(|e| fail(e.public_message()))?;
-    Ok(branch)
+    let commit = format!("{base}^{{commit}}");
+    let base = git(checkout, &["rev-parse", "--verify", "-q", &commit])
+        .await
+        .map_err(|e| fail(e.public_message()))?;
+    let base = text(&base);
+    for n in 1..=50 {
+        let branch = match n {
+            1 => name.to_string(),
+            n => format!("{name}-{n}"),
+        };
+        if exists(checkout, &branch).await {
+            continue;
+        }
+        // The name is claimed on its own: `worktree add -b` keeps the branch
+        // when the checkout fails, which looks like a name that is taken.
+        match git(checkout, &["branch", "--no-track", &branch, &base]).await {
+            Ok(_) => {}
+            // Another run took the name since.
+            Err(_) if exists(checkout, &branch).await => continue,
+            Err(error) => return Err(fail(error.public_message())),
+        }
+        let add = ["worktree", "add", "-q", "--", target, &branch];
+        let Err(error) = git_slow(checkout, &add).await else {
+            return Ok(branch);
+        };
+        let reference = format!("refs/heads/{branch}");
+        // Cut off in the middle: the half-made folder still holds the branch.
+        if checked_out(path).await.as_deref() == Some(&reference) {
+            let _ = crate::token_opt::remove_worktree(checkout, path).await;
+        }
+        // Git deletes it only while it is where this call put it.
+        let _ = git(checkout, &["update-ref", "-d", &reference, &base]).await;
+        return Err(fail(error.public_message()));
+    }
+    Err(Error::Conflict(format!(
+        "branches {name} to {name}-50 all exist already"
+    )))
 }
 
 /// The branch checked out in worktree `path`, if any.

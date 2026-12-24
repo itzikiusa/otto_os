@@ -21,12 +21,14 @@
   import RuntimeRunNotice from './RuntimeRunNotice.svelte';
   import RuntimeChildNotice from './RuntimeChildNotice.svelte';
   import { threadNoticeOf } from './childThreads';
+  import { interruptTurn } from './taskStops.svelte';
+  import { toastError } from '../../../lib/toastError';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   const RuntimeToolImages = lazyComponent(() => import('./RuntimeToolImages.svelte'));
   import { errorText, openedTarget, runNoticeOf, toolError, type PendingApproval } from './timeline';
-  import { exitText, formatDuration, itemDuration, relativeToCwd, ROW_CHOICES, rowLabel } from './workLog';
+  import { exitText, formatDuration, itemDuration, relativeToCwd, ROW_CHOICES, rowLabel, silentTool } from './workLog';
   import { now } from '../../../lib/stores/now.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { threads } from '../threadsStore.svelte';
@@ -87,6 +89,19 @@
     const elapsed = Math.max(0, now() - startMs);
     return elapsed >= 1000 ? formatDuration(elapsed) : null;
   });
+  /** A tool runs without output: the person may stop the turn right here. */
+  const silent = $derived(Boolean(sessionId) && silentTool(item));
+  let stopping = $state(false);
+  async function stopTurn(): Promise<void> {
+    stopping = true;
+    try {
+      await interruptTurn(sessionId);
+    } catch (e) {
+      toastError('Couldn’t stop the turn', e);
+    } finally {
+      stopping = false;
+    }
+  }
   // An error has no meaningful duration ("Provider error · 0ms" read as noise).
   const took = $derived(item.type === 'error' || item.type === 'approval_request' ? null : (itemDuration(item) ?? liveElapsed));
   function hasAtLeastNewlines(raw: string, minCount: number): boolean {
@@ -248,8 +263,12 @@
     <div class="rw-line">
       <Icon name={icon} size={13} />
       <span class="rw-label wrap" dir="auto">{label}</span>
-      {#if took}<span class="rw-took">{took}</span>{/if}
-      {#if running}<span class="spinner" aria-label="Running"></span>{/if}
+      {#if silent}
+        <button type="button" class="btn small" disabled={stopping} onclick={stopTurn} title="Stop this turn" data-testid="runtime-silent-stop">Stop</button>
+      {:else}
+        {#if took}<span class="rw-took">{took}</span>{/if}
+        {#if running}<span class="spinner" aria-label="Running"></span>{/if}
+      {/if}
     </div>
   {/if}
   {#if thinking && item.type === 'reasoning'}

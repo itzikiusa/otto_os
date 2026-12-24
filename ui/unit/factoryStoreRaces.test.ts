@@ -95,14 +95,14 @@ test('the pull request state follows its Git host', async () => {
   const { componentFunctions } = await import('./componentFunctions.ts');
   let answer: unknown = { url: pr.url, state: 'merged' };
   const s = componentFunctions(new URL('../src/modules/factory/ShipView.svelte', import.meta.url), ['readHost'], {
-    item: { pr, repo_id: 'r' }, onHost: null, prStateOnHost: model.prStateOnHost,
+    live: [{ pr, repoId: 'r' }], onHost: {}, prStateOnHost: model.prStateOnHost,
     gitApi: { prs: { get: async (repo: string, n: number) => { assert.deepEqual([repo, n], ['r', 7]); if (!answer) throw new Error('rate limited'); return answer; } } },
   });
   assert.equal(await s.readHost(), true);
-  assert.equal(s.onHost.state, 'merged');
+  assert.equal(s.onHost[pr.url], 'merged');
   answer = null;
   assert.equal(await s.readHost(), false, 'a failure backs the poll off');
-  assert.equal(s.onHost.state, 'merged');
+  assert.equal(s.onHost[pr.url], 'merged');
 });
 
 test('events: an already-held rev is skipped, a newer one refetches, deleted drops the row', async () => {

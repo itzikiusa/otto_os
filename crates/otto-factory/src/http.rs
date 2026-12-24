@@ -56,6 +56,7 @@ pub fn router(factory: Arc<Factory>) -> Router {
         .route("/factory/items/{id}/control", post(control))
         .route("/factory/items/{id}/gates/{gate_id}", post(resolve))
         .route("/factory/items/{id}/directions", post(directions))
+        .route("/factory/items/{id}/repositories", post(add_repository))
         .route("/factory/items/{id}/diff", get(diff))
         .route("/factory/items/{id}/pull-request/preview", get(pr_preview))
         .route("/factory/items/{id}/pull-request", post(pr_create))
@@ -156,9 +157,9 @@ fn person_only(auth: Option<&AuthContext>, what: &str) -> Result<()> {
     }
 }
 
-async fn fresh(f: &Factory, id: &str) -> ApiResult<Json<FactoryItemDetail>> {
+async fn fresh(f: &Factory, user: &User, id: &str) -> ApiResult<Json<FactoryItemDetail>> {
     let item = f.store.item(id).await?;
-    Ok(Json(f.detail(&item).await?))
+    Ok(Json(f.detail(&item, user).await?))
 }
 
 #[derive(Default, Deserialize)]
@@ -202,7 +203,7 @@ async fn create(
 ) -> ApiResult<(StatusCode, Json<FactoryItemDetail>)> {
     workspace(&f, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
     let row = f.create(asker(&user, auth.as_deref()), &wid, req).await?;
-    Ok((StatusCode::CREATED, Json(f.detail(&row).await?)))
+    Ok((StatusCode::CREATED, Json(f.detail(&row, &user).await?)))
 }
 
 async fn preview(
@@ -298,7 +299,7 @@ async fn detail(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<FactoryItemDetail>> {
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Viewer).await?;
-    Ok(Json(f.detail(&row).await?))
+    Ok(Json(f.detail(&row, &user).await?))
 }
 
 async fn patch(
@@ -310,7 +311,7 @@ async fn patch(
 ) -> ApiResult<Json<FactoryItemDetail>> {
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Editor).await?;
     f.patch(&row, asker(&user, auth.as_deref()), req).await?;
-    fresh(&f, &id).await
+    fresh(&f, &user, &id).await
 }
 
 async fn delete(
@@ -337,7 +338,7 @@ async fn control(
     // an agent's credential (the run's own, too) may not do them.
     person_only(auth.as_deref(), "control the item")?;
     f.control(&row, asker(&user, auth.as_deref()), req).await?;
-    fresh(&f, &id).await
+    fresh(&f, &user, &id).await
 }
 
 async fn resolve(
@@ -352,7 +353,7 @@ async fn resolve(
     // fix direction): never an agent's, which would approve its own work.
     person_only(auth.as_deref(), "resolve a gate")?;
     f.resolve_gate(&row, &user, &gate, req).await?;
-    fresh(&f, &id).await
+    fresh(&f, &user, &id).await
 }
 
 async fn directions(
@@ -365,7 +366,7 @@ async fn directions(
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Editor).await?;
     person_only(auth.as_deref(), "direct the lead")?;
     f.directions(&row, &user, req).await?;
-    fresh(&f, &id).await
+    fresh(&f, &user, &id).await
 }
 
 #[derive(Default, Deserialize)]
@@ -384,15 +385,37 @@ async fn diff(
     Ok(Json(f.diff(&row, q.path.as_deref()).await?))
 }
 
+async fn add_repository(
+    State(f): S,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Auth,
+    Path(id): Path<Id>,
+    Json(req): Json<AddRepositoryReq>,
+) -> ApiResult<Json<FactoryItemDetail>> {
+    let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Editor).await?;
+    // It widens where the run's agents work: a person's pick, as at the start.
+    person_only(auth.as_deref(), "add a repository")?;
+    f.add_repository(&row, asker(&user, auth.as_deref()), req)
+        .await?;
+    fresh(&f, &user, &id).await
+}
+
+#[derive(Default, Deserialize)]
+struct PrQuery {
+    #[serde(default)]
+    repo: String,
+}
+
 async fn pr_preview(
     State(f): S,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Auth,
     Path(id): Path<Id>,
+    Query(q): Query<PrQuery>,
 ) -> ApiResult<Json<FactoryPrPreview>> {
     // The preview reads the repository the PR would go to: Editor.
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Editor).await?;
-    Ok(Json(f.pr_preview(&row, &user).await?))
+    Ok(Json(f.pr_preview(&row, &user, &q.repo).await?))
 }
 
 async fn pr_create(
@@ -405,5 +428,5 @@ async fn pr_create(
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Editor).await?;
     person_only(auth.as_deref(), "open a pull request")?;
     f.create_pr(&row, &user, req).await?;
-    fresh(&f, &id).await
+    fresh(&f, &user, &id).await
 }

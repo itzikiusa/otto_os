@@ -19,6 +19,7 @@ use otto_core::agent_runtime::{
     WaitReason, ERROR_CLASS_AUTH, PROVIDER_SLUG_META_KEY,
 };
 use otto_core::cancel_signal::CancelSignal;
+use otto_core::economy::{CacheLifetime, CACHE_META_KEY};
 use otto_core::{Error, Id, Result};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
@@ -26,14 +27,18 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::runtime::RESUME_REFUSED;
 use crate::{AgentRuntime, Ended, SettledTurn, TurnOpts};
 
+/// The error of a step whose provider refused to go on in its conversation.
+pub const RESUME_FAILED: &str = "could not resume the conversation of the earlier step";
+
 fn step_turn_opts(turn: &StepTurn, cancel: &CancelSignal) -> TurnOpts {
-    let opts = TurnOpts::new(cancel.clone());
+    let mut opts = TurnOpts::new(cancel.clone());
     if turn.meta.get("source").and_then(Value::as_str) == Some("thread_flow") {
-        // Thread Flows enforce their own active-time budget in the monitor.
-        opts.with_background_limit(None)
-    } else {
-        opts
+        // Thread Flows look after what runs long themselves, and start a fresh
+        // agent with the whole request when a conversation is gone.
+        opts.background_ask = None;
+        opts.exact_resume = true;
     }
+    opts
 }
 
 /// What the runner needs from the daemon around a thread.
@@ -75,6 +80,14 @@ pub trait StepHost: Send + Sync {
     async fn usage_resets_at(&self, _provider: &str, _meta: &Value) -> Option<DateTime<Utc>> {
         None
     }
+}
+
+/// "14:00", or "Mon 28 Dec, 14:00" when it is not today.
+fn reset_clock(at: DateTime<Utc>, now: DateTime<chrono::Local>) -> String {
+    let at = at.with_timezone(&chrono::Local);
+    let today = at.date_naive() == now.date_naive();
+    let form = if today { "%H:%M" } else { "%a %-d %b, %H:%M" };
+    at.format(form).to_string()
 }
 
 /// A machine place: `key` goes with the spawn that takes it over (the
@@ -333,6 +346,8 @@ impl ThreadStepRunner {
         if let Some(m) = meta.as_object_mut() {
             if t.read_only {
                 m.insert("read_only".into(), Value::Bool(true));
+                m.entry(CACHE_META_KEY)
+                    .or_insert_with(|| CacheLifetime::of_turn(false).word().into());
             }
             if let Some(key) = key {
                 m.insert(
@@ -443,10 +458,7 @@ impl ThreadStepRunner {
         self.watched(id, ev, run).await.map_err(|e| {
             let m = e.to_string();
             if m.contains(RESUME_REFUSED) {
-                StepError::new(
-                    StepErrorClass::Provider,
-                    "could not resume the conversation of the earlier step",
-                )
+                StepError::new(StepErrorClass::Provider, RESUME_FAILED)
             } else {
                 StepError::new(StepErrorClass::Spawn, m)
             }
@@ -485,10 +497,6 @@ impl ThreadStepRunner {
                 },
             )),
             Ended::NoProgress => Some((StepErrorClass::Stalled, "no progress".into())),
-            Ended::BackgroundLimit => Some((
-                StepErrorClass::Stalled,
-                "background work was still running at the limit".into(),
-            )),
             Ended::LoopGuard => Some((
                 StepErrorClass::Stalled,
                 "the sub-thread reply loop guard held a reply — a person must send it".into(),
@@ -577,7 +585,15 @@ impl ThreadStepRunner {
             };
             first = false;
             person_turn = settled.person_turn;
-            let error = Self::fold(&settled);
+            let mut error = Self::fold(&settled);
+            // The provider never opened a conversation, so there is none to go
+            // on in: the start failed, not the turn.
+            if let Some(e) = (error.as_mut()).filter(|e| e.class == StepErrorClass::Provider) {
+                let opened = self.rt.get(id).await.map(|s| s.native_thread_id.is_some());
+                if !opened.unwrap_or(true) {
+                    e.class = StepErrorClass::Spawn;
+                }
+            }
             match &error {
                 None => {
                     let missing = t.handoff.as_ref().filter(|h| !h.exists());
@@ -609,7 +625,7 @@ impl ThreadStepRunner {
                         &format!(
                             "{}'s usage limit stopped the step — resets at {}",
                             t.provider,
-                            at.with_timezone(&chrono::Local).format("%H:%M")
+                            reset_clock(at, chrono::Local::now())
                         ),
                         Utc::now(),
                     );

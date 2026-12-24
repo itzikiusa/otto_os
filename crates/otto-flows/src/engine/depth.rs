@@ -1,16 +1,11 @@
 //! What a run's depth changes in its pipeline: Quick plans in one step and
-//! skips the blueprint's coverage reviewer, every depth caps the checks an
-//! agent has to judge, and a builder that ran out of its turn budget gets one
-//! smaller follow-up task.
+//! skips the blueprint's coverage reviewer, and every depth caps the checks an
+//! agent has to judge.
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::Utc;
-use otto_core::new_id;
 use serde_json::json;
 
-use super::governor::followup_key;
 use super::{CheckDraft, Receipt, Report, Stage};
-use crate::service::checkpoint;
 use crate::token_opt::title_words;
 use crate::types::*;
 
@@ -222,70 +217,5 @@ impl Stage<'_> {
             );
         }
         (kept, note)
-    }
-
-    /// Add one follow-up task for each integrated task whose builder ran out
-    /// of its turn budget (never for a follow-up). Returns how many.
-    pub(super) async fn add_followups(&self) -> otto_core::Result<usize> {
-        let snap = self.service.store.snapshot(&self.run.id).await?;
-        let mut due = Vec::new();
-        for task in snap.tasks.iter().filter(|t| t.status == TaskStatus::Done) {
-            if task.title.starts_with("Follow-up: ") {
-                continue;
-            }
-            if self
-                .service
-                .store
-                .checkpoint(&self.run.id, &followup_key(&task.id))
-                .await?
-                .is_some()
-                && self
-                    .service
-                    .store
-                    .checkpoint(&self.run.id, &format!("{}-made", followup_key(&task.id)))
-                    .await?
-                    .is_none()
-            {
-                due.push(task.clone());
-            }
-        }
-        if due.is_empty() {
-            return Ok(0);
-        }
-        self.service
-            .store
-            .change(&self.run.id, |s, out| {
-                if !self.live(s) {
-                    return Ok(0);
-                }
-                let now = Utc::now();
-                for task in &due {
-                    let mut next = task.clone();
-                    next.id = new_id();
-                    next.seq = s.tasks.len() + 1;
-                    next.title = format!("Follow-up: {}", task.title);
-                    next.description = format!(
-                        "The builder of task {} ran out of its turn budget. Finish only what its report lists as left, in a small change.\nIts report: {}",
-                        task.seq,
-                        crate::token_opt::clip(task.review_notes.as_deref().unwrap_or(""), 3_000)
-                    );
-                    next.status = TaskStatus::Pending;
-                    next.assigned_provider = None;
-                    next.assigned_model = None;
-                    next.assigned_session_id = None;
-                    next.worktree_path = None;
-                    next.skill_checks = Vec::new();
-                    next.review_notes = None;
-                    next.fix_attempts = 0;
-                    next.tokens_used = 0;
-                    next.created_at = now;
-                    next.updated_at = now;
-                    next.bet = None;
-                    s.tasks.push(next);
-                    checkpoint(out, &format!("{}-made", followup_key(&task.id)), true);
-                }
-                Ok(due.len())
-            })
-            .await
     }
 }

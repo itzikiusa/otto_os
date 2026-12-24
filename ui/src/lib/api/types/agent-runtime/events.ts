@@ -213,6 +213,11 @@ export interface TurnTokenUsage {
   cost_usd?: number;
   /** The provider's running total for the whole session (Claude); never add it up. */
   session_cost_usd?: number;
+  /** Requests to the model, where the provider reports each one. */
+  model_calls?: number;
+  /** The first request's input, and the largest of one request. */
+  first_context_tokens?: number;
+  peak_context_tokens?: number;
 }
 
 /** Prepared at the driver boundary. Check the opening user_message for

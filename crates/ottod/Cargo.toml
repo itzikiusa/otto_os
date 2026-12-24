@@ -2,7 +2,7 @@
 name = "ottod"
 # Release version of the shipping daemon binary (verified by packaging/release-manifest.py).
 # Decoupled from [workspace.package].version so RC bumps don't recompile all 45 library crates.
-version = "0.8.6-rc.14"
+version = "0.8.6-rc.15"
 edition.workspace = true
 license.workspace = true
 
@@ -63,3 +63,7 @@ rcgen = "0.14.12"
 libc = "0.2.191"
 x509-parser = { version = "0.18.1", features = ["verify"] }
 sha2 = "0.11.3"
+
+[dev-dependencies]
+otto-rbac.workspace = true
+tempfile.workspace = true

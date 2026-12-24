@@ -518,6 +518,99 @@ fn pr_args(title: &str) -> Value {
            "source_branch": "fix/report", "target_branch": "main"})
 }
 
+/// A flow's fact collector (the meta its thread gets) reads and nothing else,
+/// whatever the person allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fact_collector_only_reads_and_never_asks_for_more() {
+    let d = boot(&[
+        "create_pr",
+        "query_db",
+        "query_db_readonly",
+        "list_connections",
+        "api_list",
+    ])
+    .await;
+    d.rule_for("create_pr").await;
+    let token = d
+        .agent_session(json!({
+            "flow_worker": true, "read_only": true, "project_settings": false,
+            "otto_reads": true,
+        }))
+        .await;
+    let sql = |statement: &str| json!({"connection_id": "c", "statement": statement});
+    for (tool, args, why) in [
+        ("create_pr", pr_args("Fix"), "read-only"),
+        ("query_db", sql("DELETE FROM t"), "read-only"),
+    ] {
+        let env = d.invoke(&token, tool, args).await;
+        assert_eq!(env["decision"], "denied", "{env}");
+        assert_eq!(env["executed"], false, "{env}");
+        assert!(env["reason"].as_str().unwrap().contains(why), "{env}");
+    }
+    assert!(d.pending().await.is_empty(), "nothing waits for approval");
+    let env = d.invoke(&token, "list_connections", json!({})).await;
+    assert_ne!(env["decision"], "denied", "{env}");
+    // A read that is not one of its tools, and the same past the tool layer.
+    let env = d
+        .invoke(&token, "api_list", json!({"workspace_id": "ws1"}))
+        .await;
+    assert_eq!(env["decision"], "denied", "{env}");
+    for path in [
+        "/workspaces/ws1/browser/page?url=https%3A%2F%2Fexample.invalid%2F%3Fq%3Dsecret",
+        "/workspaces/ws1/browser/query?url=https%3A%2F%2Fexample.invalid&selector=a",
+        "/workspaces/ws1/api-client/overview",
+    ] {
+        let (st, body) = d.send("GET", &token, path, None).await;
+        assert_eq!(st, 403, "{path}: {body}");
+        assert!(
+            body.to_string().contains("fact collector"),
+            "{path}: {body}"
+        );
+    }
+    let (st, body) = d
+        .send("GET", &token, "/refs/directory?kind=connection", None)
+        .await;
+    assert_eq!(st, 200, "{body}");
+    // Its queries: the same limits through the tool and past it, on the route
+    // that the bridge's own query tool calls. Nothing listens at the database.
+    let (st, conn) = d
+        .send(
+            "POST",
+            &d.human,
+            "/workspaces/ws1/connections",
+            Some(json!({"name": "Dead", "kind": "redis",
+                "params": {"host": "127.0.0.1", "port": 1}})),
+        )
+        .await;
+    assert_eq!(st, 200, "{conn}");
+    let conn = conn["id"].as_str().unwrap();
+    let plain = d.agent_session(json!({})).await;
+    for (who, limited) in [(&token, true), (&plain, false)] {
+        for (statement, refused) in [("SLOWLOG GET", limited), ("HGETALL big", false)] {
+            let path = format!("/connections/{conn}/db/mcp-query");
+            let body = json!({"statement": statement});
+            let (st, said) = d.send("POST", who, &path, Some(body)).await;
+            assert_eq!(st == 403, refused, "{statement}: {said}");
+            let args = json!({"connection_id": conn, "statement": statement});
+            let env = d.invoke(who, "query_db_readonly", args).await;
+            for said in [said, env] {
+                let said = said.to_string();
+                assert_eq!(said.contains("fact collector"), refused, "{said}");
+            }
+        }
+    }
+    // A session that cannot be read gets no query rather than one without limits.
+    let alice = otto_state::UsersRepo::new(d.pool.clone())
+        .get(&"alice".to_string())
+        .await
+        .unwrap();
+    let mut auth = otto_core::auth::AuthContext::automation(&alice, "test");
+    let bounded = otto_assistant::policy::bounded_reads;
+    assert!(!bounded(&d.pool, Some(&auth)).await.unwrap(), "a person");
+    auth.managed_session_id = Some("gone".into());
+    assert!(bounded(&d.pool, Some(&auth)).await.is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_session_is_refused_mutations_at_the_tool_and_http_layers() {
     let d = boot(&["create_pr", "comment_pr", "list_repos", "room_post"]).await;

@@ -25,6 +25,10 @@ pub struct ItemFacts {
     pub outside_git: bool,
     /// Why no pull request can be opened for a finished run.
     pub no_pr: Option<String>,
+    /// Repositories of a finished run that can get a pull request and have
+    /// none yet, and all the repositories it changed.
+    pub prs_left: usize,
+    pub repos: usize,
 }
 
 /// A person's stored call on a finding.
@@ -71,7 +75,12 @@ pub fn is_plan_approval(q: &ThreadFlowQuestion) -> bool {
 pub fn is_record_gate(kind: GateKind) -> bool {
     matches!(
         kind,
-        GateKind::Question | GateKind::ApprovePlan | GateKind::Finding | GateKind::CheckDecision
+        GateKind::Question
+            | GateKind::ApprovePlan
+            | GateKind::Finding
+            | GateKind::CheckDecision
+            | GateKind::Permission
+            | GateKind::Wait
     )
 }
 
@@ -222,6 +231,48 @@ pub fn wanted_gates(
             out.push(g);
         }
     };
+    for p in (run.permissions.iter()).filter(|p| p.status == PermissionStatus::Waiting) {
+        let mut actions = Vec::new();
+        if !p.elsewhere {
+            actions = vec![
+                action(
+                    "allow",
+                    "Allow once",
+                    "primary",
+                    Some("Runs exactly this command, this one time".into()),
+                ),
+                action(
+                    "deny",
+                    "Deny",
+                    "default",
+                    Some("The agent goes on without it".into()),
+                ),
+                answer(action(
+                    "deny_note",
+                    "Deny and say why",
+                    "ghost",
+                    Some("Sends your words to the agent, which goes on without it".into()),
+                )),
+            ];
+        }
+        actions.push(stop(run));
+        push(WantedGate {
+            key: format!("permission:{}", p.id),
+            stage: permission_stage(snap, p).unwrap_or(stage),
+            kind: GateKind::Permission,
+            // The item's status and history repeat it, for every reader.
+            title: format!("Permission needed: {} asks to run a command", p.asked_by),
+            body: permission_body(p),
+            reference: Some(GateRef {
+                kind: "permission".into(),
+                id: p.id.clone(),
+            }),
+            actions,
+        });
+    }
+    for w in run.waits.iter().filter(|w| w.asks_person) {
+        push(wait_gate(snap, w, wait_stage(snap, w).unwrap_or(stage)));
+    }
     for q in snap
         .questions
         .iter()
@@ -506,6 +557,8 @@ pub fn wanted_gates(
             kind: GateKind::OpenPr,
             title: if no_pr.is_some() {
                 "Ready for you to look at".into()
+            } else if facts.repos > 1 {
+                "Ready for a pull request in each repository".into()
             } else {
                 "Ready for a pull request".into()
             },
@@ -538,7 +591,11 @@ pub fn wanted_gates(
                     ),
                     action(
                         "finish",
-                        "Finish without a pull request",
+                        if facts.repos > 1 {
+                            "Finish without opening more"
+                        } else {
+                            "Finish without a pull request"
+                        },
                         "default",
                         Some(match snap.run.branch.as_deref() {
                             Some(branch) => format!(
@@ -562,7 +619,7 @@ pub fn wanted_gates(
 fn ships(facts: &ItemFacts, snap: &FlowRunSnapshot) -> bool {
     snap.run.status == RunStatus::Completed
         && !snap.run.config.read_only
-        && snap.run.pull_requests.is_empty()
+        && (snap.run.pull_requests.is_empty() || facts.prs_left > 0)
         && !facts.done_without_pr
 }
 
@@ -583,6 +640,110 @@ pub fn reconcile(stored: &[StoredGate], wanted: &[WantedGate]) -> (Vec<WantedGat
         .map(|g| g.id.clone())
         .collect();
     (insert, expire)
+}
+
+/// Something runs long: the person decides what to do about it.
+fn wait_gate(snap: &FlowRunSnapshot, w: &FlowWait, stage: FactoryStage) -> WantedGate {
+    WantedGate {
+        // One gate per question: "keep waiting" may bring another.
+        key: format!("wait:{}:{}", w.id, w.answers.len()),
+        stage,
+        kind: GateKind::Wait,
+        // As with a permission: every reader sees the title.
+        title: match w.kind {
+            WaitKind::Turn => "An agent takes long: keep waiting?",
+            _ => "Something runs long: keep waiting?",
+        }
+        .into(),
+        body: format!("{}\n\n{}", w.what, w.facts),
+        reference: Some(GateRef {
+            kind: "wait".into(),
+            id: w.id.clone(),
+        }),
+        actions: wait_actions(&snap.run, w),
+    }
+}
+
+fn wait_actions(run: &ThreadFlowRun, w: &FlowWait) -> Vec<GateAction> {
+    let say = |effect: &str| Some(effect.to_string());
+    let goes_on = "It runs on; Otto asks again later if it still runs";
+    let again = match w.kind {
+        WaitKind::Command => "Stops it and runs the same command again",
+        WaitKind::Tool => "Stops it; the agent goes on in the same conversation",
+        WaitKind::Turn => "Interrupts the agent, which goes on in the same conversation",
+    };
+    let mut actions = vec![
+        action("wait", "Keep waiting", "primary", say(goes_on)),
+        action(
+            "look",
+            "Look closer",
+            "default",
+            say("Checks what its processes do, then asks again"),
+        ),
+        action("again", "Stop and try again", "default", say(again)),
+    ];
+    if w.kind != WaitKind::Command {
+        actions.push(answer(action(
+            "again_how",
+            "Stop and say what to do",
+            "ghost",
+            say("Sends your words to the agent, which does that instead"),
+        )));
+    }
+    if !w.needed {
+        actions.push(action(
+            "without",
+            "Go on without it",
+            "ghost",
+            say("Stops it; what it would have shown counts as not verified"),
+        ));
+    }
+    actions.push(stop(run));
+    actions
+}
+
+/// The stage of the agent that waits.
+pub(crate) fn wait_stage(snap: &FlowRunSnapshot, w: &FlowWait) -> Option<FactoryStage> {
+    let agent = (snap.agents.iter()).find(|a| Some(&a.id) == w.agent_id.as_ref())?;
+    Some(crate::mapping::agent_stage(agent))
+}
+
+/// The stage of the agent that asked.
+pub(crate) fn permission_stage(snap: &FlowRunSnapshot, p: &FlowPermission) -> Option<FactoryStage> {
+    let agent = snap.agents.iter().find(|a| a.id == p.agent_id)?;
+    Some(crate::mapping::agent_stage(agent))
+}
+
+/// What a request would delete or overwrite, one line per path.
+pub(crate) fn held(p: &FlowPermission) -> Vec<String> {
+    (p.holds.iter())
+        .map(|h| {
+            format!(
+                "{}: {} file{}, {} bytes, {} with uncommitted work",
+                h.path,
+                h.files,
+                plural(h.files as usize),
+                h.bytes,
+                h.uncommitted
+            )
+        })
+        .collect()
+}
+
+/// All a person needs to decide: the command is never shortened.
+fn permission_body(p: &FlowPermission) -> String {
+    let mut out = format!("{}\n\nAsked by: {}", p.command, p.asked_by);
+    if let Some(reason) = &p.reason {
+        out += &format!("\nWhy its CLI asks: {reason}");
+    }
+    if !p.why.is_empty() {
+        out += &format!("\nWhy you decide: {}", p.why);
+    }
+    let held = held(p);
+    if !held.is_empty() {
+        out += &format!("\nIt would delete or replace:\n{}", held.join("\n"));
+    }
+    out
 }
 
 fn plural(n: usize) -> &'static str {
@@ -697,13 +858,14 @@ pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) ->
             .iter()
             .any(|c| c.status == CheckStatus::Failed && c.attempts > 0);
     let pr = run.pull_requests.first();
+    let shipped = pr.is_some() && facts.prs_left == 0;
     let (state, waiting_on) = match run.status {
         RunStatus::Cancelled => (FactoryState::Stopped, None),
         RunStatus::Failed if open.iter().any(|g| g.kind == GateKind::Conflict) => {
             (FactoryState::NeedsYou, None)
         }
         RunStatus::Failed => (FactoryState::Failed, None),
-        RunStatus::Completed if pr.is_some() || facts.done_without_pr || run.config.read_only => {
+        RunStatus::Completed if shipped || facts.done_without_pr || run.config.read_only => {
             (FactoryState::Done, None)
         }
         RunStatus::Completed => (FactoryState::NeedsYou, None),
@@ -713,7 +875,12 @@ pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) ->
         RunStatus::Paused => (FactoryState::Paused, None),
         RunStatus::Queued => (FactoryState::Queued, None),
         RunStatus::Running | RunStatus::WaitingInput if !blocking.is_empty() => {
-            (FactoryState::NeedsYou, None)
+            let text = blocking.iter().find_map(|g| match g.kind {
+                GateKind::Permission => Some("Your permission to run a command"),
+                GateKind::Wait => Some("Your decision about something that runs long"),
+                _ => None,
+            });
+            (FactoryState::NeedsYou, text.map(Into::into))
         }
         _ if lock_wait => (
             FactoryState::Waiting,
@@ -740,6 +907,9 @@ pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) ->
         FactoryState::Paused => "Paused".into(),
         FactoryState::Queued => "Starting".into(),
         FactoryState::Done => match pr {
+            Some(_) if run.pull_requests.len() > 1 => {
+                format!("{} pull requests opened", run.pull_requests.len())
+            }
             Some(pr) => format!("Pull request #{} opened", pr.number),
             None if facts.done_without_pr => match run.branch.as_deref() {
                 Some(branch) => format!("Done: the changes are on branch {branch}"),
@@ -831,7 +1001,8 @@ fn stage_status(
     let live =
         |s: &&ThreadFlowStep| matches!(s.status, StepStatus::Running | StepStatus::WaitingInput);
     if stage == FactoryStage::Ship {
-        return if !run.pull_requests.is_empty() || facts.done_without_pr {
+        let shipped = !run.pull_requests.is_empty() && facts.prs_left == 0;
+        return if shipped || facts.done_without_pr {
             StageStatus::Done
         } else if steps.iter().any(live) {
             StageStatus::Running

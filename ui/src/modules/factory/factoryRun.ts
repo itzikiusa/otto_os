@@ -2,8 +2,15 @@
 // or a task is on and why it goes again, what the reviewers of each round
 // gave, why a check failed, and how to bring a finished branch home. Pure, so
 // node:test covers it (unit/factoryRun.test.ts).
-import type { FactoryCheck, FactoryItemDetail, FactoryStage, FactoryTask, FlowRunSnapshot, FlowTaskOutcome, ReviewScore, ThreadFlowCheck } from '../../lib/api/types';
+import type { FactoryCheck, FactoryItemDetail, FactoryPrRepo, FactoryStage, FactoryTask, FlowPlanChange, FlowPresetConfig, FlowRunSnapshot, FlowTaskOutcome, ReviewScore, ThreadFlowCheck } from '../../lib/api/types';
 import { plural } from '../../lib/plural.ts';
+
+// ── Repositories ──────────────────────────────────────────────────────────
+
+/** Whether a run may get more repositories: the daemon's own rule (`repos::picks` in otto-flows). */
+export const picksRepos = (c: FlowPresetConfig | null | undefined): boolean =>
+  !!c?.planner_picks_repos && !c.read_only && !c.keep_only_measured_wins && !c.explore_on_miss && !c.security
+  && !c.steps?.some((s) => s.enabled && s.key === 'record_cases');
 
 // ── Attempts ──────────────────────────────────────────────────────────────
 
@@ -107,6 +114,30 @@ export function reviewEnd(summary: string | null | undefined): string | null {
   const m = /^Stopped after review round \d+:\s*(.+)$/s.exec(summary?.trim() ?? '');
   return m ? m[1].replace(/^./, (c) => c.toUpperCase()) : null;
 }
+
+// ── The plan and its repositories ─────────────────────────────────────────
+
+export interface PlanChangeRow { id: string; word: string; tone: '' | 'success' | 'warning'; who: string; why: string; decision: string; did: string[] }
+const CHANGE: Record<FlowPlanChange['status'], [string, PlanChangeRow['tone']]> = { requested: ['Asked for', ''], waiting: ['Waits for you', 'warning'], applied: ['Done', 'success'], refused: ['Refused', ''] };
+/** One change to an open run's plan, in plain rows. */
+export function planChangeRow(c: FlowPlanChange): PlanChangeRow {
+  const list = (word: string, xs: readonly string[]): string[] => xs.map((x) => `${word}: ${x}`);
+  const checks = (n: number, word: string): string[] => (n ? [`${plural(n, 'check')} ${word}`] : []);
+  const [word, tone] = CHANGE[c.status];
+  return {
+    id: c.id, word, tone, who: c.asked_by.join(', '), why: c.reason, decision: c.decision,
+    did: [
+      ...c.repos.map((r) => `Repository ${r.name || r.path.split('/').filter(Boolean).at(-1)}${r.reason ? `: ${r.reason}` : ''}`),
+      ...(c.status === 'applied' ? [] : c.wants), ...list('Added', c.added), ...list('Changed', c.edited), ...list('Dropped', c.dropped),
+      ...checks(c.checks_added.length, 'added'), ...checks(c.checks_dropped.length, 'dropped'), ...c.notes,
+    ],
+  };
+}
+
+/** The repositories Ship lists one by one: only when the run changed several. */
+export const shipRepos = (d: Pick<FactoryItemDetail, 'pr_repos'>): FactoryPrRepo[] => ((d.pr_repos?.length ?? 0) > 1 ? d.pr_repos! : []);
+/** The repository "Open pull request" is about next. */
+export const nextPrRepo = (d: Pick<FactoryItemDetail, 'pr_repos'>): string => (d.pr_repos?.find((r) => r.can_open) ?? d.pr_repos?.[0])?.repo ?? '';
 
 // ── Where the work is ─────────────────────────────────────────────────────
 

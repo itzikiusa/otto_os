@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use otto_core::{Error, Id, Result};
-use otto_flows::factory_hooks as hooks;
+use otto_flows::factory_hooks::{self as hooks, RepoPullRequest};
 use otto_flows::types::*;
 
 use crate::place::Asker;
@@ -18,6 +18,16 @@ use crate::types::{FactoryState, PausedBy};
 /// A run cut short twice within this time may be what takes the daemon down:
 /// the second time its person decides.
 const SETTLES: Duration = Duration::from_secs(10 * 60);
+
+/// What can still be sent of a finished run.
+#[derive(Debug, Default)]
+pub(crate) struct Shipping {
+    /// Why no pull request can be opened, when none was.
+    pub no_pr: Option<String>,
+    /// How many repositories can get a pull request and have none yet.
+    pub left: usize,
+    pub repos: Vec<RepoPullRequest>,
+}
 
 impl Factory {
     /// Boot, once: resume the runs the restart paused, through the ordinary
@@ -78,12 +88,21 @@ impl Factory {
         if run.branch.is_none() && !run.config.read_only {
             return Some("it works in your own folder, which may have changed".into());
         }
-        if let Some(tree) = &run.worktree_path
-            && !tokio::fs::try_exists(Path::new(tree).join(".git"))
+        // Several repositories side by side have no `.git` above them.
+        let mut trees: Vec<&String> = (run.branches.iter())
+            .filter(|b| !b.repo.is_empty())
+            .flat_map(|b| &b.worktree_path)
+            .collect();
+        if trees.is_empty() {
+            trees.extend(&run.worktree_path);
+        }
+        for tree in trees {
+            if !tokio::fs::try_exists(Path::new(tree).join(".git"))
                 .await
                 .unwrap_or(false)
-        {
-            return Some("its own copy of the repository is gone".into());
+            {
+                return Some("its own copy of the repository is gone".into());
+            }
         }
         let starter = self.starter(item).await.err()?;
         Some(otto_flows::plain_reason(&starter.public_message()))
@@ -149,26 +168,47 @@ impl Factory {
         self.pump(&item.workspace_id, Some(&item.id)).await
     }
 
-    /// Why no pull request can be opened for the item's finished run, for the
-    /// person it runs for; `None` when one can, or it is not the time to ask.
-    pub(crate) async fn no_pull_request(
+    /// The pull requests the item's finished run can still get, for the person
+    /// it runs for; nothing when it is not the time to ask.
+    pub(crate) async fn shipping(
         &self,
         item: &ItemRow,
         snap: &FlowRunSnapshot,
-    ) -> Result<Option<String>> {
+    ) -> Result<Shipping> {
         let run = &snap.run;
-        if run.status != RunStatus::Completed
-            || run.config.read_only
-            || !run.pull_requests.is_empty()
-            || item.folder.is_some()
-        {
-            return Ok(None);
+        if run.status != RunStatus::Completed || run.config.read_only || item.folder.is_some() {
+            return Ok(Shipping::default());
         }
+        let no = |why: &str| Shipping {
+            no_pr: Some(why.into()),
+            ..Shipping::default()
+        };
         let users = otto_state::UsersRepo::new(self.ctx.pool());
         let Ok(user) = users.get(&item.starts_for().user).await else {
-            return Ok(Some("Who asked for this item is no longer here".into()));
+            return Ok(match run.pull_requests.is_empty() {
+                true => no("Who asked for this item is no longer here"),
+                false => Shipping::default(),
+            });
         };
-        hooks::pull_request_blocker(self.ctx.flows_ctx(), &user, &run.id).await
+        let repos = hooks::pull_requests(self.ctx.flows_ctx(), &user, &run.id).await?;
+        let left = (repos.iter())
+            .filter(|r| !r.opened && r.reason.is_none())
+            .count();
+        let no_pr = match repos.as_slice() {
+            _ if left > 0 || !run.pull_requests.is_empty() => None,
+            [] if run.branches.is_empty() => Some(
+                "The folder is not in Git, so there is no repository to open a pull request in"
+                    .into(),
+            ),
+            [] => Some("The run changed no files".into()),
+            [one] => one.reason.clone(),
+            all => {
+                let each =
+                    |r: &RepoPullRequest| Some(format!("{}: {}", r.name, r.reason.as_deref()?));
+                Some(all.iter().filter_map(each).collect::<Vec<_>>().join(". "))
+            }
+        };
+        Ok(Shipping { no_pr, left, repos })
     }
 }
 

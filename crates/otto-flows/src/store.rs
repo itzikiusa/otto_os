@@ -89,6 +89,8 @@ row!(ThreadFlowRun, "thread_flow_runs", "created_at DESC, id DESC";
     review_scores_json: Json => review_scores, attachments_json: Json => attachments,
     directions_json: Json => directions, outcome_json: Json => outcome, branch, base_branch,
     base_sha, worktree_path, branches_json: Json => branches, branch_notice,
+    plan_changes_json: Json => plan_changes, permissions_json: Json => permissions,
+    waits_json: Json => waits,
 );
 
 row!(ThreadFlowStep, "thread_flow_steps", "step_order, id";
@@ -109,6 +111,7 @@ row!(ThreadFlowCheck, "thread_flow_checks", "seq, id";
     metric_json: Json => metric, requests_json: Json => requests, method, source, task_ids_json: Json => task_ids, status, attempts,
     rounds_allowed, preexisting: Bool, evidence_json: Json => evidence,
     triage_json: Json => triage, decision_json: Json => decision, created_at, updated_at,
+    expected_secs, expected_why,
 );
 
 row!(ThreadFlowQuestion, "thread_flow_questions", "created_at, id";
@@ -127,7 +130,7 @@ row!(ThreadFlowAgent, "thread_flow_agents", "started_at, id";
     id, run_id, role, label, provider, model, session_id, task_id, lens, worktree_path,
     status, activity, budget_secs, active_secs, lock_wait_secs, tokens_in, tokens_out,
     tokens_cached, last_heartbeat_at, started_at, finished_at,
-    last_message, last_activity_at, quiet_secs, usage_json: Json => usage,
+    last_message, last_activity_at, quiet_secs, usage_json: Json => usage, step_id, began,
 );
 
 // Both table names and projections come only from the static Row definitions.
@@ -505,15 +508,20 @@ impl Store {
                 header.comparison = before.run.comparison.clone();
                 if header != before.run {
                     let mut event = run_header(&after.run);
-                    // The header leaves out the request, configuration and
-                    // digest (a run's repositories): a change to one of them
-                    // reaches clients as a snapshot refetch.
+                    // The header leaves out the request, permission requests,
+                    // configuration and digest (a run's repositories): a
+                    // change to one of them reaches clients as a snapshot
+                    // refetch.
                     if (
                         &after.run.prompt,
+                        &after.run.permissions,
+                        &after.run.waits,
                         &after.run.config,
                         &after.run.context_digest,
                     ) != (
                         &before.run.prompt,
+                        &before.run.permissions,
+                        &before.run.waits,
                         &before.run.config,
                         &before.run.context_digest,
                     ) {
@@ -570,6 +578,44 @@ impl Store {
             .map_err(Error::from)
     }
 
+    /// The longest `command` took to end when Otto ran it for a check of an
+    /// earlier run in the same folder, in seconds.
+    pub async fn took(&self, run: &ThreadFlowRun, command: &str) -> Result<Option<f64>> {
+        sqlx::query_scalar(
+            "SELECT max(json_extract(e.value, '$.duration_secs'))
+             FROM thread_flow_runs r JOIN thread_flow_checks c ON c.run_id = r.id, json_each(c.evidence_json) e
+             WHERE r.workspace_id = ? AND r.cwd = ? AND r.id <> ? AND trim(c.command) = ?
+             AND json_extract(e.value, '$.run_by') = 'otto' AND json_extract(e.value, '$.exit_code') IS NOT NULL",
+        )
+        .bind(&run.workspace_id)
+        .bind(&run.cwd)
+        .bind(&run.id)
+        .bind(command)
+        .fetch_one(self.pool.reader())
+        .await
+        .map_err(db)
+    }
+
+    /// The latest value of every checkpoint of `run` whose key starts with
+    /// `prefix`, by key.
+    pub async fn checkpoints(&self, run: &str, prefix: &str) -> Result<Vec<Value>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT json_extract(payload_json, '$.key'), payload_json -> '$.value' FROM thread_flow_events
+             WHERE run_id = ? AND kind = 'checkpoint'
+             AND substr(json_extract(payload_json, '$.key'), 1, length(?)) = ? ORDER BY seq",
+        )
+        .bind(run)
+        .bind(prefix)
+        .bind(prefix)
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)?;
+        let latest: std::collections::BTreeMap<String, String> = rows.into_iter().collect();
+        (latest.values())
+            .map(|value| serde_json::from_str(value).map_err(Error::from))
+            .collect()
+    }
+
     fn publish(&self, run: &ThreadFlowRun, payloads: Payloads) {
         for (kind, payload) in payloads {
             if kind != "checkpoint" {
@@ -613,6 +659,9 @@ fn run_header(run: &ThreadFlowRun) -> Value {
     if let Value::Object(map) = &mut value {
         for key in [
             "prompt",
+            // Not every receiver may read the commands.
+            "permissions",
+            "waits",
             "config",
             "context_digest",
             "summary_markdown",

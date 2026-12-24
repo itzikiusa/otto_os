@@ -9,6 +9,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
+use otto_core::economy::ONE_SHOT_ENV;
 use otto_core::{Error, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -208,6 +209,7 @@ async fn metered_turn(
 ) -> Result<String> {
     let mut child = tokio::process::Command::new(program)
         .args(args)
+        .env(ONE_SHOT_ENV.0, ONE_SHOT_ENV.1)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())

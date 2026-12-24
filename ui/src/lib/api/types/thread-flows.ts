@@ -2,16 +2,23 @@
 // Mirrors crates/otto-flows (docs/contracts/api.md "Thread Flows", ws.md
 // `thread_flow_updated`). DB `*_json` columns travel without the suffix.
 import type { Id } from './core';
+import type { FlowPermission } from './thread-flow-permission';
 import type { SecurityFindingMeta, SecurityRunConfig, SecurityVerdict } from './security-review';
 import type { TurnTokenUsage } from './agent-runtime/events';
 import type { PromptImage } from './agent-runtime/sessions';
 
+import type { AnswerFlowWaitReq, FlowPlanChange, FlowPlanRepo, FlowWait, FlowWaitAnswer, FlowWaitKind, FlowWaitWord } from './thread-flow-waits';
+import type { FlowBranch, FlowPullRequest } from './thread-flow-ship';
+
+export * from './thread-flow-ship';
+export type { FlowPermission };
+export type { AnswerFlowWaitReq, FlowPlanChange, FlowPlanRepo, FlowWait, FlowWaitAnswer, FlowWaitKind, FlowWaitWord };
 export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'debugging' | 'refactor' | 'security' | 'docs' | 'release' | 'custom';
 export type FlowStepKind =
   | 'plan' | 'plan_review' | 'scan' | 'task_list' | 'implement' | 'task_review' | 'summary'
   | 'full_review' | 'verify_findings' | 'fix_loop' | 'final_summary' | 'verify_gate';
 /** `verifier` runs as a skeptic agent; an empty pick falls back to `skeptic`. */
-export type FlowRole = 'planner' | 'plan_reviewer' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer' | 'verifier';
+export type FlowRole = 'planner' | 'plan_reviewer' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer' | 'verifier' | 'scanner' | 'collector';
 export type FlowAgentRole = 'conductor' | 'planner' | 'plan_reviewer' | 'scanner' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer';
 export type FlowSessionMode = 'new' | 'reuse';
 
@@ -34,6 +41,8 @@ export interface FlowRoleAssignment {
   provider: string | null;
   model: string | null;
   effort: string | null;
+  /** The person's own subscription account; none = the default login. */
+  account_id?: string | null;
 }
 
 export interface FlowStepSpec {
@@ -90,13 +99,15 @@ export interface FlowPresetConfig {
   security?: SecurityRunConfig | null;
   /** Otto runs command checks itself, sandboxed like a session (default false: opt-in). */
   checks_run_by_daemon?: boolean;
-  /** quick | standard | deep (default standard); fills every budget left null. */
+  /** The plan names the other repositories that must change (default false; a Factory item: true). */
+  planner_picks_repos?: boolean;
+  /** quick | standard | deep (default standard). */
   depth?: FlowDepth;
-  /** Per-role turn budgets in seconds; null = the depth's default, 0 = none. */
+  /** How long a turn of a role is expected to take, in seconds; null or 0 = unknown. It ends nothing. */
   turn_budgets?: Partial<Record<'planner' | 'plan_reviewer' | 'builder' | 'verifier' | 'reviewer' | 'summary', number | null>>;
-  /** Wall-time budget in seconds; null = the depth's default, 0 = none. */
+  /** Wall-time budget in seconds; null or 0 = none. */
   run_budget_secs?: number | null;
-  /** Fresh-token budget (uncached input + output); null = the depth's default, 0 = none. */
+  /** Fresh-token budget (uncached input + output); null or 0 = none. */
   run_budget_tokens?: number | null;
   /** Seconds a blocking question waits before the lead answers; null or 0 = waits for the person (default). */
   question_auto_answer_secs?: number | null;
@@ -203,7 +214,15 @@ export interface FlowRunMetrics {
   budget_base_wall_secs?: number | null;
   /** Fresh tokens at the last budget hit; the next cap is this plus one budget. */
   budget_base_tokens?: number | null;
-  /** Agents whose turn reached its role's budget. */
+  /** The budget (the first is 1) whose near end the run has told. */
+  budget_near?: number;
+  /** How long the run is expected to work, when no budget says how long it may. */
+  expected_secs?: number | null;
+  /** The run has told that it works longer than that. Nothing paused. */
+  expected_passed?: boolean;
+  /** What the settled agents used, per step and role. */
+  spent?: FlowSpend[];
+  /** Agents whose turn reached its role's budget (only older builds wrote it). */
   budget_exhausted_agents?: Id[];
 }
 
@@ -274,39 +293,12 @@ export interface ThreadFlowRun {
   branches?: FlowBranch[];
   /** E.g. the checkout's uncommitted changes were not included. */
   branch_notice?: string | null;
-}
-
-/** A repository's branch of an own-branch run. */
-export interface FlowBranch {
-  /** The repository's folder in the flow folder; '' when the flow folder is inside it. */
-  repo: string;
-  branch: string;
-  base_branch: string | null;
-  base_sha: string;
-  /** The person's checkout (the repository's root). */
-  checkout: string;
-  worktree_path: string | null;
-}
-
-/** `POST /thread-flows/{run_id}/apply`. */
-export interface FlowApplyReq {
-  dry_run?: boolean;
-  repo?: string;
-}
-
-export type FlowApplyMode = 'up_to_date' | 'fast_forward' | 'merge';
-
-export interface FlowApplyResult {
-  repo: string;
-  branch: string;
-  checkout: string;
-  checkout_branch: string | null;
-  mode: FlowApplyMode;
-  files: string[];
-  /** Why applying is refused (dry runs; a real apply answers 409). */
-  blocked: string | null;
-  applied: boolean;
-  head: string;
+  /** The agents' permission requests, oldest first (absent on older daemons). */
+  permissions?: FlowPermission[];
+  /** What the run waits for now, and what was decided about it before (absent on older daemons). */
+  waits?: FlowWait[];
+  /** Every change to the plan while the run was open, oldest first. */
+  plan_changes?: FlowPlanChange[];
 }
 
 export type FlowDepth = 'quick' | 'standard' | 'deep';
@@ -362,56 +354,6 @@ export interface ReviewScore {
   note: string;
 }
 
-export interface FlowPullRequest {
-  /** The repository's folder in a run over several repositories; absent when the flow folder is inside the repository. */
-  repo?: string;
-  repo_id: Id;
-  number: number;
-  url: string;
-  branch: string;
-  title: string;
-  created_at: string;
-}
-
-/** `POST /thread-flows/{run_id}/pull-request`: preview with `dry_run`, else create. */
-export interface FlowPullRequestReq {
-  dry_run?: boolean;
-  title?: string;
-  description?: string;
-  target_branch?: string;
-  draft?: boolean;
-  /** The HEAD the preview showed; creation is refused (409) when it moved. */
-  head?: string;
-  /** The repository's folder in a run over several repositories (required there). */
-  repo?: string;
-}
-
-/** What a run's pull request would hold; nothing is sent for it. */
-export interface FlowPullRequestPreview {
-  /** The repository's folder (`""` when the flow folder is inside it) and every repository the run wrote to. */
-  repo?: string;
-  repos?: string[];
-  /** null when the folder's repository is not registered in Otto. */
-  repo_id: Id | null;
-  repository: string | null;
-  target_branch: string;
-  /** `flow/<slug>`, cut from the checkout's HEAD. */
-  branch: string;
-  commit_message: string;
-  title: string;
-  description: string;
-  draft: boolean;
-  files: string[];
-  /** `"<sha> <subject>"`: HEAD's commits the target lacks; they ride along. */
-  commits_ahead: string[];
-  /** Changed files that had uncommitted edits before the run: they refuse creation. */
-  blocked_files: string[];
-  /** The checkout's HEAD the branch is cut from. */
-  head: string;
-  /** The target is neither on origin nor local: creation is refused. */
-  target_missing: boolean;
-}
-
 export interface ThreadFlowStep {
   id: Id;
   run_id: Id;
@@ -435,6 +377,8 @@ export interface SkillCheckResult {
   kind?: 'skill' | 'eval' | string;
   passed: boolean | null;
   detail?: string | null;
+  /** The command that shows a failure; Otto compares it with the task's base commit. */
+  command?: string | null;
 }
 
 export interface ThreadFlowTask {
@@ -557,6 +501,9 @@ export interface ThreadFlowCheck {
   evidence: FlowCheckEvidence[];
   triage: FlowCheckTriage | null;
   decision: FlowCheckDecision | null;
+  /** How long its command should take, and why, by the plan. */
+  expected_secs?: number | null;
+  expected_why?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -637,6 +584,31 @@ export interface ThreadFlowAgent {
   quiet_secs?: number;
   /** The settled turn's usage as its provider reported it. */
   usage?: TurnTokenUsage | null;
+  /** The step it worked for (absent on older rows). */
+  step_id?: Id | null;
+  /** What its conversation began with: nothing but its prompt, its own
+   *  session that went on, or a copy of one that had read the shared files. */
+  began?: 'fresh' | 'continued' | 'forked' | null;
+}
+
+/** What the agents of one step and role used. */
+export interface FlowSpend {
+  step_id: Id | null;
+  role: FlowAgentRole;
+  agents: number;
+  /** Input that no cache served or kept. */
+  fresh_input: number;
+  cache_write: number;
+  /** The part of `cache_write` kept for an hour. */
+  cache_write_1h: number;
+  cache_read: number;
+  output: number;
+  /** Requests to the model, of the agents whose provider reports them. */
+  model_calls: number;
+  /** The first request's input, summed over those agents. */
+  first_context: number;
+  /** The largest input of one request. */
+  peak_context: number;
 }
 
 /** `GET /thread-flows/{id}`, `POST …/start`, `POST …/control`. */

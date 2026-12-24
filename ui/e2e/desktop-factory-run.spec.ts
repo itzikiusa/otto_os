@@ -782,3 +782,31 @@ for (const [width, scheme, rtl] of [[1440, 'light', false], [1280, 'dark', false
     expect(errors).toEqual([]);
   });
 }
+
+test('a run without an item asks about what runs long, and takes the decision with words', async ({ page }) => {
+  const m = await setupRun(page);
+  const wait = { id: 'w1', owner: 'o', key: 'k', kind: 'turn', what: 'Build · Draft the changelog', agent_id: 'a1', task_id: 't1', started_at: TS, ended_at: null, expected_secs: 1200, expected_from: 'the role', asked_at: TS, facts: 'No output for an hour.', last_line: '', asks_person: true, look_again_secs: null, needed: true, answers: [] };
+  m.runPatch = { waits: [wait] };
+  const sent: unknown[] = [];
+  await page.route(/\/thread-flows\/run1\/waits\/w1\/answer$/, (r) => {
+    sent.push(r.request().postDataJSON());
+    m.runPatch = { waits: [{ ...wait, asks_person: false, ended_at: TS, answers: [{ word: 'again', reason: '', how: 'Use the small set', look_again_minutes: null, by: 'u9', at: TS, elapsed_secs: 3600, last_line: '' }] }] };
+    return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(m.snapshot()) });
+  });
+  const monitor = await openRun(page);
+  await expect(monitor.getByTestId('flow-tab-questions')).toContainText('1 open');
+  await monitor.getByTestId('flow-tab-questions').click();
+  const row = monitor.getByTestId('flow-wait-w1');
+  await expect(row).toContainText('expected 20m');
+  // The run cannot go on without it: that is not offered.
+  await expect(row.getByTestId('flow-wait-without')).toHaveCount(0);
+  await shoot(page, 'thread-flows-waits');
+  await row.getByTestId('flow-wait-again_how').click();
+  await page.getByRole('dialog').getByRole('textbox').fill('Use the small set');
+  await page.getByRole('dialog').getByRole('button', { name: 'Stop and send' }).click();
+  await expect.poll(() => sent).toEqual([{ word: 'again', how: 'Use the small set' }]);
+  await monitor.getByTestId('flow-tab-overview').click();
+  await monitor.getByTestId('flow-waits-past').locator('summary').click();
+  await expect(monitor.getByTestId('flow-waits-past')).toContainText('Another person at 1h');
+  await expectNoHorizontalOverflow(page);
+});

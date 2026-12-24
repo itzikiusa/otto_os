@@ -20,11 +20,66 @@ impl Drop for ProcessGroup {
     }
 }
 
+/// What a running command shows of itself to whoever watches it.
+#[derive(Default)]
+pub struct Pulse(std::sync::Mutex<Beat>);
+
+#[derive(Default, Clone)]
+pub struct Beat {
+    /// Its shell, which leads its process group.
+    pub pid: Option<u32>,
+    /// When it last printed something.
+    pub heard: Option<Instant>,
+    /// The end of what it printed, stdout and stderr as they came.
+    pub tail: String,
+}
+
+impl Pulse {
+    const TAIL: usize = 4 * 1024;
+
+    pub fn beat(&self) -> Beat {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Beat> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn hear(&self, bytes: &[u8]) {
+        let mut beat = self.lock();
+        beat.heard = Some(Instant::now());
+        beat.tail.push_str(&String::from_utf8_lossy(bytes));
+        if beat.tail.len() > Self::TAIL {
+            let from = beat.tail.ceil_char_boundary(beat.tail.len() - Self::TAIL);
+            beat.tail.drain(..from);
+        }
+    }
+}
+
+/// A pipe that tells the command's `Pulse` what it reads.
+struct Heard<'a, R>(R, Option<&'a Pulse>);
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Heard<'_, R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = std::pin::Pin::new(&mut self.0).poll_read(cx, buf);
+        if let (Some(pulse), true) = (self.1, buf.filled().len() > before) {
+            pulse.hear(&buf.filled()[before..]);
+        }
+        read
+    }
+}
+
 /// What to run.
 pub struct Spec<'a> {
     pub cwd: &'a str,
     pub command: &'a str,
-    pub timeout: Duration,
+    /// `None`: it runs until it ends or is cancelled.
+    pub timeout: Option<Duration>,
     /// Set after the scrub (`PATH` from the cached login shell, `OTTO_*`).
     pub env: &'a [(String, String)],
     pub sandbox: Option<&'a otto_sandbox::SandboxPolicy>,
@@ -35,10 +90,12 @@ pub struct Spec<'a> {
     /// Every byte of stdout and stderr, appended as it arrives (the file is
     /// never truncated: a caller running several commands keeps them all).
     pub log_file: Option<&'a Path>,
+    /// Told what the command does while it runs.
+    pub pulse: Option<&'a Pulse>,
 }
 
 impl<'a> Spec<'a> {
-    pub fn new(cwd: &'a str, command: &'a str, timeout: Duration) -> Self {
+    pub fn new(cwd: &'a str, command: &'a str, timeout: Option<Duration>) -> Self {
         Self {
             cwd,
             command,
@@ -48,6 +105,7 @@ impl<'a> Spec<'a> {
             cache_tag: None,
             output_cap: crate::command_output::STREAM_BYTES,
             log_file: None,
+            pulse: None,
         }
     }
 }
@@ -197,6 +255,10 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
             String::new(),
         );
     };
+    if let Some(pulse) = spec.pulse {
+        pulse.lock().pid = child.id();
+    }
+    let (stdout, stderr) = (Heard(stdout, spec.pulse), Heard(stderr, spec.pulse));
     let cap = spec.output_cap;
     // The command ends when its shell exits: whatever it left running in the
     // background is killed then, so its open pipes cannot hold the step open
@@ -236,10 +298,15 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
     let end = tokio::select! {
         biased;
         _ = &mut cancel => End::Canceled,
-        result = tokio::time::timeout(spec.timeout, capture) => match result {
-            Ok(Ok((status, (), ()))) => End::Exited(status.code().unwrap_or(-1)),
-            Ok(Err(error)) => End::Failed(format!("verification failed: {error}")),
-            Err(_) => End::TimedOut,
+        () = async {
+            match spec.timeout {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending().await,
+            }
+        } => End::TimedOut,
+        result = capture => match result {
+            Ok((status, (), ())) => End::Exited(status.code().unwrap_or(-1)),
+            Err(error) => End::Failed(format!("verification failed: {error}")),
         },
     };
     if matches!(end, End::Canceled | End::TimedOut) {
@@ -283,7 +350,7 @@ pub async fn run_with_sandbox(
     let spec = Spec {
         sandbox,
         cache_tag,
-        ..Spec::new(cwd, command, timeout)
+        ..Spec::new(cwd, command, Some(timeout))
     };
     let cancel = async {
         while !cancelled.load(Ordering::Relaxed) {
@@ -317,17 +384,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pulse_shows_the_process_and_its_last_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let pulse = Pulse::default();
+        let spec = Spec {
+            pulse: Some(&pulse),
+            ..Spec::new(
+                dir.path().to_str().unwrap(),
+                "echo one; echo two >&2; sleep 30",
+                None,
+            )
+        };
+        let seen = async {
+            while !pulse.beat().tail.contains("two") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert_eq!(execute(&spec, seen).await.end, End::Canceled);
+        let beat = pulse.beat();
+        assert!(beat.pid.is_some() && beat.heard.is_some());
+        assert!(beat.tail.contains("one"), "{}", beat.tail);
+    }
+
+    #[tokio::test]
     async fn timeout_retains_the_output_from_both_pipes() {
         let dir = tempfile::tempdir().unwrap();
         let spec = Spec::new(
             dir.path().to_str().unwrap(),
             "printf stdout; printf stderr >&2; sleep 10",
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
         );
         let result = execute(&spec, std::future::pending()).await;
         assert_eq!(result.end, End::TimedOut);
         assert_eq!(result.output, "stdout\n--- stderr ---\nstderr");
-        assert!(result.into_cmd_run(spec.timeout).output.contains("stderr"));
+        assert!(result
+            .into_cmd_run(Duration::from_secs(1))
+            .output
+            .contains("stderr"));
     }
 
     /// A child left in the background neither holds the command open nor
@@ -343,7 +436,7 @@ mod tests {
             ..Spec::new(
                 cwd,
                 "(sleep 2; touch late) & echo started",
-                Duration::from_secs(30),
+                Some(Duration::from_secs(30)),
             )
         };
         let t0 = Instant::now();
@@ -377,7 +470,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             // The shell outlives the child's setsid, so the group kill misses it.
             "/usr/bin/perl -e 'use POSIX; setsid(); sleep 4' & sleep 0.5; echo started",
-            Duration::from_secs(30),
+            Some(Duration::from_secs(30)),
         );
         let t0 = Instant::now();
         let done = execute(&spec, std::future::pending()).await;
@@ -403,7 +496,7 @@ mod tests {
             ..Spec::new(
                 cwd,
                 "printf '%s|%s|' \"$OTTO_OUT\" \"$PATH\"; pwd -P",
-                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
             )
         };
         let done = execute(&spec, std::future::pending()).await;
@@ -425,7 +518,11 @@ mod tests {
         let spec = Spec {
             output_cap: 64,
             log_file: Some(&log),
-            ..Spec::new(dir.path().to_str().unwrap(), cmd, Duration::from_secs(10))
+            ..Spec::new(
+                dir.path().to_str().unwrap(),
+                cmd,
+                Some(Duration::from_secs(10)),
+            )
         };
         let done = execute(&spec, std::future::pending()).await;
         assert_eq!(done.end, End::Exited(3));
@@ -448,7 +545,7 @@ mod tests {
         let spec = Spec::new(
             dir.path().to_str().unwrap(),
             "(sleep 2; touch late) & sleep 5",
-            Duration::from_millis(200),
+            Some(Duration::from_millis(200)),
         );
         let done = execute(&spec, std::future::pending()).await;
         assert_eq!(done.end, End::TimedOut);

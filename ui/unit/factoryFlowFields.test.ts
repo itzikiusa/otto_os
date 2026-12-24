@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { applyPatch, changedPaths, configProblem, DEPTH_FILL, defaultWords, diffConfig, durationWords, emptyWords, fieldWords, FIELD_GROUPS, FIELDS, patchFromChanges, patchPaths, ROLE_INFO, sectionsOf, withoutPath } from '../src/modules/factory/flowFields.ts';
+import { applyPatch, changedPaths, configProblem, DEPTH_EXPECTED_SECS, DEPTH_FILL, defaultWords, diffConfig, durationWords, emptyWords, fieldWords, FIELD_GROUPS, FIELDS, patchFromChanges, patchPaths, ROLE_INFO, sectionsOf, withoutPath } from '../src/modules/factory/flowFields.ts';
 
 const RUST = readFileSync(new URL('../../crates/otto-flows/src/types.rs', import.meta.url), 'utf8');
 const structFields = (name: string): string[] => {
@@ -37,7 +37,7 @@ test('every field says what it does, and sits in a group the editor shows', () =
     assert.ok(FIELD_GROUPS.some((g) => g.id === f.group), f.key);
     if (f.kind !== 'custom') assert.ok(f.section && defaultWords(f), `${f.key} has a section and a default`);
   }
-  assert.deepEqual(sectionsOf('limits').map((s) => s.title), ['Parallel work', 'Rounds', 'Budgets', 'Time per agent turn', 'This Mac']);
+  assert.deepEqual(sectionsOf('limits').map((s) => s.title), ['Parallel work', 'Rounds', 'Budgets', 'Expected time per agent turn', 'This Mac']);
 });
 
 test('the depth numbers match the daemon’s', () => {
@@ -50,16 +50,20 @@ test('the depth numbers match the daemon’s', () => {
       return raw.split('*').reduce((n, x) => n * Number(x), 1);
     };
     const d = DEPTH_FILL[depth];
-    assert.equal(d['turn_budgets.planner'], num('planner'));
-    assert.equal(d['turn_budgets.plan_reviewer'], num('plan_reviewer'));
-    assert.equal(d['turn_budgets.builder'], num('builder'));
-    assert.equal(d['turn_budgets.verifier'], num('verifier'));
-    assert.equal(d['turn_budgets.reviewer'], num('reviewer'));
-    assert.equal(d['turn_budgets.summary'], num('summary'));
-    assert.equal(d.run_budget_secs, num('run_secs'));
-    assert.equal(d.run_budget_tokens, num('run_tokens'));
+    assert.equal(DEPTH_EXPECTED_SECS[depth], num('expected_secs'));
     assert.equal(d.max_checks_per_task, num('checks_per_task'));
   }
+});
+
+test('another agent for a role never keeps the first one’s account', () => {
+  const own = { provider: 'codex', model: null, effort: null, account_id: 'acc-1' };
+  const base = config({ roles: { planner: own, implementer: NONE } });
+  const patch = diffConfig(base, config({ roles: { planner: { provider: 'claude', model: null, effort: null }, implementer: NONE } }));
+  // The daemon merges a role field by field, so the account has to be taken out by name.
+  assert.deepEqual(patch, { roles: { planner: { provider: 'claude', model: null, effort: null, account_id: null } } });
+  assert.equal(applyPatch(base, patch).roles.planner?.account_id, null);
+  assert.deepEqual(diffConfig(config({ roles: { planner: NONE } }), config({ roles: { planner: own } })), { roles: { planner: own } });
+  assert.equal(fieldWords('roles.planner', base), 'codex · own account');
 });
 
 test('Customize sends only what changed, role by role, and one reset undoes one value', () => {
@@ -82,12 +86,12 @@ test('Customize sends only what changed, role by role, and one reset undoes one 
   assert.deepEqual(diffConfig(base, config({ review_lenses: ['tests'] })), { review_lenses: ['tests'] });
 });
 
-test('values read as words, an empty budget says what the depth gives', () => {
+test('values read as words, an empty budget is no limit', () => {
   assert.equal(durationWords(5400), '1 h 30 min');
   assert.equal(durationWords(90), '1.5 min');
-  assert.equal(emptyWords('run_budget_secs', 'standard'), '3 h (Standard)');
-  assert.equal(emptyWords('turn_budgets.plan_reviewer', 'quick'), 'No limit (Quick)');
-  assert.equal(fieldWords('run_budget_secs', config({ depth: 'deep' })), '8 h (Deep)');
+  assert.equal(emptyWords('run_budget_secs', 'standard'), 'No limit');
+  assert.equal(emptyWords('turn_budgets.plan_reviewer', 'quick'), 'Not known');
+  assert.equal(fieldWords('max_checks_per_task', config({ depth: 'deep' })), '8 (Deep)');
   assert.equal(fieldWords('run_budget_secs', config({ run_budget_secs: 0 })), 'No limit');
   assert.equal(fieldWords('roles.implementer', config()), 'claude · a');
   assert.equal(fieldWords('question_auto_answer_secs', config()), 'Waits for you');

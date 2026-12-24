@@ -2051,12 +2051,13 @@ if (value && typeof value.hasNext === 'function' && typeof value.next === 'funct
 }
 
 /// The wall-clock bound for a mongosh script: the request's `timeout_ms` when
-/// set (0 = unset, like every other engine), else `default`.
+/// set (`0` = none, like every other engine), else `default`.
 fn script_timeout(timeout_ms: Option<u64>, default: std::time::Duration) -> std::time::Duration {
-    timeout_ms
-        .filter(|&ms| ms > 0)
-        .map(std::time::Duration::from_millis)
-        .unwrap_or(default)
+    match timeout_ms {
+        Some(0) => otto_core::mcp_budgets::NO_CALL_LIMIT,
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None => default,
+    }
 }
 
 /// `90s` / `30 minutes` — for the script-timeout message.
@@ -2942,6 +2943,7 @@ fn is_unauthorized(e: &impl std::fmt::Display) -> bool {
 
 // --- submodules: completion catalog, lazy counts/search, keyset pagination, shorthand, TLS, the Processes panel
 use export_rows::{doc_columns, export_row, EXPORT_HEADER_SAMPLE};
+mod bounded;
 mod catalog;
 mod counts_search;
 mod export_rows;
@@ -2949,6 +2951,7 @@ mod keyset;
 mod processes;
 mod shorthand;
 mod tls_opts;
+pub(crate) use bounded::withheld;
 pub(crate) use catalog::resolve_sql_collection;
 use catalog::{MONGO_METHODS, MONGO_OPERATORS, MONGO_SQL_FUNCTIONS, MONGO_SQL_KEYWORDS};
 #[cfg(test)]

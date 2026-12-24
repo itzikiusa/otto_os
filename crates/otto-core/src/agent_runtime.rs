@@ -351,6 +351,16 @@ pub struct TurnTokenUsage {
     /// this turn (Claude). A resumed CLI goes on from it in a new process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_cost_usd: Option<f64>,
+    /// How many requests the turn sent to its model, where the provider
+    /// reports each one. Every request sends the whole context again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_calls: Option<u64>,
+    /// The input of the turn's first request: the context it started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_context_tokens: Option<u64>,
+    /// The largest input of one request of the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_context_tokens: Option<u64>,
 }
 
 /// The selection and additions Otto prepared for a user turn. Only the
@@ -1449,6 +1459,17 @@ pub struct RuntimeSession {
 /// Server-owned `RuntimeSession::meta` key storing a custom provider slug from
 /// `ProviderRegistry` (e.g. `"claudework"` mapped onto `RuntimeProvider::Claude`).
 pub const PROVIDER_SLUG_META_KEY: &str = "provider_slug";
+
+/// Server-owned session meta: an untrusted read-only session (`read_only`
+/// with `project_settings: false`) that still gets the `otto` tool server,
+/// and no other. Only Claude gets it, and the daemon refuses it every tool and
+/// route outside a fact collector's fixed list.
+pub const OTTO_READS_META_KEY: &str = "otto_reads";
+
+/// Server-owned session meta: a flow's fact collector. It answers from the
+/// folder it is given, so Codex gets no web search for it, not even in its
+/// cached index.
+pub const FACT_COLLECTOR_META_KEY: &str = "fact_collector";
 
 impl RuntimeSession {
     /// A boolean flag in [`Self::meta`] (`read_only`, …); absent = false.

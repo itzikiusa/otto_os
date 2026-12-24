@@ -51,6 +51,7 @@ mod request_ids;
 mod retention;
 mod secret_request;
 mod selection;
+mod silence;
 mod swarm_resume;
 mod task_stop;
 mod unattended;
@@ -67,9 +68,10 @@ use persister::{channel as persist_channel, persister, PersistOp, PersistSender}
 use request_ids::RequestIds;
 pub use retention::{retain_stamp, RETAIN_UNTIL_KEY};
 pub use selection::check_effort;
+use silence::{has_running_tool, mark_stalled};
 pub use task_stop::{TaskStopAllResp, TaskStopEntry, TaskStopOutcome, TaskStopResp};
 pub use unattended::{
-    Ended, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_LIMIT, RESUME_REFUSED,
+    Asked, Ended, OpenWork, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_ASK, RESUME_REFUSED,
 };
 
 use std::collections::HashMap;
@@ -132,12 +134,13 @@ pub struct RuntimeConfig {
     /// How long a reopen waits for the resumed agent to get ready before
     /// trusting the resume (an exit before then = refused → fresh thread).
     pub start_wait: Duration,
-    /// A turn that emits nothing for this long is stopped as stalled —
-    /// unless it waits on a person (a pending approval) or on background
-    /// work. Zero disables.
+    /// A turn that emits nothing for this long is stopped as stalled — unless
+    /// it waits on a person (a pending approval), on a tool or on background
+    /// work: then nothing is left that could be running, and the connection
+    /// to the model is lost. Zero disables.
     pub stall_after: Duration,
-    /// The same allowance while one of the turn's tools is still running
-    /// (a long build, a subagent).
+    /// How long one of the turn's tools (a long build, a subagent) may be
+    /// silent before the thread says so, once. Nothing is stopped.
     pub stall_tool_after: Duration,
     /// Socket directory for detached `runtime-holder` processes (`<data_dir>/runtime-holders`).
     /// When `Some` and a [`crate::holder::HolderLauncher`] is configured or auto-detected,
@@ -286,6 +289,7 @@ pub(super) struct ActiveTurn {
     /// Inactivity allowance that triggered the stop, before the provider
     /// closes its tools or acknowledges the interrupt.
     pub(super) stalled_after: Option<Duration>,
+    pub(super) silence: silence::Silence,
 }
 
 pub(super) struct State {
@@ -1127,6 +1131,8 @@ impl AgentRuntime {
             access_mode: session.access_mode,
             mcp_servers: Vec::new(),
         };
+        let tuning = self.tuning(live, &session, driver.forks()).await?;
+        driver.tune(&tuning);
         let mut spec = driver.launch(&ctx);
         let builtin_target = self
             .inner
@@ -1505,6 +1511,7 @@ impl AgentRuntime {
             client_terminal_waits: 0,
             interrupting: false,
             stalled_after: None,
+            silence: silence::Silence::default(),
         });
         let sequence = emit(
             &self.inner,
@@ -1611,6 +1618,22 @@ impl AgentRuntime {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<()> {
+        self.respond_why(id, request_id, decision, None).await
+    }
+
+    /// Deny a pending request and tell the agent why.
+    pub async fn decline(&self, id: &Id, request_id: &str, why: &str) -> Result<()> {
+        self.respond_why(id, request_id, ApprovalDecision::Decline, Some(why))
+            .await
+    }
+
+    async fn respond_why(
+        &self,
+        id: &Id,
+        request_id: &str,
+        decision: ApprovalDecision,
+        why: Option<&str>,
+    ) -> Result<()> {
         let live = self.live(id).await?;
         let mut st = live.lock();
         let pending = st
@@ -1640,10 +1663,11 @@ impl AgentRuntime {
             return Err(Error::Conflict("the agent process exited".into()));
         };
         let native_id = proc.request_ids.native(request_id)?.to_string();
-        let step = proc
-            .driver
-            .respond(&native_id, decision)
-            .map_err(|e| Error::Conflict(e.0))?;
+        let step = match why {
+            Some(why) => proc.driver.decline(&native_id, why),
+            None => proc.driver.respond(&native_id, decision),
+        }
+        .map_err(|e| Error::Conflict(e.0))?;
         resolve_request(
             &self.inner,
             &live,
@@ -2219,53 +2243,6 @@ fn emit_queue(inner: &Inner, live: &Live, st: &mut State) -> u64 {
     seq
 }
 
-/// The pump recomputes its deadlines on every output chunk. Look at just
-/// the open items, even after thousands of previous turns.
-fn has_running_tool(st: &State, turn_id: &str) -> bool {
-    st.proj
-        .open_item_ids
-        .iter()
-        .filter_map(|id| st.proj.items.get(id))
-        .any(|i| {
-            i.turn_id.as_deref() == Some(turn_id)
-                && i.status.is_open()
-                && matches!(
-                    i.kind,
-                    TurnItemKind::CommandExecution { .. }
-                        | TurnItemKind::DynamicTool { .. }
-                        | TurnItemKind::WebSearch { .. }
-                        | TurnItemKind::FileChange { .. }
-                        | TurnItemKind::Subagent { .. }
-                )
-        })
-}
-
-/// When the running turn counts as stalled, if it can: not while it waits
-/// on a person or on background work; longer while one of its tools runs.
-fn stall_deadline(st: &State, cfg: &RuntimeConfig) -> Option<Instant> {
-    let turn = st.turn.as_ref().filter(|t| !t.interrupting)?;
-    if cfg.stall_after.is_zero() || has_pending(st) || !st.session.background_tasks.is_empty() {
-        return None;
-    }
-    let allowance = if turn.client_terminal_waits > 0 || has_running_tool(st, &turn.id) {
-        cfg.stall_tool_after.max(cfg.stall_after)
-    } else {
-        cfg.stall_after
-    };
-    Some(st.last_activity + allowance)
-}
-
-fn mark_stalled(st: &mut State, cfg: &RuntimeConfig, now: Instant) -> bool {
-    let Some(due) = stall_deadline(st, cfg).filter(|due| *due <= now) else {
-        return false;
-    };
-    let Some(turn) = st.turn.as_mut() else {
-        return false;
-    };
-    turn.stalled_after = Some(due.duration_since(st.last_activity));
-    true
-}
-
 /// When an agent-initiated (`origin: agent`) turn whose driver has no protocol
 /// turn-end frame (ACP `session/update`) settles after quiet stdout.
 fn idle_settle_deadline(st: &State, cfg: &RuntimeConfig) -> Option<Instant> {
@@ -2367,6 +2344,7 @@ fn open_agent_turn(inner: &Inner, live: &Live, st: &mut State, turn_id: String) 
         client_terminal_waits: 0,
         interrupting: false,
         stalled_after: None,
+        silence: silence::Silence::default(),
     });
     emit(
         inner,
@@ -3096,8 +3074,9 @@ fn finish_turn(
             None,
             TurnItemKind::SystemNotice {
                 message: format!(
-                    "Stopped: the agent showed no progress{elapsed}. \
-                     Send a message to continue."
+                    "Stopped: the agent sent nothing{elapsed} while no tool, approval or \
+                     background work was open, so the connection to its model was probably \
+                     lost. Send a message to continue."
                 ),
                 task_settlement: None,
             },
@@ -3852,10 +3831,11 @@ async fn pump_inner(
         tokio::pin!(changed);
         changed.as_mut().enable();
         let due = {
-            let st = live.lock();
+            let mut st = live.lock();
             if st.proc.as_ref().map(|p| p.epoch) != Some(epoch) {
                 return; // closed or superseded
             }
+            silence::look(inner, live, &mut st);
             let sideband_iv = st
                 .proc
                 .as_ref()
@@ -3875,7 +3855,7 @@ async fn pump_inner(
             }
             let held = st.held_deadline(window);
             let settle = idle_settle_deadline(&st, &inner.config);
-            let stall = stall_deadline(&st, &inner.config);
+            let stall = silence::due(&st, &inner.config);
             held.into_iter()
                 .chain(settle)
                 .chain(stall)
@@ -3918,6 +3898,7 @@ async fn pump_inner(
                     }
                     continue;
                 }
+                silence::tell(inner, live, &mut st, Instant::now());
                 if mark_stalled(&mut st, &inner.config, Instant::now()) {
                     tracing::warn!(session = %st.session.id, "runtime turn stalled; stopping it");
                     drop(st);

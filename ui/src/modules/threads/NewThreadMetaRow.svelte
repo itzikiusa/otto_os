@@ -11,6 +11,8 @@
   interface Props {
     repo: Repo | null;
     cleanCwd: string;
+    /** What the person chose the folder by (the stage's `draftChoice`). */
+    choice: string;
     onWorktree: boolean;
     /** The chosen folder's name ("Home" for the home folder). */
     folderName: string;
@@ -37,6 +39,7 @@
   let {
     repo,
     cleanCwd,
+    choice,
     onWorktree,
     folderName,
     isHome,
@@ -58,8 +61,8 @@
 
   // A folder switch can reuse this button while refs are still loading.
   function menuOwner(): () => boolean {
-    const id = repo?.id, path = cleanCwd, choice = newWorktree;
-    return () => repo?.id === id && cleanCwd === path && newWorktree === choice;
+    const id = repo?.id, at = choice, wt = newWorktree;
+    return () => repo?.id === id && choice === at && newWorktree === wt;
   }
 </script>
 

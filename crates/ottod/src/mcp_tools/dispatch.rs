@@ -1238,7 +1238,7 @@ async fn run_api_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<(Value, Opt
                     "api_run_automation",
                     &json!({"workspace_id": ctx.workspace_id.clone(),
                             "automation_id": automation_id}),
-                    Duration::from_secs(180),
+                    otto_core::mcp_budgets::NO_CALL_LIMIT,
                 )
                 .await?,
             ))
@@ -1363,7 +1363,11 @@ async fn run_data_tool(
             // POSTs to the read-only-enforced endpoint: any write/DDL is refused
             // server-side (see otto-dbviewer `run_read_only`) before a driver runs.
             let raw = ctx
-                .post_json(&format!("/connections/{}/db/mcp-query", seg(&conn)), &body)
+                .post_json_within(
+                    &format!("/connections/{}/db/mcp-query", seg(&conn)),
+                    &body,
+                    otto_core::mcp_budgets::NO_CALL_LIMIT,
+                )
                 .await?;
             Ok(finalize(json!({ "connection_id": conn, "result": raw })))
         }
@@ -1711,13 +1715,14 @@ async fn run_browser_tool(
                 );
             };
             let url = arg_str(args, "url")?;
-            // A whole agent turn: CALL_TIMEOUT would drop the request (and
-            // so kill the summarizing agent) mid-turn.
+            // A whole agent turn: a limit would drop the request (and so kill
+            // the summarizing agent) mid-turn. A person's Stop, or this
+            // caller going away, still ends it.
             let raw = ctx
                 .post_json_within(
                     &format!("/workspaces/{}/browser/summarize", seg(ws)),
                     &json!({ "url": url }),
-                    SUMMARIZE_CALL_TIMEOUT,
+                    otto_core::mcp_budgets::NO_CALL_LIMIT,
                 )
                 .await?;
             Ok(finalize(raw))

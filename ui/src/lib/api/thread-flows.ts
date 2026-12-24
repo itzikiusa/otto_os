@@ -5,6 +5,7 @@ import { api } from './client';
 import type {
   AddFlowCheckReq,
   AnswerFlowQuestionReq,
+  AnswerFlowWaitReq,
   FlowApplyReq,
   FlowApplyResult,
   CreateFlowPresetReq,
@@ -74,6 +75,10 @@ export function directFlowRun(id: string, message: string, rethink: boolean): Pr
 }
 export function answerFlowQuestion(id: string, qid: string, req: AnswerFlowQuestionReq): Promise<ThreadFlowQuestion> {
   return api.post(`${run(id)}/questions/${enc(qid)}/answer`, req);
+}
+/** What to do about something the run waits for (`run.waits`). */
+export function answerFlowWait(id: string, waitId: string, req: AnswerFlowWaitReq): Promise<FlowRunSnapshot> {
+  return api.post(`${run(id)}/waits/${enc(waitId)}/answer`, req);
 }
 export function updateFlowTask(id: string, tid: string, req: UpdateFlowTaskReq): Promise<ThreadFlowTask> {
   return api.patch(`${run(id)}/tasks/${enc(tid)}`, req);

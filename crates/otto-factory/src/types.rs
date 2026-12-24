@@ -74,6 +74,8 @@ words!(GateKind {
     ApprovePlan = "approve_plan",
     Finding = "finding",
     CheckDecision = "check_decision",
+    Permission = "permission",
+    Wait = "wait",
     OpenPr = "open_pr",
     Resume = "resume",
     Conflict = "conflict",
@@ -310,6 +312,19 @@ pub struct CreatePrReq {
     pub body: String,
     pub draft: bool,
     pub head_guard: String,
+    /// The repository's folder in a run over several (required there).
+    #[serde(default)]
+    pub repo: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddRepositoryReq {
+    pub repo_id: Option<Id>,
+    /// Any folder on this Mac in a Git repository the person may pick.
+    pub path: Option<String>,
+    /// What to do there; the lead reads it.
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -539,11 +554,19 @@ pub struct FactoryItemDetail {
     pub thread_session_id: Option<Id>,
     pub error: Option<String>,
     pub pull_request: PullRequestReady,
+    /// One entry per repository a finished run changed.
+    pub pr_repos: Vec<FactoryPrRepo>,
     pub estimate: Option<Estimate>,
     pub stage_info: Vec<FactoryStageInfo>,
     pub gates: Vec<FactoryGate>,
     pub criteria: Vec<FactoryCriterion>,
     pub questions: Vec<FactoryQuestion>,
+    /// What its run waits for now, and what was decided about it before.
+    pub waits: Vec<otto_flows::types::FlowWait>,
+    /// How long its run should work, from its plan; it stops nothing.
+    pub expected_secs: Option<u64>,
+    /// What its agents used, per step and role.
+    pub spent: Vec<otto_flows::types::FlowSpend>,
     pub plan: FactoryPlan,
     pub changes: FactoryChanges,
     pub checks: Vec<FactoryCheck>,
@@ -653,6 +676,8 @@ pub struct PreviewLimits {
     pub verify_fix_rounds: u32,
     pub run_budget_secs: Option<u64>,
     pub run_budget_tokens: Option<u64>,
+    /// How long it is expected to work, without a time budget.
+    pub expected_secs: Option<u64>,
     pub max_total_tokens: Option<u64>,
     /// Why fewer agents work at once than the settings ask for.
     pub reasons: Vec<String>,
@@ -776,6 +801,17 @@ pub struct RoleInFlow {
 pub struct PullRequestReady {
     pub can_open: bool,
     pub reason: Option<String>,
+}
+
+/// A repository the item's run changed, and its pull request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactoryPrRepo {
+    /// Its folder in the run; empty when the run worked inside it.
+    pub repo: String,
+    pub name: String,
+    pub can_open: bool,
+    pub reason: Option<String>,
+    pub pr: Option<FactoryPrRef>,
 }
 
 /// A flow run no Factory item stands for.

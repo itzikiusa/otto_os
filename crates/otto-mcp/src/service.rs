@@ -766,6 +766,8 @@ impl McpService {
                     .set_health(&server.id, "healthy", Some(latency), None)
                     .await?;
             }
+            // Every session has a call on it: its last known state stays.
+            Err(e) if e == crate::client::BUSY => {}
             Err(e) => {
                 let err = if oauth_state::is_unauthorized(&e) {
                     format!(
@@ -834,6 +836,10 @@ impl McpService {
                             Ok(()) => Ok(()),
                             Err(_) => client.list_tools().await.map(|_| ()),
                         };
+                        // Every session has a call on it: nothing to judge.
+                        if matches!(&res, Err(e) if e == crate::client::BUSY) {
+                            return;
+                        }
                         let latency = start.elapsed().as_millis() as i64;
                         let _ = svc.record_health(&s, res, Some(latency)).await;
                     }

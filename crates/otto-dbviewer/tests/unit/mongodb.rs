@@ -110,13 +110,13 @@ fn script_output_is_bounded_while_streaming() {
 }
 
 /// A script honours the tab timeout (it used to run for up to 30 minutes
-/// whatever the tab said); 0 / unset keeps the generous default.
+/// whatever the tab said); unset keeps the generous default, 0 is no limit.
 #[test]
 fn script_timeout_honours_the_tab_timeout() {
     use std::time::Duration;
     let default = Duration::from_secs(30 * 60);
     assert_eq!(script_timeout(None, default), default);
-    assert_eq!(script_timeout(Some(0), default), default);
+    assert!(script_timeout(Some(0), default) > Duration::from_secs(24 * 3600));
     assert_eq!(
         script_timeout(Some(90_000), default),
         Duration::from_secs(90)

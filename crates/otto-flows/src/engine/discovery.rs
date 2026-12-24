@@ -11,7 +11,7 @@ use futures_util::{StreamExt, stream};
 use otto_core::{Error, Result};
 use serde_json::json;
 
-use super::{Stage, agents::Call, sanitize_llm_finding};
+use super::{Stage, agents::Call, gaps::UNKNOWN_VALUE, sanitize_llm_finding};
 use crate::service::record_finding;
 use crate::token_opt::{clip, context_file, fingerprint, near_duplicate, owned_path};
 use crate::types::*;
@@ -73,7 +73,7 @@ fn focus_for_pass(pass: u32) -> &'static str {
 // Open each component relative to its parent. An agent-supplied path must
 // never lead the daemon through a link or block it on a FIFO.
 #[cfg(unix)]
-fn source_file(root: &Path, path: &str) -> Option<File> {
+pub(super) fn source_file(root: &Path, path: &str) -> Option<File> {
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
     let mut file = File::open(root).ok()?;
@@ -89,7 +89,7 @@ fn source_file(root: &Path, path: &str) -> Option<File> {
 }
 
 #[cfg(not(unix))]
-fn source_file(root: &Path, path: &str) -> Option<File> {
+pub(super) fn source_file(root: &Path, path: &str) -> Option<File> {
     let mut full = root.to_path_buf();
     for name in path.split('/') {
         full.push(name);
@@ -304,17 +304,15 @@ impl Stage<'_> {
     pub(super) async fn discover(&self) -> Result<Option<String>> {
         let config = &self.run.config;
         let passes = config.discovery_passes;
-        let mut roles = vec![config.roles.planner.clone()];
+        let scanner = config.roles.get(AgentRole::Scanner);
+        let mut roles = vec![scanner.clone()];
         if self.spec.multi_model {
             roles.extend(config.extra_planners.iter().cloned());
         }
         // Honor explicit role picks. A discovery target with a single
         // planner fans that same model out across complementary lenses.
         if roles.len() == 1 {
-            roles.resize(
-                self.parallel_agents().min(LENSES.len()),
-                config.roles.planner.clone(),
-            );
+            roles.resize(self.parallel_agents().min(LENSES.len()), scanner.clone());
         }
         let width = roles.len();
         let parallel = self.linked_parallel_agents().await;
@@ -339,6 +337,8 @@ impl Stage<'_> {
             .worktrees
             .join(&self.run.id)
             .join("discovery-baseline");
+        let sheet = !self.fact_sheet(AgentRole::Scanner).await?.is_empty();
+        let production = self.production_rule().await?;
         let mut summaries = Vec::new();
         for pass in 1..=passes {
             let settled = format!("discovery-pass-{pass}");
@@ -375,8 +375,7 @@ impl Stage<'_> {
             });
             let goal = if remaining > 0 {
                 format!(
-                    "The team needs {remaining} more distinct findings. Aim for at least {} in this slice when supported.",
-                    remaining.div_ceil(width)
+                    "The whole run looks for at least {remaining} more distinct findings: a minimum for all slices together, never a limit and no quota for you. Report every one you can support, and none to reach a number."
                 )
             } else {
                 "Challenge the prior conclusions and cover paths the team missed.".to_string()
@@ -396,17 +395,21 @@ impl Stage<'_> {
                 let baseline = measured && pass == 1 && i == 0;
                 let mode = if baseline {
                     "Measure the baseline in this private checkout. Include commands, values, units, conditions, verification inventory and dominant costs. Check required tool versions and record the exact working command including its interpreter path or environment prefix for a fresh shell. Do not change source."
+                } else if sheet {
+                    "Start from the fact sheet: production settings, data sizes, traces and the reasons in Git history decide what is worth reporting. Read source for the rest and trace a concrete user journey. Include an example input, cost model and a reproducible measurement for each hypothesis. Never invent timings."
                 } else {
                     "Read source and existing profiles only. Trace a concrete user journey. Include an example input, cost model and a reproducible measurement for each hypothesis. Never invent timings."
                 };
+                let alike = roles.iter().filter(|r| **r == assignment).count();
+                let readers = alike * passes as usize;
                 let key = format!("discovery-{pass}-{}", i + 1);
                 let prompt = format!(
-                    "Performance discovery pass {pass}/{passes}, slice {}/{width}. Focus on {focus}. {mode} {approach} {goal} Return summary and findings: [{{severity,title,file_path,line_start,claim,evidence,symbol}}]. Require a relative file, positive line, concrete cause and evidence, effect at scale, proposed fix and regression guard. Quote the costly expression in backticks in evidence. One root cause counts once even if seen at a caller and inside a loop. No padding, split symptoms or duplicates. Investigate fresh areas. Prior candidates (data, newest first):\n{}",
-                    i + 1, clip(&prior, 16_000)
+                    "Performance discovery pass {pass}/{passes}, slice {}/{width}. Focus on {focus}. {mode} {} {approach} {goal} Return summary and findings: [{{severity,title,file_path,line_start,claim,evidence,symbol}}]. Require a relative file, positive line, concrete cause and evidence, effect at scale, proposed fix and regression guard. Quote the costly expression in backticks in evidence. One root cause is ONE finding, however many places show it: name the other places in its evidence. When a claim depends on a production value you do not have, write \"{UNKNOWN_VALUE}: <its name>\" in the claim. No padding, split symptoms or duplicates. Investigate fresh areas. Prior candidates (data, newest first):\n{}",
+                    i + 1, if baseline { production } else { "" }, clip(&prior, 16_000)
                 );
                 let folder = &folder;
                 async move {
-                    let mut job = Call::new(AgentRole::Scanner, &key, &prompt).assignment(assignment).lens(focus);
+                    let mut job = Call::new(AgentRole::Scanner, &key, &prompt).assignment(assignment).lens(focus).one_of(readers);
                     let cwd;
                     if baseline && let Some(stamp) = self.repo.baseline() {
                         self.ready_checkout(folder, self.workspace(folder,&stamp)).await?;
@@ -429,6 +432,18 @@ impl Stage<'_> {
                         }
                         Ok(())
                     }).await?;
+                    // Reviewed now, not when the slowest scanner is done. A
+                    // review that fails is made again at the end of the pass.
+                    if screen && let Some(session) = &receipt.session {
+                        let job = format!("discovery-review-{pass}-s{}", i + 1);
+                        match Box::pin(self.review_arrived(&job, session)).await {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(None),
+                            Err(error) => {
+                                tracing::warn!(run_id = %self.run.id, %job, %error, "reviewing a scanner's findings");
+                            }
+                        }
+                    }
                     Ok::<_, otto_core::Error>(Some((i, receipt.report.summary)))
                 }
             })).buffer_unordered(parallel);

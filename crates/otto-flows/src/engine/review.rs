@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use otto_core::{Error, Id, Result};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     GateCheck, QuestionDraft, Stage, TaskDraft, Verification, agents::Call, at,
@@ -260,6 +261,9 @@ impl Stage<'_> {
             "Review the integrated repository and the user's requested scope.".to_string();
         let mut saved = 0;
         let mut review_tree = None;
+        // The lenses judged these very files in the round before: there is
+        // nothing new to read, only the open findings to verify again.
+        let mut unchanged = false;
         // Delta re-reviews need Git trees; outside a checkout every round is a full review.
         let delta_only =
             self.run.config.delta_only_rereviews && round > 1 && !self.repo.repos.is_empty();
@@ -291,12 +295,15 @@ impl Stage<'_> {
                             "the preceding review has no source checkpoint for delta review".into(),
                         )
                     })?;
+                unchanged = prior == current;
                 let (prior, now) = (split_stamp(prior), split_stamp(&current));
                 let mut scopes = Vec::new();
                 for (rel, repo) in &self.repo.repos {
-                    let (Some(prior), Some(now)) = (prior.get(rel), now.get(rel)) else {
+                    let Some(now) = now.get(rel) else {
                         continue;
                     };
+                    // One that joined since is new from its first commit on.
+                    let prior = prior.get(rel).unwrap_or(&repo.baseline);
                     let (part, part_saved) =
                         delta_review(&at(folder, rel), prior, now, &repo.baseline).await?;
                     saved += part_saved;
@@ -373,15 +380,21 @@ impl Stage<'_> {
                 Ok(())
             })
             .await?;
-        let lens_count = self.run.config.review_lenses.len() as u64;
-        let mut receipts = stream::iter(self.run.config.review_lenses.clone().into_iter().map(|lens| {
+        let lenses = if unchanged {
+            Vec::new()
+        } else {
+            self.run.config.review_lenses.clone()
+        };
+        let readers = if delta_only { 0 } else { lenses.len() };
+        let lens_count = lenses.len() as u64;
+        let mut receipts = stream::iter(lenses.into_iter().map(|lens| {
             let scope = &scope;
             async move {
                 let prompt = format!(
                     "Review only the {lens} lens. {scope}\nReturn findings: [{{severity, title, file_path, line_start, symbol, claim, evidence, lens}}].                      Severity is blocker, major, minor or note. Include concrete evidence or return an empty array.                      Also return score (0 to 10, one decimal: your judgement of the change through this lens, 10 = nothing to fix) and score_note (one line).",
                 );
                 let key = format!("lens-{round}-{lens}");
-                self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only)).await
+                self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only).one_of(readers)).await
                     .map(|receipt| (lens, receipt))
             }
         })).buffer_unordered(self.linked_parallel_agents().await).collect::<Vec<_>>().await
@@ -444,10 +457,25 @@ impl Stage<'_> {
         Ok(true)
     }
 
+    /// Independently review what is open. What a verdict reopened is judged
+    /// right after, once.
     pub(super) async fn verify(&self, round: u32, key: &str) -> Result<bool> {
-        let snap = self.service.store.snapshot(&self.run.id).await?;
+        Ok(match self.verify_open(round, key, false).await? {
+            Some(true) => self.verify_open(round, key, true).await?.is_some(),
+            done => done.is_some(),
+        })
+    }
+
+    /// Whether a verdict reopened a finding; `None` = the run stopped.
+    /// `again`: only what nobody judged yet.
+    async fn verify_open(&self, round: u32, key: &str, again: bool) -> Result<Option<bool>> {
         let hardening_review = self.spec.key == "verify_audit";
         let baseline = self.spec.kind == StepKind::Scan && self.spec.key == "perf_scan";
+        // Fixes of a round that a plan change cut short were built since.
+        if !baseline && !self.record_fixed(round).await? {
+            return Ok(None);
+        }
+        let snap = self.service.store.snapshot(&self.run.id).await?;
         let integrated = !baseline
             && !snap.run.config.read_only
             && round == 1
@@ -457,6 +485,9 @@ impl Stage<'_> {
             .into_iter()
             .filter(|f| {
                 let discovery = f.lens == super::discovery::CANDIDATE;
+                if again && f.status != FindingStatus::Unverified {
+                    return false;
+                }
                 if baseline {
                     return discovery
                         && f.duplicate_of.is_none()
@@ -473,68 +504,8 @@ impl Stage<'_> {
             .collect();
         let batches: Vec<_> = candidates.chunks(12).map(<[_]>::to_vec).collect();
         let review = |(chunk, findings): (usize, Vec<ThreadFlowFinding>)| async move {
-            let base_prompt = format!(
-                "Independently validate each claim against the implementation. Return verifications: [{{id,status,note}}]. \
-                 For unverified claims use verified for a real issue or refuted for a false claim. \
-                 For fixed or previously verified claims use reverified only if the issue is now resolved, or verified if it still stands. \
-                 {}Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
-                if baseline {
-                    "Count independent causes only. If a second claim in this batch describes the same operation and the same fix, refute its independence and identify the original id in the note. Different costs in the same function may both be real. "
-                } else {
-                    ""
-                },
-                if self.run.config.security.is_some() {
-                    super::pentest::TRIAGE
-                } else {
-                    ""
-                },
-                json!(findings),
-            );
-            // Reuse the receipt only for the same batch and input states.
-            use sha2::{Digest, Sha256};
-            let batch = Sha256::digest(serde_json::to_vec(&findings)?);
-            let batch: String = batch.iter().map(|byte| format!("{byte:02x}")).collect();
-            let base_job = format!("{key}-{chunk}-{batch}");
-            let mut repair_err: Option<String> = None;
-            for attempt in 0..2 {
-                let job = if attempt == 0 {
-                    base_job.clone()
-                } else {
-                    format!("{base_job}-repair")
-                };
-                let prompt = if let Some(err) = repair_err.as_deref() {
-                    format!(
-                        "{base_prompt}\n\nVALIDATION CORRECTION: Your previous verification response was rejected ({err}). Return EVERY listed finding id exactly once with a valid status and non-empty code evidence in `note`."
-                    )
-                } else {
-                    base_prompt.clone()
-                };
-                let Some(receipt) = self
-                    .call(Call::new(AgentRole::Skeptic, &job, &prompt).delta(
-                        round > 1
-                            && self.run.config.delta_only_rereviews
-                            && !self.repo.repos.is_empty(),
-                    ))
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                if let Some(reason) = super::pentest::declined_reason(&receipt.report) {
-                    return Err(Error::Upstream(format!("declined: {reason}")));
-                }
-                match validate_verifications(&findings, receipt.report.verifications) {
-                    Ok(validated) => return Ok(Some((findings, validated))),
-                    Err(err) => {
-                        self.mark(&job, serde_json::Value::Null).await?;
-                        if attempt == 0 {
-                            repair_err = Some(err.public_message());
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            unreachable!()
+            let job = format!("{key}-{chunk}");
+            self.review_batch(round, &job, findings, baseline).await
         };
         let width = self.linked_parallel_agents().await;
         let jobs = batches.into_iter().enumerate().map(review);
@@ -543,13 +514,17 @@ impl Stage<'_> {
             // it now updates the live count and removes it from the retry
             // set even if a later reviewer is interrupted. Review of the
             // integrated tree still commits a whole round together.
+            let reopened = &AtomicBool::new(false);
             let pending = jobs.map(|job| async move {
                 let Some(batch) = job.await? else {
                     return Ok(false);
                 };
-                self.publish_verifications(vec![batch], false).await
+                let done = self.publish_verifications(vec![batch], false).await?;
+                reopened.fetch_or(done == Some(true), Ordering::Relaxed);
+                Ok(done.is_some())
             });
-            return super::scheduling::run(pending, width).await;
+            let done = super::scheduling::run(pending, width).await?;
+            return Ok(done.then(|| reopened.load(Ordering::Relaxed)));
         }
         let results = stream::iter(jobs)
             .buffer_unordered(width)
@@ -558,27 +533,166 @@ impl Stage<'_> {
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
         let Some(results) = results.into_iter().collect::<Option<Vec<_>>>() else {
-            return Ok(false);
+            return Ok(None);
         };
         self.publish_verifications(results, integrated).await
     }
 
+    /// Independently review what scanner `session` found in the performance
+    /// scan, while the others still scan. Whatever stays unverified is left to
+    /// the review that ends the pass.
+    pub(super) async fn review_arrived(&self, key: &str, session: &Id) -> Result<bool> {
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let mut found = snap.findings;
+        found.retain(|f| {
+            f.lens == super::discovery::CANDIDATE
+                && f.duplicate_of.is_none()
+                && f.status == FindingStatus::Unverified
+                && f.reviewer_session_id.as_ref() == Some(session)
+        });
+        for (chunk, findings) in found.chunks(12).enumerate() {
+            let job = format!("{key}-{chunk}");
+            let Some(batch) = self.review_batch(1, &job, findings.to_vec(), true).await? else {
+                return Ok(false);
+            };
+            let done = self.publish_verifications(vec![batch], false).await?;
+            if done.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// One independent review of `findings`, asked again once when its answer
+    /// cannot be used. `baseline`: claims about the code before any change.
+    async fn review_batch(
+        &self,
+        round: u32,
+        key: &str,
+        findings: Vec<ThreadFlowFinding>,
+        baseline: bool,
+    ) -> Result<Option<ReviewedBatch>> {
+        let base_prompt = format!(
+            "Independently validate each claim against the implementation. Return verifications: [{{id,status,note}}]. \
+             For unverified claims use verified for a real issue or refuted for a false claim. \
+             For fixed or previously verified claims use reverified only if the issue is now resolved, or verified if it still stands. \
+             Before you confirm that work is useless, repeated or can go, establish why the code does it: the fact sheet, Git history where you can read it, comments and tests. Name the reason in the note; a claim that a stated reason still justifies is refuted, and when you find no reason write \"no reason found\" and where you looked. \
+             {}Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
+            if baseline {
+                let earlier = self.earlier_leads(&findings).await?;
+                format!(
+                    "Count independent causes only. If a claim has the same root cause and the same fix as an earlier one, in this batch or in the list of earlier ones, return status refuted with duplicate_of: the earlier one's id. Different costs in the same function may both be real. Earlier ones (data): {earlier}\n"
+                )
+            } else {
+                String::new()
+            },
+            if self.run.config.security.is_some() {
+                super::pentest::TRIAGE
+            } else {
+                ""
+            },
+            json!(findings.iter().map(to_judge).collect::<Vec<_>>()),
+        );
+        // Reuse the receipt only for the same batch and input states.
+        use sha2::{Digest, Sha256};
+        let batch = Sha256::digest(serde_json::to_vec(&findings)?);
+        let batch: String = batch.iter().map(|byte| format!("{byte:02x}")).collect();
+        let base_job = format!("{key}-{batch}");
+        let mut repair_err: Option<String> = None;
+        for attempt in 0..2 {
+            let job = if attempt == 0 {
+                base_job.clone()
+            } else {
+                format!("{base_job}-repair")
+            };
+            let prompt = if let Some(err) = repair_err.as_deref() {
+                format!(
+                    "{base_prompt}\n\nVALIDATION CORRECTION: Your previous verification response was rejected ({err}). Return EVERY listed finding id exactly once with a valid status and non-empty code evidence in `note`."
+                )
+            } else {
+                base_prompt.clone()
+            };
+            let Some(receipt) = self
+                .call(
+                    Call::new(AgentRole::Skeptic, &job, &prompt)
+                        .one_of(1)
+                        .delta(
+                            round > 1
+                                && self.run.config.delta_only_rereviews
+                                && !self.repo.repos.is_empty(),
+                        ),
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            if let Some(reason) = super::pentest::declined_reason(&receipt.report) {
+                return Err(Error::Upstream(format!("declined: {reason}")));
+            }
+            match validate_verifications(&findings, receipt.report.verifications) {
+                Ok(validated) => return Ok(Some((findings, validated))),
+                Err(err) => {
+                    self.mark(&job, serde_json::Value::Null).await?;
+                    if attempt == 0 {
+                        repair_err = Some(err.public_message());
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    /// The candidates recorded before `findings` that still count, for the
+    /// reviewer to see one root cause reported twice.
+    async fn earlier_leads(&self, findings: &[ThreadFlowFinding]) -> Result<String> {
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let rows: Vec<_> = (snap.findings.iter())
+            .take_while(|f| findings.iter().all(|own| own.id != f.id))
+            .filter(|f| f.duplicate_of.is_none() && f.status != FindingStatus::Refuted)
+            .map(|f| json!({"id": f.id, "title": clip(&f.title, 120), "file": f.file_path, "line": f.line_start}))
+            .collect();
+        // The newest are the likeliest to be told twice.
+        let mut kept = rows.len();
+        let text = |kept: usize| json!(rows[rows.len() - kept..]).to_string();
+        while text(kept).len() > 12_000 {
+            kept = kept * 3 / 4;
+        }
+        Ok(text(kept))
+    }
+
+    /// Record the verdicts; whether one reopened a finding, `None` = the run
+    /// stopped.
     async fn publish_verifications(
         &self,
         results: Vec<ReviewedBatch>,
         integrated: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         self.service
             .store
             .change(&self.run.id, |snap, _| {
                 if !self.live(snap) {
-                    return Ok(false);
+                    return Ok(None);
                 }
+                let mut reopened = false;
                 for (findings, mut verified) in results {
                     for original in findings {
                         let Some(v) = verified.remove(&original.id) else {
                             continue;
                         };
+                        if let Some(first) = v.duplicate_of.as_ref()
+                            && original.lens == super::discovery::CANDIDATE
+                            && v.status == FindingStatus::Refuted
+                        {
+                            merge(&mut snap.findings, &original.id, first, v.note);
+                            // Refuted meanwhile, it takes nothing: this one is
+                            // looked at on its own.
+                            reopened |= (snap.findings.iter())
+                                .any(|f| f.id == *first && f.status == FindingStatus::Refuted);
+                            continue;
+                        }
+                        let mut refuted = false;
                         if let Some(f) = snap
                             .findings
                             .iter_mut()
@@ -605,16 +719,18 @@ impl Stage<'_> {
                                 f.status = status;
                                 f.verdict = Some(verdict);
                             }
+                            refuted = f.status == FindingStatus::Refuted;
                         }
+                        reopened |= refuted && reopen(&mut snap.findings, &original.id);
                     }
                 }
-                Ok(true)
+                Ok(Some(reopened))
             })
             .await
     }
 
     pub(super) async fn fix_loop(&self) -> Result<Option<String>> {
-        let start = if let Some(value) = self.prior("fix-start-round").await? {
+        let start = if let Some(value) = self.kept("fix-start-round").await? {
             serde_json::from_value(value)?
         } else {
             let round = self
@@ -629,7 +745,7 @@ impl Stage<'_> {
         };
         // Resume after the last finished iteration instead of replaying
         // earlier rounds (and their verifications) from the start round.
-        let (mut round, mut finished): (u32, u32) = match self.prior("fix-progress").await? {
+        let (mut round, mut finished): (u32, u32) = match self.kept("fix-progress").await? {
             Some(value) => serde_json::from_value(value)?,
             None => (start, 0),
         };
@@ -641,6 +757,9 @@ impl Stage<'_> {
         // unverified (the loop's own re-review still verifies the result).
         let unverified = self.skipped_before(&prior_steps, StepKind::VerifyFindings);
         if finished == 0 {
+            if !self.record_fixed(round).await? {
+                return Ok(None);
+            }
             // A skipped review or verification step stays skipped here too.
             let has_review = self.skipped_before(&prior_steps, StepKind::FullReview)
                 || self
@@ -672,6 +791,9 @@ impl Stage<'_> {
         let iterations = self.run.config.review_fix_iterations;
         let (mut more, mut minor_fixed) = (false, false);
         let why = loop {
+            if super::plan_change::open(&self.service.store.run(&self.run.id).await?) {
+                return Ok(None);
+            }
             // Kept per round: the fix marks the findings, so a resumed round
             // would read as minor-only and skip its delta review.
             let serious = match self.prior(&format!("fix-serious-{round}")).await? {
@@ -731,7 +853,7 @@ impl Stage<'_> {
     /// A confirmed blocker or major finding still standing after `round`:
     /// verified by the skeptic, or reported when there is no skeptic step.
     async fn serious(&self, round: u32, unverified: bool) -> Result<bool> {
-        let known = self.known_issues().await?;
+        let known = self.settled().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
         Ok((snap.findings.iter()).any(|f| f.round <= round && standing(f, unverified, &known)))
     }
@@ -758,6 +880,10 @@ impl Stage<'_> {
             .filter(|t| tasks.contains(&t.id))
             .collect();
         if !Box::pin(self.fix_batch(tasks, false)).await? || !self.record_fixed(round).await? {
+            return Ok(None);
+        }
+        // The lead decides what a fixer asked for before the next review.
+        if super::plan_change::open(&self.service.store.run(&self.run.id).await?) {
             return Ok(None);
         }
         // Minor fixes only: the closing checklist verification covers them.
@@ -790,7 +916,7 @@ impl Stage<'_> {
         which: impl Fn(&ThreadFlowCheck) -> bool + Send + Sync,
         review: bool,
     ) -> Result<bool> {
-        if self.prior(key).await?.is_none() {
+        if self.kept(key).await?.is_none() {
             let fresh = self.run.config.verify_fix_rounds;
             self.service
                 .store
@@ -823,7 +949,7 @@ impl Stage<'_> {
         let asked: Vec<(Id, Id)> = match self.prior(&key).await? {
             Some(value) => serde_json::from_value(value)?,
             None => {
-                let known = self.known_issues().await?;
+                let known = self.settled().await?;
                 let asked: Vec<(Id, Id)> = self
                     .service
                     .store
@@ -954,7 +1080,7 @@ impl Stage<'_> {
         if let Some(prior) = self.prior(&key).await? {
             return Ok(serde_json::from_value(prior)?);
         }
-        let known = self.known_issues().await?;
+        let known = self.settled().await?;
         self.service
             .store
             .change(&self.run.id, |snap, out| {
@@ -1100,6 +1226,79 @@ pub(super) fn fix_title(what: &str, area: &str) -> String {
     } else {
         clip(&format!("{what} in {area}"), 200).into()
     }
+}
+
+/// Record that candidate `id` has the root cause of `first`. Only an earlier
+/// finding that still counts takes it, so two never dismiss each other; else
+/// it stays unverified, for the review that ends the pass.
+pub(super) fn merge(findings: &mut [ThreadFlowFinding], id: &Id, first: &Id, note: String) {
+    let at = |id: &Id| findings.iter().position(|f| f.id == *id);
+    let (Some(own), Some(into)) = (at(id), at(first)) else {
+        return;
+    };
+    let kept = &findings[into];
+    if into >= own || kept.duplicate_of.is_some() || kept.status == FindingStatus::Refuted {
+        return;
+    }
+    let (severity, now) = (findings[own].severity, Utc::now());
+    let seen = also_at(&findings[own]);
+    let f = &mut findings[own];
+    f.status = FindingStatus::Deduped;
+    f.duplicate_of = Some(first.clone());
+    f.verifier_note = Some(note);
+    f.updated_at = now;
+    let kept = &mut findings[into];
+    if (severity as u8) < (kept.severity as u8) {
+        let own = json!(kept.severity);
+        kept.meta.entry(OWN_SEVERITY).or_insert(own);
+        kept.severity = severity;
+    }
+    kept.evidence.push_str(&seen);
+    kept.updated_at = now;
+}
+
+/// A finding's severity before another one merged into it raised it.
+const OWN_SEVERITY: &str = "own_severity";
+
+/// What a finding's evidence says of `f`, which was merged into it.
+fn also_at(f: &ThreadFlowFinding) -> String {
+    let line = f.line_start.unwrap_or_default();
+    format!("\nAlso at {}:{line}.", f.file_path)
+}
+
+/// `refuted` was wrong, which says nothing about what was merged into it:
+/// each of those, and what was merged into them, is open again on its own.
+pub(crate) fn reopen(findings: &mut [ThreadFlowFinding], refuted: &Id) -> bool {
+    let now = Utc::now();
+    let mut from = vec![refuted.clone()];
+    let mut reopened = false;
+    while let Some(id) = from.pop() {
+        let mut lines = Vec::new();
+        for f in (findings.iter_mut()).filter(|f| {
+            f.lens == super::discovery::CANDIDATE && f.duplicate_of.as_ref() == Some(&id)
+        }) {
+            f.status = FindingStatus::Unverified;
+            (f.duplicate_of, f.verifier_note) = (None, None);
+            f.updated_at = now;
+            lines.push(also_at(f));
+            from.push(f.id.clone());
+        }
+        let Some(kept) = findings.iter_mut().find(|f| f.id == id) else {
+            continue;
+        };
+        for line in &lines {
+            if let Some(at) = kept.evidence.rfind(line.as_str()) {
+                kept.evidence.replace_range(at..at + line.len(), "");
+            }
+        }
+        if let Some(own) = kept.meta.remove(OWN_SEVERITY)
+            && let Ok(own) = serde_json::from_value(own)
+        {
+            kept.severity = own;
+        }
+        reopened |= !lines.is_empty();
+    }
+    reopened
 }
 
 fn validate_verifications(
@@ -1722,6 +1921,21 @@ fn parse_simple_command(seg: &str) -> Option<(Vec<String>, Vec<String>)> {
     } else {
         Some((env, argv))
     }
+}
+
+/// What a reviewer needs of a finding to judge it: no bookkeeping, no empty
+/// fields.
+fn to_judge(f: &ThreadFlowFinding) -> Value {
+    let mut row = json!({
+        "id": f.id, "status": f.status, "severity": f.severity, "lens": f.lens, "title": f.title,
+        "file_path": f.file_path, "line_start": f.line_start, "symbol": f.symbol,
+        "claim": f.claim, "evidence": f.evidence, "verifier_note": f.verifier_note,
+        "verdict": f.verdict, "meta": f.meta,
+    });
+    if let Some(row) = row.as_object_mut() {
+        row.retain(|_, v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()));
+    }
+    row
 }
 
 #[cfg(test)]

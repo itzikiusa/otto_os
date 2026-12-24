@@ -22,7 +22,7 @@ mod remote;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 
 use otto_server::mcp_profiles::ToolFilter;
 
@@ -256,12 +256,12 @@ impl Ctx {
 }
 
 /// How long one `tools/call` may take: the daemon's own per-tool self-call
-/// budget (up to 180 s for an automation) plus slack. The flat 35 s cut long
+/// budget (none for a tool that is work) plus slack. The flat 35 s cut long
 /// tools off while the daemon ran on — the agent saw a failure, retried, and
 /// the tool ran twice.
 fn invoke_timeout(name: &str, args: &Value) -> Duration {
     if name == otto_mcp::code_mode::EXECUTE {
-        return otto_mcp::code_mode::TIMEOUT + Duration::from_secs(15);
+        return otto_core::mcp_budgets::NO_CALL_LIMIT;
     }
     let short = name.strip_prefix("otto.").unwrap_or(name);
     otto_server::mcp_outward::call_timeout(short, args) + Duration::from_secs(15)
@@ -367,72 +367,25 @@ pub async fn run() -> Result<(), String> {
         None => Bridge::Local(local_client(profiles)?),
     };
 
-    let stdin = tokio::io::stdin();
-    let mut reader = BufReader::new(stdin);
-    let mut stdout = tokio::io::stdout();
-    let mut buf = Vec::new();
-    loop {
-        match crate::mcp_tools::read_bounded_line(
-            &mut reader,
-            &mut buf,
-            crate::mcp_tools::MAX_LINE_BYTES,
-        )
-        .await
-        .map_err(|e| format!("read stdin: {e}"))?
-        {
-            crate::mcp_tools::BoundedLine::Eof => break,
-            crate::mcp_tools::BoundedLine::TooLong => {
-                write_line(
-                    &mut stdout,
-                    &rpc_err(
-                        Value::Null,
-                        -32700,
-                        format!(
-                            "request exceeds {} byte limit",
-                            crate::mcp_tools::MAX_LINE_BYTES
-                        ),
-                    ),
-                )
-                .await?;
-                continue;
-            }
-            crate::mcp_tools::BoundedLine::Line => {}
-        }
-        let line = match std::str::from_utf8(&buf) {
-            Ok(s) => s,
-            Err(e) => {
-                write_line(
-                    &mut stdout,
-                    &rpc_err(Value::Null, -32700, format!("parse error: {e}")),
-                )
-                .await?;
-                continue;
-            }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                write_line(
-                    &mut stdout,
-                    &rpc_err(Value::Null, -32700, format!("parse error: {e}")),
-                )
-                .await?;
-                continue;
-            }
-        };
-        let response = match &bridge {
+    crate::mcp_tools::serve_calls(
+        std::sync::Arc::new(bridge),
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        tokio::sync::mpsc::unbounded_channel(),
+        // A script that pipes its requests in still gets the answers.
+        Duration::from_secs(300),
+        |()| {},
+    )
+    .await
+}
+
+impl crate::mcp_tools::Answers for Bridge {
+    async fn answer(&self, msg: Value) -> Option<Value> {
+        match self {
             Bridge::Local(ctx) => handle(ctx, msg).await,
             Bridge::Remote(client) => client.handle(msg).await,
-        };
-        if let Some(resp) = response {
-            write_line(&mut stdout, &resp).await?;
         }
     }
-    Ok(())
 }
 
 /// The connection's profile ids from a raw `--profile` / `OTTO_MCP_PROFILE`
@@ -510,17 +463,6 @@ impl Options {
     }
 }
 
-async fn write_line(stdout: &mut tokio::io::Stdout, value: &Value) -> Result<(), String> {
-    let mut buf = serde_json::to_vec(value).map_err(|e| format!("encode: {e}"))?;
-    buf.push(b'\n');
-    stdout
-        .write_all(&buf)
-        .await
-        .map_err(|e| format!("write: {e}"))?;
-    stdout.flush().await.map_err(|e| format!("flush: {e}"))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +475,67 @@ mod tests {
             token: "t".into(),
             profiles: None,
         }
+    }
+
+    /// A long query must not keep the client's other calls waiting, and one it
+    /// gives up must end.
+    #[tokio::test]
+    async fn a_long_call_blocks_nobody_and_can_be_given_up() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        struct Gone(tokio::sync::mpsc::UnboundedSender<()>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (began, mut begun) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (ended, mut dropped) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let app = axum::Router::new().fallback(move || {
+            let (began, _gone) = (began.clone(), Gone(ended.clone()));
+            async move {
+                let _gone = _gone;
+                began.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge = Bridge::Local(Ctx {
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            ..ctx()
+        });
+        let daemon = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut client_w, server_r) = tokio::io::duplex(1 << 16);
+        let (server_w, client_r) = tokio::io::duplex(1 << 16);
+        let lines = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(crate::mcp_tools::serve_calls(
+            std::sync::Arc::new(bridge),
+            BufReader::new(server_r),
+            server_w,
+            lines,
+            Duration::from_secs(1),
+            |()| {},
+        ));
+        let query = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "otto.query_db", "arguments": {"connection_id": "c", "statement": "SELECT 1"}}});
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        let text = format!("{query}\n");
+        client_w.write_all(text.as_bytes()).await.unwrap();
+        begun.recv().await.unwrap();
+        let text = format!("{ping}\n");
+        client_w.write_all(text.as_bytes()).await.unwrap();
+        let mut replies = BufReader::new(client_r).lines();
+        let first = replies.next_line().await.unwrap().unwrap();
+        assert!(first.contains("\"id\":2"), "{first}");
+        assert!(dropped.try_recv().is_err());
+        let given_up = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 1}});
+        let text = format!("{given_up}\n");
+        client_w.write_all(text.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), dropped.recv())
+            .await
+            .expect("the daemon hears of it");
+        server.abort();
+        daemon.abort();
     }
 
     #[tokio::test]
@@ -596,9 +599,19 @@ mod tests {
     #[test]
     fn long_tools_get_their_daemon_budget() {
         let args = json!({});
-        assert!(invoke_timeout("otto.api_run_automation", &args) > Duration::from_secs(180));
-        assert!(invoke_timeout("api_run_automation", &args) > Duration::from_secs(180));
         assert!(invoke_timeout("otto.list_repos", &args) >= Duration::from_secs(30));
+        for query in [
+            "otto.query_db",
+            "query_db_readonly",
+            "otto.api_run_automation",
+            "run_flow_api_check",
+            "otto_execute",
+        ] {
+            assert!(
+                invoke_timeout(query, &args) > Duration::from_secs(24 * 3600),
+                "{query}"
+            );
+        }
     }
 
     #[tokio::test]

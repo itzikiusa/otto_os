@@ -212,3 +212,12 @@ test('incremental WS deltas keep a Thinking row under one id, so the person\u201
   const last = timelineRows(p.items, [turn('running')]).find((r) => r.kind === 'work');
   assert.equal(wl.earlierSteps(last?.kind === 'work' ? last.parts : [], none, true), 3, 'untouched, the finished steps before the live one fold');
 });
+
+test('a tool that runs without output offers Stop until it ends', () => {
+  const notice = (status: string, id = 't1:quiet:c1'): TurnItem =>
+    ({ id, turn_id: 't1', ordinal: 2, status, title: null, started_at: T0, completed_at: null, updated_at: T0, type: 'system_notice', message: 'make all has been running for 45 min, no output.' }) as TurnItem;
+  assert.equal(wl.silentTool(notice('running')), true);
+  assert.equal(wl.silentTool(notice('completed')), false);
+  assert.equal(wl.silentTool(notice('running', 't1:stalled')), false);
+  assert.equal(wl.silentTool(cmd('a:quiet:b', 0, null)), false);
+});

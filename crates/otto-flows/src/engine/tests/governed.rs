@@ -1,9 +1,11 @@
-//! A stopped run's result, recoverable stops, turn and run budgets, and the
+//! A stopped run's result, recoverable stops, the run's budget, and the
 //! question deadline, against a scripted executor with real (short) time.
+use otto_agent_protocol::OpenWork;
+
 use super::*;
 
 #[derive(Clone)]
-enum Turn {
+pub(super) enum Turn {
     Reply(Value),
     /// Work this long, then reply.
     Slow(u64, Value),
@@ -14,20 +16,25 @@ enum Turn {
 
 type Script = Box<dyn Fn(&FlowTurn, usize) -> Turn + Send + Sync>;
 
-struct Scripted {
+pub(super) struct Scripted {
     script: Script,
     calls: Mutex<usize>,
-    notes: Mutex<Vec<String>>,
-    stopped: tokio::sync::Notify,
+    pub(super) notes: Mutex<Vec<String>>,
+    pub(super) stopped: tokio::sync::Notify,
+    /// What every open turn waits for.
+    pub(super) open: Mutex<Option<OpenWork>>,
 }
 
 impl Scripted {
-    fn new(script: impl Fn(&FlowTurn, usize) -> Turn + Send + Sync + 'static) -> Arc<Self> {
+    pub(super) fn new(
+        script: impl Fn(&FlowTurn, usize) -> Turn + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             script: Box::new(script),
             calls: Mutex::new(0),
             notes: Mutex::new(Vec::new()),
             stopped: tokio::sync::Notify::new(),
+            open: Mutex::default(),
         })
     }
 }
@@ -39,6 +46,7 @@ impl FlowAgentExecutor for Scripted {
             provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
             effort: a.effort.clone(),
+            account_id: a.account_id.clone(),
         })
     }
 
@@ -98,13 +106,21 @@ impl FlowAgentExecutor for Scripted {
         Ok(())
     }
 
+    async fn open_work(&self, _id: &Id) -> (Option<u32>, Option<OpenWork>) {
+        (None, self.open.lock().unwrap().clone())
+    }
+
     async fn notify_thread(&self, _id: &Id, message: &str) {
         self.notes.lock().unwrap().push(message.into());
     }
 }
 
 /// Wait for any of `statuses` (terminal ones included).
-async fn settled(svc: &FlowsService, id: &Id, statuses: &[RunStatus]) -> FlowRunSnapshot {
+pub(super) async fn settled(
+    svc: &FlowsService,
+    id: &Id,
+    statuses: &[RunStatus],
+) -> FlowRunSnapshot {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let snap = svc.snapshot(id).await.unwrap();
@@ -118,7 +134,7 @@ async fn settled(svc: &FlowsService, id: &Id, statuses: &[RunStatus]) -> FlowRun
     .expect("expected flow state")
 }
 
-async fn start(
+pub(super) async fn start(
     svc: &Arc<FlowsService>,
     fs: &tempfile::TempDir,
     steps: Vec<FlowStepSpec>,
@@ -322,70 +338,6 @@ async fn a_question_that_waives_a_check_waits_for_the_person() {
 }
 
 #[tokio::test]
-async fn a_long_turn_is_told_to_wrap_up_then_to_stop() {
-    let exec = Scripted::new(|_, _| Turn::Slow(1_300, json!({"summary":"planned"})));
-    let (svc, _, fs) = setup(exec.clone()).await;
-    let id = start(
-        &svc,
-        &fs,
-        vec![step("plan", StepKind::Plan)],
-        json!({"turn_budgets": {"planner": 1}}),
-    )
-    .await;
-    let done = until(&svc, &id, RunStatus::Completed).await;
-    let notes = exec.notes.lock().unwrap().clone();
-    assert!(notes.iter().any(|n| n.contains("80%")), "{notes:?}");
-    assert!(notes.iter().any(|n| n.contains("Stop now")), "{notes:?}");
-    assert_eq!(done.run.metrics.budget_exhausted_agents.len(), 1);
-}
-
-#[tokio::test]
-async fn an_overrunning_plan_reviewer_is_cut_and_the_plan_proceeds() {
-    let exec = Scripted::new(|t, _| match t.role {
-        AgentRole::PlanReviewer => Turn::UntilStopped,
-        _ => Turn::Reply(json!({"summary":"ok"})),
-    });
-    let (svc, _, fs) = setup(exec).await;
-    let id = start(
-        &svc,
-        &fs,
-        vec![
-            step("plan", StepKind::Plan),
-            step("plan_review", StepKind::PlanReview),
-            step("final", StepKind::FinalSummary),
-        ],
-        json!({"turn_budgets": {"plan_reviewer": 1}}),
-    )
-    .await;
-    let done = settled(
-        &svc,
-        &id,
-        &[RunStatus::Completed, RunStatus::Failed, RunStatus::Paused],
-    )
-    .await;
-    assert_eq!(
-        done.run.status,
-        RunStatus::Completed,
-        "{:?}",
-        done.run.error_message
-    );
-    let review = done
-        .steps
-        .iter()
-        .find(|s| s.step_key == "plan_review")
-        .unwrap();
-    assert!(
-        review
-            .output_summary
-            .as_deref()
-            .unwrap()
-            .contains("plan proceeds without it"),
-        "{:?}",
-        review.output_summary
-    );
-}
-
-#[tokio::test]
 async fn the_run_budget_parks_the_run_with_its_result() {
     let exec = Scripted::new(|_, _| Turn::Slow(4_000, json!({"summary":"late"})));
     let (svc, _, fs) = setup(exec).await;
@@ -558,27 +510,26 @@ fn questions_that_weaken_checks_or_reach_outward_wait_for_the_person() {
 fn depth_defaults_and_quick_shape() {
     use crate::presets::{depth_defaults, shape_for_depth};
     let standard = depth_defaults(FlowDepth::Standard);
-    assert_eq!(
-        (
-            standard.planner,
-            standard.plan_reviewer,
-            standard.builder,
-            standard.verifier,
-            standard.reviewer,
-            standard.summary
-        ),
-        (600, 300, 1200, 480, 480, 180)
-    );
-    assert_eq!(standard.run_secs, 3 * 3600);
+    assert_eq!(standard.expected_secs, 3 * 3600);
     let quick = depth_defaults(FlowDepth::Quick);
-    assert_eq!(quick.plan_reviewer, 0);
     assert!(quick.checks_per_task < standard.checks_per_task);
     let mut config = crate::presets::builtins()
         .into_iter()
         .find(|p| p.id == "feature-implementation")
         .unwrap()
         .config;
-    assert_eq!(config.turn_budget(AgentRole::Implementer), 1200);
+    assert_eq!(config.turn_expected(AgentRole::Implementer), None);
+    // Only a person sets a budget; the depth says what to expect.
+    assert_eq!(
+        (config.run_budget_secs(), config.run_budget_tokens()),
+        (0, 0)
+    );
+    assert_eq!(config.expected_secs(), Some(3 * 3600));
+    config.run_budget_secs = Some(600);
+    assert_eq!(config.expected_secs(), None);
+    config.run_budget_secs = None;
+    config.turn_budgets.builder = Some(1200);
+    assert_eq!(config.turn_expected(AgentRole::Fixer), Some(1200));
     assert_eq!(
         config.question_deadline_secs(),
         None,
@@ -608,7 +559,7 @@ fn depth_defaults_and_quick_shape() {
 }
 
 /// A verifier turn's reply passing every check it was handed.
-fn pass_all(turn: &FlowTurn) -> Value {
+pub(super) fn pass_all(turn: &FlowTurn) -> Value {
     let checks: Vec<_> = verifier_ids(&turn.prompt)
         .into_iter()
         .map(|id| json!({"id": id, "passed": true, "command": "check", "evidence": "a.txt:1 holds it"}))
@@ -702,58 +653,4 @@ async fn a_task_question_holds_only_its_task() {
     .unwrap();
     let done = until(&svc, &id, RunStatus::Completed).await;
     assert!(done.tasks.iter().all(|t| t.status == TaskStatus::Done));
-}
-
-#[tokio::test]
-async fn an_out_of_budget_builder_is_cut_keeps_its_work_and_gets_a_follow_up() {
-    let exec = Scripted::new(|turn, _| match turn.role {
-        AgentRole::Planner => Turn::Reply(json!({"checklist":[{"title":"Tests pass"}],"tasks":[
-            {"title":"A","description":"update A","owned_files":["a.txt"]}
-        ]})),
-        AgentRole::Skeptic => Turn::Reply(pass_all(turn)),
-        AgentRole::Implementer if turn.prompt.contains("ran out of its turn budget") => {
-            Turn::Reply(json!({"summary":"follow-up done"}))
-        }
-        AgentRole::Implementer => {
-            // Works past its budget: the change is on disk, the report never comes.
-            std::fs::write(turn.cwd.join("a.txt"), "partial change\n").unwrap();
-            Turn::UntilStopped
-        }
-        _ => Turn::Reply(json!({"summary":"done"})),
-    });
-    let (svc, _, fs) = setup(exec.clone()).await;
-    let repo = fs.path().join("repo");
-    fixture_repo(&repo).await;
-    let req = request(
-        &repo,
-        vec![
-            step("list", StepKind::TaskList),
-            step("implement", StepKind::Implement),
-        ],
-        json!({"turn_budgets": {"builder": 1}}),
-    );
-    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
-    let done = settled(
-        &svc,
-        &id,
-        &[RunStatus::Completed, RunStatus::Failed, RunStatus::Paused],
-    )
-    .await;
-    assert_eq!(
-        done.run.status,
-        RunStatus::Completed,
-        "{:?}",
-        done.run.error_message
-    );
-    assert_eq!(
-        landed(repo.join("a.txt")).unwrap(),
-        "partial change\n",
-        "the cut turn's work was kept and integrated on the run's branch"
-    );
-    assert_eq!(done.tasks.len(), 2, "one follow-up task");
-    assert!(done.tasks[1].title.starts_with("Follow-up: "));
-    assert_eq!(done.tasks[1].status, TaskStatus::Done);
-    assert!(!done.run.metrics.budget_exhausted_agents.is_empty());
-    let notes = exec.notes.lock().unwrap().clone();
-    assert!(notes.iter().any(|n| n.contains("80%")));
 }

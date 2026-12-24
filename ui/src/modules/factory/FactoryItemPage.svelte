@@ -28,8 +28,8 @@
   import { factory } from './factoryStore.svelte';
   import { canEditIn, READ_ONLY } from './factoryAccess';
   import { controlItem, copyItemLink, deleteItem, renameItem, resolveGate, runAction } from './factoryActions';
-  import { costLabel, costTitle, defaultView, formatDuration, isFinished, isGo, isHeld, itemWord, openGate, overLimit, queueLine, shownStages, startActions, stoppedLine, workTime, workTimeTitle, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
-  import { attemptLine, earlyResults, stageAttempt, tasksDone, whyFailed } from './factoryRun';
+  import { costLabel, costTitle, defaultView, formatDuration, isFinished, isGo, isHeld, itemWord, openGate, overLimit, queueLine, shownStages, startActions, stoppedLine, tokensLabel, tokensTitle, workTime, workTimeTitle, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
+  import { attemptLine, earlyResults, nextPrRepo, picksRepos, stageAttempt, tasksDone, whyFailed } from './factoryRun';
   import { threadFlows } from './flows/threadFlowsStore.svelte';
   import AgentsPane from './AgentsPane.svelte';
   import SpecView from './SpecView.svelte';
@@ -39,6 +39,7 @@
   import ReviewView from './ReviewView.svelte';
   import ShipView from './ShipView.svelte';
   import PrSheet from './PrSheet.svelte';
+  import AddRepositorySheet from './AddRepositorySheet.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import SetupView from './SetupView.svelte';
@@ -135,13 +136,15 @@
   /** "1 of 2", while more than one decision waits; the next one follows by itself. */
   const waiting = $derived(d?.gates.filter((g) => g.status === 'open').length ?? 0);
   let gateBusy = $state(false);
-  let prSheet = $state(false);
+  /** The open pull request sheet's repository ('' = the run's only one). */
+  let prSheet = $state<string | null>(null);
+  let addRepo = $state(false);
   async function act(a: FactoryGateAction, answer?: string): Promise<void> {
     if (!d || !gate) return;
     // Opening a pull request always goes through its preview sheet (the
     // daemon refuses it as a gate action): show what is sent, then confirm.
     if (gate.kind === 'open_pr' && a.id === 'open_pr') {
-      prSheet = true;
+      prSheet = nextPrRepo(d);
       return;
     }
     gateBusy = true;
@@ -192,6 +195,8 @@
   );
   const VIEW_NAME: Partial<Record<ItemView, string>> = { result: 'Result', setup: 'Setup', run: 'Run details' };
 
+  /** A run grows only where each repository works on its own branch: its plan may add some, or it has several. */
+  const canAddRepo = $derived(!!d?.flow_run_id && !isFinished(d.state) && !d.folder && !!d.branch && !d.config?.read_only && (picksRepos(d.config) || (run?.run.branches?.length ?? 0) > 1));
   const more = (): MenuItem[] => {
     if (!d) return [];
     const finished = isFinished(d.state);
@@ -201,6 +206,7 @@
       ...starts.map((a) => ({ label: a.label, title: a.hint, icon: ({ start: 'play', run_next: 'arrowUp', hold: 'pause', queue: 'clock', continue: 'play', resume: 'play', start_over: 'refresh' } as const)[a.id], action: () => void runAction(d, a) })),
       ...(!finished && d.state !== 'paused' && d.state !== 'queued' ? [{ label: 'Pause', icon: 'pause', action: () => void controlItem(d, 'pause') }] : []),
       ...(!finished ? [{ label: 'Stop…', icon: 'stop', danger: true, action: () => void controlItem(d, 'stop') }] : []),
+      ...(canAddRepo ? [{ label: 'Add a repository…', icon: 'plus', action: () => { addRepo = true; } } as const] : []),
       { separator: true },
       { label: 'Rename…', icon: 'edit', action: () => void renameItem(d) },
       { label: 'Copy link', icon: 'link', action: () => void copyItemLink(d.id) },
@@ -250,6 +256,8 @@
                 <div><dt>Depth</dt><dd>{DEPTH_LABEL[d.depth]}</dd></div>
                 <div><dt>Autonomy</dt><dd>{AUTONOMY_LABEL[d.autonomy]}</dd></div>
                 {#if d.active_secs}<div><dt>Working time</dt><dd title={workTimeTitle(d)}>{workTime(d)}</dd></div>{/if}
+                {#if d.expected_secs && !isFinished(d.state)}<div><dt>Expected time</dt><dd title="How long a run like this should work. It stops nothing.">{formatDuration(d.expected_secs)}</dd></div>{/if}
+                {#if tokensLabel(d.spent)}<div><dt>Tokens</dt><dd title={tokensTitle(d.spent)} data-testid="item-tokens">{tokensLabel(d.spent)}</dd></div>{/if}
                 {#if costLabel(d.cost)}<div><dt>Cost so far</dt><dd title={costTitle(d.cost)}>{costLabel(d.cost)}</dd></div>{/if}
                 {#if !canEdit}<div><dt>Your access</dt><dd title={READ_ONLY}>Read-only</dd></div>{/if}
               </dl>
@@ -292,7 +300,7 @@
             {:else if view === 'review'}
               <ReviewView item={d} {run} onfile={goFile} />
             {:else if view === 'ship'}
-              <ShipView item={d} {run} {canEdit} />
+              <ShipView item={d} {run} {canEdit} onopen={(repo) => (prSheet = repo)} />
             {:else if view === 'setup'}
               <SetupView item={d} {canEdit} />
             {:else if view === 'run' && d.flow_run_id}
@@ -306,7 +314,8 @@
   {/if}
 </div>
 
-{#if prSheet && d}<PrSheet item={d} onclose={() => (prSheet = false)} />{/if}
+{#if prSheet !== null && d}<PrSheet item={d} repo={prSheet} onclose={() => (prSheet = null)} />{/if}
+{#if addRepo && d}<AddRepositorySheet item={d} onclose={() => (addRepo = false)} />{/if}
 
 <style>
   .item-body {

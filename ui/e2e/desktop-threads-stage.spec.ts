@@ -103,6 +103,83 @@ test('the stage names the repo and shows the access before the first send; the s
   expect(body).toMatchObject({ provider: 'claude', cwd: '/Users/dev/otto', access_mode: 'approval-required' });
 });
 
+/** wsp_otto with a second repository, whose list arrives when `release` runs. */
+async function twoRepos(page: Page): Promise<() => Promise<void>> {
+  await page.addInitScript(() => {
+    let fetcher = window.fetch, open = (): void => {};
+    const released = new Promise<void>((r) => { open = r; });
+    const list = '/workspaces/wsp_otto/repos';
+    Object.assign(window, { __releaseRepos: () => open() });
+    // The mock puts its own fetch here: add the repository, then hold the list.
+    Object.defineProperty(window, 'fetch', {
+      configurable: true,
+      get: () => fetcher,
+      set: (mock: typeof fetch) => {
+        const added = mock(`/api/v1${list}`, { method: 'POST', body: JSON.stringify({ path: '/Users/dev/otto/orders-api' }) });
+        fetcher = async (input, init) => {
+          if (String(input instanceof Request ? input.url : input).endsWith(list)) await Promise.all([added, released]);
+          return mock(input, init);
+        };
+      },
+    });
+  });
+  return () => page.evaluate(() => (window as unknown as { __releaseRepos: () => void }).__releaseRepos());
+}
+const ORDERS = { id: 'rt_orders', workspace_id: 'wsp_otto', title: 'Round amounts', provider: 'claude', cwd: '/Users/dev/otto/orders-api' };
+/** An agent prints in its thread, the newest one from now on. */
+const works = (page: Page, row: { id: string } & Record<string, unknown>): Promise<void> =>
+  page.evaluate((r) => {
+    const m = (window as unknown as { __mockRuntime: Hooks }).__mockRuntime;
+    m.seed(r);
+    m.say(r.id, ['Done.']);
+  }, row);
+
+test('the folder of a new thread follows the last thread only until the page has loaded', async ({ page }) => {
+  const release = await twoRepos(page);
+  await boot(page, [ORDERS]);
+  await page.evaluate(() => { location.hash = '#/threads/new'; });
+  const folder = page.getByTestId('new-thread-stage').getByTestId('new-thread-project');
+  await expect(folder).toHaveText('otto', { timeout: 15_000 });
+  await release();
+  await expect(folder).toHaveText('orders-api');
+  // From here on an agent that prints elsewhere moves nothing.
+  await works(page, { ...ORDERS, id: 'rt_root', title: 'Refactor retries', cwd: '/Users/dev/otto', last_active_at: '2099-01-01T00:00:00Z' });
+  await page.waitForTimeout(500); // ui-guards: allow (proves that nothing moves)
+  await expect(folder).toHaveText('orders-api');
+});
+
+test('typed text and its folder stay while threads arrive and other agents print', async ({ page }) => {
+  const release = await twoRepos(page);
+  await boot(page, [ORDERS]);
+  await page.evaluate(() => { location.hash = '#/threads/new'; });
+  const stage = page.getByTestId('new-thread-stage');
+  const input = stage.getByTestId('new-thread-input');
+  const folder = stage.getByTestId('new-thread-project');
+  await expect(folder).toHaveText('otto', { timeout: 15_000 });
+  await input.fill('Rank exact matches first');
+  await release();
+  await page.waitForTimeout(500); // ui-guards: allow (proves that nothing moves)
+  await works(page, ORDERS);
+  await page.waitForTimeout(500); // ui-guards: allow (proves that nothing moves)
+  await expect(folder).toHaveText('otto');
+  await expect(input).toHaveValue('Rank exact matches first');
+
+  // A folder the person picks has its own text; the first one is kept.
+  const pick = async (name: RegExp): Promise<void> => {
+    await folder.click();
+    await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name }).click();
+  };
+  await pick(/^orders-api/);
+  await expect(folder).toHaveText('orders-api');
+  await expect(input).toHaveValue('');
+  await pick(/^otto/);
+  await expect(input).toHaveValue('Rank exact matches first');
+  await stage.getByTestId('new-thread-send-btn').click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __mockRuntime: Hooks }).__mockRuntime.creates.length)).toBe(1);
+  const body = await page.evaluate(() => (window as unknown as { __mockRuntime: Hooks }).__mockRuntime.creates[0]);
+  expect(body).toMatchObject({ cwd: '/Users/dev/otto' });
+});
+
 test('the toolbar ⋯ holds at most 9 entries and one terminal entry', async ({ page }) => {
   await boot(page, [{ id: 'rt_menu', title: 'Fix invoice rounding', provider: 'claude', last_active_at: '2026-11-12T10:09:00Z' }]);
   await page.evaluate(() => { location.hash = '#/threads/rt_menu'; });

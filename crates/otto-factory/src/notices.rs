@@ -65,6 +65,8 @@ fn need(gate: Option<GateKind>) -> &'static str {
         Some(GateKind::ApprovePlan) => "Its plan waits for your approval.",
         Some(GateKind::Finding) => "A review finding needs your decision.",
         Some(GateKind::CheckDecision) => "A check needs your decision.",
+        Some(GateKind::Permission) => "An agent needs your permission to run a command.",
+        Some(GateKind::Wait) => "Something runs long. Decide whether to keep waiting.",
         Some(GateKind::Conflict) => "Its changes conflict with others.",
         Some(GateKind::Limit) => "The provider's usage limit stopped it.",
         Some(GateKind::OpenPr) => "It is ready for a pull request.",

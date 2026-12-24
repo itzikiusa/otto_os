@@ -12,7 +12,6 @@ use std::future::Future;
 
 pub const SEARCH: &str = "otto_search";
 pub const EXECUTE: &str = "otto_execute";
-pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(540);
 
 pub fn specs() -> Vec<Value> {
     let strings = json!({"type":"array","items":{"type":"string"},"maxItems":16});
@@ -89,10 +88,13 @@ async fn discover(
 pub async fn run(host: &impl Host, name: &str, args: &Value) -> Value {
     let mut completed = Vec::new();
     let result = match name {
-        SEARCH => discover(args,host.catalog()).await.map_err(|e|json!({"error":e})),
-        EXECUTE => tokio::time::timeout(TIMEOUT,program::run(host,args,&mut completed))
-            .await.unwrap_or_else(|_| Err(json!({"error":"Timeout. An operation may still have taken effect. Check the audit log before retrying."}))),
-        _ => Err(json!({"error":"Code mode exposes only otto_search and otto_execute"}))
+        SEARCH => discover(args, host.catalog())
+            .await
+            .map_err(|e| json!({"error":e})),
+        // No limit of its own: a program is short, and every call it makes has
+        // the budget of its tool (a database query none).
+        EXECUTE => program::run(host, args, &mut completed).await,
+        _ => Err(json!({"error":"Code mode exposes only otto_search and otto_execute"})),
     };
     match result {
         Ok(data) => {

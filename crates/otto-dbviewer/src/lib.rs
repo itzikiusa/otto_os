@@ -11,6 +11,7 @@
 //! - [`http`] — the REST router (`api_router`) + [`http::DbViewerCtx`].
 
 mod access;
+pub mod bounded;
 pub mod complete;
 pub mod config;
 pub mod driver;

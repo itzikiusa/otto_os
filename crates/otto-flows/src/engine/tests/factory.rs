@@ -358,7 +358,7 @@ async fn five_passes_keep_all_hundred_candidates_through_planning_review_and_han
             let slice = slice.parse::<usize>().unwrap();
             if pass > 1 {
                 assert!(t.prompt.contains("refuted"));
-                assert!(t.prompt.contains("needs 100 more"));
+                assert!(t.prompt.contains("at least 100 more"));
                 let prior_start = (pass - 2) * 20;
                 assert!(t.prompt.contains(&format!("route{prior_start}.ts")));
             }
@@ -455,7 +455,7 @@ async fn five_passes_keep_all_hundred_candidates_through_planning_review_and_han
             .iter()
             .filter(|t| t.prompt.contains("Provide every id exactly once."))
             .count(),
-        10 // 20 fresh candidates per pass, two independent batches each
+        30 // each of the six scanners' own candidates, in every pass
     );
 }
 
@@ -579,6 +579,80 @@ async fn delegated_questions_repair_one_invalid_reply_before_asking_a_person() {
     let run = svc.start("w".into(), "u".into(), req).await.unwrap();
     let done = until(&svc, &run.run.id, RunStatus::Completed).await;
     assert_eq!(done.questions[0].status, QuestionStatus::AnsweredAi);
+}
+
+/// Two scanners with a finding each; the review of the first one's fails
+/// `failures` times.
+fn two_scanners(
+    failures: usize,
+    reviewed: Arc<std::sync::atomic::AtomicBool>,
+) -> Arc<MockFlowExecutor> {
+    let failed = std::sync::atomic::AtomicUsize::new(0);
+    MockFlowExecutor::new(move |turn, _| {
+        use std::sync::atomic::Ordering::SeqCst;
+        match turn.role {
+            AgentRole::Scanner => {
+                let n = if turn.label.ends_with("-1") { 0 } else { 1 };
+                json!({"summary": "read", "findings": [{
+                    "title": format!("Repeated scan {n}"), "file_path": format!("route{n}.py"),
+                    "line_start": 1, "claim": "A miss traverses the entire list.",
+                    "evidence": "The read uses a generator on every request."
+                }]})
+            }
+            AgentRole::Skeptic => {
+                let rows = extract_skeptic_findings(&turn.prompt);
+                if rows.iter().any(|r| r["file_path"] == "route1.py") {
+                    if failed.fetch_add(1, SeqCst) < failures {
+                        return json!({"verifications": []});
+                    }
+                    reviewed.store(true, SeqCst);
+                }
+                let checks: Vec<_> = (rows.iter())
+                    .map(|r| json!({"id": r["id"], "status": "verified", "note": "Line 1 scans it."}))
+                    .collect();
+                json!({"verifications": checks})
+            }
+            AgentRole::Planner => {
+                json!({"tasks": [], "checklist": [{"kind": "inspect", "title": "Read the report"}]})
+            }
+            _ => json!({"summary": "done"}),
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_scanners_findings_are_reviewed_while_another_still_scans() {
+    for failures in [0, 2] {
+        let reviewed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mock = two_scanners(failures, reviewed.clone());
+        // The first scanner, which may measure, is the slow one.
+        let slow = |t: &FlowTurn| t.role == AgentRole::Scanner && t.label.ends_with("-1");
+        let gate = match failures {
+            0 => reviewed,
+            _ => Arc::new(true.into()),
+        };
+        let executor = build_review::Paced::gated(mock, slow, gate);
+        let (svc, _, fs) = setup(executor.clone()).await;
+        for i in 0..2 {
+            let line = "next((x for x in rows if x == key), -1)";
+            std::fs::write(fs.path().join(format!("route{i}.py")), line).unwrap();
+        }
+        let steps = vec![
+            step("perf_scan", StepKind::Scan),
+            step("tasks", StepKind::TaskList),
+            step("verify_findings", StepKind::VerifyFindings),
+        ];
+        let patch = json!({"read_only": true, "max_parallel_agents": 2, "finding_target": 2});
+        let req = request(fs.path(), steps, patch);
+        let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+        let end = until(&svc, &id, RunStatus::Completed).await;
+        assert!(executor.in_time.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(end.findings.len(), 2);
+        // A review that failed twice is made again, and stops nothing.
+        for finding in &end.findings {
+            assert_eq!(finding.status, FindingStatus::Verified, "{failures}");
+        }
+    }
 }
 
 struct BatchBarrier {

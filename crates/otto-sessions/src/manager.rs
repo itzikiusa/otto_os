@@ -1084,6 +1084,9 @@ pub struct SessionManager {
     /// [`sweep_hold`]). Purely a log de-duplicator: a held session is re-held
     /// every 60 s forever, so only a CHANGE of guard is worth an `info!` line.
     suspend_hold: Arc<DashMap<Id, &'static str>>,
+    /// Git dirs of the repositories Otto checked out UNDER a session folder
+    /// that is in none itself (see [`Self::set_git_dirs`]).
+    git_dirs: Arc<DashMap<std::path::PathBuf, Vec<std::path::PathBuf>>>,
     /// Sessions whose CURRENT process was spawned by [`Self::ensure_live`] (a
     /// terminal attach / chat ping reopening a suspended session) and has had
     /// no input since. Opening a session to read its history must not pin a
@@ -1258,6 +1261,7 @@ impl SessionManager {
             deferred_holders: Arc::new(DashMap::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             suspend_hold: Arc::new(DashMap::new()),
+            git_dirs: Arc::new(DashMap::new()),
             passive_resume: Arc::new(DashMap::new()),
             retiring: Arc::new(DashMap::new()),
             confirmed_exits: Arc::new(DashMap::new()),
@@ -1475,38 +1479,6 @@ impl SessionManager {
             .unwrap_or_else(codex_sessions_root)
     }
 
-    async fn resolve_account(
-        &self,
-        owner: &Id,
-        provider: &str,
-        meta: &serde_json::Value,
-    ) -> Result<
-        Option<(
-            otto_core::provider_accounts::ProviderAccount,
-            std::path::PathBuf,
-        )>,
-    > {
-        let Some(value) = meta.get("account_id").filter(|v| !v.is_null()) else {
-            return Ok(None);
-        };
-        let id = value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-            Error::Invalid("account_id must be a nonempty profile ID or null".into())
-        })?;
-        let (repo, root) = self
-            .provider_accounts
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("provider account support is unavailable".into()))?;
-        let account = repo.get(owner, &id.to_owned()).await?;
-        if account.provider != provider {
-            return Err(Error::Invalid(
-                "selected account belongs to a different provider".into(),
-            ));
-        }
-        let home = crate::accounts::account_home(root, &account.id)?;
-        crate::accounts::prepare_home(&home)?;
-        Ok(Some((account, home)))
-    }
-
     /// Submit a message to a live session as if a human typed it and pressed
     /// Enter. Sends the text inside a bracketed-paste pair (so multi-line text
     /// stays intact and interactive TUIs treat it as pasted content rather than
@@ -1722,6 +1694,7 @@ impl SessionManager {
         let data_dir = self.sandbox_data_dir(&home);
         let account_home = self.provider_home(session);
         let custom_homes = self.custom_provider_homes(session, spec, &home);
+        let git_dirs = self.git_dirs_under(&cwd);
         let mcp_prefix = crate::mcp::launcher_env_prefix(&session.cwd);
         runtime_spawn::wrap_process_sandbox(
             spec,
@@ -1730,6 +1703,7 @@ impl SessionManager {
             data_dir,
             account_home,
             custom_homes,
+            git_dirs,
             session.id.clone(),
             mcp_prefix,
             network,
@@ -1780,11 +1754,28 @@ impl SessionManager {
             .map(std::path::PathBuf::from)
             .unwrap_or_default();
         let data_dir = self.sandbox_data_dir(&home);
-        let extra: Vec<std::path::PathBuf> =
-            resolve_git_common_dir(cwd).await.into_iter().collect();
+        let mut extra = self.git_dirs_under(cwd);
+        extra.extend(resolve_git_common_dir(cwd).await);
         Some(sandbox_policy(
             cwd, &home, &data_dir, &extra, network, false,
         ))
+    }
+
+    /// The sandbox lets work in `cwd` write to `dirs`: the git common dirs of
+    /// the repositories the caller itself checked out in folders of `cwd`, so
+    /// that an agent can commit there. Told by the caller and never read from
+    /// `cwd`, where an agent could write a `.git` that names any folder.
+    pub fn set_git_dirs(&self, cwd: &std::path::Path, dirs: Vec<std::path::PathBuf>) {
+        self.git_dirs.retain(|folder, _| folder.exists());
+        if dirs.is_empty() {
+            self.git_dirs.remove(cwd);
+        } else {
+            self.git_dirs.insert(cwd.to_path_buf(), dirs);
+        }
+    }
+
+    fn git_dirs_under(&self, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+        (self.git_dirs.get(cwd)).map_or_else(Vec::new, |dirs| dirs.clone())
     }
 
     /// Is Otto's first-party MCP tool server enabled for `workspace_id`?
@@ -6042,6 +6033,7 @@ fn missing_cwd_refusal_in(session: &Session, otto_data: &std::path::Path) -> Opt
     ))
 }
 
+mod account;
 #[path = "manager/background_archive.rs"]
 mod background_archive;
 #[path = "manager/child_agents.rs"]

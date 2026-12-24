@@ -22,8 +22,8 @@ use serde_json::Value;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlRow, MySqlSslMode};
 use sqlx::{Column as _, Connection as _, Executor as _, Row, TypeInfo};
 
-use crate::driver::Driver;
-use crate::drivers::sql_common::{acquire_error, float_to_json};
+use crate::driver::{Driver, Probe};
+use crate::drivers::sql_common::{acquire_error, float_to_json, with_room};
 use crate::export::{ExportCounts, ExportFormat, ExportSink};
 use crate::split::{split_statements, SqlDialect, StatementScanner};
 use crate::sql_class::ReadClass;
@@ -674,6 +674,7 @@ impl Driver for MysqlDriver {
                 == Some(true)
             {
                 let pool = self.pool_for_scope(cfg, active_db).await?;
+                let pool = with_room(pool, POOL_MAX_CONNECTIONS, req);
                 return governed_read(&pool, cfg, req, token).await;
             }
             let text = req.statement.trim();
@@ -756,7 +757,7 @@ impl Driver for MysqlDriver {
         let QueryHandle::MysqlConnId(conn_id) = handle else {
             return Ok(());
         };
-        let Some(pool) = self.pools.get_ready(&cfg.cache_key()) else {
+        let Some(pool) = self.ready_pool(cfg) else {
             return Ok(());
         };
         // `KILL QUERY <id>` takes a bare integer; the id came from CONNECTION_ID()
@@ -784,6 +785,29 @@ impl Driver for MysqlDriver {
         };
         let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel).await;
         Ok(())
+    }
+
+    async fn probe(&self, cfg: &ResolvedConfig, handle: &QueryHandle) -> Option<Probe> {
+        let QueryHandle::MysqlConnId(id) = handle else {
+            return None;
+        };
+        let pool = self.ready_pool(cfg)?;
+        let ask = async {
+            let sql = format!(
+                "SELECT CONCAT(@@hostname, ':', @@port), (SELECT COUNT(*) FROM \
+                 information_schema.processlist WHERE id = {id} AND command <> 'Sleep')"
+            );
+            let mut conn = pool.acquire().await.ok()?;
+            let row = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
+                .fetch_one(&mut *conn)
+                .await
+                .ok()?;
+            Some(Probe {
+                server: row.try_get(0).ok()?,
+                running: row.try_get::<i64, _>(1).ok()? > 0,
+            })
+        };
+        tokio::time::timeout(CANCEL_TIMEOUT, ask).await.ok()?
     }
 
     /// Structured query plan via `EXPLAIN FORMAT=JSON`. The statement is
@@ -1495,6 +1519,12 @@ impl MysqlDriver {
                 build_pool(cfg, Some((nbe_cache, nbe_key))),
             )
             .await
+    }
+
+    /// A pool of this connection that is open already, whichever a query uses.
+    fn ready_pool(&self, cfg: &ResolvedConfig) -> Option<sqlx::MySqlPool> {
+        let key = cfg.cache_key();
+        (self.pools.get_ready(&key)).or_else(|| self.pools.get_ready(&format!("{key}\0no_db")))
     }
 
     /// Pool keyed by `(cache_key, has_default_db)`: queries with `db == None`

@@ -4,10 +4,12 @@ use chrono::Utc;
 use otto_core::{Error, Id, Result, new_id};
 use serde_json::{Value, json};
 
+use super::HashMap;
 use super::agents::{Call, wait_for_human};
+use super::blueprint::Blueprint;
 use super::depth::{LinkedCheck, ONE_STEP, count, plain_title};
 use super::{
-    CheckDraft, PlannedTask, QuestionDraft, Report, Stage, StageChoice, StageChoices, TaskDraft, at,
+    CheckDraft, PlannedTask, QuestionDraft, Stage, StageChoice, StageChoices, TaskDraft, at,
 };
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
@@ -16,11 +18,26 @@ use crate::token_opt::{
 };
 use crate::types::*;
 
+/// The blueprint this step accepted, with its planner's thread and words.
+const ACCEPTED: &str = "accepted-blueprint";
+const COVERAGE_TURN: &str = "task-list-coverage";
+
+/// Everything a blueprint step keeps of the plan it is writing. Another plan
+/// needs all of it asked again.
+pub(super) fn plan_keys() -> impl Iterator<Item = String> {
+    ["task-list", "task-list-repair", ACCEPTED, COVERAGE_TURN]
+        .into_iter()
+        .chain(super::gaps::TURNS)
+        .map(str::to_string)
+        .chain(super::facts::collector_keys())
+}
 pub(crate) const MAX_TASK_FIXES: u32 = 2;
+/// How a worker reports a skill check that fails for errors it did not make.
+const OLD_ERRORS_RULE: &str = " When a check fails, run the one command that shows its errors on its own from your folder, and return it as command, exactly as you ran it, with passed false: Otto compares it with the commit your task started from, and only errors you added count. Never fix or hide errors that were there before in files that are not yours.";
 /// The coverage turn's mark on a check whose test must fail with the change reverted.
 pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).
-const MAX_CHECKS: usize = 200;
+pub(super) const MAX_CHECKS: usize = 200;
 /// The answers to a file a task changed outside its list.
 pub(crate) const ALLOW_FILES: &str = "Allow the change";
 pub(crate) const RETRY_WITHOUT: &str = "Retry the task without it";
@@ -48,7 +65,7 @@ const COVERAGE: &str = "Choose the checks that matter most: \
      Keep each check one statement and cheap to run: checks that share a command name the same command verbatim, and it runs once.";
 /// A standing check the plan links but cannot change: the preset's, or the
 /// Record step's replay checks.
-fn standing(check: &ThreadFlowCheck) -> bool {
+pub(super) fn standing(check: &ThreadFlowCheck) -> bool {
     matches!(check.source.as_str(), "preset" | "record")
 }
 
@@ -102,6 +119,7 @@ impl Stage<'_> {
         let mut previous = self.prior_summaries().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
         previous.push_str(&super::discovery::inventory(&snap).await?);
+        previous.push_str(&super::plan_change::before_blueprint(&snap.run));
         let findings = snap
             .findings
             .iter()
@@ -112,24 +130,7 @@ impl Stage<'_> {
             .collect::<Vec<_>>();
         let allow_empty_paths = self.run.config.read_only;
         let allow_external_paths = self.run.config.read_only;
-        let path_rule = if allow_external_paths {
-            "Every task needs precise, disjoint ownership (no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts'; for read-only multi-repo scope outside this checkout, use '~/repo-name')."
-        } else {
-            "Every task needs precise, disjoint ownership with paths relative to this folder (no '~/' or absolute paths, no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts')."
-        };
-        let repos: Vec<String> = match self.repo.multi() {
-            true => self.repo.repos.keys().cloned().collect(),
-            false => Vec::new(),
-        };
-        let path_rule = if repos.is_empty() {
-            path_rule.to_string()
-        } else {
-            format!(
-                "{path_rule} This folder holds several repositories side by side: {}. Each task works in exactly one: set repo on the task to its folder, and every owned file lies under it (e.g. '{}/src'). Files in this folder outside them are read-only. Name the checks that span services; they run with every repository side by side.",
-                repos.join(", "),
-                repos[0]
-            )
-        };
+        let (repos, path_rule) = self.path_rule();
         let skills = if self.run.skills.is_empty() {
             "none selected".to_string()
         } else {
@@ -191,112 +192,116 @@ impl Stage<'_> {
              {COVERAGE}\n{READABLE}\n{LADDER}"
             )
         };
+        let gaps = self.gap_rules(&snap).await?;
         let base_prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
              tasks: [{{title (short, in the imperative: it becomes the commit subject), description (what to do and how to test it), owned_files: [string], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
-             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it}}], \
+             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it, expected_minutes: how long the command takes, only when something in the repository or the fact sheet tells (it is no limit), expected_why: what tells}}], \
              preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
              {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
              {rules}\n\
-             {preset_rule}{moonshot}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
+             {preset_rule}{moonshot}{gaps}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
             self.run.config.review_lenses.join(", "),
             clip(&json!(findings).to_string(), 10000),
         );
-        let mut blueprint = None;
+        let mut accepted = None;
         let mut planned = String::new();
-        // The first reply, when only its checklist was wrong: the fallback
-        // if the repair returns invalid tasks.
-        let mut first = None;
-        let mut repair_error: Option<String> = None;
-        for attempt in 0..2 {
-            let call_key = if attempt == 0 {
-                "task-list"
-            } else {
-                "task-list-repair"
+        // What was rejected, with why; its tasks, when only the checklist was
+        // wrong: the fallback if the repair returns invalid ones.
+        let mut rejected: Option<(Blueprint, String, bool)> = None;
+        let mut session = None;
+        // Everything asked about an accepted plan belongs to that plan: a
+        // stopped run goes on with it instead of asking for another.
+        if let Some(saved) = self.kept(ACCEPTED).await? {
+            (accepted, session, planned) = serde_json::from_value(saved)?;
+        }
+        let first = accepted.is_none();
+        let valid = |tasks| valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos);
+        for call_key in ["task-list", "task-list-repair"]
+            .into_iter()
+            .filter(|_| first)
+        {
+            let prompt = match &rejected {
+                None => base_prompt.clone(),
+                Some((draft, problems, _)) => {
+                    let why = format!(
+                        "your blueprint for this run was checked and parts of it were rejected: {problems}. Only when nothing of it can stay, return replace_all: true with the complete new tasks and checklist"
+                    );
+                    self.repair_prompt(draft, &why).await?
+                }
             };
-            let prompt = if let Some(err) = repair_error.as_deref() {
-                let extra = if allow_external_paths {
-                    "paths have no trailing '/' or '..' or '.git'"
-                } else {
-                    "every path is relative to this folder (no '~/' or absolute paths, no trailing '/' or '..' or '.git'; if external-repo findings have no in-repo edits, omit them or set tasks to [])"
-                };
-                format!(
-                    "{base_prompt}\n\nVALIDATION CORRECTION: Your previous blueprint was rejected ({err}). Fix it so task titles are non-empty, {extra}, no two tasks own overlapping files or subtrees, and the checklist has at least one check with a title. Return ONLY the corrected JSON object."
-                )
-            } else {
-                base_prompt.clone()
-            };
-            let Some(receipt) = self
-                .call(Call::new(AgentRole::Planner, call_key, &prompt))
-                .await?
-            else {
+            let call = Call::new(AgentRole::Planner, call_key, &prompt).continue_thread(session);
+            let Some(receipt) = self.call(call).await? else {
                 return Ok(None);
             };
-            let Report {
-                summary,
-                tasks,
-                checklist,
-                goal,
-                stages,
-                preset_checks,
-                ..
-            } = receipt.report;
-            if attempt == 0 || planned.trim().is_empty() {
-                planned = summary;
+            session = receipt.session;
+            if planned.trim().is_empty() {
+                planned.clone_from(&receipt.report.summary);
             }
-            let problem = self.checklist_problem(&checklist);
-            match valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos) {
-                Ok(tasks) if problem.is_none() || attempt == 1 => {
-                    blueprint = Some((
-                        tasks,
-                        checklist,
-                        goal,
-                        stages.unwrap_or_default(),
-                        preset_checks,
-                    ));
+            let last = rejected.is_some();
+            let mut draft = Blueprint::of(receipt.report);
+            if let Some((old, ..)) = &rejected {
+                let usable = |plan: &mut Blueprint| {
+                    plan.tasks.iter_mut().for_each(|t| self.homed(t));
+                    valid(plan.tasks.clone()).is_ok()
+                        && self.checklist_problem(&plan.checklist).is_none()
+                };
+                draft = old.clone().corrected(draft, usable)?;
+            }
+            for task in &mut draft.tasks {
+                self.homed(task);
+            }
+            let problem = self.checklist_problem(&draft.checklist);
+            let tasks = draft.tasks.clone();
+            match valid(tasks) {
+                Ok(tasks) if problem.is_none() || last => {
+                    accepted = Some(Blueprint { tasks, ..draft });
                     break;
                 }
                 outcome => {
                     // Never leave a rejected blueprint cached in checkpoints so
                     // a retry or Continue runs fresh instead of replaying it.
                     self.mark(call_key, serde_json::Value::Null).await?;
-                    match outcome {
-                        Err(err) if attempt == 1 => match first.take() {
-                            Some(kept) => blueprint = Some(kept),
-                            None => return Err(err),
-                        },
-                        Err(err) => repair_error = Some(err.public_message()),
-                        Ok(tasks) => {
-                            repair_error = problem;
-                            first = Some((
-                                tasks,
-                                checklist,
-                                goal,
-                                stages.unwrap_or_default(),
-                                preset_checks,
-                            ));
+                    if last {
+                        let kept = rejected.take().filter(|(_, _, bad_tasks)| !bad_tasks);
+                        match (kept, outcome) {
+                            (None, Err(error)) => return Err(error),
+                            (kept, _) => accepted = kept.map(|(first, ..)| first),
                         }
+                        break;
                     }
+                    let mut problems = Vec::new();
+                    match outcome {
+                        Ok(tasks) => draft.tasks = tasks,
+                        Err(error) => problems.push(error.public_message()),
+                    }
+                    let bad_tasks = !problems.is_empty();
+                    problems.extend(problem);
+                    rejected = Some((draft, problems.join("; "), bad_tasks));
                 }
             }
         }
-        let (tasks, checklist, goal, stages, preset_links) = blueprint.unwrap_or_default();
-        if self.run.config.explore_on_miss
-            && !checklist.iter().any(|c| {
-                self.check(c.clone(), Vec::new(), 0)
-                    .is_some_and(|c| c.kind == CheckKind::Metric)
-            })
-        {
-            // A Resume or Retry asks again instead of replaying this plan.
-            for key in ["task-list", "task-list-repair"] {
-                self.mark(key, Value::Null).await?;
-            }
-            return Err(Error::Invalid(
-                "the plan has no metric check with a measuring command and a numeric target, so there is nothing to explore toward".into(),
-            ));
+        if first && accepted.is_some() {
+            self.mark(ACCEPTED, json!((&accepted, &session, &planned)))
+                .await?;
         }
+        let accepted = accepted.unwrap_or_default();
+        let closed = Box::pin(self.close_gaps(accepted, session, &snap, valid));
+        let Some((accepted, gaps)) = closed.await? else {
+            return Ok(None);
+        };
+        let Blueprint {
+            tasks,
+            checklist,
+            goal,
+            stages,
+            preset_checks: preset_links,
+            ..
+        } = accepted;
+        let stages = stages.unwrap_or_default();
+        self.need_target(&checklist).await?;
         let Some((checklist, extra_links)) = self.coverage(&tasks, checklist, &preset_rule).await?
         else {
             return Ok(None);
@@ -442,6 +447,12 @@ impl Stage<'_> {
                 }
                 let dropped = self.choose_stages(s, &stages, now);
                 if !dropped.is_empty() {
+                    // A change of the plan may bring these back.
+                    let ids: Vec<_> = (s.steps.iter())
+                        .filter(|row| row.status == StepStatus::Skipped && row.finished_at == Some(now))
+                        .map(|row| &row.id)
+                        .collect();
+                    checkpoint(out, super::plan_change::DROPPED, ids);
                     summary.push_str("\nNot needed: ");
                     for (i, d) in dropped.iter().enumerate() {
                         if i > 0 {
@@ -450,6 +461,13 @@ impl Stage<'_> {
                         summary.push_str(d);
                     }
                 }
+                let added = super::repos::named(&s.run);
+                if !added.is_empty() {
+                    let _ = write!(summary, "\nAlso works in: {added}.");
+                }
+                summary.push_str(&gaps.told());
+                checkpoint(out, super::gaps::GAPS, &gaps);
+                gaps.mark(&mut s.findings);
                 checkpoint(out, "task-review", stages.task_review.run == Some(true));
                 checkpoint(out, &self.key("task-board"), &summary);
                 if s.run.config.pause_after_planning {
@@ -461,7 +479,13 @@ impl Stage<'_> {
                         None,
                         QuestionDraft {
                             question: PAUSE_QUESTION.into(),
-                            context: "Pause after planning is on. Check the goal, tasks and checklist; edit, add or mark checks not relevant, then answer to continue.".into(),
+                            context: {
+                                let mut context = String::from("Pause after planning is on. Check the goal, tasks and checklist; edit, add or mark checks not relevant, then answer to continue.");
+                                if !added.is_empty() {
+                                    let _ = write!(context, "\nBesides the repository you picked, the plan changes: {added}.");
+                                }
+                                context
+                            },
                             options: vec!["Continue".into()],
                         },
                     );
@@ -478,6 +502,56 @@ impl Stage<'_> {
             self.notify_waiting(&[PAUSE_QUESTION]).await;
         }
         self.after_planning(summary).await
+    }
+
+    /// The repositories the blueprint's tasks may work in, when the folder holds
+    /// them side by side, and what it is told about a task's paths.
+    pub(super) fn path_rule(&self) -> (Vec<String>, String) {
+        let path_rule = if self.run.config.read_only {
+            "Every task needs precise, disjoint ownership (no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts'; for read-only multi-repo scope outside this checkout, use '~/repo-name')."
+        } else {
+            "Every task needs precise, disjoint ownership with paths relative to this folder (no '~/' or absolute paths, no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts')."
+        };
+        let repos: Vec<String> = match self.repo.multi() {
+            true => self.repo.repos.keys().cloned().collect(),
+            false => Vec::new(),
+        };
+        let path_rule = if repos.is_empty() {
+            path_rule.to_string()
+        } else {
+            format!(
+                "{path_rule} {} Each task works in exactly one: set repo on the task to its folder, and every owned file lies under it (e.g. '{}/src'). Files in this folder outside them are read-only. Name the checks that span services; they run with every repository side by side.",
+                match repos.as_slice() {
+                    [only] => format!(
+                        "This folder holds the run's repository in a folder of its own: {only}."
+                    ),
+                    _ => format!(
+                        "This folder holds several repositories side by side: {}.",
+                        repos.join(", ")
+                    ),
+                },
+                repos[0]
+            )
+        };
+        (repos, path_rule)
+    }
+
+    /// A task planned for the run's only repository, by the paths it has in the
+    /// flow folder.
+    pub(super) fn homed(&self, planned: &mut PlannedTask) {
+        let Some(home) = self.repo.home() else {
+            return;
+        };
+        planned.repo = home.to_string();
+        for file in &mut planned.task.owned_files {
+            let path = normalize_owned_path(file);
+            if !is_owned(&path, &[home.to_string()]) {
+                *file = match path.as_str() {
+                    "." | "" => home.to_string(),
+                    path => format!("{home}/{path}"),
+                };
+            }
+        }
     }
 
     /// Hold the blueprint step while the person reviews the plan.
@@ -578,7 +652,7 @@ impl Stage<'_> {
         let metric = draft
             .metric
             .and_then(|m| serde_json::from_value::<CheckMetric>(m).ok());
-        let command = draft.command.filter(|c| !c.trim().is_empty());
+        let command = (draft.command.filter(|c| !c.trim().is_empty())).map(|c| self.repo.homed(c));
         let requests: Vec<CheckRequest> = draft
             .requests
             .filter(|_| kind == CheckKind::Api)
@@ -614,6 +688,11 @@ impl Stage<'_> {
             .skill
             .filter(|skill| self.run.skills.contains(skill))
             .map_or_else(|| "plan".to_string(), |skill| format!("skill:{skill}"));
+        // An estimate without a reason is a guess: the time stays unknown.
+        let expected = (draft.expected_minutes.as_ref())
+            .and_then(|m| m.as_f64().or_else(|| m.as_str()?.trim().parse().ok()))
+            .filter(|m| (0.0..=100_000.0).contains(m) && !draft.expected_why.trim().is_empty())
+            .map(|m| (m * 60.0).ceil().max(1.0) as u64);
         let now = Utc::now();
         Some(ThreadFlowCheck {
             id: new_id(),
@@ -643,11 +722,41 @@ impl Stage<'_> {
             evidence: Vec::new(),
             triage: None,
             decision: None,
+            expected_secs: expected,
+            expected_why: expected.map(|_| clip(draft.expected_why.trim(), 300).to_string()),
             created_at: now,
             updated_at: now,
         })
         // Requests that do not hold together are not a plan to verify.
         .filter(|c| crate::service::check_fields(c, true).is_ok())
+    }
+
+    /// A Moonshot explores toward a metric check. Without one the plan goes,
+    /// with everything asked about it, so a Resume or Retry asks for another.
+    async fn need_target(&self, checklist: &[CheckDraft]) -> Result<()> {
+        let metric = |c: &CheckDraft| {
+            self.check(c.clone(), Vec::new(), 0)
+                .is_some_and(|c| c.kind == CheckKind::Metric)
+        };
+        if !self.run.config.explore_on_miss || checklist.iter().any(metric) {
+            return Ok(());
+        }
+        for key in plan_keys() {
+            self.mark(&key, Value::Null).await?;
+        }
+        Err(Error::Invalid(
+            "the plan has no metric check with a measuring command and a numeric target, so there is nothing to explore toward".into(),
+        ))
+    }
+
+    /// The plan reviewer's assignment, else the planner's.
+    pub(super) fn plan_reviewer(&self) -> FlowRoleAssignment {
+        let roles = &self.run.config.roles;
+        if roles.plan_reviewer == FlowRoleAssignment::default() {
+            roles.planner.clone()
+        } else {
+            roles.plan_reviewer.clone()
+        }
     }
 
     /// One coverage turn on the accepted blueprint, by the plan reviewer's
@@ -660,12 +769,7 @@ impl Stage<'_> {
         mut checklist: Vec<CheckDraft>,
         presets: &str,
     ) -> Result<Option<(Vec<CheckDraft>, Vec<Vec<usize>>)>> {
-        let roles = &self.run.config.roles;
-        let assignment = if roles.plan_reviewer == FlowRoleAssignment::default() {
-            roles.planner.clone()
-        } else {
-            roles.plan_reviewer.clone()
-        };
+        let assignment = self.plan_reviewer();
         let rows: Vec<_> = (tasks.iter().enumerate())
             .map(|(i, t)| json!({"index": i, "title": t.task.title, "description": t.task.description, "owned_files": t.task.owned_files, "checks": t.checks}))
             .collect();
@@ -689,8 +793,8 @@ impl Stage<'_> {
              {COVERAGE}\n{READABLE}\n{limit}\n{LADDER}\n{presets}Tasks: {rows}\nChecklist: {checks}",
             limit = self.check_limit(),
         );
-        let call = Call::new(AgentRole::PlanReviewer, "task-list-coverage", &prompt)
-            .assignment(assignment);
+        let call =
+            Call::new(AgentRole::PlanReviewer, COVERAGE_TURN, &prompt).assignment(assignment);
         let Some(receipt) = self.call(call).await? else {
             return Ok(None);
         };
@@ -738,7 +842,7 @@ impl Stage<'_> {
     }
 
     /// Why the blueprint's checklist needs a repair turn, if it does.
-    fn checklist_problem(&self, checklist: &[CheckDraft]) -> Option<String> {
+    pub(super) fn checklist_problem(&self, checklist: &[CheckDraft]) -> Option<String> {
         let titled: Vec<_> = checklist
             .iter()
             .filter(|c| !c.title.trim().is_empty())
@@ -797,6 +901,7 @@ impl Stage<'_> {
                     kind: Some(kind.into()),
                     passed: None,
                     detail: None,
+                    command: None,
                 };
                 [
                     Some(record("skill")),
@@ -867,9 +972,9 @@ impl Stage<'_> {
             .any(|(s, row)| {
                 s.enabled && s.kind == StepKind::TaskReview && row.status != StepStatus::Skipped
             });
-        // Without a per-task review step, the blueprint can ask for one here.
-        let review_here = !reviews_later
-            && self
+        // Without a per-task review step, the blueprint can ask for one.
+        let reviewed = reviews_later
+            || self
                 .service
                 .store
                 .checkpoint(&self.run.id, "task-review")
@@ -883,17 +988,27 @@ impl Stage<'_> {
                 matches!(
                     t.status,
                     TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
-                )
+                ) || (reviewed && under_review(t))
             })
             .partition(|t| t.bet.is_some() && self.measures_bets());
-        if !self
-            .task_batch(tasks, false, reviews_later || review_here)
-            .await?
-            || (!bets.is_empty() && !Box::pin(self.run_bets(bets)).await?)
-        {
-            return Ok(None);
+        // Planned together, tasks share no file and all may run at once; one a
+        // plan change added after another in the same files waits for it.
+        let mut after = HashMap::new();
+        for task in tasks.iter().filter(|t| under_review(t)) {
+            let key = format!("{}{}", super::plan_change::AFTER, task.id);
+            if let Some(ids) = self.service.store.checkpoint(&self.run.id, &key).await? {
+                after.insert(task.id.clone(), serde_json::from_value(ids)?);
+            }
         }
-        if review_here && Box::pin(self.review_tasks()).await?.is_none() {
+        for wave in super::plan_change::waves(tasks, &after) {
+            if !self.task_batch(wave, false, reviewed).await? {
+                return Ok(None);
+            }
+        }
+        if reviewed {
+            self.all_settled().await?;
+        }
+        if !bets.is_empty() && !Box::pin(self.run_bets(bets)).await? {
             return Ok(None);
         }
         Ok(Some("Implementation tasks settled.".into()))
@@ -904,22 +1019,83 @@ impl Stage<'_> {
         let tasks = snap
             .tasks
             .into_iter()
+            // A measured bet is kept or not by its number.
+            .filter(|t| t.bet.is_none() || !self.measures_bets())
             .filter(|t| {
                 matches!(
                     t.status,
                     TaskStatus::ReadyForReview | TaskStatus::InReview | TaskStatus::NeedsFixes
-                ) || (t.status == TaskStatus::Pending && t.assigned_session_id.is_some())
+                ) || under_review(t)
+                    || (t.status == TaskStatus::Pending && t.assigned_session_id.is_some())
             })
             .collect();
-        let settled = self.task_batch(tasks, true, false).await?;
-        Ok(settled.then(|| "Per-task reviews settled.".into()))
+        if !self.task_batch(tasks, true, false).await? {
+            return Ok(None);
+        }
+        self.all_settled().await?;
+        Ok(Some("Per-task reviews settled.".into()))
     }
 
+    /// The other tasks went on; one whose fixes ran out ends the step now.
+    async fn all_settled(&self) -> Result<()> {
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let stuck: Vec<String> = (snap.tasks.iter())
+            .filter(|t| t.status == TaskStatus::NeedsFixes && t.bet.is_none())
+            .map(|t| t.seq.to_string())
+            .collect();
+        match stuck.as_slice() {
+            [] => Ok(()),
+            [one] => Err(Error::Conflict(format!(
+                "task {one} still needs fixes after {MAX_TASK_FIXES} attempts"
+            ))),
+            many => Err(Error::Conflict(format!(
+                "tasks {} still need fixes after {MAX_TASK_FIXES} attempts each",
+                many.join(", ")
+            ))),
+        }
+    }
+
+    /// `task` has no fix attempt left: say so at once, and let the lead
+    /// change the plan. Without that the other tasks go on and the step ends
+    /// with it. `false` while the lead decides.
+    async fn out_of_fixes(&self, id: &Id) -> Result<bool> {
+        let (task, asked) = (self.service.store)
+            .change(&self.run.id, |snap, _| {
+                let task = (snap.tasks.iter().find(|t| &t.id == id).cloned())
+                    .ok_or_else(|| Error::NotFound("flow task".into()))?;
+                let asked = self.live(snap)
+                    && super::plan_change::ask_about(&mut snap.run, &self.spec.title, &task);
+                Ok((task, asked))
+            })
+            .await?;
+        let told = format!("stuck-{id}-{}-{asked}", task.fix_attempts);
+        if self.prior(&told).await?.is_none() {
+            self.mark(&told, json!(true)).await?;
+            let next = if asked {
+                "The lead decides how it goes on; running tasks are not interrupted."
+            } else {
+                "The other tasks go on; the run then stops for you."
+            };
+            let note = format!(
+                "⚠ Task {} ({}) still needs fixes after {MAX_TASK_FIXES} attempts. {next}\nLast review: {}",
+                task.seq,
+                clip(&task.title, 120),
+                clip(task.review_notes.as_deref().unwrap_or_default(), 1_000)
+            );
+            self.service.notify_root(self.run, &note).await;
+        }
+        Ok(!asked)
+    }
+
+    /// Work `tasks` off, as many at once as the limits let. `review`: they are
+    /// built already. `reviewed`: each one is reviewed, and fixed, as soon as
+    /// it is integrated, in the slot that built it: the others build on, and
+    /// share no file with it.
     pub(super) async fn task_batch(
         &self,
         tasks: Vec<ThreadFlowTask>,
         review: bool,
-        reviews_later: bool,
+        reviewed: bool,
     ) -> Result<bool> {
         let worktrees = if !self.repo.repos.is_empty() {
             self.run.config.max_worktrees
@@ -934,11 +1110,21 @@ impl Stage<'_> {
         }
         let concurrent = self.linked_parallel_agents().await.min(worktrees.max(1));
         let pending = tasks.into_iter().map(|task| async move {
-            if review {
-                Box::pin(self.review_task(&task.id)).await
-            } else {
-                Box::pin(self.run_task(&task.id, false, reviews_later)).await
+            if review || (reviewed && under_review(&task)) {
+                return Box::pin(self.review_task(&task.id)).await;
             }
+            if !Box::pin(self.run_task(&task.id, false, reviewed)).await? {
+                return Ok(false);
+            }
+            if !reviewed {
+                return Ok(true);
+            }
+            let snap = self.service.store.snapshot(&self.run.id).await?;
+            let row = snap.tasks.iter().find(|t| t.id == task.id);
+            if row.is_none_or(|t| t.status != TaskStatus::ReadyForReview) {
+                return Ok(true);
+            }
+            Box::pin(self.review_task(&task.id)).await
         });
         super::scheduling::run(pending, concurrent).await
     }
@@ -951,6 +1137,10 @@ impl Stage<'_> {
             .store
             .change(&self.run.id, |snap, _| {
                 if !self.live(snap) || snap.run.status != RunStatus::Running {
+                    return Ok(None);
+                }
+                // The lead first decides what the plan becomes.
+                if !fix && super::plan_change::open(&snap.run) {
                     return Ok(None);
                 }
                 let task = snap
@@ -978,7 +1168,12 @@ impl Stage<'_> {
         let key = format!("task-{}-{}", task.id, task.fix_attempts);
         let repo = self.repo.holding(&task.owned_files);
         let rel = repo.map_or("", |(rel, _)| rel);
-        let (worktree, cwd, baseline) = self.checkout(&task, &key).await?;
+        let Checkout {
+            path: worktree,
+            cwd,
+            baseline,
+            kept,
+        } = self.checkout(&task, &key).await?;
         // The task's repository worktree inside its checkout.
         let worker = worktree.as_deref().map(|path| at(path, rel));
         let mut prompt = slice_brief(self.run, &task, &flow_checks);
@@ -987,22 +1182,46 @@ impl Stage<'_> {
             let _ = write!(prompt, "\nReview changes requested: {}", clip(notes, 4000));
         }
         if fix {
+            prompt.push_str(&super::plan_change::said_about(self.run, id));
             prompt.push_str(&must_keep(id, &flow_checks));
         }
+        if let Some(base) = baseline.as_deref().filter(|_| kept) {
+            use std::fmt::Write as _;
+            let _ = write!(
+                prompt,
+                "\nAn earlier attempt at this was stopped. Its uncommitted edits are still in your folder (git diff {base}, git status): read them first, keep what is right and go on from there."
+            );
+        }
         prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
+        if !task.required_skills.is_empty() {
+            prompt.push_str(OLD_ERRORS_RULE);
+        }
         let role = if fix {
             AgentRole::Fixer
         } else {
             AgentRole::Implementer
         };
-        let Some(receipt) = self
-            .call(
-                Call::new(role, &key, &prompt)
-                    .task(id, cwd.as_deref())
-                    .write(),
-            )
-            .await?
-        else {
+        let mut work = Call::new(role, &key, &prompt)
+            .task(id, cwd.as_deref())
+            .write()
+            .collect();
+        let before = task.fix_attempts.saturating_sub(1);
+        let handoff = if fix {
+            self.handed_over(&format!("task-{id}-{before}"), rel)
+                .await?
+        } else {
+            String::new()
+        };
+        if fix {
+            work = work.takes_up(&handoff);
+        }
+        let built = self.call(work).await;
+        if !matches!(built, Ok(Some(_)))
+            && let (Some(worker), Some(base)) = (worker.as_deref(), baseline.as_deref())
+        {
+            self.save_edits(&key, worker, base).await;
+        }
+        let Some(receipt) = built? else {
             return Ok(false);
         };
         let latest = self.service.store.snapshot(&self.run.id).await?;
@@ -1019,10 +1238,25 @@ impl Stage<'_> {
         merge_checks(&mut checks, receipt.report.skill_checks.clone());
         let enforce = self.run.config.enforce_skill_evals;
         let repair_key = format!("{key}-skills");
+        // Errors from before the task are Verify's, not this worker's.
+        let on_base = (worktree.as_deref().zip(cwd.as_deref())).zip(baseline.as_deref());
+        let mut old = Vec::new();
+        let mut added = String::new();
+        if let Some((folders, base)) = on_base
+            && !skills_passed(&checks, enforce)
+        {
+            let seen = &receipt.commands;
+            let compared = self.old_skill_errors(&mut checks, seen, &key, folders, base);
+            let Some(errors) = Box::pin(compared).await? else {
+                return Ok(false);
+            };
+            old.extend(errors.old);
+            added = errors.added;
+        }
         if !skills_passed(&checks, enforce) {
             // One repair turn in the same thread, which still holds the work.
             let repair = format!(
-                "{}\nSKILL CHECK CORRECTION: required skill evidence is missing or failed. Run the checks now and return skill_checks with one entry per skill (kind \"skill\"{}) for: {}. Each needs passed and a concrete detail.",
+                "{}\nSKILL CHECK CORRECTION: required skill evidence is missing or failed. Run the checks now and return skill_checks with one entry per skill (kind \"skill\"{}) for: {}. Each needs passed and a concrete detail.{OLD_ERRORS_RULE}{added}",
                 slice_brief(self.run, &task, &flow_checks),
                 if enforce { " and kind \"eval\"" } else { "" },
                 json!(task.required_skills),
@@ -1032,6 +1266,7 @@ impl Stage<'_> {
                     Call::new(role, &repair_key, &repair)
                         .task(id, cwd.as_deref())
                         .write()
+                        .collect()
                         .continue_thread(receipt.session.clone()),
                 )
                 .await?
@@ -1039,6 +1274,17 @@ impl Stage<'_> {
                 return Ok(false);
             };
             merge_checks(&mut checks, fixed.report.skill_checks);
+            if let Some((folders, base)) = on_base
+                && !skills_passed(&checks, enforce)
+            {
+                // Its first turn may have run the command, too.
+                let seen = [receipt.commands.as_slice(), &fixed.commands].concat();
+                let compared = self.old_skill_errors(&mut checks, &seen, &key, folders, base);
+                let Some(errors) = Box::pin(compared).await? else {
+                    return Ok(false);
+                };
+                old.extend(errors.old);
+            }
         }
         if !skills_passed(&checks, enforce) {
             // Invalidate the failed attempt's cached receipts so a subsequent
@@ -1057,6 +1303,16 @@ impl Stage<'_> {
                 "task {} did not pass its required skill checks",
                 task.seq
             )));
+        }
+        if !old.is_empty() {
+            (self.service.store)
+                .change(&self.run.id, |snap, _| {
+                    if self.live(snap) {
+                        self.check_old_errors(snap, &old);
+                    }
+                    Ok(())
+                })
+                .await?;
         }
         // A bet is measured now and integrated later, only if it wins.
         if task.bet.is_some()
@@ -1212,6 +1468,7 @@ impl Stage<'_> {
             key.to_string(),
             format!("{key}-skills"),
             format!("{key}-checkout-ready"),
+            format!("{key}-saved"),
             format!("{key}-outside"),
         ] {
             self.mark(&job, Value::Null).await?;
@@ -1398,22 +1655,25 @@ impl Stage<'_> {
     }
 
     /// The task's worktree, the agent's folder inside it, and its base tree.
-    async fn checkout(
-        &self,
-        task: &ThreadFlowTask,
-        key: &str,
-    ) -> Result<(Option<PathBuf>, Option<PathBuf>, Option<String>)> {
+    async fn checkout(&self, task: &ThreadFlowTask, key: &str) -> Result<Checkout> {
         let Some((rel, repo)) = self.repo.holding(&task.owned_files) else {
-            return Ok((None, None, None));
+            return Ok(Checkout::default());
         };
         let root = repo.root.as_str();
         // Store the private tree identity before creating or touching the
         // worktree. On resume the same checkout is retained for the same
         // attempt. A new fix attempt gets fresh source. With several
         // repositories the worktree sits at the repository's folder.
-        let path = self.service.worktrees.join(&self.run.id).join(key);
+        let trees = self.service.worktrees.join(&self.run.id);
+        // A fix works where the task was built, so its worker can go on in the
+        // conversation that wrote it. That folder was removed with the attempt.
+        let mut path = trees.join(key);
+        if task.fix_attempts > 0 && !path.is_dir() {
+            path = trees.join(format!("task-{}-0", task.id));
+        }
         let worker = at(&path, rel);
         let checkpoint_key = format!("{key}-base");
+        self.carry_over(key).await?;
         // Cleared (null) when a conflict sent the attempt back to the branch.
         let prior = self.prior(&checkpoint_key).await?.filter(|v| !v.is_null());
         let baseline = if let Some(value) = prior {
@@ -1426,25 +1686,95 @@ impl Stage<'_> {
         };
         let ready = format!("{key}-checkout-ready");
         let ready_ok = self.prior(&ready).await?.is_some_and(|v| !v.is_null());
-        // Half-done edits of an attempt that never reported would leak into
-        // the retry: start it from the base again.
-        let abandoned = ready_ok
-            && worker.is_dir()
-            && self.prior(key).await?.is_none_or(|v| v.is_null())
-            && tree(&worker).await? != baseline;
-        if abandoned {
-            self.remove_workspace(&path).await;
-        }
-        if abandoned || !ready_ok || !worker.is_dir() {
-            prepare_worktree(Path::new(root), &worker, &baseline).await?;
+        // An attempt that was stopped before it reported goes on with what it
+        // had written: from its folder, or from the copy when that is gone.
+        let unreported = self.prior(key).await?.is_none_or(|v| v.is_null());
+        if !ready_ok || !worker.is_dir() {
+            let saved = match self.prior(&format!("{key}-saved")).await? {
+                Some(Value::String(saved)) if ready_ok && unreported => Some(saved),
+                _ => None,
+            };
+            let start = saved.as_deref().unwrap_or(&baseline);
+            prepare_worktree(Path::new(root), &worker, start).await?;
             self.mark(&ready, json!(true)).await?;
         }
+        let kept = ready_ok && unreported && tree(&worker).await? != baseline;
         self.edit_task(&task.id, |row| {
             row.worktree_path = Some(path.to_string_lossy().into_owned())
         })
         .await?;
-        let cwd = self.task_cwd(&path, rel);
-        Ok((Some(path), Some(cwd), Some(baseline)))
+        Ok(Checkout {
+            cwd: Some(self.task_cwd(&path, rel)),
+            path: Some(path),
+            baseline: Some(baseline),
+            kept,
+        })
+    }
+
+    /// A plan change can send an attempt that another step left open to this
+    /// one: it goes on here with its folder and what is known about it.
+    async fn carry_over(&self, key: &str) -> Result<()> {
+        let ready = format!("{key}-checkout-ready");
+        if self.prior(&ready).await?.is_some() {
+            return Ok(());
+        }
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let read = |step: &Id, job: &str| {
+            let key = format!("{step}:{job}");
+            async move { self.service.store.checkpoint(&self.run.id, &key).await }
+        };
+        for step in (snap.steps.iter()).filter(|s| s.id != self.step.id) {
+            if read(&step.id, &ready).await?.is_none_or(|v| v.is_null()) {
+                continue;
+            }
+            // A review there refused what this attempt left on the branch: it is
+            // over, and what was asked for since needs a new worker.
+            let reviewed = key.replacen("task-", "review-", 1);
+            for review in [format!("{reviewed}-repair"), reviewed] {
+                if (read(&step.id, &review).await?).is_some_and(|v| !v.is_null()) {
+                    return Ok(());
+                }
+            }
+            // The folder is ready last: a stop on the way carries over again.
+            for job in [
+                "",
+                "-base",
+                "-saved",
+                "-skills",
+                "-outside",
+                "-generation",
+                "-integrated",
+            ] {
+                let job = format!("{key}{job}");
+                if let Some(value) = read(&step.id, &job).await? {
+                    self.mark(&job, value).await?;
+                }
+            }
+            return self.mark(&ready, json!(true)).await;
+        }
+        Ok(())
+    }
+
+    /// Note what attempt `key` has written so far, for a resume that finds
+    /// its folder gone. The stop goes on without it.
+    async fn save_edits(&self, key: &str, worker: &Path, base: &str) {
+        let saved = async {
+            let now = tree(worker).await?;
+            if now == base {
+                return Ok(());
+            }
+            let key = self.key(&format!("{key}-saved"));
+            (self.service.store)
+                .change(&self.run.id, |_, out| {
+                    checkpoint(out, &key, now);
+                    Ok(())
+                })
+                .await
+        };
+        let saved: Result<()> = saved.await;
+        if let Err(error) = saved {
+            tracing::warn!(run_id = %self.run.id, %error, "saving a stopped task's edits");
+        }
     }
 
     /// Integrate a finished task whose files moved on the run's branch since
@@ -1492,6 +1822,7 @@ impl Stage<'_> {
             format!("{key}-skills"),
             format!("{key}-base"),
             format!("{key}-checkout-ready"),
+            format!("{key}-saved"),
         ] {
             self.mark(&job, Value::Null).await?;
         }
@@ -1556,17 +1887,19 @@ impl Stage<'_> {
             if matches!(task.status, TaskStatus::Done | TaskStatus::Skipped) {
                 return Ok(true);
             }
-            if task.status == TaskStatus::NeedsFixes {
+            // In progress: a fix whose turn was ended, still to be integrated.
+            if matches!(task.status, TaskStatus::NeedsFixes | TaskStatus::InProgress) {
+                let run = self.service.store.run(&self.run.id).await?;
+                if super::plan_change::waits(&run, id) {
+                    return Ok(false);
+                }
                 if task.fix_attempts >= max_fixes
                     && self
                         .prior(&format!("review-{}-{}", task.id, task.fix_attempts))
                         .await?
                         .is_some()
                 {
-                    return Err(Error::Conflict(format!(
-                        "task {} still needs fixes after {MAX_TASK_FIXES} attempts",
-                        task.seq
-                    )));
+                    return self.out_of_fixes(id).await;
                 }
                 // The attempt number was persisted by the review below.
                 if !self.run_task(id, true, true).await? {
@@ -1598,8 +1931,14 @@ impl Stage<'_> {
                     break;
                 }
             }
+            let outside = if super::plan_change::allowed(&self.run.config) {
+                " Its worker may only change the owned files. A needed change in any other file is not a fix for the worker: list it as outside: [{file, change: what must change there}], and the lead changes the plan."
+            } else {
+                ""
+            };
             let base_prompt = format!(
-                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
+                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.{outside}{}\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
+                super::plan_change::said_about(self.run, id),
                 slice_brief(self.run, &task, &checks),
                 json!(task.skill_checks),
                 task.review_notes.as_deref().unwrap_or_default(),
@@ -1619,7 +1958,11 @@ impl Stage<'_> {
                     )
                 };
                 let Some(receipt) = self
-                    .call(Call::new(AgentRole::TaskReviewer, &call_key, &prompt).task(id, None))
+                    .call(
+                        Call::new(AgentRole::TaskReviewer, &call_key, &prompt)
+                            .task(id, None)
+                            .takes_up(""),
+                    )
                     .await?
                 else {
                     return Ok(false);
@@ -1657,11 +2000,18 @@ impl Stage<'_> {
                 }
                 return Ok(true);
             }
+            let run = self.service.store.run(&self.run.id).await?;
+            if super::plan_change::waits(&run, id) {
+                let note = format!(
+                    "⚠ The review of task {} ({}) asks for changes its worker may not make. The lead decides how it goes on; running tasks are not interrupted.",
+                    task.seq,
+                    clip(&task.title, 120)
+                );
+                self.service.notify_root(self.run, &note).await;
+                return Ok(false);
+            }
             if task.fix_attempts >= max_fixes {
-                return Err(Error::Conflict(format!(
-                    "task {} still needs fixes after {MAX_TASK_FIXES} attempts",
-                    task.seq
-                )));
+                return self.out_of_fixes(id).await;
             }
         }
     }
@@ -1690,6 +2040,31 @@ impl Stage<'_> {
     }
 }
 
+/// A task whose work is in the branch: its review, or a fix it asked for, is
+/// what is left. A fix is counted before it starts.
+pub(crate) fn under_review(task: &ThreadFlowTask) -> bool {
+    matches!(
+        task.status,
+        TaskStatus::ReadyForReview | TaskStatus::InReview
+    ) || (task.fix_attempts > 0
+        && matches!(
+            task.status,
+            TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
+        ))
+}
+
+/// Where a task's worker works; all unset outside a repository.
+#[derive(Default)]
+struct Checkout {
+    path: Option<PathBuf>,
+    /// The worker's folder in it.
+    cwd: Option<PathBuf>,
+    /// The tree it started from.
+    baseline: Option<String>,
+    /// It holds the edits of an attempt that was stopped.
+    kept: bool,
+}
+
 /// What happens to the files a task changed outside its list.
 enum Outside {
     /// They go in with the rest (repository paths; none when there are none).
@@ -1713,7 +2088,8 @@ fn merge_checks(task: &mut ThreadFlowTask, checks: Vec<SkillCheckResult>) {
 }
 
 /// `repos`: the repositories' folders when the flow folder holds several;
-/// each task then works in one of them, named or found from its files.
+/// each task then works in one of them, named or found from its files. An
+/// error names every problem, so one repair can settle them all.
 pub(super) fn valid_drafts(
     mut drafts: Vec<PlannedTask>,
     allow_empty_paths: bool,
@@ -1726,7 +2102,9 @@ pub(super) fn valid_drafts(
         ));
     }
     let mut prior: Vec<String> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
     for planned in &mut drafts {
+        let known = problems.len();
         let task = &mut planned.task;
         let mut normalized = Vec::with_capacity(task.owned_files.len());
         for raw in &task.owned_files {
@@ -1737,9 +2115,7 @@ pub(super) fn valid_drafts(
         }
         task.owned_files = normalized;
         if task.title.trim().is_empty() || (!allow_empty_paths && task.owned_files.is_empty()) {
-            return Err(Error::Invalid(
-                "each task needs a title and owned files".into(),
-            ));
+            problems.push("each task needs a title and owned files".into());
         }
         for path in &task.owned_files {
             let path_ok = if allow_external_paths {
@@ -1748,16 +2124,15 @@ pub(super) fn valid_drafts(
                 owned_path(path)
             };
             if !path_ok {
-                return Err(Error::Invalid(format!("invalid owned path '{path}'")));
+                problems.push(format!("invalid owned path '{path}'"));
+                continue;
             }
             if is_owned(path, &prior) || prior.iter().any(|p| is_owned(p, &task.owned_files)) {
-                return Err(Error::Invalid(format!(
-                    "task ownership overlaps at '{path}'"
-                )));
+                problems.push(format!("task ownership overlaps at '{path}'"));
             }
         }
         prior.extend(task.owned_files.iter().cloned());
-        if repos.is_empty() {
+        if repos.is_empty() || problems.len() > known {
             continue;
         }
         let inside = |repo: &String| {
@@ -1774,21 +2149,25 @@ pub(super) fn valid_drafts(
             named
         };
         if !repos.contains(&repo) {
-            return Err(Error::Invalid(format!(
+            problems.push(format!(
                 "task '{}' needs repo, one of: {}",
                 task.title.trim(),
                 repos.join(", ")
-            )));
-        }
-        if !inside(&repo) {
-            return Err(Error::Invalid(format!(
+            ));
+        } else if !inside(&repo) {
+            problems.push(format!(
                 "task '{}' owns files outside its repository '{repo}': a task works in one repository",
                 task.title.trim()
-            )));
+            ));
         }
         planned.repo = repo;
     }
-    Ok(drafts)
+    if problems.is_empty() {
+        Ok(drafts)
+    } else {
+        problems.truncate(20);
+        Err(Error::Invalid(problems.join("; ")))
+    }
 }
 
 /// What a worker should know beyond its task: the files to read first and

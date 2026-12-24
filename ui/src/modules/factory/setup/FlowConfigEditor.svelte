@@ -64,7 +64,7 @@
     {#if tab === 'steps'}
       <StepsEditor {config} {base} {disabled} {onchange} />
     {:else if tab === 'models'}
-      <ModelsEditor {config} {base} {disabled} {onchange} />
+      <ModelsEditor {config} {base} shared={!forItem} {disabled} {onchange} />
     {:else if tab === 'instructions'}
       <div class="field"><span class="field-label">Skills every task uses</span>
         <SkillsField values={config.skills} {disabled} testid="flow-edit-skills" onchange={(v) => onchange('skills', v)} />
