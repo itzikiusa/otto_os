@@ -877,6 +877,8 @@ impl Stage<'_> {
                 && !job.key.starts_with("discovery-")
             {
                 crate::playbooks::INVENTORY
+            } else if matches!(job.role, AgentRole::Implementer | AgentRole::Fixer) {
+                crate::playbooks::PROPOSAL
             } else {
                 ""
             },

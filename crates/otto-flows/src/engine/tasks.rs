@@ -13,8 +13,8 @@ use super::{
 };
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
-    apply_slice, clip, context_file, diff_stat, is_owned, normalize_owned_path, owned_path,
-    prepare_worktree, slice_brief, stat_in, task_owned_path, tree,
+    apply_slice, clip, context_file, delta_review, diff_stat, is_owned, normalize_owned_path,
+    owned_path, prepare_worktree, slice_brief, stat_in, task_owned_path, tree,
 };
 use crate::types::*;
 
@@ -2037,6 +2037,7 @@ impl Stage<'_> {
                 .map_or("", |(rel, _)| rel);
             // Kept by the step that built it: Build, or this one for a fix.
             let mut changed = String::new();
+            let mut trees = None;
             for step in self.service.store.snapshot(&self.run.id).await?.steps {
                 let read = |job: &str| {
                     let key = format!("{}:{attempt}-{job}", step.id);
@@ -2047,17 +2048,36 @@ impl Stage<'_> {
                 {
                     let stat = diff_stat(&at(Path::new(&self.run.cwd), rel), &base, &end).await?;
                     changed = stat_in(rel, &stat);
+                    trees = Some((base, end));
                     break;
                 }
             }
+            let fix = match trees {
+                Some((base, end)) if task.fix_attempts > 0 => {
+                    self.fix_to_review(&task, rel, &base, &end).await?
+                }
+                _ => None,
+            };
             let outside = if super::plan_change::allowed(&self.run.config) {
                 " Its worker may only change the owned files. A needed change in any other file is not a fix for the worker: list it as outside: [{file, change: what must change there}], and the lead changes the plan."
             } else {
                 ""
             };
+            let job = match &fix {
+                Some(_) => format!(
+                    "Review the fix of task {}, not the whole task again: whether each finding below is answered, and whether the fix itself is right and breaks nothing that uses it.",
+                    task.seq
+                ),
+                None => format!(
+                    "Review the implementation of task {}, its linked checks and the skill eval evidence.",
+                    task.seq
+                ),
+            };
             let base_prompt = format!(
-                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met and the result reaches the quality bar. For rejection return approved: false and concrete fixes in summary.{outside}{}\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
+                "{job} {} Answer every open point of the report: fix, accept with a reason, or outside. Return approved: true only if requirements and validation are met and the result reaches the quality bar. For rejection return approved: false and concrete fixes in summary.{outside}{}{}\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
+                crate::playbooks::YARDSTICK,
                 super::plan_change::said_about(self.run, id),
+                fix.unwrap_or_default(),
                 slice_brief(self.run, &task, &checks),
                 json!(task.skill_checks),
                 task.review_notes.as_deref().unwrap_or_default(),
@@ -2133,6 +2153,46 @@ impl Stage<'_> {
                 return self.out_of_fixes(id).await;
             }
         }
+    }
+
+    /// What the review of a fix reads: the findings the review before it
+    /// returned, and what the fix changed (tree `base` to `end`). `None`
+    /// when no review asked for this attempt: the whole task is reviewed.
+    async fn fix_to_review(
+        &self,
+        task: &ThreadFlowTask,
+        rel: &str,
+        base: &str,
+        end: &str,
+    ) -> Result<Option<String>> {
+        let last = format!("review-{}-{}", task.id, task.fix_attempts - 1);
+        let mut asked = None;
+        for step in self.service.store.snapshot(&self.run.id).await?.steps {
+            for job in [format!("{last}-repair"), last.clone()] {
+                let key = format!("{}:{job}", step.id);
+                let receipt = self.service.store.checkpoint(&self.run.id, &key).await?;
+                if let Some(receipt) = receipt
+                    && receipt["report"]["approved"] == json!(false)
+                    && let Some(said) = receipt["report"]["summary"].as_str()
+                    && asked.is_none()
+                {
+                    asked = Some(said.to_string());
+                }
+            }
+        }
+        let Some(asked) = asked.filter(|said| !said.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let folder = at(Path::new(&self.run.cwd), rel);
+        let (diff, _) = delta_review(&folder, base, end, base).await?;
+        let inside = match rel {
+            "" => String::new(),
+            rel => format!("In {rel} (paths of the changes are inside it):\n"),
+        };
+        Ok(Some(format!(
+            "\nThe findings of the review before this fix:\n{}\nWhat the fix changed (git diff {base} {end}):\n{inside}{diff}\nThe task, for reference only:",
+            clip(&asked, 8_000)
+        )))
     }
 
     pub(super) async fn edit_task<T: Send>(

@@ -6,6 +6,19 @@ use crate::types::{PresetCategory, StepKind};
 /// What a Plan or Scan phase adds to its summary for the blueprint.
 pub(crate) const INVENTORY: &str = " In your summary, under the heading \"Verification inventory\", list which rungs of verification the repository already has and the exact command that runs each: type checker, linters and their custom rules, formatters, architecture or import-boundary checks, test kinds (unit, integration, end-to-end, snapshot, property, fuzz, contract, mutation), formal tools, runtime assertions, CI gates.";
 
+/// What every reviewer of a change holds it to: the behaviour the person asked
+/// for, not the notes it was built from.
+pub(crate) const YARDSTICK: &str = "The task's notes and tests are the builder's brief, not proof that the behaviour is right: judge it against the person's request. \
+     For each value that is stored or shown, open the code that produces it, back to its source, and say when it can be empty, guessed or taken from another row. \
+     Then follow the change through the cases that apply: the same input twice, two rows for one key, a value corrected to zero, inputs out of order, the feature switched off while data exists, a dependency that fails or is slow. \
+     A rule in the notes that gives a wrong result is a finding: quote the rule. Never ask for a test that locks such a result in.";
+
+/// How a builder reads its notes, and looks at its own change before it reports.
+pub(crate) const PROPOSAL: &str = " The notes are a proposal by someone who has not run the code. Check each rule against the code. \
+     When one gives a wrong or misleading result, or the text is incomplete, build the right behaviour inside your files and say so under Open points; else name it there. \
+     Before you report, go through your own diff once as its reviewer: the same input twice, two rows for one key, a value corrected to zero, inputs out of order, the feature switched off while data exists, a dependency that fails or is slow, every caller of what you changed, and each new test: would it fail without the change? \
+     Open points is the last section of your summary; leave it out when there is none.";
+
 /// The Record step's method, whatever the flow.
 pub(crate) const RECORD: &str = "Record what the code does now, before anything changes, so that the recording and not anyone's judgment decides whether behaviour stayed the same. \
      Choose the entry points the plan changes and the callers that depend on them, and record their observable results (exit code and output) for normal, edge and error inputs through a process boundary. \
@@ -97,8 +110,8 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind, key: &str) -> &
              Not acceptable: unrun code, silenced tests or errors, or edits outside your ownership."
         }
         (TaskReview, _) => {
-            "Review the task's change against its description and linked checks: read the diff and the code it calls, and confirm the reported commands prove what they claim. \
-             Reject with concrete fixes when a requirement is unmet or untested. \
+            "Review the task's change against what the person asked for: read the diff and the code it calls, and confirm the reported commands prove what they claim. \
+             Reject with concrete fixes when the behaviour is wrong or a requirement is unmet or untested. \
              Files git ignores, such as screenshots and build output, do not outlive the attempt, and Verify reruns every check: never reject because such an artifact is missing. \
              Not acceptable: approving work you did not read."
         }
