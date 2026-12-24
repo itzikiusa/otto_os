@@ -29,7 +29,7 @@
   import { canEditIn, READ_ONLY } from './factoryAccess';
   import { controlItem, copyItemLink, deleteItem, renameItem, resolveGate, runAction } from './factoryActions';
   import { costLabel, costTitle, defaultView, formatDuration, isFinished, isGo, isHeld, itemWord, openGate, overLimit, queueLine, shownStages, startActions, stoppedLine, tokensLabel, tokensTitle, workTime, workTimeTitle, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
-  import { attemptLine, earlyResults, nextPrRepo, stageAttempt, tasksDone, whyFailed } from './factoryRun';
+  import { attemptLine, earlyResults, nextPrRepo, picksRepos, stageAttempt, tasksDone, whyFailed } from './factoryRun';
   import { threadFlows } from './flows/threadFlowsStore.svelte';
   import AgentsPane from './AgentsPane.svelte';
   import SpecView from './SpecView.svelte';
@@ -196,7 +196,7 @@
   const VIEW_NAME: Partial<Record<ItemView, string>> = { result: 'Result', setup: 'Setup', run: 'Run details' };
 
   /** A run grows only where each repository works on its own branch: its plan may add some, or it has several. */
-  const canAddRepo = $derived(!!d?.flow_run_id && !isFinished(d.state) && !d.folder && !!d.branch && !d.config?.read_only && (!!d.config?.planner_picks_repos || (run?.run.branches?.length ?? 0) > 1));
+  const canAddRepo = $derived(!!d?.flow_run_id && !isFinished(d.state) && !d.folder && !!d.branch && !d.config?.read_only && (picksRepos(d.config) || (run?.run.branches?.length ?? 0) > 1));
   const more = (): MenuItem[] => {
     if (!d) return [];
     const finished = isFinished(d.state);

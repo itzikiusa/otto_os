@@ -2,7 +2,7 @@
 // check failed, and the commands that bring a finished branch home.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { nextPrRepo, planChangeRow, shipRepos } from '../src/modules/factory/factoryRun.ts';
+import { nextPrRepo, picksRepos, planChangeRow, shipRepos } from '../src/modules/factory/factoryRun.ts';
 import { flowsOwn } from '../src/modules/factory/setup/roleDefaults.ts';
 import { attemptLine, bringHome, earlyResults, expected, prFailure, reviewEnd, reviewRoundRows, stageAttempt, taskAttempt, tasksDone, whyFailed } from '../src/modules/factory/factoryRun.ts';
 
@@ -10,6 +10,15 @@ const ev = (round: number, passed: boolean, o = {}) => ({ round, passed, summary
 const check = (id: string, title: string, o = {}) => ({ id, title, status: 'pending', attempts: 0, rounds_allowed: 3, task_ids: [], evidence: [], command: null, ...o });
 const run = (checks: object[], tasks: object[] = [], o = {}) => ({ run: { finished_at: null, ...o }, checks, tasks }) as never;
 const item = (stage: string, tasks: object[] = []) => ({ stage, plan: { approach: null, risks: [], tasks } }) as never;
+
+test('only a run that may grow is offered another repository', () => {
+  const config = { planner_picks_repos: true, read_only: false, keep_only_measured_wins: false, explore_on_miss: false, steps: [{ key: 'build', enabled: true }, { key: 'record_cases', enabled: false }] };
+  const picks = (o = {}) => picksRepos({ ...config, ...o } as never);
+  assert.equal(picks(), true);
+  for (const o of [{ planner_picks_repos: false }, { read_only: true }, { keep_only_measured_wins: true }, { explore_on_miss: true }, { security: {} }, { steps: [{ key: 'record_cases', enabled: true }] }])
+    assert.equal(picks(o), false, JSON.stringify(o));
+  assert.equal(picksRepos(null), false);
+});
 
 test('a task sent back by its own checks says which attempt and why', () => {
   const r = run([check('c', 'The tests pass', { task_ids: ['t'], evidence: [ev(0, true), ev(0, false), ev(0, false)] })], [{ id: 't', fix_attempts: 0 }]);

@@ -2,8 +2,15 @@
 // or a task is on and why it goes again, what the reviewers of each round
 // gave, why a check failed, and how to bring a finished branch home. Pure, so
 // node:test covers it (unit/factoryRun.test.ts).
-import type { FactoryCheck, FactoryItemDetail, FactoryPrRepo, FactoryStage, FactoryTask, FlowPlanChange, FlowRunSnapshot, FlowTaskOutcome, ReviewScore, ThreadFlowCheck } from '../../lib/api/types';
+import type { FactoryCheck, FactoryItemDetail, FactoryPrRepo, FactoryStage, FactoryTask, FlowPlanChange, FlowPresetConfig, FlowRunSnapshot, FlowTaskOutcome, ReviewScore, ThreadFlowCheck } from '../../lib/api/types';
 import { plural } from '../../lib/plural.ts';
+
+// ── Repositories ──────────────────────────────────────────────────────────
+
+/** Whether a run may get more repositories: the daemon's own rule (`repos::picks` in otto-flows). */
+export const picksRepos = (c: FlowPresetConfig | null | undefined): boolean =>
+  !!c?.planner_picks_repos && !c.read_only && !c.keep_only_measured_wins && !c.explore_on_miss && !c.security
+  && !c.steps?.some((s) => s.enabled && s.key === 'record_cases');
 
 // ── Attempts ──────────────────────────────────────────────────────────────
 

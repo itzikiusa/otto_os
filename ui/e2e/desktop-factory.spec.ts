@@ -599,8 +599,10 @@ const TWO = [
 ];
 test('a repository is offered only to a run that can take one', async ({ page }) => {
   const run = snapshot({ run: { branches: [TWO[0]] } });
-  await setup(page, { run, items: { i2: { config: { planner_picks_repos: false } }, i1: { config: { planner_picks_repos: true } } } });
-  for (const [id, offered] of [['i2', 0], ['i1', 1]] as const) {
+  await setup(page, { run, items: { i2: { config: { planner_picks_repos: false } }, i1: { config: { planner_picks_repos: true } },
+    // Records how one repository behaves first, so it stays with that one.
+    i3: { config: { planner_picks_repos: true, steps: [{ key: 'record_cases', enabled: true }] } } } });
+  for (const [id, offered] of [['i2', 0], ['i1', 1], ['i3', 0]] as const) {
     await page.goto(`/#/factory/${id}`);
     await page.getByRole('button', { name: 'More actions' }).click({ timeout: 20_000 });
     await expect(page.getByRole('menuitem', { name: 'Copy link' })).toBeVisible();
