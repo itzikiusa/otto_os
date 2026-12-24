@@ -276,7 +276,7 @@ impl Stage<'_> {
         let facts = if job.collects() {
             String::new()
         } else {
-            self.fact_sheet(job.role).await?
+            self.fact_sheet(job.role, job.cwd).await?
         };
         let mut follow_up: Option<FollowUp> = None;
         let mut prior_commands = Vec::new();
@@ -436,6 +436,17 @@ impl Stage<'_> {
                     Err(err) => return Err(err),
                 }
             };
+            if self.spec.key == super::FACTS_STEP || job.collects() {
+                // A fact is never worth a wait for a person.
+                let asks = !std::mem::take(&mut report.questions).is_empty();
+                if asks && report.answers.is_empty() && report.collect.is_empty() {
+                    clarifications += 1;
+                    if clarifications == 1 {
+                        follow_up = Some(FollowUp::Told(super::facts::ALONE.into()));
+                        continue;
+                    }
+                }
+            }
             if !report.questions.is_empty() {
                 clarifications += 1;
                 if clarifications > MAX_CLARIFICATIONS {
@@ -1100,7 +1111,32 @@ impl Stage<'_> {
     /// Whether a turn of a scan or of the recorder beside it may start now:
     /// both share the run's agent limit, and the recorder takes a place the
     /// scan leaves free, once nothing of the run holds or wants the heavy lock.
-    fn has_room(&self, snap: &FlowRunSnapshot, role: AgentRole, limit: usize) -> bool {
+    /// Collectors beside the other steps take free places too, but always one:
+    /// a build that fills the limit would keep the facts until nobody needs
+    /// them. `capacity`: the most threads that can be open for the run.
+    fn has_room(
+        &self,
+        snap: &FlowRunSnapshot,
+        job: &Call<'_>,
+        limit: usize,
+        capacity: usize,
+    ) -> bool {
+        let role = job.role;
+        if super::facts::beside(snap) {
+            // The turn it looks after waits for it.
+            if matches!(job.key, permission::JOB | waits::JOB) {
+                return true;
+            }
+            let at_work = || snap.agents.iter().filter(|a| a.finished_at.is_none());
+            let working = at_work().count();
+            if self.spec.key == super::FACTS_STEP {
+                let first = !at_work().any(|a| a.step_id.as_ref() == Some(&self.step.id));
+                return working < limit || (first && working < capacity);
+            }
+            if working >= capacity {
+                return false;
+            }
+        }
         if self.spec.kind != StepKind::Scan
             || !matches!(role, AgentRole::Scanner | AgentRole::Skeptic)
             || !super::record::beside(snap)
@@ -1205,6 +1241,10 @@ impl Stage<'_> {
             began: None,
         };
         let limit = self.linked_parallel_agents().await;
+        let capacity = match self.run.root_session_id {
+            Some(_) => self.service.executor.linked_capacity().await.max(1),
+            None => usize::MAX,
+        };
         let registered = loop {
             let claimed = self
                 .service
@@ -1224,7 +1264,7 @@ impl Stage<'_> {
                     }) {
                         return Err(Error::Conflict("Thread Flow token budget reached".into()));
                     }
-                    if !self.has_room(s, job.role, limit) {
+                    if !self.has_room(s, job, limit, capacity) {
                         return Ok(Err(()));
                     }
                     let mut agent = agent.clone();
@@ -1735,6 +1775,16 @@ impl Stage<'_> {
                         .error
                         .clone()
                         .unwrap_or_else(|| "Turn settled".into());
+                } else if matches!(
+                    a.status,
+                    AgentStatus::Queued
+                        | AgentStatus::Running
+                        | AgentStatus::WaitingLock
+                        | AgentStatus::WaitingInput
+                        | AgentStatus::Stalled
+                ) {
+                    // Stopped with its step: it goes on from here (`cut_off`).
+                    a.status = AgentStatus::Cancelled;
                 }
                 let m = &mut snap.run.metrics;
                 let prior_tokens = m.tokens_in.saturating_add(m.tokens_out);

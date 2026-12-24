@@ -29,7 +29,6 @@ pub(super) fn plan_keys() -> impl Iterator<Item = String> {
         .into_iter()
         .chain(super::gaps::TURNS)
         .map(str::to_string)
-        .chain(super::facts::collector_keys())
 }
 pub(crate) const MAX_TASK_FIXES: u32 = 2;
 /// How a worker reports a skill check that fails for errors it did not make.
@@ -365,9 +364,8 @@ impl Stage<'_> {
             self.mark(ACCEPTED, json!((&accepted, &session, &planned)))
                 .await?;
         }
-        let accepted = accepted.unwrap_or_default();
-        let closed = Box::pin(self.close_gaps(accepted, session, &snap, valid));
-        let Some((accepted, gaps)) = closed.await? else {
+        let closed = self.close_gaps(accepted.unwrap_or_default(), session, &snap, valid);
+        let Some((accepted, mut gaps)) = Box::pin(closed).await? else {
             return Ok(None);
         };
         let Blueprint {
@@ -405,6 +403,7 @@ impl Stage<'_> {
         }
         // Before the gate: what the person approves is what runs.
         let (linked, fitted) = self.fit_checks(linked, tasks.len());
+        let look = self.second_look(&gaps.asks).await?;
         let summary = self
             .service
             .store
@@ -543,9 +542,7 @@ impl Stage<'_> {
                 if !added.is_empty() {
                     let _ = write!(summary, "\nAlso works in: {added}.");
                 }
-                summary.push_str(&gaps.told());
-                checkpoint(out, super::gaps::GAPS, &gaps);
-                gaps.mark(&mut s.findings);
+                summary.push_str(&gaps.settle(look.as_ref(), s, out));
                 checkpoint(out, "task-review", stages.task_review.run == Some(true));
                 checkpoint(out, &self.key("task-board"), &summary);
                 if s.run.config.pause_after_planning {
@@ -573,6 +570,7 @@ impl Stage<'_> {
                 Ok(Some(summary))
             })
             .await?;
+        drop(look);
         let Some(summary) = summary else {
             return Ok(None);
         };

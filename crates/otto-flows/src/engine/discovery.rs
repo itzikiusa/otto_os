@@ -337,7 +337,7 @@ impl Stage<'_> {
             .worktrees
             .join(&self.run.id)
             .join("discovery-baseline");
-        let sheet = !self.fact_sheet(AgentRole::Scanner).await?.is_empty();
+        let sheet = !self.fact_sheet(AgentRole::Scanner, None).await?.is_empty();
         let production = self.production_rule().await?;
         let mut summaries = Vec::new();
         for pass in 1..=passes {

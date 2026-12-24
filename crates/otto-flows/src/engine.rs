@@ -736,12 +736,35 @@ async fn drive_steps(
     repo: &RepoCheckpoint,
 ) -> Result<()> {
     let mut recorder = record::Recorder::default();
-    let steps =
-        otto_core::heap(|| steps_in_order(service, id, cancel, initial, repo, &mut recorder));
+    let mut facts = facts::Collecting::default();
+    let steps = otto_core::heap(|| {
+        steps_in_order(
+            service,
+            id,
+            cancel,
+            initial,
+            repo,
+            &mut recorder,
+            &mut facts,
+        )
+    });
     let result = steps.await;
-    // Nothing goes on recording for a run that stopped here.
-    recorder.stop().await;
+    // Nothing goes on recording or looking up for a run that stopped here.
+    tokio::join!(recorder.stop(), facts.stop());
     result
+}
+
+/// The run as it is now, in the folder `work` its stages see.
+async fn working(
+    service: &FlowsService,
+    id: &str,
+    work: Option<&PathBuf>,
+) -> Result<FlowRunSnapshot> {
+    let mut snap = service.store.snapshot(id).await?;
+    if let Some(work) = work {
+        snap.run.cwd = work.to_string_lossy().into_owned();
+    }
+    Ok(snap)
 }
 
 async fn steps_in_order(
@@ -751,6 +774,7 @@ async fn steps_in_order(
     initial: &FlowRunSnapshot,
     repo: &RepoCheckpoint,
     recorder: &mut record::Recorder,
+    facts: &mut facts::Collecting,
 ) -> Result<()> {
     let repo = repo.clone();
     // An own-branch run's agents work, and its checks run, in the flow
@@ -758,12 +782,21 @@ async fn steps_in_order(
     // the run's. The stored run keeps the person's folder.
     let work = repo.work_dir(&initial.run.cwd);
     for index in 0..initial.steps.len() {
-        let mut snap = service.store.snapshot(id).await?;
-        if let Some(work) = &work {
-            snap.run.cwd = work.to_string_lossy().into_owned();
-        }
+        let mut snap = working(service, id, work.as_ref()).await?;
         if snap.run.status != RunStatus::Running || cancel.is_cancelled() {
             return Ok(());
+        }
+        Box::pin(facts.start_beside(service, &snap, &repo, cancel)).await?;
+        if facts.busy() && facts::needed_by(snap.run.config.steps[index].kind) {
+            // What checks the finished work has every fact.
+            facts.finished(service, id, cancel).await?;
+            snap = working(service, id, work.as_ref()).await?;
+            if snap.run.status != RunStatus::Running || cancel.is_cancelled() {
+                return Ok(());
+            }
+        }
+        if facts::goes_beside(&snap, index) {
+            continue;
         }
         if matches!(
             snap.steps[index].status,
@@ -858,6 +891,10 @@ async fn steps_in_order(
             service.notify_root(&snap.run, &note).await;
         }
     }
+    // The last step can leave questions too.
+    let snap = working(service, id, work.as_ref()).await?;
+    Box::pin(facts.start_beside(service, &snap, &repo, cancel)).await?;
+    facts.finished(service, id, cancel).await?;
     service
         .store
         .change(id, |snap, _| {
@@ -1190,6 +1227,7 @@ impl Stage<'_> {
                 RunStatus::Running | RunStatus::WaitingInput
             )
             && (snap.run.current_step_id.as_ref() == Some(&self.step.id)
+                || self.spec.key == FACTS_STEP
                 || (self.spec.key == RECORD_STEP && record::beside(snap)))
             && snap.steps.iter().any(|s| {
                 s.id == self.step.id

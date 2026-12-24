@@ -426,26 +426,9 @@ pub(crate) async fn context_file(
     items: &[Value],
     key: &str,
 ) -> Result<String> {
-    let internal = |e: std::io::Error| Error::Internal(format!("flow context file: {e}"));
-    let dir = own_context_dir(cwd, run).await.ok_or_else(|| {
-        Error::Internal(format!(
-            "flow context file: {} holds a link",
-            cwd.join(".otto").display()
-        ))
-    })?;
-    tokio::fs::create_dir_all(&dir).await.map_err(internal)?;
-    let path = dir.join(name);
     // One field per line: line-based file readers never cut an item.
     let body = serde_json::to_string_pretty(items)?;
-    for (file, body) in [
-        (dir.join(".gitignore"), "*\n".to_string()),
-        (path.clone(), body),
-    ] {
-        // Atomic rename replaces (never follows) any symlink left in the folder.
-        otto_core::fs_atomic::write_atomic_async(&file, body.as_bytes())
-            .await
-            .map_err(internal)?;
-    }
+    let path = context_text(cwd, run, name, &body).await?;
     let mut index = String::with_capacity(items.len() * 48);
     for item in items {
         use std::fmt::Write as _;
@@ -461,6 +444,32 @@ pub(crate) async fn context_file(
         items.len(),
         path.display()
     ))
+}
+
+/// Write `body` as the file `name` of the run's context folder inside `cwd`
+/// (see [`context_file`]). Returns its path.
+pub(crate) async fn context_text(
+    cwd: &Path,
+    run: &str,
+    name: &str,
+    body: &str,
+) -> Result<std::path::PathBuf> {
+    let internal = |e: std::io::Error| Error::Internal(format!("flow context file: {e}"));
+    let dir = own_context_dir(cwd, run).await.ok_or_else(|| {
+        Error::Internal(format!(
+            "flow context file: {} holds a link",
+            cwd.join(".otto").display()
+        ))
+    })?;
+    tokio::fs::create_dir_all(&dir).await.map_err(internal)?;
+    let path = dir.join(name);
+    for (file, body) in [(dir.join(".gitignore"), "*\n"), (path.clone(), body)] {
+        // Atomic rename replaces (never follows) any symlink left in the folder.
+        otto_core::fs_atomic::write_atomic_async(&file, body.as_bytes())
+            .await
+            .map_err(internal)?;
+    }
+    Ok(path)
 }
 
 /// A worker's brief: the whole request, its task with the blueprint's
