@@ -1041,6 +1041,8 @@ impl FlowsService {
                         .iter()
                         .rev()
                         .filter(|a| step_started.is_none_or(|st| a.started_at >= st))
+                        // Not one that worked beside the failed step.
+                        .filter(|a| a.step_id.is_none() || a.step_id == failed_step_id)
                         .find_map(|a| a.session_id.clone())
                     {
                         candidates.push(worker);
