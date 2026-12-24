@@ -32,7 +32,7 @@ impl Stage<'_> {
         if self.spec.kind != StepKind::Plan || self.kept("planner-0").await?.is_some() {
             return Ok(());
         }
-        let sheet = self.fact_sheet(AgentRole::Planner).await?;
+        let sheet = self.fact_sheet(AgentRole::Planner, None).await?;
         self.mark(SEEN, json!(sheet)).await
     }
 
@@ -84,7 +84,7 @@ impl Stage<'_> {
         if !open {
             return Ok(None);
         }
-        let now = self.fact_sheet(AgentRole::Planner).await?;
+        let now = self.fact_sheet(AgentRole::Planner, None).await?;
         // A run from before the sheet was kept: the planner had this one.
         let facts = (self.kept_by(plan, SEEN).await?)
             .and_then(|v| v.as_str().map(str::to_string))
