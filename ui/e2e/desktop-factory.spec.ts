@@ -597,6 +597,18 @@ const TWO = [
   { repo: 'api', branch: 'factory/F-142', base_branch: 'main', base_sha: 'a1', checkout: '/work/api', worktree_path: null, reason: null },
   { repo: 'web', branch: 'factory/F-142', base_branch: 'develop', base_sha: 'b1', checkout: '/work/web', worktree_path: null, reason: 'Reads the new field' },
 ];
+test('a repository is offered only to a run that can take one', async ({ page }) => {
+  const run = snapshot({ run: { branches: [TWO[0]] } });
+  await setup(page, { run, items: { i2: { config: { planner_picks_repos: false } }, i1: { config: { planner_picks_repos: true } } } });
+  for (const [id, offered] of [['i2', 0], ['i1', 1]] as const) {
+    await page.goto(`/#/factory/${id}`);
+    await page.getByRole('button', { name: 'More actions' }).click({ timeout: 20_000 });
+    await expect(page.getByRole('menuitem', { name: 'Copy link' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Add a repository…' })).toHaveCount(offered);
+    await page.keyboard.press('Escape');
+  }
+});
+
 for (const scheme of ['light', 'dark'] as const) {
   test(`what runs long: the item asks, says what runs, and takes the decision (${scheme})`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: scheme });
@@ -673,3 +685,4 @@ for (const scheme of ['light', 'dark'] as const) {
     await expect(sheet).toHaveCount(0);
   });
 }
+

@@ -1917,20 +1917,17 @@ fn record(
 }
 
 impl FlowsService {
-    /// A person adds a repository to an open run, whether it is running or
-    /// paused: the lead gives it its tasks at the next safe point. The caller
-    /// checked that this person may pick the repository at `path`. Adding one
-    /// the run has changes nothing, unless `note` says what to do there.
-    pub async fn add_repository(
+    /// Why [`Self::add_repository`] would refuse this, before anything is
+    /// changed for it; else the run, the repository's real path and whether
+    /// the run has it.
+    pub async fn takes_repository(
         self: &Arc<Self>,
         id: &str,
-        user: &Id,
         path: &str,
         note: &str,
-    ) -> Result<FlowRunSnapshot> {
+    ) -> Result<(FlowRunSnapshot, String, bool)> {
         self.initialize().await?;
-        let note = note.trim();
-        if note.len() > 2_000 {
+        if note.trim().len() > 2_000 {
             return Err(Error::Invalid("keep the note under 2000 bytes".into()));
         }
         let snap = self.store.snapshot(id).await?;
@@ -1956,9 +1953,6 @@ impl FlowsService {
             None => vec![snap.run.cwd.clone()],
         };
         let present = have.contains(&path);
-        if present && note.is_empty() {
-            return Ok(snap);
-        }
         if !present
             && let Some(other) =
                 repos::same_repository(&path, have.iter().map(String::as_str)).await
@@ -1966,6 +1960,25 @@ impl FlowsService {
             return Err(Error::Conflict(format!(
                 "{path} is another checkout of {other}, where the run works already"
             )));
+        }
+        Ok((snap, path, present))
+    }
+
+    /// A person adds a repository to an open run, whether it is running or
+    /// paused: the lead gives it its tasks at the next safe point. The caller
+    /// checked that this person may pick the repository at `path`. Adding one
+    /// the run has changes nothing, unless `note` says what to do there.
+    pub async fn add_repository(
+        self: &Arc<Self>,
+        id: &str,
+        user: &Id,
+        path: &str,
+        note: &str,
+    ) -> Result<FlowRunSnapshot> {
+        let note = note.trim();
+        let (snap, path, present) = self.takes_repository(id, path, note).await?;
+        if present && note.is_empty() {
+            return Ok(snap);
         }
         let mut change = repos::asked(note.to_string(), Vec::new());
         change.user = Some(user.clone());

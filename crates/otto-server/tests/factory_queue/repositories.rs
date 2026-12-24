@@ -193,3 +193,31 @@ async fn a_person_adds_a_repository_to_a_run_that_works() {
     assert_eq!(change["path"], json!(web), "{snap}");
     assert_eq!(change["work"], "Show the button");
 }
+
+/// What the run cannot take is refused before the workspace learns of it.
+#[tokio::test]
+async fn a_refused_repository_leaves_no_trace_in_the_workspace() {
+    let h = Host::new().await;
+    git_repo(&h.dir.join("elsewhere/web"));
+    let web = json!(h.dir.join("elsewhere/web"));
+    let mut stays = growing();
+    stays["planner_picks_repos"] = json!(false);
+    for (title, config, note, code) in [
+        ("one folder", stays, "", 409),
+        ("a long note", growing(), "n", 400),
+    ] {
+        let item = h.create(title, json!({"config": config})).await;
+        let id = item["id"].as_str().unwrap();
+        h.until_state(id, "running").await;
+        let path = format!("/factory/items/{id}/repositories");
+        let body = json!({"path": web, "note": note.repeat(2_001)});
+        let (status, said) = h.send(&h.me, Method::POST, &path, body).await;
+        assert_eq!(status, code, "{title}: {said}");
+        let known: Vec<String> = sqlx::query_scalar("SELECT name FROM repos")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+        assert_eq!(known, ["app"], "{title}");
+        assert_eq!(h.control(id, "stop").await.0, 200);
+    }
+}

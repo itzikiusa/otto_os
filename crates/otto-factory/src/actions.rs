@@ -485,6 +485,10 @@ impl Factory {
                 "this folder is not in a Git repository".into(),
             ));
         }
+        // Registered in the workspace only once the run would take it.
+        (self.flows())
+            .takes_repository(run, &place.cwd, &req.note)
+            .await?;
         let place = self.settle_place(who, wid, place).await?;
         (self.flows())
             .add_repository(run, &who.user.id, &place.cwd, &req.note)

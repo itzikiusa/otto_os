@@ -195,8 +195,8 @@
   );
   const VIEW_NAME: Partial<Record<ItemView, string>> = { result: 'Result', setup: 'Setup', run: 'Run details' };
 
-  /** The plan's own repositories can grow only where each works on its own branch. */
-  const canAddRepo = $derived(!!d?.flow_run_id && !isFinished(d.state) && !d.folder && !!d.branch && !d.config?.read_only);
+  /** A run grows only where each repository works on its own branch: its plan may add some, or it has several. */
+  const canAddRepo = $derived(!!d?.flow_run_id && !isFinished(d.state) && !d.folder && !!d.branch && !d.config?.read_only && (!!d.config?.planner_picks_repos || (run?.run.branches?.length ?? 0) > 1));
   const more = (): MenuItem[] => {
     if (!d) return [];
     const finished = isFinished(d.state);
