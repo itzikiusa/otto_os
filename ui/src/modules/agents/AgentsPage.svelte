@@ -159,6 +159,10 @@
   const layoutItems: MenuItem[] = $derived([
     ...(tiled && ws.mainSessions.length + ws.threadPanes.length > 1
       ? [{ label: 'Free layout', icon: 'split', title: 'Every pane edge resizable, panes nestable, presets under Arrange panes', action: freeLayout }] : []),
+    ...(tiled && ws.workspaces.length > 1
+      ? [{ label: 'Tiles from all workspaces', icon: 'grid', checked: agentsInboxState.preferences.tileAllWorkspaces,
+          title: 'Off: only the sessions of the current workspace are tiles',
+          action: () => agentsInboxState.patchPreferences({ tileAllWorkspaces: !agentsInboxState.preferences.tileAllWorkspaces }) }] : []),
     ...(!tiled && layout.panes.length > 1 ? [{ label: 'Arrange panes', icon: 'split', children: presetItems() }] : []),
   ]);
 

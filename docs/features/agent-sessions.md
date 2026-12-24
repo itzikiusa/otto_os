@@ -538,9 +538,10 @@ Return to the bottom and clear the selection to follow output again.
   issue, product story or canvas. **Manage session** contains pinning,
   restart, archive and delete. Available actions depend on access and provider.
   On a terminal, `⌘+`, `⌘−` and `⌘0` still change or reset font size.
-- **Tiles** (`TiledView.svelte`; **One | Tiles** in the page header) — see every session at once in a grid (1→2
-  →3→4 columns by count). With **All workspaces** selected above the list the
-  sessions of every workspace are tiles; using one keeps your workspace. All
+- **Tiles** (`TiledView.svelte`; **One | Tiles** in the page header) — see every session of the current workspace at once in a grid (1→2
+  →3→4 columns by count), whatever the list beside it shows. **Agents actions →
+  Tiles from all workspaces** adds the sessions of the others and is remembered;
+  using one of them keeps your workspace. All
   tiles share one text size. Drag a tile onto another to reorder; the order is
   remembered per workspace (`otto_tile_order_<ws>`). To preserve the idle-suspend
   memory design, **at most `MAX_LIVE_TILES` = 15 tiles are live** (open a WS + resume): always the focused
