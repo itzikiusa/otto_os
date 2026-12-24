@@ -963,6 +963,14 @@ impl Stage<'_> {
                 json!(self.answers(&conductor, &snap))
             );
             let mut attempt = self.execute(&conductor, brief.clone(), snap, None).await;
+            if self.run.config.session_mode == SessionMode::Reuse
+                && let Ok(Some(output)) = &attempt
+                && output.error_class.as_deref() == Some("spawn")
+            {
+                // The lead's earlier thread is lost: a new one can answer.
+                let latest = self.service.store.snapshot(&self.run.id).await?;
+                attempt = (self.execute(&conductor, brief.clone(), latest, Origin::Anew)).await;
+            }
             if let Ok(Some(output)) = &attempt
                 && !output.person_turn
                 && output.error.is_none()

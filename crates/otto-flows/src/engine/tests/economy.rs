@@ -333,6 +333,38 @@ async fn a_conversation_that_is_gone_never_fails_the_run() {
     }
 }
 
+/// The lead answers in its earlier conversation when threads are reused. When
+/// that one is lost, a new one reads the question; nobody answers unread.
+#[tokio::test]
+async fn a_lost_conversation_still_gets_a_clarification_answered() {
+    let mut executor = Sized::new(6, |t, _| {
+        if t.role == AgentRole::Conductor {
+            return json!({"answer": "use the default"});
+        }
+        if t.prompt.contains("use the default") {
+            return json!({"summary": "ok"});
+        }
+        json!({"questions": [{"question": "Which option?"}, {"question": "Which name?"}]})
+    });
+    executor.forgets = true;
+    let executor = Arc::new(executor);
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let patch = json!({"delegate_questions_to_ai": true, "session_mode": "reuse"});
+    let req = request(fs.path(), vec![step("plan", StepKind::Plan)], patch);
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &run, RunStatus::Completed).await;
+    let answers: Vec<_> = (end.questions.iter())
+        .map(|q| q.answer.as_deref())
+        .collect();
+    assert_eq!(answers, [Some("use the default"); 2]);
+    let calls = executor.calls();
+    let lead: Vec<_> = (calls.iter())
+        .filter(|t| t.role == AgentRole::Conductor)
+        .map(|t| t.thread.as_deref())
+        .collect();
+    assert_eq!(lead, [None, Some("worker-2"), None]);
+}
+
 /// After a long pause Git may have dropped the trees of the attempt before.
 #[tokio::test]
 async fn a_handoff_without_its_lines_still_hands_over_the_report() {
