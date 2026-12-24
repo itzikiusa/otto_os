@@ -1347,6 +1347,7 @@ impl Stage<'_> {
             let snap = self.service.store.snapshot(&self.run.id).await?;
             !self.verify_checks_it(&snap)
         };
+        let mut unmet = String::new();
         let review_later = if !own_checks {
             review_later
         } else {
@@ -1362,7 +1363,11 @@ impl Stage<'_> {
             });
             match verified.await? {
                 None => return Ok(false),
-                Some(passed) => review_later && passed,
+                Some(true) => review_later,
+                Some(false) => {
+                    unmet = self.unmet(id).await?;
+                    false
+                }
             }
         };
         let mut allowed = Vec::new();
@@ -1448,21 +1453,39 @@ impl Stage<'_> {
             } else {
                 TaskStatus::Done
             };
-            row.review_notes = Some(if allowed.is_empty() {
-                receipt.report.summary
-            } else {
-                format!(
-                    "{}\n\nAlso changed, outside the task's planned files: {}",
-                    receipt.report.summary,
+            let mut notes = format!("{unmet}{}", receipt.report.summary);
+            if !allowed.is_empty() {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    notes,
+                    "\n\nAlso changed, outside the task's planned files: {}",
                     clip(&allowed.join(", "), 1000)
-                )
-            });
+                );
+            }
+            row.review_notes = Some(notes);
         })
         .await?;
         if let Some(path) = worktree.as_deref() {
             self.remove_workspace(path).await;
         }
         Ok(true)
+    }
+
+    /// Says which of task `id`'s own checks its worker could not get to pass:
+    /// it is merged as it stands, and nobody may take it for finished work.
+    async fn unmet(&self, id: &Id) -> Result<String> {
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let failed: Vec<&str> = (snap.checks.iter())
+            .filter(|c| c.status == CheckStatus::Failed && c.task_ids == std::slice::from_ref(id))
+            .map(|c| c.title.as_str())
+            .collect();
+        if failed.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            "Its own checks still failed when it was merged: {}. Verify runs them again.\n\n",
+            clip(&failed.join("; "), 1000)
+        ))
     }
 
     /// Forget attempt `key`: the next one starts from the branch with a fresh

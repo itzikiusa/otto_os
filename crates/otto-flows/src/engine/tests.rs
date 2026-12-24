@@ -7735,6 +7735,11 @@ async fn a_task_out_of_attempts_integrates_and_verify_takes_over() {
     // Integrated as it stood; Verify checked the integrated tree before any fix task.
     assert_eq!(done.tasks.len(), 1);
     assert_eq!(done.tasks[0].status, TaskStatus::Done);
+    let notes = done.tasks[0].review_notes.as_deref().unwrap();
+    assert!(
+        notes.contains("still failed when it was merged: Tests pass"),
+        "{notes}"
+    );
     let text = landed(fs.path().join("repo/a.txt")).unwrap();
     assert_eq!(text.matches("work").count(), 3, "{text}");
     let calls = executor.calls.lock().unwrap();
