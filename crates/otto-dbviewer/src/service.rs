@@ -3049,7 +3049,7 @@ impl DbViewerService {
         // Without a `query_id` there is nothing to cancel or re-attach to —
         // request-scoped execution (agents over MCP, widgets) stays inline.
         let Some(qid) = req.query_id.clone().filter(|s| !s.is_empty()) else {
-            let stop = (read_only || agent_read::unlimited(req))
+            let stop = (read_only || req.for_agent || agent_read::unlimited(req))
                 .then(|| agent_read::StopWhenDropped::new(&r, &token));
             let result = self
                 .execute_recorded(r, conn_id, user_id, req, &token, record, pre, operations)
@@ -3485,6 +3485,7 @@ impl DbViewerService {
             cursor: None,
             // This path forces native read-only itself (below).
             read_only: false,
+            for_agent: true,
             continue_on_error: false,
         };
         // Second barrier: execute in the engine's native read-only mode —

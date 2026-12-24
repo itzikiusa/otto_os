@@ -197,6 +197,11 @@ async fn serve() -> String {
 }
 
 async fn serve_to(bounded: bool) -> (String, Arc<Ctx>, Arc<Stub>) {
+    serve_as(bounded, false).await
+}
+
+/// `agent`: the caller is an agent's session, not a person.
+async fn serve_as(bounded: bool, agent: bool) -> (String, Arc<Ctx>, Arc<Stub>) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -239,7 +244,14 @@ async fn serve_to(bounded: bool) -> (String, Arc<Ctx>, Arc<Stub>) {
         bounded,
         told: Default::default(),
     });
-    let app = crate::http::api_router(ctx.clone()).layer(axum::Extension(AuthUser(user)));
+    let mut app = crate::http::api_router(ctx.clone());
+    if agent {
+        app = app.layer(axum::Extension(otto_core::auth::AuthContext {
+            managed_session_id: Some("s1".into()),
+            ..otto_core::auth::AuthContext::automation(&user, "test")
+        }));
+    }
+    let app = app.layer(axum::Extension(AuthUser(user)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -422,6 +434,28 @@ async fn a_collectors_query_is_checked_and_not_shown() {
 fn ask(base: &str, statement: &str) -> reqwest::RequestBuilder {
     let request = reqwest::Client::new().post(format!("{base}/mcp-query"));
     request.json(&json!({"statement": statement}))
+}
+
+/// Also one that an agent gave a limit of its own: Otto keeps that limit, so
+/// after the call is gone nobody would.
+#[tokio::test]
+async fn an_agents_query_with_a_limit_is_ended_on_the_server_too() {
+    for (agent, ended) in [(true, 2), (false, 0)] {
+        let (base, _, stub) = serve_as(false, agent).await;
+        let request = reqwest::Client::new().post(format!("{base}/query"));
+        let body = json!({"statement": "SELECT hang", "timeout_ms": 600_000});
+        let call = tokio::spawn(request.json(&body).send());
+        while stub.runs.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        call.abort();
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        assert_eq!(
+            stub.cancelled.lock().unwrap().len(),
+            ended,
+            "agent: {agent}"
+        );
+    }
 }
 
 /// The agent was stopped, or its call was: the query ends on the server too.

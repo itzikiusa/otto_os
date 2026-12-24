@@ -1154,6 +1154,7 @@ async fn run_query(
         // it ends with the request: nobody could stop it later.
         req.timeout_ms.get_or_insert(0);
         req.query_id = None;
+        req.for_agent = true;
     }
     let sql_preview: Option<String> = if track {
         Some(req.statement.chars().take(4096).collect())
