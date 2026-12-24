@@ -379,8 +379,10 @@ impl RuntimeFlowExecutor {
 impl FlowAgentExecutor for RuntimeFlowExecutor {
     async fn copies(&self, role: &FlowRoleAssignment) -> bool {
         let slug = role.provider.as_deref().unwrap_or("claude");
-        let provider = self.runtime.resolve_runtime_provider(slug);
-        provider.is_some_and(|p| matches!(p, RuntimeProvider::Claude | RuntimeProvider::Codex))
+        // Not Codex, which can fork too: it keys the prompt cache by thread, so
+        // every copy pays for the shared conversation again. Measured, that
+        // took twice the new tokens of agents that read the code themselves.
+        self.runtime.resolve_runtime_provider(slug) == Some(RuntimeProvider::Claude)
     }
 
     async fn linked_capacity(&self) -> usize {

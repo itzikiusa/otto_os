@@ -205,6 +205,17 @@ async fn a_copy_that_was_refused_is_never_asked_to_go_on() {
     }
 }
 
+/// A copy on Codex costs more than reading the code again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_start_as_copies_only_on_claude() {
+    for provider in PROVIDERS {
+        let rig = Rig::new(provider).await;
+        let who = &rig.run.config.roles.planner;
+        assert_eq!(rig.executor.copies(who).await, provider == "claude");
+        rig.runtime.shutdown().await;
+    }
+}
+
 /// A deleted thread: a fresh one started quietly would not know that it is new.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thread_that_is_gone_asks_for_a_fresh_start() {

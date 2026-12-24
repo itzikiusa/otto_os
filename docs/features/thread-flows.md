@@ -985,8 +985,9 @@ again. A run saves them where the result stays the same:
 - The prompts of one role start with the same bytes, so the provider's cache
   serves them.
 - When three or more agents read the same code, one of them reads it first and
-  judges nothing. The others start as copies of that conversation (Claude Code
-  and Codex; the other CLIs start fresh).
+  judges nothing. The others start as copies of that conversation. Only Claude
+  Code does this: a copy on Codex cannot use the cache of the conversation it
+  came from and costs more than a fresh start, and the other CLIs cannot copy.
 - A fix, or a second look at one, goes on in its own earlier conversation while
   that costs less than a fresh one. Above 250,000 tokens (200,000 for a role
   that writes no code), a fresh agent starts from a short handover.
