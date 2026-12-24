@@ -529,7 +529,7 @@ test('a stage that goes again says which attempt, why, and the cost so far; Veri
   await expectNoHorizontalOverflow(page);
   await shot(page, 'attempt-build');
   await page.getByTestId('stage-row-verify').click();
-  await expect(page.getByTestId('verify-early')).toContainText('inside their tasks');
+  await expect(page.getByTestId('verify-early')).toContainText('These ran while the change is still being built.');
 });
 
 test('approving a plan: what each task does, its files and what has to pass, on the page', async ({ page }) => {

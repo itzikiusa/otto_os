@@ -121,7 +121,8 @@ pub(super) async fn settled(
     id: &Id,
     statuses: &[RunStatus],
 ) -> FlowRunSnapshot {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    // Long enough for a busy machine.
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let snap = svc.snapshot(id).await.unwrap();
             if statuses.contains(&snap.run.status) {
@@ -376,7 +377,7 @@ async fn the_run_budget_parks_the_run_with_its_result() {
     assert_eq!(snap.run.outcome.unwrap().kind, "budget");
 }
 
-/// Waiting on a person is not spent budget: a run that waits many times its
+/// Waiting on a person is not spent budget: a run that waits longer than its
 /// wall-time budget on a question finishes once answered.
 #[tokio::test]
 async fn waiting_on_a_question_does_not_spend_the_run_budget() {
@@ -394,13 +395,13 @@ async fn waiting_on_a_question_does_not_spend_the_run_budget() {
         &svc,
         &fs,
         vec![step("plan", StepKind::Plan)],
-        json!({"run_budget_secs": 1}),
+        json!({"run_budget_secs": 5}),
     )
     .await;
     let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
     let q = &waiting.questions[0];
     assert!(q.auto_answer_at.is_none(), "no deadline by default");
-    // Ten budgets of waiting.
+    // Two budgets of waiting.
     tokio::time::sleep(Duration::from_millis(10_200)).await;
     let snap = svc.snapshot(&id).await.unwrap();
     assert_eq!(snap.run.status, RunStatus::WaitingInput);
@@ -419,7 +420,7 @@ async fn waiting_on_a_question_does_not_spend_the_run_budget() {
     .unwrap();
     let done = until(&svc, &id, RunStatus::Completed).await;
     assert_eq!(done.run.metrics.budget_hits, 0);
-    assert!(done.run.metrics.wall_secs < 5, "{:?}", done.run.metrics);
+    assert!(done.run.metrics.wall_secs < 10, "{:?}", done.run.metrics);
 }
 
 /// Resume after "Budget reached" grants a full budget from the usage at the

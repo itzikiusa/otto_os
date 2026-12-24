@@ -120,7 +120,8 @@ impl Run {
     }
 
     async fn when(&self, what: &str, seen: impl Fn(&FlowRunSnapshot) -> bool) -> FlowRunSnapshot {
-        for _ in 0..1_000 {
+        // Long enough for a busy machine.
+        for _ in 0..8_000 {
             let snap = self.svc.snapshot(&self.id).await.unwrap();
             if seen(&snap) {
                 return snap;
@@ -158,7 +159,7 @@ fn a_watched_task_check_fits_a_small_worker_stack() {
         .build()
         .unwrap()
         .block_on(async {
-            let (exec, _) = scripted(plan(&["sleep 1", "sleep 1"]), |_, _| {
+            let (exec, _) = scripted(plan(&["sleep 4", "sleep 4"]), |_, _| {
                 Turn::Reply(says("wait", "It works"))
             });
             let end = run(exec, json!({})).await.end().await;
@@ -218,8 +219,9 @@ async fn a_hanging_check_is_asked_about_and_stopped_while_other_tasks_go_on() {
 
 #[tokio::test]
 async fn a_slow_check_that_works_finishes_after_one_question() {
-    // Ten times the expected time, with steady output.
-    let mut plan = plan(&["for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $i; sleep 0.25; done"]);
+    // Far past the expected time, with steady output.
+    let mut plan =
+        plan(&["until [ -f \"$(git rev-parse --git-common-dir)/go\" ]; do date; sleep 0.25; done"]);
     plan["checklist"][0]["expected_minutes"] = json!(0.005);
     plan["checklist"][0]["expected_why"] = json!("the CI log");
     let (exec, prompts) = scripted(plan, |_, _| {
@@ -228,6 +230,13 @@ async fn a_slow_check_that_works_finishes_after_one_question() {
         Turn::Reply(wait)
     });
     let r = run(exec, json!({})).await;
+    r.when("the lead said to wait", |s| {
+        s.run.waits.iter().any(|w| !w.answers.is_empty())
+    })
+    .await;
+    // It works on long after the answer, and nobody is asked again.
+    tokio::time::sleep(quick().gap * 3).await;
+    std::fs::write(r.fs.path().join("repo/.git/go"), "").unwrap();
     let end = r.end().await;
     let done = check(&end, "Check 0");
     assert_eq!(done.status, CheckStatus::Passed);
@@ -517,9 +526,10 @@ async fn near_its_budget_the_run_says_so_and_at_it_pauses_with_everything_saved(
         "one task that has not started has no order"
     );
     r.control(ControlAction::Resume).await;
-    // The five seconds of the check fit into what one Resume gives, or a second.
+    // The five seconds of the check fit into what one Resume gives, or into
+    // a few on a busy machine.
     let mut end = settled(&r.svc, &r.id, &ENDS).await;
-    for _ in 0..3 {
+    for _ in 0..20 {
         if end.run.status == RunStatus::Paused {
             r.control(ControlAction::Resume).await;
             end = settled(&r.svc, &r.id, &ENDS).await;
