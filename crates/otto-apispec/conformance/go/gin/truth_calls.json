@@ -1,0 +1,114 @@
+{
+ "POST /api/v1/login": {
+  "form": {
+   "card": "12",
+   "pin": "1234",
+   "remember": true
+  },
+  "more": [
+   {
+    "json": {
+     "card": "12",
+     "pin": "1234",
+     "remember": true
+    }
+   }
+  ]
+ },
+ "POST /api/v1/members/loans": {
+  "json": {
+   "id": 3,
+   "book_id": 4,
+   "due_at": "2026-01-02T03:04:05Z",
+   "closed": "2026-01-02T03:04:05Z"
+  }
+ },
+ "GET /api/v1/shelves": {
+  "query": {
+   "floor": 2,
+   "sort": "tag",
+   "page": 3,
+   "after": "9"
+  },
+  "more": [
+   {
+    "query": {
+     "floor": 2,
+     "page": 3
+    }
+   }
+  ]
+ },
+ "POST /api/v1/shelves": {
+  "json": {
+   "code": "A1",
+   "floor": 2,
+   "tags": [
+    "x"
+   ]
+  }
+ },
+ "PUT /api/v1/shelves/{shelf}": {
+  "json": {
+   "code": "A1",
+   "floor": 2,
+   "tags": [
+    "x"
+   ]
+  }
+ },
+ "POST /api/v1/shelves/{shelf}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "PATCH /api/v1/shelves/{shelf}/slots/{slot}": {
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "GET /api/v2/me": {
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "PUT /api/v2/me": {
+  "json": {
+   "id": 5,
+   "name": "Ada",
+   "email": "a@b.test"
+  }
+ },
+ "DELETE /admin/shelves/{shelf}": {
+  "headers": {
+   "Authorization": "Basic cm9vdDpzZWNyZXQ="
+  }
+ },
+ "GET /api/v1/shelves/": {
+  "query": {
+   "floor": 2,
+   "page": 3
+  }
+ },
+ "GET /api/v1/shelves/{shelf}": {
+  "query": {
+   "format": "xml"
+  },
+  "more": [
+   {}
+  ]
+ },
+ "GET /covers/{filepath}": {
+  "path": {
+   "filepath": "robots.txt"
+  }
+ },
+ "GET /downloads/{filepath}": {
+  "path": {
+   "filepath": "robots.txt"
+  }
+ }
+}

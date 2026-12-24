@@ -4,12 +4,12 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openThreadPanel } from './helpers';
 
 // Thread details on a phone / tablet (ThreadDetailsCard.svelte), with real
-// touch (tap): the card never floats over the conversation there — the
-// details drawer (right panel) heads with it, every row is a finger-sized
-// target, its menus fit, and a subagent row opens Agents & tasks. A Claude
+// touch (tap): they sit at the foot of the side panel's drawer, with the branch
+// and git step the header has no room for; every row is a finger-sized
+// target, its menus fit, and More lists the subagents. A Claude
 // thread on the isolated daemon (otto-fake-claude: `agent <s>`).
 
 const PROJECTS = ['iphone-portrait', 'iphone-landscape', 'ipad-portrait'];
@@ -73,22 +73,22 @@ test('phone: thread details open as the details drawer, by touch', async ({ page
   await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
 
-  await page.getByTestId('open-side-panel').tap();
+  await openThreadPanel(page, 'more');
   const card = page.getByTestId('thread-details-card');
   await expect(card).toBeVisible();
-  // A phone on its side folds the card to one summary row (the surface
-  // below keeps its height); a tap opens it.
+  // A phone on its side folds them to one summary row (the view
+  // above keeps its height); a tap opens it.
   const summary = card.getByTestId('details-summary');
   if (info.project.name === 'iphone-landscape') {
     await expect(summary).toHaveAttribute('aria-expanded', 'false');
     await expect(card.getByTestId('details-branch')).toHaveCount(0);
-    expect((await card.boundingBox())!.height, 'folded card').toBeLessThan(80);
+    expect((await card.boundingBox())!.height, 'folded details').toBeLessThan(80);
     await summary.tap();
     // Open, it scrolls inside its half of the panel.
     await expectFullyInViewport(page, summary, 'details summary (phone on its side)');
   } else {
     await expect(summary).toHaveCount(0);
-    await expectFullyInViewport(page, card, 'details card (drawer)');
+    await expectFullyInViewport(page, card, 'thread details (drawer)');
   }
   await expect(card.getByTestId('details-branch')).toContainText('feat/phone', { timeout: 15_000 });
   await expect(card.getByTestId('details-git-action')).toHaveAttribute('data-kind', 'commit');

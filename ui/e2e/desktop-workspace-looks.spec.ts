@@ -276,7 +276,7 @@ for (const example of ['threads', 'files', 'git', 'usage']) {
     if (example === 'usage') {
       await page.goto('/#/usage');
       await expect(page.getByTestId('usage-where')).toBeVisible();
-      await expect(page.locator('#usage-chart-title')).toBeVisible();
+      await expect(page.locator('.daily-svg')).toBeVisible();
     }
     if (directory && (example === 'threads' || example === 'git')) {
       const notice = page.locator('.toast').filter({ hasText: 'Mock mode' });
@@ -306,7 +306,8 @@ for (const example of ['threads', 'files', 'git', 'usage']) {
           const center = page.locator('[data-shell-center]');
           await expect(center).toBeVisible();
           expect((await center.boundingBox())!.height).toBeGreaterThan(700);
-          if (!phone) await expect(page.locator('nav[aria-label="Modules"],nav[aria-label="Navigator"]').first()).toBeVisible();
+          // Both sidebars stay mounted; exactly one of them shows.
+          if (!phone) await expect(page.locator('nav[aria-label="Modules"],nav[aria-label="Navigator"]').filter({ visible: true })).toHaveCount(1);
           if (directory) {
             await page.mouse.move(0, 0);
             // Mock event reconnects can enqueue another notice during a long capture.

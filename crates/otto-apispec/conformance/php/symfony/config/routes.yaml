@@ -1,0 +1,62 @@
+controllers:
+    resource: routing.controllers
+
+club:
+    resource:
+        path: ../src/Club/
+        namespace: App\Club
+    type: attribute
+    prefix: /clubs/{club}
+    name_prefix: club_
+    requirements:
+        club: '\d+'
+    trailing_slash_on_root: false
+
+offer:
+    resource:
+        path: ../src/Offer/
+        namespace: App\Offer
+    type: attribute
+    host:
+        en: www.seeds.example
+        nl: www.zaden.example
+
+staff:
+    resource: staff.yaml
+    prefix: /staff
+    name_prefix: staff_
+
+health:
+    path: /healthz
+    controller: App\Controller\HomeController::health
+    methods: GET
+
+echo:
+    path: /echo
+    controller: App\Controller\HomeController::echo
+    methods: [PUT, POST]
+
+about:
+    path: /about
+    controller: Symfony\Bundle\FrameworkBundle\Controller\TemplateController
+    methods: GET
+    defaults:
+        template: about.html.twig
+        context:
+            library: Seeds
+
+old:
+    path: /old
+    controller: Symfony\Bundle\FrameworkBundle\Controller\RedirectController
+    defaults:
+        route: home
+        permanent: true
+
+here:
+    path: /here
+    controller: Symfony\Bundle\FrameworkBundle\Controller\RedirectController::urlRedirectAction
+    defaults:
+        path: /there
+
+start:
+    alias: home

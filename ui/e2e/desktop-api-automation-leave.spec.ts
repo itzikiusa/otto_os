@@ -24,7 +24,7 @@ test('automation navigation preserves canceled and failed saves, then saves befo
     await page.getByRole('button', { name: 'Add check', exact: true }).click();
     await page.getByLabel('Expected value').fill('201');
     const navigation = page.getByRole('navigation', { name: /^(Navigator|Modules)$/ });
-    const home = navigation.getByRole('button', { name: 'Home', exact: true });
+    const home = navigation.locator('[data-nav-id="home"]');
     const dialog = page.getByRole('dialog');
     await home.click();
     await expect(dialog).toContainText('unsaved changes');

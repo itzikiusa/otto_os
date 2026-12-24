@@ -117,7 +117,7 @@ async function finishDone(page: Page): Promise<void> {
   await expect(word(page, 'done')).toHaveText('Done', { timeout: 30_000 });
 }
 
-test('the sidebar is an inbox: status words, needs you first, Working and History folds', async ({ page }) => {
+test('the sidebar is an inbox: status words, workspace headings, rows in place, a History fold', async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 1000 });
   await open(page, ids.idle);
   await finishDone(page);
@@ -125,44 +125,78 @@ test('the sidebar is an inbox: status words, needs you first, Working and Histor
   const main = side.getByTestId('threads-active-list');
 
   // One word per row, the same vocabulary everywhere.
-  await expect(word(page, 'approval')).toHaveText('Approval');
-  await expect(word(page, 'question')).toHaveText('Question');
+  await expect(word(page, 'approval')).toHaveText('Needs you');
+  await expect(row(page, 'approval').locator('.tr-detail')).toHaveText('wants to run make clean');
+  await expect(word(page, 'question')).toHaveText('Needs you');
+  await expect(row(page, 'question').locator('.tr-detail')).toHaveText(/\?$/); // the question's own words
   await expect(word(page, 'failed')).toHaveText('Limited'); // its `limit` turn hit the usage limit
-  await expect(word(page, 'idle')).toHaveText(/^(now|\d+[smhd])$/);
+  await expect(word(page, 'idle')).toHaveText('Idle');
+  await expect(row(page, 'idle').locator('.tr-detail')).toHaveText(/^finished (just now|\d+ (s|min) ago)$/);
 
-  // Needs you, then failed, then finished unread, then the rest — flat across projects.
+  // Newest first under its workspace: no status lifts a row — flat across projects.
   const order = await main.locator('[data-testid^="thread-row-"]').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')!.slice('thread-row-'.length)));
   const mine = order.filter((id) => Object.values(ids).includes(id)); // other specs' threads share the daemon
-  expect(mine.slice(0, 2).sort()).toEqual([ids.approval, ids.question].sort());
-  expect(mine.slice(2)).toEqual([ids.failed, ids.done, ids.idle]);
+  const placed = [ids.working, ids.failed, ids.question, ids.approval, ids.idle, ids.done];
+  expect(mine).toEqual(placed);
+  const heading = side.getByTestId(`threads-workspace-${wsId}`);
+  await expect(heading).toContainText('Inbox WS');
 
-  // A row: project · status, title, branch · agent.
+  // A row: title, then status · project · branch · agent.
   await expect(row(page, 'approval').locator('.tr-proj')).toHaveText('harbor-api');
   await expect(row(page, 'approval').locator('.tr-branch')).toHaveText('feat/search-rate-limit', { timeout: 15_000 });
   await expect(row(page, 'approval').getByTestId('project-badge')).toHaveText('HA');
+  // A branch is never cut short: it shows whole or not at all, and the tooltip has it.
+  for (const k of ['approval', 'idle', 'question']) {
+    const branch = row(page, k).locator('.tr-branch');
+    await expect(branch).toHaveCount(1, { timeout: 15_000 });
+    expect(await branch.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const line = el.closest('.tr-places')!.getBoundingClientRect();
+      const drawn = box.top < line.bottom - 1;
+      return !drawn || line.width < 1 || (el.scrollWidth <= el.clientWidth + 1 && box.right <= line.right + 1);
+    }), k).toBe(true);
+    await expect(row(page, k).locator('.tr-main')).toHaveAttribute('title', / · on feat\//);
+  }
 
-  // The working thread leaves the main list for "Working", saying for how long.
-  const working = side.getByTestId('threads-working-list');
-  await expect(main.getByTestId(`thread-row-${ids.working}`)).toHaveCount(0);
-  await expect(working.getByTestId(`thread-row-${ids.working}`)).toBeVisible();
+  // The working thread stays in the list, saying for how long.
+  await expect(main.getByTestId(`thread-row-${ids.working}`)).toBeVisible();
   // The elapsed time shows once this window has seen the turn start (the inbox
   // reads only waiting threads after a reload — perf pass, threadInbox.svelte.ts).
-  await expect(word(page, 'working')).toHaveText(/^Working( \d+[smh])?/, { timeout: 15_000 });
-  await side.getByTestId('threads-working-toggle').click();
-  await expect(working.getByTestId(`thread-row-${ids.working}`)).toHaveCount(0);
-  await side.getByTestId('threads-working-toggle').click();
+  await expect(word(page, 'working')).toHaveText('Working', { timeout: 15_000 });
+  // A workspace folds; the thread in front of you stays in sight.
+  await heading.click();
+  await expect(main.getByTestId(`thread-row-${ids.working}`)).toHaveCount(0);
+  await expect(main.getByTestId(`thread-row-${ids.idle}`)).toBeVisible();
+  await heading.click();
+  await expect(main.getByTestId(`thread-row-${ids.working}`)).toBeVisible();
+
+  // The counts filter the list; a second press brings every row back in place.
+  const working = side.getByTestId('threads-working-filter');
+  await expect(working).toHaveText(/^[1-9]\d* working$/);
+  await working.click();
+  await expect(working).toHaveAttribute('aria-pressed', 'true');
+  await expect(main.getByTestId(`thread-row-${ids.working}`)).toBeVisible();
+  await expect(main.getByTestId(`thread-row-${ids.approval}`)).toHaveCount(0);
+  await working.click();
+  await expect(main.getByTestId(`thread-row-${ids.approval}`)).toBeVisible();
+  const again = await main.locator('[data-testid^="thread-row-"]').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')!.slice('thread-row-'.length)));
+  expect(again.filter((id) => placed.includes(id))).toEqual(placed);
 
   // History starts folded.
-  await expect(side.getByTestId('threads-history-toggle')).toHaveAttribute('aria-expanded', 'false');
+  const history = side.getByTestId('threads-history-toggle');
+  await expect(history).toHaveAttribute('aria-expanded', 'false');
+  // Its arrow stands before the word, as in Agents.
+  expect((await history.locator('svg').first().boundingBox())!.x).toBeLessThan((await history.locator('.if-name').boundingBox())!.x);
 
-  // Opening the Done thread reads it: the word gives way to the time.
+  // Opening the Done thread reads it: it is Idle, and still says when it finished.
   await row(page, 'done').locator('.tr-main').click();
-  await expect(word(page, 'done')).toHaveText(/^(now|\d+[smhd])$/);
+  await expect(word(page, 'done')).toHaveText('Idle');
+  await expect(row(page, 'done').locator('.tr-detail')).toHaveText(/^finished (just now|\d+ (s|min) ago)$/);
 
   // Other specs share this daemon and can finish turns between key presses.
   // Limit the navigation check to these fixture paths so its neighbors hold.
   await side.getByTestId('threads-search').fill(root.split('/').at(-1)!);
-  await expect(main.locator('[data-testid^="thread-row-"]')).toHaveCount(5);
+  await expect(main.locator('[data-testid^="thread-row-"]')).toHaveCount(6);
   const doneMain = row(page, 'done').locator('.tr-main');
   await doneMain.focus();
   const above = await main.evaluate((list, id) => {
@@ -177,22 +211,25 @@ test('the sidebar is an inbox: status words, needs you first, Working and Histor
   await expect(doneMain).toBeFocused();
 
   // After a reload (no live event for the turn already running, no read): still
-  // its elapsed time, from the row's derived `meta.last_turn_started_at`.
+  // its elapsed time, from the row's derived `meta.last_turn_started_at`. A
+  // row counts in minutes, so look at it a few minutes later.
+  await page.clock.setFixedTime(Date.now() + 4 * 60_000);
   await page.reload();
-  await expect(word(page, 'working')).toHaveText(/^Working \d+[smh]/, { timeout: 15_000 });
+  await expect(word(page, 'working')).toHaveText('Working', { timeout: 15_000 });
+  await expect(row(page, 'working').locator('.tr-detail')).toHaveText(/(^|, )\d+ min$/);
 });
 
-test('Working sits at the top of the list and History stays pinned above the footer', async ({ page }) => {
+test('the counts sit above the list and History stays pinned above the footer', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, ids.idle);
   const side = page.getByTestId('threads-sidebar');
-  const fold = side.getByTestId('threads-working-toggle');
+  const fold = side.getByTestId('threads-working-filter');
   const main = side.getByTestId('threads-active-list');
   const history = side.getByTestId('threads-history-toggle');
   await expect(fold).toBeVisible();
-  // Working lives right at the top of the scrolling list (above the active list);
-  // History stays pinned between the list and the footer.
-  expect(await fold.evaluate((el) => !!el.closest('.th-scroll'))).toBe(true);
+  // The counts stay above the scrolling list; History stays pinned between
+  // the list and the footer.
+  expect(await fold.evaluate((el) => !!el.closest('.th-scroll'))).toBe(false);
   expect(await history.evaluate((el) => !!el.closest('.th-scroll'))).toBe(false);
   expect((await fold.boundingBox())!.y).toBeLessThan((await main.boundingBox())!.y);
   // …and History sits at the pane's bottom: above its footer when visible, else its own edge.
@@ -217,8 +254,8 @@ test('Group by project brings back the folders and is remembered', async ({ page
   const harbor = side.getByRole('region', { name: 'Project harbor', exact: true });
   await expect(harbor).toBeVisible();
   await expect(harbor.getByTestId(`thread-row-${ids.question}`)).toBeVisible();
-  // Working threads stay in their fold, not in the project.
-  await expect(harbor.getByTestId(`thread-row-${ids.working}`)).toHaveCount(0);
+  // A working thread stays in its project too.
+  await expect(harbor.getByTestId(`thread-row-${ids.working}`)).toBeVisible();
   await page.reload();
   await expect(side.getByRole('region', { name: 'Project harbor', exact: true })).toBeVisible({ timeout: 30_000 });
   await side.getByTestId('threads-project-filter').click();
@@ -311,14 +348,15 @@ test('the footer meter shows the focused agent’s tightest plan window and open
   }
 
   // A Claude thread: no Claude numbers here, so no meter — and no footer at
-  // all (it has nothing to say); Usage stays in the pane's ⋯.
+  // all (it has nothing to say); Usage stays in the list's filter menu.
   await row(page, 'done').locator('.tr-main').click();
   await expect(page.getByTestId('threads-usage-meter')).toHaveCount(0);
   await expect(btn).toHaveCount(0);
   await expect(page.getByTestId('threads-sidebar').locator('.side-pane-foot')).toBeHidden();
-  await page.getByTestId('threads-sidebar').getByRole('button', { name: 'Threads actions' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Usage…' })).toBeVisible();
+  await page.getByTestId('threads-project-filter').click();
+  await expect(page.getByTestId('threads-project-filter-popover').getByRole('button', { name: 'Usage…' })).toBeVisible();
   await page.keyboard.press('Escape');
+  await expect(page.getByTestId('threads-project-filter-popover')).toHaveCount(0);
 
   // ≥ 80 % used is a warning (the next poll / a reload brings it).
   used = 85;
@@ -411,13 +449,13 @@ test('a naturally completed native subagent reopens with its result from the con
   const { id, native, pane } = await openNativeWorker(page, 'native-result', 15);
   await expect(pane.getByText('Found 2 open PRs')).toBeVisible({ timeout: 30_000 });
 
-  await page.getByTestId('threads-tab-close-subagent').click();
+  await page.getByTestId('threads-more-back').click();
   await expect(pane).toBeHidden();
   const strip = page.getByTestId(`thread-pane-${id}`).getByRole('region', { name: 'Delegated work' });
   const row = strip.getByRole('button', { name: /PR sweep.*Internal · Subagent.*Done/ });
   await row.click();
   await expect(pane.getByText('Found 2 open PRs')).toBeVisible();
-  await page.getByTestId('threads-tab-close-subagent').click();
+  await page.getByTestId('threads-more-back').click();
   await expect(pane).toBeHidden();
   const toggle = page.getByTestId('open-side-panel');
   if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();

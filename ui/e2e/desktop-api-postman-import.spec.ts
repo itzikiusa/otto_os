@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
-import { openPage } from './helpers';
+import { openApiHeaderMenu, openPage } from './helpers';
 
 // Postman import in the API client:
 //   • the header's Import… opens one Import sheet (curl · File · Postman account)
@@ -32,12 +32,13 @@ const RUN = Math.random().toString(36).slice(2, 7);
 test('imports a Postman collection and environment via the import dialog', async ({ page }) => {
   await openPage(page, 'api');
 
-  // The header Import… opens the Import sheet; its File tab takes Postman,
+  // Import… in the page's ⋯ opens the Import sheet; its File tab takes Postman,
   // OpenAPI and HAR files. dispatchEvent, not click(): the dialog opens
-  // synchronously and its backdrop then covers the button, which makes
+  // synchronously and its backdrop then covers the item, which makes
   // Playwright's click-retry verification judge the (already landed) click as
   // intercepted and time out.
-  await page.getByRole('button', { name: 'Import…' }).dispatchEvent('click');
+  await openApiHeaderMenu(page);
+  await page.getByRole('menuitem', { name: 'Import…', exact: true }).dispatchEvent('click');
   await page.getByRole('dialog').getByRole('tab', { name: 'File' }).click();
   await expect(page.getByText('Turn an exported file into a collection')).toBeVisible();
   const fileInput = page.locator('input[type="file"]').first();
@@ -69,7 +70,8 @@ test('imports a Postman collection and environment via the import dialog', async
   ).toBeVisible({ timeout: 15_000 });
 
   // ── Environment file ──────────────────────────────────────────────────────
-  await page.getByRole('button', { name: 'Import…' }).dispatchEvent('click');
+  await openApiHeaderMenu(page);
+  await page.getByRole('menuitem', { name: 'Import…', exact: true }).dispatchEvent('click');
   await page.getByRole('dialog').getByRole('tab', { name: 'File' }).click();
   await expect(page.getByText('Turn an exported file into a collection')).toBeVisible();
   const environment = {

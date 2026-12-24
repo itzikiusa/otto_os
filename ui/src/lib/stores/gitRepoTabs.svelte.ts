@@ -6,12 +6,12 @@ import { isBroadNonProjectRootClient } from '../fileUri';
 import { wipEnded } from '../wipEnd';
 import { readOpenTabs, writeOpenTabs } from './gitOpenTabs';
 
-/** Sub-tab inside an open repo: History ('graph'), Pull requests, Review. */
-export type GitSubTab = 'graph' | 'prs' | 'review';
+/** Sub-tab inside an open repo: Changes, History ('graph'), Pull requests, Review. */
+export type GitSubTab = 'changes' | 'graph' | 'prs' | 'review';
 export interface ClosedRepoTab { repoId: string; index: number; sub: string; }
 
 function normSubTab(sub: string | null | undefined): string {
-  return sub == null || sub === 'history' || sub === 'focus' || sub === 'changes' ? DEFAULT_SUB : sub;
+  return sub == null || sub === 'history' || sub === 'focus' ? DEFAULT_SUB : sub;
 }
 
 const DEFAULT_SUB: GitSubTab = 'graph';
@@ -138,7 +138,7 @@ export abstract class GitRepoTabs {
     this.persistOpenTabs();
   }
 
-  /** Set the active sub-tab for a repo (graph/prs/review). */
+  /** Set the active sub-tab for a repo (changes/graph/prs/review). */
   setSubTab(repoId: string, sub: string): void {
     this.subTab = { ...this.subTab, [repoId]: normSubTab(sub) };
     this.persistOpenTabs();

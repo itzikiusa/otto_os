@@ -19,7 +19,7 @@ export function knownThread(id: string): Session | undefined {
 }
 
 export function threadSidebarFilters(): string {
-  return JSON.stringify([threads.sidebarSearch, threads.projectFilters, threadsChrome.onlyNeedsYou]);
+  return JSON.stringify([threads.sidebarSearch, threads.projectFilters, threadsChrome.onlyNeedsYou, threadsChrome.onlyWorking]);
 }
 
 /** A navigation intent opens every ancestor, even if the person folded it

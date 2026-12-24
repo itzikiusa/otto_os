@@ -1,0 +1,55 @@
+{
+ "GET /api/readers": {
+  "query": {
+   "name": "Bo",
+   "page": 3
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/readers": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "card_no": 2,
+   "loans": [
+    {
+     "title": "It",
+     "late": true
+    }
+   ]
+  }
+ },
+ "PUT /api/readers/{readerId}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "card_no": 2,
+   "loans": [
+    {
+     "title": "It",
+     "late": true
+    }
+   ]
+  }
+ },
+ "PATCH /api/readers/{readerId}/name": {
+  "form": {
+   "name": "Al"
+  }
+ },
+ "GET /web/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ },
+ "GET /shelves/{code}": {
+  "path": {
+   "code": "abc"
+  }
+ }
+}

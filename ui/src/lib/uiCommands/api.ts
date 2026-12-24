@@ -13,6 +13,7 @@
 
 import { registerUiCommands, registerUiState, UiCommandError, type UiCommandCtx } from '../uiCommands';
 import { apiClient, draftSecrets, HTTP_METHODS, type ApiDraft } from '../stores/apiClient.svelte';
+import { savedAccess } from '../stores/apiClient/savedAccess.svelte';
 import { ws } from '../stores/workspace.svelte';
 import type { ApiBodyMode, ApiKeyVal, ApiResponse } from '../api/types';
 import { asUiError, capList, highlightWhenReady, resolveByIdOrName, waitFor } from './pagePort';
@@ -176,6 +177,7 @@ registerUiCommands('api', {
       focusTab(tabIndex(args.tab_id));
     }
     const d = apiClient.draft;
+    if (d.kind === 'message') throw new UiCommandError('invalid_args', 'This tab is a message for a broker. Pass `new_tab` for an HTTP request.');
     apiClient.draft = {
       ...d,
       ...(args.name !== undefined ? { name: args.name } : {}),
@@ -222,7 +224,9 @@ registerUiCommands('api', {
     const host = hostOf(url);
     const local = host !== '' && isLoopbackHost(host);
     const env = apiClient.activeEnv;
-    const secrets = draftSecrets(d, env);
+    // The saved login, headers and scripts it uses are part of what is sent.
+    const whole = await savedAccess.whole(d).catch((e: unknown) => { throw asUiError(e); });
+    const secrets = draftSecrets(whole?.draft ?? d, env);
     const what = [
       `${d.method} ${url}`,
       d.body_mode !== 'none' && d.body.trim() ? `Body (${d.body_mode}): ${preview(d.body)}` : '',
@@ -248,7 +252,7 @@ registerUiCommands('api', {
     ctx.signal.addEventListener('abort', stop, { once: true });
     ctx.progress(`Sending ${d.method} ${host || url}`);
     try {
-      const resp = await apiClient.execute();
+      const resp = await apiClient.execute(whole ? d : undefined, whole);
       if (!resp) {
         // Read the initiating tab's slot — the user may have switched tabs.
         const failed = tabId ? apiClient.responses.get(tabId)?.error : apiClient.lastError;

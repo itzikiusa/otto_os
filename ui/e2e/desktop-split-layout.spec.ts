@@ -168,14 +168,15 @@ test('Arrange panes → "Use one-beside-two layout" rebuilds the tree (not in a 
   await page.keyboard.press('Meta+d');
   await expect(leaves(page)).toHaveCount(3);
 
-  // The presets act on the canvas: they live with its view control, never in a pane's ⋯ (M2).
+  // The presets act on the canvas: they live in the page's ⋯, never in a pane's ⋯ (M2).
   await page.locator('button[title="More…"]').first().click();
   const menu = page.locator('.ctx-menu');
   await expect(menu.getByRole('menuitem', { name: 'Rename' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: /^Use .* layout$/ })).toHaveCount(0);
   await page.keyboard.press('Escape');
-  await page.getByTestId('arrange-panes').click();
-  await menu.getByRole('menuitem', { name: 'Use one-beside-two layout' }).click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
+  await menu.getByRole('menuitem', { name: 'Arrange panes' }).click();
+  await page.locator('.ctx-submenu').getByRole('menuitem', { name: 'Use one-beside-two layout' }).click();
   await expect(menu).toBeHidden();
 
   const [a, b, c] = await leafBoxes(page);
@@ -193,16 +194,16 @@ test('closing a session whose neighbour is already on screen collapses its split
   await openSession(page, 'Rui Costa'); // → [Pirlo, Seedorf, Rui Costa]
   await expect(leaves(page)).toHaveCount(3);
 
-  // The header ✕ closes the TAB (Archive / Delete), and closeTab maps every
+  // The header's End ends the SESSION (Archive / Delete), and closeTab maps every
   // leaf of that session onto the fallback — which is already on screen, so the
   // replaced leaf is deduped away and its split node collapses. A pane under
-  // 420px folds its ✕ into ⋯ ("Close session"), same action.
+  // 420px may fold End into ⋯ ("End session…"), same action.
   const rui = page.locator('.pane', { hasText: 'Rui Costa' }).first();
-  const close = rui.locator('button[aria-label^="Close session (⌘W)"]');
+  const close = rui.getByTestId('pane-end');
   if (await close.isVisible()) await close.click();
   else {
     await rui.locator('button[title="More…"]').click();
-    await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Close session', exact: true }).click();
+    await page.locator('.ctx-menu').getByRole('menuitem', { name: /^End session…/ }).click();
   }
   await page.getByRole('button', { name: 'Delete session' }).click();
 

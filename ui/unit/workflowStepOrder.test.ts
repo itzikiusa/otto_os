@@ -113,7 +113,7 @@ test('a settled run shows a step left running as stopped, with no live timer', (
   const step = orderSteps([stopped], PR_GRAPH, NOW + 3463 * 3_600_000).flatMap(entrySteps)[0];
   assert.equal(step.end, step.start, 'its bar does not grow with the clock');
   // Before: the same step on the same settled run.
-  assert.match(stepWord(left, { now: NOW + 3463 * 3_600_000, run: 'failed' }).word, /^Working 3463h/);
+  assert.match(stepWord(left, { now: NOW + 3463 * 3_600_000, run: 'failed' }).word, /^Working 3463 h/);
   // A live run's steps are untouched.
   assert.equal(settledNodes(nodes, true), nodes);
 });

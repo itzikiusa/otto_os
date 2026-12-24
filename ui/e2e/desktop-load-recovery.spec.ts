@@ -114,7 +114,7 @@ for (const scheme of ['light', 'dark'] as const) {
     const draft = 'https://example.invalid/local-edit';
     await editor.fill(draft);
     fail = true;
-    await page.getByRole('button', { name: 'Collections actions' }).click();
+    await page.getByRole('button', { name: 'Requests actions' }).click();
     await page.getByRole('menuitem', { name: 'Refresh collections' }).click();
     const stale = page.getByTestId('load-stale');
     await expect(stale).toContainText('showing the last good load');

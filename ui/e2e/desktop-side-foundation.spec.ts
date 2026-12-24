@@ -2,11 +2,12 @@ import { test, expect, type APIRequestContext, type Page } from '@playwright/tes
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { hideThreadList } from './helpers';
 import { apiCtx } from './seed';
 
 // The side-surface foundation on desktop (design.md §3, §7.3): the Threads
-// list pane header (name · count · New · ⋯), "Hide Threads ⌘B" under ⋯ and
-// "Show Threads" in the page header while hidden, ⌘B, the thread details as a
+// list pane (search · filter · New, no header row), "Hide Threads ⌘B" in its
+// filter menu and "Show Threads" in the page header while hidden, ⌘B, the thread details as a
 // Detail pane (⌥⌘B), the Side panel rail on Threads too, and the arrow-key
 // walk in the Navigator. Screenshots (OTTO_E2E_SHOTS) → side-foundation/.
 
@@ -58,19 +59,21 @@ async function shot(page: Page, name: string): Promise<void> {
   await page.emulateMedia({ colorScheme: 'light' });
 }
 
-test('Threads list pane: header, Hide under ⋯, Show in the page header, ⌘B; details as a Detail pane', async ({ page }) => {
+test('Threads list pane: first row, Hide in the filter menu, Show in the page header, ⌘B; details as a Detail pane', async ({ page }) => {
   test.setTimeout(90_000);
   await page.goto(`/#/threads/${ids[0]}`);
   const list = page.getByTestId('threads-sidebar');
   await expect(list).toBeVisible({ timeout: 30_000 });
-  await expect(list.locator('.sph-title')).toHaveText('Threads');
-  await expect(list.getByTestId('threads-new-btn')).toBeVisible();
+  await expect(list).toHaveAttribute('aria-label', 'Threads');
+  await expect(list.locator('.side-pane-head')).toHaveCount(0);
+  const [field, filter, add] = await Promise.all(['threads-search', 'threads-project-filter', 'threads-new-btn'].map(async (id) => (await list.getByTestId(id).boundingBox())!));
+  expect(field.x).toBeLessThan(filter.x);
+  expect(filter.x).toBeLessThan(add.x);
+  expect(Math.abs((field.y + field.height / 2) - (add.y + add.height / 2)), 'one row').toBeLessThanOrEqual(2);
   await expect(page.getByTestId('open-side-panel'), 'the shared Side panel button is on Threads too').toBeVisible();
   await shot(page, 'desktop-threads');
 
-  await list.getByRole('button', { name: 'Threads actions' }).click();
-  await page.getByRole('menuitem', { name: /Hide Threads/ }).click();
-  await expect(list).toBeHidden();
+  await hideThreadList(page);
   const show = page.getByTestId('show-list-pane');
   await expect(show).toHaveAttribute('aria-label', 'Show Threads');
   await show.click();
@@ -96,7 +99,7 @@ test('Threads list pane: header, Hide under ⋯, Show in the page header, ⌘B; 
   await expect(insp).toBeVisible({ timeout: 15_000 });
   await expect(insp.getByRole('button', { name: 'Close Thread details' })).toHaveCount(0);
   await expect(page.getByTestId('open-side-panel')).toHaveAttribute('aria-expanded', 'true');
-  await expect(insp.getByTestId('threads-surface-add')).toBeVisible();
+  await expect(insp.getByTestId('threads-inspector-tabs').getByRole('tab')).toHaveCount(4);
   await shot(page, 'desktop-threads-details');
   await page.getByTestId('open-side-panel').click();
   await expect(insp).toHaveCount(0);

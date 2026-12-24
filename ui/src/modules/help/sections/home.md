@@ -7,14 +7,14 @@ summary: Your personal desktop — a glance at what needs you today, plus up to 
 ---
 ## What it's for
 
-Home is the page to keep open when you want the whole picture at once. The top **Today** area shows a greeting, your active attention lists (**Needs you**, **Working**, **Up next**, **Work updates**, **Snoozed**, **Action receipts**), **Recent** items across modules, and opt-in **Morning briefing** and **Work timeline** views. Below them sit the active space's live widgets — tiles for Agents, DB dashboards, Kubernetes, Insights, Usage, PR review queue and Workflows.
+Home is the page to keep open when you want the whole picture at once. Its headline answers one question: what needs you? Below it is one list with three views: **Now** (what waits on you), **Catch up** (what changed since your last visit) and **Timeline** (everything in order of time). A quiet column beside the list shows what is **Working**, what is **Next** and what is left of your plan **Limits**. Under **Pinned** sit the active space's live widgets — tiles for Agents, DB dashboards, Kubernetes, Insights, Usage, PR review queue and Workflows.
 
 Spaces 01–04 on Home are the same spaces as the floating command bar's 01–04, so switching in one switches the other. Home is always opt-in: Otto's default opening route stays **Agents**.
 
 ## Getting started
 
 1. Open **Home** from the sidebar. On your first visit Otto creates a space called "Overview" with the widgets your role can see (Agents, Kubernetes, DB dashboard).
-2. Choose **Add widget** in the toolbar and pick a widget.
+2. Under **Pinned**, choose **Add widget** and pick a widget.
 3. Drag the corner handle to resize it, and drag the grip in its header onto another widget to reorder.
 4. Choose **+** next to the space tabs to add another space (up to 4). Home stays on the space you pick. To cycle between spaces every 30 seconds, choose **Paused** next to the tabs (or ⌘K **Cycle spaces every 30 s**); choose **30s** to stop again.
 5. Double-click a widget's header to zoom it to fill the page. Press `Esc` to exit.
@@ -22,16 +22,16 @@ Spaces 01–04 on Home are the same spaces as the floating command bar's 01–04
 ## Everything it can do
 
 **Today (attention and recent work)**
-- A greeting with your name, today's date and a one-line summary ("2 need you · 3 working · 1 work update", or "All quiet" only after every source has answered cleanly). When a source fails, Home says "Some sources unavailable" with an inline **Retry**.
-- **Needs you:** pending MCP approvals (with inline **Approve**, **Deny** and **Snooze 15 min**) plus agent sessions and threads waiting on you.
-- **Working:** working agent sessions and in-flight workflow runs.
-- **Up next:** scheduled tasks due within the next 24 hours.
-- **Work updates & Snoozed:** unread work notices (failed builds, blocked runs, review updates) with **Snooze 15 min** and **Mark read**, plus a compact **Snoozed** list to bring items back early.
-- **Action receipts:** recent outward actions (tickets, builds, PRs, workflows) with their outcome and safe return links.
-- **Recent & Continue:** find accessible files, saved queries, connections, pull requests, interrupted tasks, completed work and Design Hall artifacts under **Recent**. Choose **Continue** to resume the last usable task. Clearing history per workspace or device leaves original items untouched.
-- **Morning briefing (on-demand):** closed by default; open it from the Today header for a workspace-scoped summary of overnight changes, approvals, PRs, builds, incidents and passive usage/quota, with per-source **Retry**, partial repository scope disclosure and **Review** / **Snooze 15 min** / **Dismiss** triage.
-- **Work timeline (on-demand):** closed by default; open it from the Today header for a workspace-scoped chronological activity trail with task, repository, person, agent, window and timezone filters plus return-preserving links back to each source.
-- Rows only appear for features your role can view and for the active workspace. Fetched Today lists refresh every 60 seconds while Home is open; Morning briefing and Work timeline load only when you open or refresh them.
+- A headline that counts what waits on you ("5 things need you"), then the date and what is working. "Nothing needs you" shows only after the approvals have been read. When a source fails, Home says "Some sources unavailable" with an inline **Retry**.
+- **Now:** pending approvals first (with inline **Approve**, **Deny** and **Snooze 15 min**), then agent sessions, workflow runs and threads waiting on you. A workflow that waits for your approval reads "‹name› wants to go ahead"; choose **Review** to decide on its run. A group with nothing in it isn't shown.
+- **Working, Next and Limits:** beside the list — working sessions, threads and workflow runs with the step they are on, scheduled tasks due within the next 24 hours, and the plan limits closest to running out. On a narrow window the column moves under the list.
+- **Updates & Snoozed:** unread work notices (failed builds, blocked runs, review updates) with **Snooze 15 min** and **Mark read**, plus a folded **Snoozed** list to bring items back early.
+- **Action receipts:** folded under the list — recent outward actions (tickets, builds, PRs, workflows) with their outcome and safe return links.
+- **Recent & Continue:** folded under the list. Find accessible files, saved queries, connections, pull requests, interrupted tasks, completed work and Design Hall artifacts under **Recent**. Choose **Continue** to resume the last usable task. Clearing history per workspace or device leaves original items untouched.
+- **Catch up (on-demand):** what the morning briefing was. A summary of this workspace since your last visit: changes, approvals, PRs, builds, incidents and passive usage/quota, with **Review** / **Snooze** / **Dismiss** on each row. A source is named only when it couldn't be read or covers part of your repositories, with its own **Retry**.
+- **Timeline (on-demand):** what the work timeline was. This workspace's activity in order of time, with task, repository, person, agent and time-window filters, search, and links back to each source.
+- **Time zone and quiet hours…** in the toolbar's **⋯** menu sets both once, for **Catch up** and **Timeline**, in this workspace on this device.
+- Rows only appear for features your role can view and for the active workspace. Fetched lists refresh every 60 seconds while Home is open; Catch up and Timeline load only when you open them.
 
 **Spaces**
 - Up to 4 spaces, numbered 01–04 and named by you. The active space's name shows in its tab.
@@ -45,8 +45,8 @@ Spaces 01–04 on Home are the same spaces as the floating command bar's 01–04
 - **DB dashboard:** any Database Explorer dashboard, live. Pick the dashboard once; each tile runs on the dashboard's own refresh cadence.
 - **Kubernetes:** one row per registered cluster — health, pods, restarts, memory, requests per second, error rate. Window picker: 1h, 6h, 24h or 7d. Refreshes every 60 seconds.
 - **Insights:** the newest daily, weekly and monthly report summaries. Refreshes every 5 minutes.
-- **Usage:** spend, tokens and events per provider for the last 1, 7 or 30 days, with a daily-spend sparkline. Refreshes every 60 seconds.
-- **PR review queue:** open pull requests and active AI code reviews across your workspace repositories.
+- **Usage:** spend, tokens and events per provider for the last 1, 7 or 30 days, the last 7 days at first. Point at the widget for the period buttons; zoom in for the figures and the daily-spend sparkline. Refreshes every 60 seconds.
+- **PR review queue:** open pull requests and active AI code reviews across your workspace repositories. Zoom in for the counts and every pull request's status.
 - **Workflows:** active workflow and goal runs alongside the workspace's workflows.
 - **Widget controls:** Refresh, Zoom in / Exit zoom, and **⋯** (or right-click) for Open *module*, Move left / right, Fill width, Reset size, Move to another space, and Remove box.
 - **Resize:** 3–12 columns wide and 2–12 rows tall (72 px per row). Focus the corner handle and use the arrow keys to resize one grid unit at a time.
@@ -56,7 +56,7 @@ Spaces 01–04 on Home are the same spaces as the floating command bar's 01–04
 
 | Keys | Action |
 |---|---|
-| `←` / `→` | Previous / next space (when no field is focused) |
+| `←` / `→` | Previous / next space (when no field is focused); on **Now**, **Catch up** or **Timeline**, the next view |
 | `Esc` | Exit a zoomed widget |
 | `←` `→` `↑` `↓` | Resize a widget one grid unit (with its corner handle focused) |
 | `⌃1`–`⌃4` | Pick a space (while the floating command bar is focused) |

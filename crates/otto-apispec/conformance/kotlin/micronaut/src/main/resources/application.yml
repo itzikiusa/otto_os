@@ -1,0 +1,13 @@
+micronaut:
+  application:
+    name: garden
+  router:
+    static-resources:
+      pictures:
+        paths: classpath:public
+        mapping: /pictures/**
+  security:
+    enabled: true
+    intercept-url-map:
+      - pattern: /pictures/**
+        access: isAnonymous()

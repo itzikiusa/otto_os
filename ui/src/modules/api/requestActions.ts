@@ -4,8 +4,11 @@
 import { apiClient, extrasToDraft, type ApiDraft } from '../../lib/stores/apiClient.svelte';
 import { collectionPaths } from '../../lib/api/apiVars';
 import { forDuplicate } from '../../lib/api/apiSecretShapes';
+import { routeInUse, routeLabel } from '../../lib/api/k8sRoute';
 import { confirmer } from '../../lib/confirm.svelte';
 import { toasts } from '../../lib/toast.svelte';
+import { savedAccess } from '../../lib/stores/apiClient/savedAccess.svelte';
+import { toastError } from '../../lib/toastError';
 import { copyTextOrThrow, COPY_FAILED_BODY } from '../../lib/clipboard';
 import type { MenuItem } from '../../lib/contextmenu.svelte';
 import type { ApiRequest, ApiRequestItem, Id } from '../../lib/api/types';
@@ -38,6 +41,21 @@ export async function renameSavedRequest(r: ApiRequestItem): Promise<boolean> {
   return true;
 }
 
+/** Rename an open request. The name is part of the draft, so a saved request
+ *  keeps its old name until Save. */
+export async function renameOpenRequest(tabId: string | undefined): Promise<void> {
+  const tab = apiClient.tabs.find((t) => t.tabId === tabId);
+  if (!tab) return;
+  const name = await confirmer.promptText('Name', {
+    title: 'Rename request',
+    confirmLabel: 'Rename',
+    initial: tab.name,
+  });
+  if (!name || name === tab.name) return;
+  apiClient.tabs = apiClient.tabs.map((t) => (t.tabId === tabId ? { ...t, name } : t));
+  apiClient.tabSet.persist();
+}
+
 /** Move a saved request into `targetCollectionId` (or `null` for Ungrouped). */
 export async function moveSavedRequest(id: Id, targetCollectionId: Id | null): Promise<boolean> {
   const full = await apiClient.ensureRequest(id);
@@ -68,6 +86,7 @@ export async function duplicateSavedRequest(r: ApiRequestItem, onopen?: () => vo
     body: full.body,
     auth: safe.auth,
     ssh_connection_id: full.ssh_connection_id ?? null,
+    k8s_route: full.k8s_route ?? null,
     extras: full.extras ?? undefined,
   });
   if (!created) return null;
@@ -97,16 +116,24 @@ export async function copySavedRequestCurl(r: ApiRequestItem): Promise<void> {
     body: full.body,
     auth: full.auth,
     ssh_connection_id: full.ssh_connection_id ?? null,
+    k8s_route: full.k8s_route ?? null,
   };
   await copyTabCurl(extrasToDraft(draft, full.extras));
 }
 
+/** A command can't open Otto's port-forward: what to know before running it. */
+export function outsideOttoNote(draft: ApiDraft): string | undefined {
+  const route = routeInUse(draft, apiClient.activeEnv);
+  return route ? `Otto sends this request through Kubernetes (${routeLabel(route)}). Outside Otto it calls the URL directly.` : undefined;
+}
+
 export async function copyTabCurl(draft: ApiDraft): Promise<void> {
   try {
-    await copyTextOrThrow(apiClient.toCurl(draft));
-    toasts.success('Copied as cURL');
-  } catch {
-    toasts.error('Couldn’t copy', COPY_FAILED_BODY);
+    const whole = await savedAccess.whole(draft).catch((e: unknown) => { toastError('Couldn’t copy', e); throw null; });
+    await copyTextOrThrow(apiClient.toCurl(whole?.draft ?? draft));
+    toasts.success('Copied as cURL', outsideOttoNote(draft));
+  } catch (e) {
+    if (e) toasts.error('Couldn’t copy', COPY_FAILED_BODY);
   }
 }
 

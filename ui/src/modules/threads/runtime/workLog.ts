@@ -1,7 +1,7 @@
 // The work log's quiet presentation, after T3 Code's (MIT, Copyright (c) 2026
 // T3 Tools Inc.) apps/web/src/components/chat/TimelineWorkGroupRows.tsx and
 // session-logic.ts: a finished stretch of tool calls folds into one "Worked
-// for 2m 14s" line, a running group names its live call "+N more", and each
+// for 2 min 14 s" line, a running group names its live call "+N more", and each
 // row reads like what was done — no `cd <dir> &&` preamble, paths relative to
 // the thread's folder, the call's duration, a failed command as "exit 1".
 // Pure (unit/runtimeWorkLog.test.ts).
@@ -79,7 +79,7 @@ export function stretchDone(
   });
 }
 
-/** "Worked for 2m 14s" over the stretch's wall time (first start → last
+/** "Worked for 2 min 14 s" over the stretch's wall time (first start → last
  *  end), "Worked" when the times are missing. */
 export function workedFor(entries: readonly WorkEntry[]): string {
   let start = Infinity;
@@ -116,7 +116,7 @@ export function shouldFold(
 }
 
 /** A folded stretch's line: how long, then what it did in words (T3's
- *  summarizeToolGroup) — "Worked for 2m 14s · ran 2 commands and edited 3
+ *  summarizeToolGroup) — "Worked for 2 min 14 s · ran 2 commands and edited 3
  *  files"; thinking alone adds nothing. */
 export function foldLine(entries: readonly WorkEntry[]): string {
   perfCount('foldLine');

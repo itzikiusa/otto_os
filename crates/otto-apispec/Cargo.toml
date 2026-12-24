@@ -1,0 +1,27 @@
+[package]
+name = "otto-apispec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reads a repository on disk into a complete OpenAPI 3.0.3 document, every operation linked to its file and line"
+
+[dependencies]
+ignore = { workspace = true }
+serde = { workspace = true }
+# Fields keep the order of the source code. Other workspace crates already turn
+# this feature on; declaring it here makes a build of this crate alone (and its
+# tests) give the same document as the daemon.
+serde_json = { workspace = true, features = ["preserve_order"] }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-c-sharp = { workspace = true }
+tree-sitter-go = { workspace = true }
+tree-sitter-java = { workspace = true }
+tree-sitter-javascript = { workspace = true }
+tree-sitter-kotlin-ng = { workspace = true }
+tree-sitter-python = { workspace = true }
+tree-sitter-typescript = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

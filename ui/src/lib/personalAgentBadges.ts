@@ -72,6 +72,22 @@ export function agentThreadBadge(meta: Meta, nameOf?: (agentId: string) => strin
   return null;
 }
 
+/** How a page that is not the agent's own names one of its threads: the agent,
+ *  and what this thread is about (its own title when someone gave it one, its
+ *  routine, else what started it). Never the daemon's "Agent: Scout". */
+export function agentThreadNames(meta: Meta, title: string): { agent: string; about: string; lead: string | null } | null {
+  if (!personalAgentOf(meta)) return null;
+  const agent = personalAgentName(meta, title) ?? plainThreadTitle(title);
+  const own = plainThreadTitle(title);
+  const about = own && own !== agent ? own : (str(meta, 'routine') ?? agentThreadBadge(meta)?.label ?? '');
+  return { agent, about, lead: str(meta, 'delegated_by_agent') };
+}
+
+/** A thread title without the daemon's "Chat: " / "Agent: ". */
+export function plainThreadTitle(title: string): string {
+  return title.trim().replace(TITLE_PREFIX, '').trim();
+}
+
 /** A run's chip on the agent page, from its row (`trigger` / `mode`). */
 export function runBadge(run: { trigger: string; mode?: string; schedule_id?: string | null }, routine?: string | null): AgentThreadBadge {
   if (run.mode === 'proactive' || run.trigger === 'proactive') {

@@ -5,6 +5,8 @@
 pub mod activity;
 pub mod agent_runtime;
 pub mod api_client;
+pub mod api_saved_parts;
+pub mod api_script_approvals;
 pub mod archive_schema;
 pub mod audit;
 pub mod aws_accounts;
@@ -40,6 +42,7 @@ pub mod mcp_profiles;
 pub mod mcp_scope;
 pub mod mcp_servers;
 pub mod memory;
+pub mod message_connections;
 mod migrations;
 pub mod name_themes;
 pub mod notifications;
@@ -85,6 +88,7 @@ pub use api_client::{
     stale_request, ApiClientRepo, NewApiAutomation, NewApiCollection, NewApiEnvironment,
     NewApiHistory, NewApiRequest,
 };
+pub use api_saved_parts::SavedPartUser;
 pub use audit::{AuditRepo, NewAuditEntry};
 pub use aws_accounts::{AwsAccountPatch, AwsAccountRow, AwsAccountsRepo, NewAwsAccount};
 pub use broker_audit::{BrokerAuditRepo, BrokerAuditRow};
@@ -146,6 +150,9 @@ pub use mcp_control::{
 pub use mcp_profiles::{McpProfile, McpProfileFields, McpProfileRepo, FULL_PROFILE_ID};
 pub use mcp_servers::{McpServersRepo, NewMcpServer};
 pub use memory::{GovernedImport, MemoriesRepo};
+pub use message_connections::{
+    MessageConnectionFields, MessageConnectionRow, MessageConnectionsRepo,
+};
 pub use notifications::{NewNotice, NoticeAccess, NotificationsRepo};
 pub use personal_agent_delegations::{DelegationsRepo, NewDelegation, PersonalAgentDelegation};
 pub use personal_agents::{

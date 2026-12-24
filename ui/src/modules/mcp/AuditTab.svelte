@@ -41,8 +41,9 @@
     initialRule?: string;
     initialRuleName?: string;
     onback?: () => void;
+    backLabel?: string;
   }
-  let { servers, refreshKey = 0, initialServer = '', initialTool = '', initialRule = '', initialRuleName = '', onback }: Props = $props();
+  let { servers, refreshKey = 0, initialServer = '', initialTool = '', initialRule = '', initialRuleName = '', onback, backLabel = 'Back' }: Props = $props();
 
   let rows = $state.raw<McpCallLogRow[]>([]);
   let loading = $state(false);
@@ -241,8 +242,8 @@
     {view === 'log' && !loading && !loadError ? (rows.length > MAX_RENDERED_ROWS ? windowRange : rowCount) : ''}
   </span>
   <div class="head">
-    {#if onback}<button type="button" class="btn small" onclick={onback}><Icon name="chevronLeft" size={12} />{initialServer ? 'Back to servers' : 'Back to tools'}</button>{/if}
-    <h2>Audit</h2>
+    {#if onback}<button type="button" class="btn small" onclick={onback}><Icon name="chevronLeft" size={12} />{backLabel}</button>{/if}
+    <h2>History</h2>
     {#if view === 'log'}
       {#if !loading && !loadError}<Badge><span class="count num">{rowCount}</span></Badge>{/if}
       {#if rows.length > MAX_RENDERED_ROWS}
@@ -264,7 +265,7 @@
           <Icon name={filtersOpen ? 'chevronDown' : 'chevronRight'} size={12} />
         </button>
       {/if}
-      <div class="segmented" role="group" aria-label="Audit view">
+      <div class="segmented" role="group" aria-label="History view">
         <button aria-pressed={view === 'log'} onclick={() => (view = 'log')}>Log</button>
         <button
           data-testid="mcp-audit-bytool"

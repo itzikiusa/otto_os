@@ -105,6 +105,7 @@ test('Vault Switcher clamps ArrowDown selection to the rendered 30-item slice', 
   const state = componentFunctions(new URL('../src/modules/vault/Switcher.svelte', import.meta.url), ['close', 'pick', 'createFromQuery', 'onKey'], {
     vault: { switcherOpen: true, open(p: string) { opened.push(p); }, createNote() {} },
     query: 'note', hits, sel: 28, loading: false, lookupError: '', resolvedQuery: 'note',
+    textRows: [], textPending: false, filtered: false,
   });
   const ev = (key: string) => ({ key, shiftKey: false, preventDefault() {} });
   state.onKey(ev('ArrowDown'));

@@ -22,7 +22,7 @@
   //     time — and the response on a faint green surface hanging off a green
   //     rail. A settled response keeps its FIRST and FINAL message visible and
   //     folds the work between them (tool groups, narration, plan snapshots)
-  //     into "Worked for 2m 7s · 7 steps ›" (t3code); a live one stays flat.
+  //     into "Worked for 2 min 7 s · 7 steps ›" (t3code); a live one stays flat.
   //     Under it: the changed-files card and a footer with duration, model and
   //     where the tokens went (in · thinking · out · cache).
   // Thinking is its own violet, italic marker — never mistaken for the answer.
@@ -545,7 +545,7 @@
     margin: 0;
     background: none;
   }
-  /* "Worked for 2m 7s ›": the settled response's work, folded (t3code). */
+  /* "Worked for 2 min 7 s ›": the settled response's work, folded (t3code). */
   .fold {
     min-width: 0;
     margin: 2px 0;

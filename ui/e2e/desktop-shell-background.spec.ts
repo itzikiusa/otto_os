@@ -21,6 +21,7 @@ test('background jobs are opt-in and persist only for scheduled shell tasks', as
   await page.addInitScript(({ workspace, theme }) => {
     localStorage.setItem('otto_workspace', workspace);
     localStorage.setItem('otto_scheme', theme);
+    localStorage.setItem('otto.schedule.view', 'list');
   }, { workspace, theme: info.project.name === 'desktop-webkit' ? 'light' : 'dark' });
   await openPage(page, 'scheduled-tasks');
   const edit = async () => {
@@ -103,6 +104,7 @@ test('only an opted-in successful shell leaves its background job running', asyn
   await page.addInitScript(({ workspace, theme }) => {
     localStorage.setItem('otto_workspace', workspace);
     localStorage.setItem('otto_scheme', theme);
+    localStorage.setItem('otto.schedule.view', 'list');
   }, { workspace, theme: info.project.name === 'desktop-webkit' ? 'light' : 'dark' });
   try {
     await openPage(page, 'scheduled-tasks');

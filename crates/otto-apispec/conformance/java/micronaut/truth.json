@@ -1,0 +1,1617 @@
+{
+ "framework": "Micronaut",
+ "version": "5.2.30",
+ "how_obtained": "Router.uriRoutes() of the running application; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/apiary",
+   "raw_path": "/apiary",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/feed",
+   "raw_path": "/apiary/feed",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/event-stream",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "text/event-stream": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/event-stream": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/files/{path}",
+   "raw_path": "/apiary/files/{path...}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/home",
+   "raw_path": "/apiary/home",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/labels/{path}",
+   "raw_path": "/apiary/labels/**",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "static",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/probe",
+   "raw_path": "/apiary/probe",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/apiary/probe",
+   "raw_path": "/apiary/probe",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "REPORT",
+   "path": "/apiary/report",
+   "raw_path": "/apiary/report",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/seasons/{year}",
+   "raw_path": "/apiary/seasons/{year}/{month?}",
+   "parameters": [
+    {
+     "name": "year",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/seasons/{year}/{month}",
+   "raw_path": "/apiary/seasons/{year}/{month?}",
+   "parameters": [
+    {
+     "name": "year",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "month",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "TRACE",
+   "path": "/apiary/trace",
+   "raw_path": "/apiary/trace",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/v1/hives",
+   "raw_path": "/apiary/v1/hives",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "parameters": [
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "q",
+      "in": "query"
+     },
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     },
+     {
+      "name": "theme",
+      "in": "cookie"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "frame_count": {
+          "type": "integer"
+         },
+         "kilos": {
+          "type": "number"
+         },
+         "queens": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "colour": {
+             "type": "string"
+            },
+            "marked": {
+             "type": "boolean"
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/apiary/v1/hives",
+   "raw_path": "/apiary/v1/hives",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "frame_count": {
+        "type": "integer"
+       },
+       "kilos": {
+        "type": "number"
+       },
+       "queens": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "colour": {
+           "type": "string"
+          },
+          "marked": {}
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "frame_count": {
+         "type": "integer"
+        },
+        "kilos": {
+         "type": "number"
+        },
+        "queens": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "marked": {
+            "type": "boolean"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "_links": {
+         "type": "object",
+         "properties": {
+          "self": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "href": {
+              "type": "string"
+             },
+             "templated": {
+              "type": "boolean"
+             }
+            }
+           }
+          }
+         }
+        },
+        "_embedded": {
+         "type": "object",
+         "properties": {
+          "errors": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "message": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/v1/hives/search",
+   "raw_path": "/apiary/v1/hives/search?name={name}&max={max}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "query",
+     "required": false,
+     "schema": "unknown"
+    },
+    {
+     "name": "max",
+     "in": "query",
+     "required": false,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "parameters": [
+     {
+      "name": "name",
+      "in": "query"
+     },
+     {
+      "name": "max",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/apiary/v1/hives/{id}",
+   "raw_path": "/apiary/v1/hives/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 403,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "observed": {
+    "responses": {
+     "403": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "_links": {
+         "type": "object",
+         "properties": {
+          "self": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "href": {
+              "type": "string"
+             },
+             "templated": {
+              "type": "boolean"
+             }
+            }
+           }
+          }
+         }
+        },
+        "_embedded": {
+         "type": "object",
+         "properties": {
+          "errors": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "message": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/v1/hives/{id}",
+   "raw_path": "/apiary/v1/hives/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "frame_count": {
+         "type": "integer"
+        },
+        "kilos": {
+         "type": "number"
+        },
+        "queens": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "marked": {
+            "type": "boolean"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PUT",
+   "path": "/apiary/v1/hives/{id}",
+   "raw_path": "/apiary/v1/hives/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "frame_count": {
+        "type": "integer"
+       },
+       "kilos": {
+        "type": "number"
+       },
+       "queens": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "colour": {
+           "type": "string"
+          },
+          "marked": {}
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "frame_count": {
+         "type": "integer"
+        },
+        "kilos": {
+         "type": "number"
+        },
+        "queens": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "marked": {
+            "type": "boolean"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "_links": {
+         "type": "object",
+         "properties": {
+          "self": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "href": {
+              "type": "string"
+             },
+             "templated": {
+              "type": "boolean"
+             }
+            }
+           }
+          }
+         }
+        },
+        "_embedded": {
+         "type": "object",
+         "properties": {
+          "errors": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "message": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PATCH",
+   "path": "/apiary/v1/hives/{id}/name",
+   "raw_path": "/apiary/v1/hives/{id}/name",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "_links": {
+         "type": "object",
+         "properties": {
+          "self": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "href": {
+              "type": "string"
+             },
+             "templated": {
+              "type": "boolean"
+             }
+            }
+           }
+          }
+         }
+        },
+        "_embedded": {
+         "type": "object",
+         "properties": {
+          "errors": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "message": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/apiary/v1/hives/{id}/photo",
+   "raw_path": "/apiary/v1/hives/{id}/photo",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "request": {
+     "multipart/form-data": {
+      "type": "object",
+      "properties": {
+       "note": {
+        "type": "string"
+       },
+       "photo": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "text/plain": {}
+     },
+     "403": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "_links": {
+         "type": "object",
+         "properties": {
+          "self": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "href": {
+              "type": "string"
+             },
+             "templated": {
+              "type": "boolean"
+             }
+            }
+           }
+          }
+         }
+        },
+        "_embedded": {
+         "type": "object",
+         "properties": {
+          "errors": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "message": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/extra/{no}",
+   "raw_path": "/extra/{no}",
+   "parameters": [
+    {
+     "name": "no",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/extra/{no}",
+   "raw_path": "/extra/{no}",
+   "parameters": [
+    {
+     "name": "no",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/apiary/from-env/hook",
+   "raw_path": "/apiary/from-env/hook",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   },
+   "file": "src/main/java/test/apiary/MiscController.java",
+   "line": 52
+  }
+ ],
+ "implicit": [
+  {
+   "method": "HEAD",
+   "path": "/apiary",
+   "raw_path": "/apiary",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/beans",
+   "raw_path": "/apiary/beans",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 500,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/beans",
+   "raw_path": "/apiary/beans",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 500,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/feed",
+   "raw_path": "/apiary/feed",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/files/{path}",
+   "raw_path": "/apiary/files/{path...}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/health",
+   "raw_path": "/apiary/health",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/health",
+   "raw_path": "/apiary/health",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/health/{selector}",
+   "raw_path": "/apiary/health/{selector}",
+   "parameters": [
+    {
+     "name": "selector",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 400,
+   "status_with_login": 400,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/health/{selector}",
+   "raw_path": "/apiary/health/{selector}",
+   "parameters": [
+    {
+     "name": "selector",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 400,
+   "status_with_login": 400,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/home",
+   "raw_path": "/apiary/home",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/info",
+   "raw_path": "/apiary/info",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 500,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/info",
+   "raw_path": "/apiary/info",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 500,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "POST",
+   "path": "/apiary/refresh",
+   "raw_path": "/apiary/refresh",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 500,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/routes",
+   "raw_path": "/apiary/routes",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 500,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/routes",
+   "raw_path": "/apiary/routes",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 500,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/seasons/{year}",
+   "raw_path": "/apiary/seasons/{year}/{month?}",
+   "parameters": [
+    {
+     "name": "year",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/seasons/{year}/{month}",
+   "raw_path": "/apiary/seasons/{year}/{month?}",
+   "parameters": [
+    {
+     "name": "year",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "month",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/threaddump",
+   "raw_path": "/apiary/threaddump",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 500,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/threaddump",
+   "raw_path": "/apiary/threaddump",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 500,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/apiary/token_info",
+   "raw_path": "/apiary/token_info",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/token_info",
+   "raw_path": "/apiary/token_info",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/apiary/token_info",
+   "raw_path": "/apiary/token_info",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 403,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/v1/hives",
+   "raw_path": "/apiary/v1/hives",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/v1/hives/search",
+   "raw_path": "/apiary/v1/hives/search?name={name}&max={max}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "query",
+     "required": false,
+     "schema": "unknown"
+    },
+    {
+     "name": "max",
+     "in": "query",
+     "required": false,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/apiary/v1/hives/{id}",
+   "raw_path": "/apiary/v1/hives/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  }
+ ]
+}

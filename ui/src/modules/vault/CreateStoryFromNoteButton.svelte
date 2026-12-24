@@ -98,7 +98,7 @@
 {#if canCreate}
   <button
     type="button"
-    class="mode-btn"
+    class="icon-btn"
     title="Create Product story from this note…"
     aria-label="Create Product story from this note"
     onclick={openModal}

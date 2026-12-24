@@ -10,6 +10,9 @@ export * from './types/argocd';
 export * from './types/gha';
 export * from './types/agent-runtime'; // Includes RuntimeThreadPage, TurnInput and RuntimeDraftContent.plan.
 export * from './types/api-client';
+export * from './types/api-repo';
+export * from './types/api-scripts';
+export * from './types/api-message';
 export * from './types/auth'; // Includes separate built-in and plugin grants.
 export * from './types/automation';
 export * from './types/aws';
@@ -30,6 +33,7 @@ export * from './types/git-merge';
 export * from './types/git-commit';
 export * from './types/goal-loops';
 export * from './types/ide';
+export * from './types/ide-git';
 export * from './types/scratch-mockups';
 export * from './types/ide-notebooks';
 export * from './types/ide-db-watch';
@@ -72,6 +76,7 @@ export * from './types/vault';
 export * from './types/workflows';
 export * from './types/live-line';
 export * from './types/workflow-reach';
+export * from './types/workflow-starts';
 
 /** Optional params on steps that launch a new workflow agent thread. */
 export interface WorkflowThreadOptions {

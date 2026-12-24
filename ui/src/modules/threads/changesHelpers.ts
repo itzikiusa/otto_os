@@ -124,6 +124,12 @@ export function kindTone(kind: string): 'ok' | 'warn' | 'bad' | 'info' | 'neutra
   }
 }
 
+/** The letter before a changed file, as in Git: a new file reads "A" whether
+ *  or not git knows it yet (`kindLabel` tells the two apart). */
+export function kindLetter(kind: string): string {
+  return kind === 'untracked' ? 'A' : kind === 'conflicted' ? '!' : kind.slice(0, 1).toUpperCase();
+}
+
 export function kindLabel(kind: string): string {
   switch (kind) {
     case 'added': return 'Added';

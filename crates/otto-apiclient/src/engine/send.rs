@@ -3,20 +3,35 @@
 use super::*;
 
 /// Shared HTTP request preparation for long-lived transports, returning the
-/// leased SOCKS5 tunnel alongside the builder so long-lived SSE streams keep
-/// their SSH tunnel alive past the 10-minute idle TTL.
+/// opened [`Route`] alongside the builder: a stream that holds it keeps its
+/// SSH tunnel or port-forward past the 10-minute idle TTL. Secrets and
+/// environment selection stay workspace-checked exactly as in execute.
+///
+/// `confirm_allowed` is `false` for a managed agent credential, which can
+/// never confirm a new-host secret send (`request.confirm_new_host`) or a
+/// change on a production cluster (`request.confirm_target`).
 pub async fn prepare_stream_leased(
     ctx: &dyn ApiClientCtx,
     wid: &Id,
     request: &ExecuteApiReq,
     actor: &Id,
     confirm_allowed: bool,
-) -> Result<(reqwest::RequestBuilder, Option<LeasedSocksProxy>), String> {
+) -> Result<(reqwest::RequestBuilder, Route), String> {
     let repo = ctx.repo_for(actor).await.map_err(|e| e.to_string())?;
     let (mut vars, environment, env_blob) =
         resolve_environment(ctx, &repo, wid, request.environment_id.as_ref())
             .await
             .map_err(|e| e.to_string())?;
+    let mut request = request.clone();
+    put_saved_login(&repo, wid, &mut request, !confirm_allowed)
+        .await
+        .map_err(|e| e.to_string())?;
+    choose_route(
+        &mut request,
+        environment.as_ref().and_then(|env| env.k8s_route.as_ref()),
+    )
+    .map_err(|e| e.to_string())?;
+    let request = &request;
     let env_vars = vars.clone();
     if let Some(Value::Object(overrides)) = &request.vars {
         vars.extend(overrides.clone());
@@ -46,19 +61,26 @@ pub async fn prepare_stream_leased(
             return Err(unbound_secret_conflict(unbound, !confirm_allowed).to_string());
         }
     }
-    let req = resolve_exec_auth_with_prefetched(
-        &repo,
-        ctx.secrets(),
-        wid,
-        request,
-        &checked.marker_owners,
-    )
-    .await?;
-    let (proxy_res, allow_local) = tokio::join!(
-        resolve_socks_proxy_leased(ctx, req.ssh_connection_id.as_ref(), actor),
+    // A host confirmed for a saved login is one of its hosts from now on; a
+    // request's own secret stays bound as it was.
+    if confirm_allowed {
+        let confirmed = checked.unbound.as_ref().map(|_| request.url.as_str());
+        let logins: Vec<OwnerBlob> = checked
+            .marker_owners
+            .iter()
+            .filter(|(owner, _)| matches!(owner, SecretOwner::Login(_)))
+            .cloned()
+            .collect();
+        let secrets = ctx.secrets();
+        record_person_bindings_with(secrets, request, &vars, &env_vars, confirmed, &logins).await;
+    }
+    let mut req =
+        resolve_exec_auth_with_prefetched(&repo, wid, request, &checked.marker_owners).await?;
+    let signed_values = sign_login(&mut req, &vars)?;
+    let (route, allow_local) = tokio::join!(
+        open_route(ctx, &req, &vars, actor, confirm_allowed),
         workspace_allows_local(ctx, wid),
     );
-    let proxy = proxy_res?;
     let values: Vec<String> = vars
         .values()
         .filter_map(Value::as_str)
@@ -71,14 +93,16 @@ pub async fn prepare_stream_leased(
                 .filter_map(Value::as_str)
                 .map(str::to_string),
         )
+        .chain(signed_values)
         .collect();
+    let route = route.map_err(|e| api_secrets::scrub_str(&route_error_text(e), &values))?;
     // No whole-body timeout: a stream's body never "finishes" — the caller
     // bounds only the time to the response head.
     let builder = prepare_request_with(
         &jar_scope(wid, actor),
         &req,
         &vars,
-        proxy.as_ref().map(LeasedSocksProxy::url),
+        route.via(),
         allow_local,
         false,
         checked.uses_env_secret,
@@ -86,24 +110,7 @@ pub async fn prepare_stream_leased(
     .await
     .map(|p| p.0)
     .map_err(|e| api_secrets::scrub_str(&e, &values))?;
-    Ok((builder, proxy))
-}
-
-/// Shared HTTP request preparation for long-lived transports. Secrets and
-/// environment selection stay workspace-checked exactly as in execute.
-///
-/// `confirm_allowed` is `false` for a managed agent credential, which can
-/// never confirm a new-host secret send (`request.confirm_new_host`).
-pub async fn prepare_stream(
-    ctx: &dyn ApiClientCtx,
-    wid: &Id,
-    request: &ExecuteApiReq,
-    actor: &Id,
-    confirm_allowed: bool,
-) -> Result<reqwest::RequestBuilder, String> {
-    prepare_stream_leased(ctx, wid, request, actor, confirm_allowed)
-        .await
-        .map(|(builder, _lease)| builder)
+    Ok((builder, route))
 }
 
 /// Build the outbound request. `wid` is the cookie-jar scope
@@ -122,7 +129,7 @@ pub async fn prepare_request(
         wid,
         req,
         vars,
-        proxy,
+        Via::proxy(proxy),
         allow_local,
         whole_body_timeout,
         false,
@@ -141,7 +148,7 @@ pub async fn prepare_request_with(
     wid: &Id,
     req: &ExecuteApiReq,
     vars: &serde_json::Map<String, Value>,
-    proxy: Option<&str>,
+    via: Via<'_>,
     allow_local: bool,
     whole_body_timeout: bool,
     credentialed: bool,
@@ -159,7 +166,8 @@ pub async fn prepare_request_with(
     // are the #1 thing an API client is pointed at) — then the allow-local
     // rules still refuse cloud metadata and the daemon's own listener. A
     // tunnelled request still never reaches the BASTION's cloud metadata.
-    match otto_netguard::Guard::for_fetch(proxy.is_some(), allow_local) {
+    // A cluster route is the same case: its one way out is the leased address.
+    match otto_netguard::Guard::for_fetch(!via.is_direct(), allow_local) {
         // Refused: say whether allowing private addresses would reach it.
         otto_netguard::Guard::Strict => {
             if let Err(e) = otto_netguard::check_url(&url).await {
@@ -205,7 +213,7 @@ pub async fn prepare_request_with(
 
     // Per-request settings: a custom client when any non-default is set or the
     // request is tunnelled, otherwise the workspace's shared pooled client.
-    let client = match build_settings_client_for(wid, req, proxy, allow_local, credentialed)? {
+    let client = match build_settings_client_for(wid, req, via, allow_local, credentialed)? {
         Some(custom) => custom,
         None => http_client(wid, allow_local)?,
     };
@@ -325,7 +333,7 @@ pub async fn build_and_send_with(
         wid,
         req,
         vars,
-        proxy,
+        Via::proxy(proxy),
         allow_local,
         credentialed,
         BodyCapture::Full,
@@ -340,15 +348,15 @@ pub async fn build_and_send_captured(
     wid: &Id,
     req: &ExecuteApiReq,
     vars: &serde_json::Map<String, Value>,
-    proxy: Option<&str>,
+    via: Via<'_>,
     allow_local: bool,
     credentialed: bool,
     capture: BodyCapture,
 ) -> Result<(ApiResponse, Vec<u8>), String> {
     let credentialed = credentialed || api_key_header_set(&req.auth);
-    let guarded = otto_netguard::Guard::for_fetch(proxy.is_some(), allow_local);
+    let guarded = otto_netguard::Guard::for_fetch(!via.is_direct(), allow_local);
     let (builder, url, header_count) =
-        prepare_request_with(wid, req, vars, proxy, allow_local, true, credentialed).await?;
+        prepare_request_with(wid, req, vars, via, allow_local, true, credentialed).await?;
     // Trace: resolved request + per-phase timing for the response "Trace" tab.
     let method_str = req.method.to_uppercase();
     let body_desc = match req.body_mode.as_str() {
@@ -364,21 +372,14 @@ pub async fn build_and_send_captured(
             "info",
         ),
     ];
-    if proxy.is_some() {
-        trace.push(trace_step(
-            "SSH tunnel",
-            "routed via SOCKS5 over SSH",
-            None,
-            "info",
-        ));
-    }
+    trace.extend(via.trace());
 
     let timeout = effective_timeout(req.timeout_ms);
     let started = Instant::now();
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| describe_reqwest_error(&e, timeout))?;
+    let resp = match builder.send().await {
+        Ok(resp) => resp,
+        Err(e) => return Err(via.explain(describe_reqwest_error(&e, timeout)).await),
+    };
     let ttfb_ms = started.elapsed().as_millis() as i64;
     let final_url = resp.url().to_string();
     trace.push(trace_step(
@@ -403,9 +404,11 @@ pub async fn build_and_send_captured(
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok());
-        if let Some(note) =
-            unfollowed_redirect_note(status, resp.url(), location, credentialed, guarded)
-        {
+        let note = match via.cluster() {
+            Some(route) => cluster_redirect_note(status, resp.url(), location, route),
+            None => unfollowed_redirect_note(status, resp.url(), location, credentialed, guarded),
+        };
+        if let Some(note) = note {
             trace.push(trace_step("Redirect not followed", &note, None, "error"));
         }
     }
@@ -940,14 +943,18 @@ mod preview_tests {
             verify_ssl: Some(true),
             vars: None,
             ssh_connection_id: None,
+            k8s_route: None,
             confirm_new_host: false,
             debug_session_id: None,
+            send_direct: false,
+            confirm_target: None,
+            saved_auth: None,
         };
         let (resp, raw) = build_and_send_captured(
             &"preview-test".into(),
             &exec,
             &serde_json::Map::new(),
-            None,
+            Via::default(),
             true,
             false,
             BodyCapture::PreviewOnly,
@@ -1006,14 +1013,18 @@ mod preview_tests {
             verify_ssl: Some(true),
             vars: None,
             ssh_connection_id: None,
+            k8s_route: None,
             confirm_new_host: false,
             debug_session_id: None,
+            send_direct: false,
+            confirm_target: None,
+            saved_auth: None,
         };
         let (resp, raw) = build_and_send_captured(
             &"preview-chunked-test".into(),
             &exec,
             &serde_json::Map::new(),
-            None,
+            Via::default(),
             true,
             false,
             BodyCapture::PreviewOnly,

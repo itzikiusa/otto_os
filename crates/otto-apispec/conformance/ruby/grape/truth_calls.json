@@ -1,0 +1,100 @@
+{
+ "GET /api/fish": {
+  "query": {
+   "limit": 1,
+   "tag": "gold"
+  }
+ },
+ "POST /api/fish": {
+  "json": {
+   "title": "Carp",
+   "price": 3.5,
+   "tags": [
+    "brown"
+   ],
+   "origin": {
+    "country": "JP",
+    "year": 2024
+   }
+  }
+ },
+ "PATCH /api/fish/{id}": {
+  "json": {
+   "title": "Carp"
+  }
+ },
+ "PUT /api/fish/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "POST /api/ponds/notes": {
+  "json": {
+   "text": "hi"
+  }
+ },
+ "POST /diary/api/notes": {
+  "form": {
+   "text": "hi"
+  }
+ },
+ "GET /api/days/{day}": {
+  "path": {
+   "day": "2026-05-06"
+  }
+ },
+ "QUERY /api/search": {
+  "json": {
+   "q": "koi",
+   "limit": 3
+  }
+ },
+ "GET /staff/api/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "GET /api/tides": {
+  "query": {
+   "ver": "v1"
+  }
+ },
+ "GET /api/weather": {
+  "headers": {
+   "accept": "application/vnd.pond-v1+json"
+  }
+ },
+ "GET /api/moon": {
+  "headers": {
+   "Accept-Version": "v2"
+  }
+ },
+ "GET /api/pumps": {
+  "headers": {
+   "Authorization": "Basic a2ltOmxldG1laW4="
+  }
+ },
+ "PUT /api/pumps": {
+  "headers": {
+   "Authorization": "Basic a2ltOmxldG1laW4="
+  },
+  "json": {
+   "level": 3
+  }
+ },
+ "POST /api/payments": {
+  "json": {
+   "amount": 2.5,
+   "method": {
+    "iban": "NL01"
+   },
+   "email": "kim@pond.example"
+  }
+ }
+}

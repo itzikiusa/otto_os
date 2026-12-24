@@ -1,0 +1,52 @@
+{
+ "GET /api/v1/beds": {
+  "query": {
+   "limit": 1,
+   "tag": "sun"
+  }
+ },
+ "POST /api/v1/beds": {
+  "json": {
+   "name": "South",
+   "width": 3.5,
+   "soil": "clay"
+  }
+ },
+ "PATCH /api/v1/beds/{id}": {
+  "json": {
+   "name": "South"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "PUT /api/v1/beds/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "GET /reports/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "POST /reports/orders": {
+  "form": {
+   "guest": "Kim"
+  },
+  "untyped": [
+   "guest"
+  ]
+ },
+ "GET /person/{name}": {
+  "path": {
+   "name": "john/doe"
+  }
+ }
+}

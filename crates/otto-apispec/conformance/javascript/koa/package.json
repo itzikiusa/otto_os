@@ -1,0 +1,17 @@
+{
+  "name": "book-exchange",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "koa": "3.3.1",
+    "@koa/router": "16.0.0",
+    "@koa/bodyparser": "^6.1.0",
+    "@koa/multer": "^4.0.0",
+    "multer": "^2.0.0",
+    "koa-mount": "^4.2.0",
+    "koa-static": "^5.0.0"
+  }
+}

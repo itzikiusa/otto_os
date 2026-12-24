@@ -305,7 +305,7 @@
             {#if !showConvo}
               <!-- Open the Assistant (the Detail pane; Ask-AI lives in it). -->
               <div class="ai-bar">
-                <button class="ai-fab" onclick={() => (showConvo = true)} title="Open the assistant: describe a change and the agent redraws the scene (⌥⌘B)">
+                <button class="ai-fab" aria-label="Ask Otto about this scene" onclick={() => (showConvo = true)} title="Open the assistant: describe a change and the agent redraws the scene (⌥⌘B)">
                   <Icon name="sparkle" size={14} /> Ask Otto
                 </button>
               </div>

@@ -784,6 +784,11 @@ pub fn collection_to_openapi(collection: &ApiCollection, requests: &[ApiRequest]
             }
         }
 
+        // The operation's URL says nothing about the port-forward it needs.
+        if let Some(route) = &req.k8s_route {
+            operation.insert("x-otto-sent-through".into(), json!(route.label()));
+        }
+
         // Parameters: query + headers.
         let mut params: Vec<Value> = Vec::new();
         // The sender appends editor rows to any query already in the
@@ -1985,6 +1990,7 @@ mod tests {
             body: r#"{"name":"x"}"#.into(),
             auth: json!({"type":"none"}),
             ssh_connection_id: None,
+            k8s_route: None,
             extras: Some(json!({
                 "v": 1,
                 "docs_md": "Creates an item.",
@@ -2013,6 +2019,21 @@ mod tests {
                 ["example"],
             "<item/>"
         );
+    }
+
+    #[test]
+    fn openapi_names_the_cluster_route_an_operation_needs() {
+        let (col, req) = openapi_fixture();
+        let mut routed = req.clone();
+        routed.k8s_route = serde_json::from_value(json!({"cluster_id": "c1", "namespace": "shop",
+            "kind": "service", "name": "orders", "port": 8080}))
+        .unwrap();
+        let plain = collection_to_openapi(&col, &[req]);
+        let doc = collection_to_openapi(&col, &[routed]);
+        let through =
+            |doc: &Value| doc["paths"]["/v1/items"]["post"]["x-otto-sent-through"].clone();
+        assert_eq!(through(&doc), "service/orders:8080 in shop");
+        assert!(through(&plain).is_null());
     }
 
     #[test]

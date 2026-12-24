@@ -26,12 +26,20 @@ export class WorkbenchOpenState {
   // session picker, so typing in a query does not rebuild the session list.
   focusedId = $state((): Id | null => this.selectedConnId);
   draftIds = $state((): Set<Id> => new Set());
+  /** Unsaved queries per connection. */
+  draftCounts = $state((): Map<Id, number> => new Map());
   register(focus: () => Id | null, queries: () => { connId: Id; tab: QueryTab }[]): void {
     this.dbStoreLoaded = true;
     this.focusedId = focus;
-    this.draftIds = () => new Set(queries()
-      .filter(({ tab }) => !!tab.statement.trim() && (tab.savedQueryId ? tab.statement !== tab.savedBase : tab.statement !== tab.ran_statement))
-      .map(({ connId }) => connId));
+    this.draftCounts = () => {
+      const counts = new Map<Id, number>();
+      for (const { connId, tab } of queries()) {
+        if (!tab.statement.trim() || (tab.savedQueryId ? tab.statement === tab.savedBase : tab.statement === tab.ran_statement)) continue;
+        counts.set(connId, (counts.get(connId) ?? 0) + 1);
+      }
+      return counts;
+    };
+    this.draftIds = () => new Set(this.draftCounts().keys());
   }
   sshTabs: SshTab[] = $state.raw([]);
   connStatus: Map<Id, ConnStatus> = $state(new Map());
@@ -46,24 +54,29 @@ export class WorkbenchOpenState {
   /** True when `openConnIds` was populated lightly from storage (no dials). */
   hydratedOnly = false;
 
-  /** Lightly hydrate persisted open DB tab ids from localStorage before the
-   *  heavy workbench store has loaded (zero network requests). */
-  hydratePersistedDbIds(validIds: readonly Id[]): void {
-    if (typeof localStorage === 'undefined') return;
-    if (this.dbStoreLoaded || this.openConnIds.length > 0 || this.hydratedOnly) return;
+  /** The DB tabs this device left open, before the workbench has loaded: ids
+   *  only, of connections that may be gone. Empty once they are known. */
+  persistedDbIds(): Id[] {
+    if (typeof localStorage === 'undefined') return [];
+    if (this.dbStoreLoaded || this.openConnIds.length > 0 || this.hydratedOnly) return [];
     let rawStr: string | null = null;
     try {
       const legacy = legacyOpenKey();
       rawStr = localStorage.getItem(openKey()) ?? (legacy ? localStorage.getItem(legacy) : null);
     } catch {
-      return;
+      return [];
     }
-    if (!rawStr) return;
+    if (!rawStr) return [];
     const parsed = safeJsonParse<{ open?: unknown } | null>(rawStr, null);
-    if (!parsed || typeof parsed !== 'object') return;
-    const open: Id[] = Array.isArray(parsed.open) ? parsed.open.filter((id): id is Id => typeof id === 'string') : [];
+    if (!parsed || typeof parsed !== 'object') return [];
+    return Array.isArray(parsed.open) ? parsed.open.filter((id): id is Id => typeof id === 'string') : [];
+  }
+
+  /** Lightly hydrate persisted open DB tab ids from localStorage before the
+   *  heavy workbench store has loaded (zero network requests). */
+  hydratePersistedDbIds(validIds: readonly Id[]): void {
     const valid = new Set(validIds);
-    const ids = open.filter((id) => valid.has(id));
+    const ids = this.persistedDbIds().filter((id) => valid.has(id));
     if (ids.length === 0) return;
     this.openConnIds = ids;
     const next = new Map(this.connStatus);

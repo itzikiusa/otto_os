@@ -19,7 +19,9 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use otto_apiclient::saved_parts;
 use otto_apiclient::secrets as api_secrets;
+use otto_apiclient::secure_all::secure_all_sweep;
 use otto_core::api::{
     ApiClientStorage, ApiOverview, ApiOverviewAutomation, ApiOverviewCollection,
     ApiOverviewEnvironment, ApiOverviewRequest, ApiResponse, ApiRunResult, ExecuteApiReq,
@@ -61,9 +63,6 @@ pub use collections::*;
 pub use environments::*;
 pub use history::*;
 pub use requests::*;
-
-/// Hard cap for a request's `extras` extension object (serialized).
-const EXTRAS_MAX_BYTES: usize = 256 * 1024;
 
 /// Hard cap for `GET .../history?limit=`.
 const HISTORY_MAX: i64 = 500;
@@ -194,14 +193,20 @@ pub async fn overview(
         .await?;
     let environments = repo.list_environments(&wid).await?;
     let automations = repo.list_automations(&wid).await?;
-    Ok(Json(build_overview(
+    let kind = query.kind.as_deref().unwrap_or("all");
+    let mut overview = build_overview(
         collections,
         requests,
         environments,
         automations,
         query.q.as_deref(),
-        query.kind.as_deref().unwrap_or("all"),
-    )))
+        kind,
+    );
+    if matches!(kind, "all" | "presets") {
+        let parts = repo.list_saved_parts(&wid).await?;
+        overview.saved_parts = saved_parts::overview(parts, query.q.as_deref());
+    }
+    Ok(Json(overview))
 }
 
 /// Build the compact, secret-free API-client discovery view.
@@ -276,6 +281,7 @@ pub(crate) fn build_overview(
         } else {
             Vec::new()
         },
+        saved_parts: Vec::new(),
     }
 }
 
@@ -333,7 +339,14 @@ pub async fn export_openapi(
     let repo = scoped(&ctx, &user, WorkspaceRole::Viewer).await?;
     let collection = repo.get_collection(&id).await?;
     require_ws_role(&ctx, &user, &collection.workspace_id, WorkspaceRole::Viewer).await?;
-    let requests = repo.list_requests(&wid, Some(&id)).await?;
+    // A collection read from a repository has a whole document of its own.
+    if let Some(spec) = otto_apirepo::export::stored(ctx.pool.clone(), &repo, &collection).await? {
+        return Ok(Json(spec));
+    }
+    let mut requests = Vec::new();
+    for request in repo.list_requests(&wid, Some(&id)).await? {
+        requests.push(for_export(&repo, &wid, request).await);
+    }
     Ok(Json(collection_to_openapi(&collection, &requests)))
 }
 
@@ -437,7 +450,7 @@ pub async fn postman_sync(
     }))
 }
 
-/// `GET /workspaces/{wid}/api-client/cookies` — list the CALLER's jar in this
+/// `GET /workspaces/{wid}/api-client/cookies` — list the CALLER's jars in this
 /// workspace (never another user's captured sessions).
 pub async fn list_cookies(
     Path(wid): Path<Id>,
@@ -447,25 +460,24 @@ pub async fn list_cookies(
     // Editor-gated: cookie values are live credentials (session tokens), not
     // something a read-only viewer should be able to exfiltrate.
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    let jar = cookie_jar(&jar_scope(&wid, &user.id));
-    let store = jar
-        .lock()
-        .map_err(|_| ApiError(Error::Internal("cookie jar poisoned".into())))?;
-    let cookies: Vec<Value> = store
-        .iter_any()
-        .map(|c| {
+    let mut cookies: Vec<Value> = Vec::new();
+    for jar in cookie_jars(&jar_scope(&wid, &user.id)) {
+        let store = jar
+            .lock()
+            .map_err(|_| ApiError(Error::Internal("cookie jar poisoned".into())))?;
+        cookies.extend(store.iter_any().map(|c| {
             json!({
                 "name": c.name(),
                 "value": c.value(),
                 "domain": c.domain().unwrap_or(""),
                 "path": c.path().unwrap_or("/"),
             })
-        })
-        .collect();
+        }));
+    }
     Ok(Json(Value::Array(cookies)))
 }
 
-/// `DELETE /workspaces/{wid}/api-client/cookies` — clear the caller's jar in
+/// `DELETE /workspaces/{wid}/api-client/cookies` — clear the caller's jars in
 /// this workspace.
 pub async fn clear_cookies(
     Path(wid): Path<Id>,
@@ -473,10 +485,11 @@ pub async fn clear_cookies(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    let jar = cookie_jar(&jar_scope(&wid, &user.id));
-    jar.lock()
-        .map_err(|_| ApiError(Error::Internal("cookie jar poisoned".into())))?
-        .clear();
+    for jar in cookie_jars(&jar_scope(&wid, &user.id)) {
+        jar.lock()
+            .map_err(|_| ApiError(Error::Internal("cookie jar poisoned".into())))?
+            .clear();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -543,11 +556,10 @@ pub async fn oauth2_token(
     // Secret-shaped fields may arrive as `$secret` markers (stored request
     // auth replayed by the UI) — resolve them from the Keychain, workspace-
     // checked, exactly like execute.
-    let client_secret =
-        resolve_marker_or_string(&ctx, &repo, &wid, &req.client_secret, "client_secret").await?;
-    let password = resolve_marker_or_string(&ctx, &repo, &wid, &req.password, "password").await?;
-    let refresh_token =
-        resolve_marker_or_string(&ctx, &repo, &wid, &req.refresh_token, "refresh_token").await?;
+    let value = |value, field| oauth_field(&repo, &ctx.secrets, &wid, value, field);
+    let client_secret = value(&req.client_secret, "client_secret").await?;
+    let password = value(&req.password, "password").await?;
+    let refresh_token = value(&req.refresh_token, "refresh_token").await?;
 
     let mut form: Vec<(&str, &str)> = Vec::new();
     match req.grant.as_str() {
@@ -663,43 +675,6 @@ pub(crate) fn oauth_error_message(status: u16, parsed: &Value, text: &str) -> St
     }
 }
 
-/// Resolve one string-or-marker field (`oauth2/token`): plain strings pass
-/// through; a `{"$secret": "otto.api.request.<id>"}` marker is looked up in
-/// the Keychain after verifying `repo` reaches the referenced request. The
-/// blob member is `field` (member names match the oauth2 auth object).
-async fn resolve_marker_or_string(
-    ctx: &ServerCtx,
-    repo: &ApiClientRepo,
-    wid: &Id,
-    v: &Value,
-    field: &str,
-) -> Result<String, ApiError> {
-    match v {
-        Value::Null => Ok(String::new()),
-        Value::String(s) => Ok(s.clone()),
-        other => {
-            let Some(r) = api_secrets::marker_ref(other) else {
-                return Err(ApiError(Error::Invalid(format!(
-                    "{field} must be a string or a $secret marker"
-                ))));
-            };
-            let rid = api_secrets::parse_request_ref(r).ok_or_else(|| {
-                ApiError(Error::Invalid(format!(
-                    "{field} has an unsupported secret ref"
-                )))
-            })?;
-            let request = repo.get_request(&rid.to_string()).await.map_err(|_| {
-                ApiError(Error::Invalid(format!(
-                    "{field} references an unknown request"
-                )))
-            })?;
-            ensure_in_workspace(repo, &request.workspace_id, wid)?;
-            let blob = api_secrets::load_blob_async(&ctx.secrets, r).await;
-            Ok(blob.get(field).cloned().unwrap_or_default())
-        }
-    }
-}
-
 /// `POST /workspaces/{wid}/api-client/requests/{id}/execute`
 pub async fn run_saved_request(
     Path((wid, id)): Path<(Id, Id)>,
@@ -767,119 +742,9 @@ pub async fn secure_all(
     })))
 }
 
-fn has_plaintext_auth_secret(auth: &Value) -> bool {
-    let Some(obj) = auth.as_object() else {
-        return false;
-    };
-    let auth_type = obj.get("type").and_then(Value::as_str).unwrap_or("none");
-    api_secrets::secret_members(auth_type).iter().any(|m| {
-        obj.get(*m)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    })
-}
-
-/// The sweep itself, separated from the HTTP handler so it is testable
-/// against a bare repo + secret store.
-async fn secure_all_sweep(
-    repo: &ApiClientRepo,
-    secrets: &std::sync::Arc<dyn otto_core::secrets::SecretStore>,
-    wid: &Id,
-) -> Result<(usize, usize), ApiError> {
-    let mut requests_secured = 0usize;
-    for request in repo.list_requests(wid, None).await? {
-        if !has_plaintext_auth_secret(&request.auth) {
-            continue;
-        }
-        let _credential_guard = api_secrets::request_guard(&request.id).await;
-        let request = repo.get_request(&request.id).await?;
-        let own_ref = api_secrets::request_ref(&request.id);
-        let existing_blob = api_secrets::load_blob_checked_async(secrets, &own_ref).await?;
-        let (auth_row, blob) =
-            api_secrets::split_auth_secrets(&request.auth, &own_ref, &existing_blob)
-                .map_err(|m| ApiError(Error::Internal(m)))?;
-        if auth_row == request.auth {
-            continue; // nothing plaintext left — already secured (idempotency)
-        }
-        api_secrets::store_blob_async(secrets, &own_ref, &blob).await?;
-        repo.update_request(
-            &request.id,
-            NewApiRequest {
-                id: None,
-                workspace_id: request.workspace_id.clone(),
-                collection_id: request.collection_id.clone(),
-                name: request.name.clone(),
-                method: request.method.clone(),
-                url: request.url.clone(),
-                headers: request.headers.clone(),
-                query: request.query.clone(),
-                body_mode: request.body_mode.clone(),
-                body: request.body.clone(),
-                auth: auth_row,
-                ssh_connection_id: request.ssh_connection_id.clone(),
-                extras: request.extras.clone(),
-                position: request.position,
-            },
-        )
-        .await?;
-        requests_secured += 1;
-    }
-
-    let mut env_keys_secured = 0usize;
-    for env in repo.list_environments(wid).await? {
-        let candidates: Vec<(String, String)> = env
-            .variables
-            .as_object()
-            .map(|o| {
-                o.iter()
-                    .filter(|(k, v)| {
-                        api_secrets::secret_shaped(k)
-                            && v.as_str().is_some_and(|s| !s.is_empty())
-                            && !env.secret_keys.contains(*k)
-                    })
-                    .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if candidates.is_empty() {
-            continue;
-        }
-        let sref = api_secrets::env_ref(&env.id);
-        let mut blob = api_secrets::load_blob_async(secrets, &sref).await;
-        let mut secret_keys = env.secret_keys.clone();
-        for (k, v) in &candidates {
-            blob.insert(k.clone(), v.clone());
-            secret_keys.push(k.clone());
-        }
-        api_secrets::store_blob_async(secrets, &sref, &blob).await?;
-        let vars = api_secrets::strip_secret_variables(&env.variables, &secret_keys);
-        repo.update_environment(&env.id, None, Some(&vars), Some(&secret_keys))
-            .await?;
-        env_keys_secured += candidates.len();
-    }
-
-    Ok((requests_secured, env_keys_secured))
-}
-
 // ===========================================================================
 // shared helpers
 // ===========================================================================
-
-/// Merge the server-owned agent authorship stamp into request extras.
-/// `session_id` is `None` for an outward MCP caller (no Otto session).
-pub(crate) fn stamp_agent(extras: Option<Value>, session_id: Option<&str>) -> Value {
-    let mut extras = extras
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_else(|| serde_json::Map::from_iter([("v".into(), json!(1))]));
-    extras.insert(
-        "agent".into(),
-        json!({
-            "session_id": session_id,
-            "at": chrono::Utc::now().to_rfc3339(),
-        }),
-    );
-    Value::Object(extras)
-}
 
 /// Default a JSON value to an empty array when it arrives as null (the DTOs use
 /// `#[serde(default)]` so omitted fields become `Value::Null`).

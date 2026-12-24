@@ -143,7 +143,7 @@ pub(super) enum TwinReply {
 ///   `route_for` route; `otto_list_connections` also keeps only DB kinds;
 /// - `otto_list_repos`: lists this session's workspace first
 ///   (`prefer_workspace_id`), which the outward route has no argument for;
-/// - the API client (`otto_api_*`): resolves request / environment /
+/// - the API client (`otto_api_*`, but not its presets): resolves request / environment /
 ///   automation NAMES in this session's workspace and merges an upsert with
 ///   the stored request (and a pasted curl) before the write — `route_for`
 ///   takes canonical ids only, and `otto_api_execute` already runs through
@@ -298,6 +298,14 @@ pub(super) const ROUTED_TWINS: &[(&str, TwinScope, TwinReply)] = &[
         TwinReply::Raw,
     ),
     ("otto_send_message", TwinScope::Plain, TwinReply::Raw),
+    // Presets of the API client; the two writers run through the governed path.
+    (
+        "otto_api_list_presets",
+        TwinScope::Workspace,
+        TwinReply::Raw,
+    ),
+    ("otto_api_save_preset", TwinScope::Workspace, TwinReply::Raw),
+    ("otto_api_use_preset", TwinScope::Workspace, TwinReply::Raw),
     // PR comment — the one git WRITE on this surface. It lives here rather
     // than behind the gateway because the review workflow's whole product is
     // comments on a PR; the caller's own session token authorizes it.

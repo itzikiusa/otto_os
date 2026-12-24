@@ -77,5 +77,5 @@ Inside a plugin page, the plugin can forward shortcut chords (such as ⌘K) back
 ## Related
 
 - [Settings](#/walkthroughs/settings)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts)

@@ -34,6 +34,9 @@ mod recovery;
 mod rollup;
 #[path = "engine/runtime_turns.rs"]
 pub(crate) mod runtime_turns;
+#[path = "engine/window.rs"]
+mod window;
+pub use window::UsageWindow;
 
 #[cfg(test)]
 use rollup::event_date_from_ts;
@@ -2302,37 +2305,7 @@ impl UsageEngine {
         dim: &AttributionDimension,
         days: u32,
     ) -> otto_core::Result<Vec<AttributionRow>> {
-        self.attribution_scoped(dim, days, false).await
-    }
-
-    /// Match an Otto-only summary when attributing work items.
-    pub async fn attribution_scoped(
-        &self,
-        dim: &AttributionDimension,
-        days: u32,
-        otto_only: bool,
-    ) -> otto_core::Result<Vec<AttributionRow>> {
-        let workspace = ws_filter(otto_only);
-        let col = dim.column();
-        // Guard: the column must be a safe identifier (no injection via the
-        // dimension enum — all arms are string literals above).
-        let since = since(days);
-        // Note: alias `cost_usd` would shadow the column name and trigger
-        // NOT_AN_AGGREGATE in ClickHouse's strict alias-resolution mode.
-        // Use a distinct alias `cost` and rename client-side via the
-        // `AttributionRow.cost_usd` field mapping.
-        self.rows(&format!(
-            "SELECT {col} AS key,
-                    round(sum(cost_usd), 6) AS cost,
-                    sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tokens,
-                    uniqExact(session_id) AS sessions
-             FROM usage_accounted
-             WHERE event_date >= today() - {since} {workspace}
-               AND {col} != ''
-             GROUP BY {col}
-             ORDER BY cost DESC, tokens DESC"
-        ))
-        .await
+        self.attribution_scoped(dim, days, None, false).await
     }
 
     /// The model with the most events for `provider` over the last 30 days —
@@ -2722,34 +2695,17 @@ impl UsageEngine {
             return Ok(cached);
         }
 
-        let ws = format!("{} {}", ws_filter(otto_only), scope.filter());
-        let since = since(days);
+        let cond = window::cond(days, None, otto_only, scope);
 
         // Every session of a scoped (non-root) read: its own sessions only, so
         // the list is bounded; the count and the top sessions come from it.
-        let q_sessions = format!(
-            "SELECT session_id,
-                    any(workspace_id) AS workspace_id,
-                    any(provider) AS provider,
-                    argMax(model, events) AS model,
-                    sum(events) AS events,
-                    sum(input_tokens) AS input_tokens,
-                    sum(output_tokens) AS output_tokens,
-                    sum(cache_read_tokens) AS cache_read_tokens,
-                    sum(cache_write_tokens) AS cache_write_tokens,
-                    sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
-                    round(sum(cost_usd), 6) AS cost_usd,
-                    toString(max(last_ts)) AS last_active
-             FROM usage_rollup_daily
-             WHERE event_date >= today() - {since} {ws}
-             GROUP BY session_id"
-        );
+        let q_sessions = window::sessions_sql(&cond);
 
         // ONE grouped scan (day × provider × model, with event counts) feeds
         // the provider, daily, model and day×model rollups — they are pure
         // re-aggregations of it, done in Rust (`summary_rollups`). With the
         // per-session totals that is 2 scans per summary instead of 5.
-        let q_daily_models = grouped_sql(&format!("event_date >= today() - {since} {ws}"));
+        let q_daily_models = grouped_sql(&cond);
 
         // All-or-nothing: a failed read is an error, never zero totals (U1).
         // Root scope (R4): the per-session totals are the memoised,
@@ -2777,42 +2733,7 @@ impl UsageEngine {
                 e
             })?;
 
-        let sessions = top_sessions(&totals, SESSION_LIMIT as usize);
-        let session_count = totals
-            .iter()
-            .filter(|t| has_usage(t.total_tokens, t.cost_usd))
-            .count() as u64;
-        let (providers, daily, models, daily_models) = summary_rollups(grouped);
-
-        let total_events: u64 = providers.iter().map(|p| p.events).sum();
-        let total_input_tokens: u64 = providers.iter().map(|p| p.input_tokens).sum();
-        let total_output_tokens: u64 = providers.iter().map(|p| p.output_tokens).sum();
-        let total_cache_read_tokens: u64 = providers.iter().map(|p| p.cache_read_tokens).sum();
-        let total_cache_write_tokens: u64 = providers.iter().map(|p| p.cache_write_tokens).sum();
-        let total_tokens: u64 = providers.iter().map(|p| p.total_tokens).sum();
-        let total_cost_usd = round6(providers.iter().map(|p| p.cost_usd).sum());
-
-        let summary = UsageSummary {
-            days,
-            total_events,
-            total_input_tokens,
-            total_output_tokens,
-            total_cache_read_tokens,
-            total_cache_write_tokens,
-            total_tokens,
-            total_cost_usd,
-            providers,
-            daily,
-            sessions,
-            session_count,
-            unmetered_session_count: 0,
-            // Per-feature rollup needs SQLite session metadata to classify, so
-            // the server fills this in from the same scoped totals.
-            by_kind: Vec::new(),
-            models,
-            daily_models,
-            scope: scope.label().to_string(),
-        };
+        let summary = window::assemble(days, scope, &totals, grouped);
         self.summary_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2875,12 +2796,7 @@ impl UsageEngine {
             return Ok((report, vec![]));
         };
         let _rollup_guard = self.ensure_rollup_fresh(&ch).await?;
-        let since = since(days);
-        let cond = format!(
-            "event_date >= today() - {since} {} {}",
-            ws_filter(otto_only),
-            scope.filter()
-        );
+        let cond = window::cond(days, opts.day, otto_only, scope);
         let limit = opts.sessions_limit.clamp(1, crate::REPORT_SESSION_LIMIT);
         let cap = if history {
             String::new()
@@ -3619,6 +3535,8 @@ pub struct ReportOptions {
     pub sessions_limit: u32,
     /// Ship the per-(day, model) table — only the export renders it.
     pub daily_models: bool,
+    /// One local calendar day instead of the window.
+    pub day: Option<chrono::NaiveDate>,
 }
 
 impl Default for ReportOptions {
@@ -3627,6 +3545,7 @@ impl Default for ReportOptions {
         Self {
             sessions_limit: crate::REPORT_SESSION_LIMIT,
             daily_models: true,
+            day: None,
         }
     }
 }

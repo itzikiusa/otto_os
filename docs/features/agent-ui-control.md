@@ -23,11 +23,11 @@ your Mac always asks.
 ## 1. Setup
 
 Nothing to install. The `otto.ui_*` tools (stdio name `otto_ui_*`) sit in the
-**MCP Control Plane** catalog under the **UI control** category and are
+**MCP** catalog under the **UI control** category and are
 **enabled by default**. They also work when the outward "Otto MCP server" master
 switch is off, because they only ever act for an agent running in one of your
 own Otto sessions. To take a single tool away from every session, disable it in
-**MCP Control Plane → Otto tools**.
+**MCP → Access**.
 
 What an agent needs:
 
@@ -198,11 +198,11 @@ confirmations still apply.
 | `aws_ec2_list` | read | `account`, `region?`, `state?`, `query?` | The EC2 view. Returns instances. |
 | `aws_sqs_send` | **outward** | `account`, `queue`, `body`, `delay_seconds?`, `group_id?`, `dedup_id?` | Where / what / who confirm, then a toast. |
 
-### Message Brokers (Kafka): `connections` (route `#/brokers`)
+### Message Brokers (Kafka): `connections` (route `#/database/<cluster id>`)
 
 | Command | Risk | Args | What you see |
 |---------|------|------|--------------|
-| `brokers_list_clusters` | read | none | The Brokers page. |
+| `brokers_list_clusters` | read | none | The Connections list (an open cluster stays on screen). |
 | `brokers_open` | navigate | `cluster`, `view?` | The cluster tab on `overview`/`topics`/`groups`/`schema`/`replay`/`alerts`. |
 | `brokers_list_topics` | read | `cluster`, `query?`, `include_internal?` | The Topics tab. |
 | `brokers_list_groups` | read | `cluster` | The Consumer Groups tab. |
@@ -407,5 +407,5 @@ purpose.
 
 ## Related
 
-- [Agent sessions](./agent-sessions.md), [MCP Control Plane](./mcp-control-plane.md), [Side by side / multi-window](./multi-window.md)
+- [Agent sessions](./agent-sessions.md), [MCP](./mcp-control-plane.md), [Side by side / multi-window](./multi-window.md)
 - [Database Explorer](./database-explorer.md), [Kubernetes console](./kubernetes-console.md), [AWS console](./aws-console.md), [Message Brokers](./message-brokers.md), [Vault](./vault.md), [Workflows](./workflows.md), [Scheduled Tasks](./scheduled-tasks.md), [Home](./home.md), [Agent Swarm](./agent-swarm.md), [Goal Loops](./goal-loops.md)

@@ -112,9 +112,9 @@
     <div class="bar">
       <span class="dim" dir="auto">{plural(k8s.clusters.length, 'cluster')}</span>
       <span class="spacer"></span>
-      <div class="seg" role="radiogroup" aria-label="Window">
+      <div class="segmented" role="radiogroup" aria-label="Window">
         {#each WINDOWS as w (w)}
-          <button class:on={w === win} role="radio" aria-checked={w === win} tabindex={w === win ? 0 : -1} onkeydown={radioKey} onclick={() => home.updateBoxConfig(viewId, box.id, { window: w })}>{w}</button>
+          <button type="button" role="radio" aria-checked={w === win} tabindex={w === win ? 0 : -1} onkeydown={radioKey} onclick={() => home.updateBoxConfig(viewId, box.id, { window: w })}>{w}</button>
         {/each}
       </div>
     </div>
@@ -208,28 +208,9 @@
   .dim {
     color: var(--text-dim);
   }
-  .seg {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .seg button {
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-xs);
-    padding: 2px 6px;
-    cursor: pointer;
-  }
   @media (max-width: 1024px), (pointer: coarse) {
-    .bar, .seg { flex-wrap: wrap; }
-    .seg button { flex: 1; min-block-size: 44px; min-inline-size: 44px; }
-  }
-  .seg button.on {
-    background: var(--accent-soft-strong);
-    color: var(--accent-text);
+    .bar, .segmented { flex-wrap: wrap; }
+    .segmented button { flex: 1; min-block-size: 44px; min-inline-size: 44px; }
   }
   .rows {
     list-style: none;

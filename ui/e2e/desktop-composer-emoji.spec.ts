@@ -125,7 +125,7 @@ test('Appearance shows the emoji setting; its lazy sections still load', async (
   await expect(toggle).toBeVisible({ timeout: 15_000 });
   // The workspace previews put these sections below the fold. Trigger
   // their IntersectionObserver the same way a reader reaches them.
-  await page.getByRole('radiogroup', { name: 'When closing a session tab' }).scrollIntoViewIfNeeded();
+  await page.getByRole('radiogroup', { name: 'When ending a session' }).scrollIntoViewIfNeeded();
   await expect(page.getByTestId('db-auto-vertical')).toBeVisible();
   await expect(page.getByTestId('settings-sidebar-list')).toBeVisible();
 });

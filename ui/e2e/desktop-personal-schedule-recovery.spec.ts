@@ -17,8 +17,7 @@ test('schedule refresh failure retains cadence and Retry recovers in light, dark
     : { json: [{ id: 'r09-daily', agent_id: agent.id, schedule: { cadence: 'daily', at: '09:00' }, timezone: 'UTC', directive: 'Daily fixture recap', enabled: true, permission: 'read_only', last_run_at: null, next_run_at: '2026-10-09T09:00:00Z' }] }));
   await page.route('**/api/v1/personal-agents/r09-scout/routines', r => r.fulfill({ json: { agent: { id: agent.id, name: agent.name, enabled: true }, user_timezone: 'UTC', routines: [] } }));
   // Routines live in the pane beside the agent's chat.
-  await page.goto('/#/personal-agents/r09-scout');
-  await page.getByTestId('page-header').getByRole('button', { name: 'Routines', exact: true }).click();
+  await page.goto('/#/personal-agents/r09-scout/routines');
   await expect(page.getByText('Daily fixture recap', { exact: true })).toBeVisible();
   fail = true;
   await page.evaluate(async () => {

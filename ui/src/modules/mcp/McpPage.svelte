@@ -1,5 +1,5 @@
 <script lang="ts">
-  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
+  import { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { onDestroy, tick, untrack } from 'svelte';
@@ -7,20 +7,19 @@
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
   import { plural } from '../../lib/plural';
-  // MCP Control Plane. It opens on what needs a person (McpHome: waiting
-  // approvals, else four sentences); Tools is Otto's own server and its
-  // catalog; then Profiles, External servers and Activity (approvals history +
-  // audit). Approvals are ONE event-fed list for the page (the badge and the
-  // landing read it): `mcp_approval_changed` fires on every approval write —
-  // created, decided, consumed, expiry sweep — so no poll runs while the event
-  // socket is up; the fallback poll is visible-only and runs only while it is down.
+  // MCP, in three tabs (mcpRoutes.ts): Requests (what is asking you, and the
+  // history), Access (what agents can do with Otto's tools) and Connections
+  // (clients of Otto, and the servers Otto runs for agents). Older addresses
+  // still open their part. Approvals are ONE event-fed list for the page (the
+  // badge and the queue read it): `mcp_approval_changed` fires on every
+  // approval write — created, decided, consumed, expiry sweep — so no poll runs
+  // while the event socket is up; the fallback poll is visible-only and runs
+  // only while it is down.
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
-  import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
@@ -33,6 +32,7 @@
   import { mcpUiState } from './mcpUiState.svelte';
   import { mcpCpExtraApi } from './cp-api';
   import { pendingOf } from './mcpHome';
+  import { mcpView, TABS, type InspectionSource, type McpTab } from './mcpRoutes';
   import type { McpApproval, McpApprovalCursor } from '../../lib/api/types';
   import { EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -42,46 +42,39 @@
   // Profiles is its own section, behind a dynamic import so the editor and
   // tool-group tables don't ride on every MCP page open (bundle budget).
   const ProfilesTab = lazyComponent(() => import('./ProfilesTab.svelte'));
-  // Load only the selected section. A direct visit to Audit or Tools
-  // doesn't need the overview's inbox or approval detail components.
-  const McpHome = lazyComponent(() => import('./McpHome.svelte'));
+  // Load only the selected tab.
+  const RequestsTab = lazyComponent(() => import('./RequestsTab.svelte'));
   const OttoServerHome = lazyComponent(() => import('./OttoServerHome.svelte'));
   const ServersTab = lazyComponent(() => import('./ServersTab.svelte'));
-  const ApprovalsTab = lazyComponent(() => import('./ApprovalsTab.svelte'));
-  const AuditTab = lazyComponent(() => import('./AuditTab.svelte'));
 
   const ServerForm = lazyComponent(() => import('./ServerForm.svelte'));
 
   const customization = {
     pageId: 'mcp',
-    actions: [{ id: 'add-server', label: 'Add server' }, { id: 'rules', label: 'Rules' }, { id: 'refresh', label: 'Refresh' }],
+    actions: [{ id: 'add-server', label: 'Add server' }, { id: 'rules', label: 'Policies' }, { id: 'refresh', label: 'Refresh' }],
     defaultActions: ['add-server', 'rules'],
+    // The ids are saved per person: they outlive the tabs they first named.
     views: [
-      { id: 'servers', label: 'External servers' }, { id: 'tools', label: 'Tools' },
-      { id: 'approvals', label: 'Approvals' }, { id: 'audit', label: 'Audit' },
+      { id: 'approvals', label: 'Requests' }, { id: 'tools', label: 'Access' },
+      { id: 'servers', label: 'Connections' }, { id: 'audit', label: 'History' },
     ],
-    fallbackView: 'home',
+    fallbackView: 'approvals',
   } satisfies ViewCustomization;
 
-  const SECTIONS = [
-    { id: 'home', label: 'Overview' },
-    { id: 'otto', label: 'Tools' },
-    { id: 'profiles', label: 'Profiles' },
-    { id: 'servers', label: 'External servers' },
-    { id: 'approvals', label: 'Approvals' },
-    { id: 'audit', label: 'Audit' },
-    { id: 'activity', label: 'Activity' },
-  ] as const;
-  type Section = (typeof SECTIONS)[number]['id'];
-  const section = $derived.by((): Section => {
-    const id = router.parts[1] || untrack(() => pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views));
-    return id === 'tools' ? 'otto' : SECTIONS.find((item) => item.id === id)?.id ?? 'home';
+  const view = $derived.by(() => {
+    if (router.parts[1]) return mcpView(router.parts.slice(1));
+    return mcpView([untrack(() => pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views))]);
   });
+  const tab = $derived(view.tab);
 
   const pinned = $derived(pagePrefs.pinnedActions(customization.pageId, customization.defaultActions));
   const wsId = $derived(ws.currentId);
   const canAdd = $derived(!!wsId && auth.isRoot);
-  const rulesOpen = $derived(router.parts[1] === 'servers' && router.parts[2] === 'rules');
+  const rulesOpen = $derived(view.tab === 'connections' && view.rules);
+  const serverId = $derived(router.parts[0] === 'mcp' && view.tab === 'connections' ? view.server : null);
+  $effect(() => {
+    if (serverId) mcpUiState.selectedServerId = serverId;
+  });
   let addServerOpen = $state(false);
   let refreshKey = $state(0);
 
@@ -89,7 +82,7 @@
   let accessRevision = $state(0);
   let loadGeneration = 0;
   $effect(() => {
-    void section;
+    void tab;
     void wsId;
     void accessRevision;
     addServerOpen = false;
@@ -113,7 +106,6 @@
       loadError = null;
       mcpUiState.loaded = false;
       mcpUiState.selectedServerId = null;
-      mcpUiState.expandedServerId = null;
       void loadServers();
     }),
   );
@@ -198,7 +190,10 @@
 
   $effect(() => {
     const id = wsId;
+    const before = untrack(() => mcpUiState.wsId);
     const changed = untrack(() => mcpUiState.syncWorkspace(id));
+    // The open server belongs to the workspace just left.
+    if (changed && before && untrack(() => serverId)) router.replace('mcp/servers');
     if (!id) {
       servers = [];
       serversWsId = null;
@@ -242,7 +237,10 @@
       if (!wsId || serversWsId !== wsId) return;
       const open = mcpUiState.selectedServerId;
       await loadServers(true);
-      if (open && serversWsId === wsId && !servers.some((s) => s.id === open)) removedNotice = true;
+      if (open && serversWsId === wsId && !servers.some((s) => s.id === open)) {
+        removedNotice = true;
+        if (serverId === open) router.replace('mcp/servers');
+      }
     },
   });
 
@@ -252,16 +250,22 @@
   }
 
   onDestroy(() => { settingsUi.returnFromMcp = false; });
-  type InspectionSource = { tool: string; rule: string; name: string } | { server: string };
+  // "Show its calls" and a server's approvals / history open in Requests and
+  // come back to the same place: route, scroll and focus.
   let inspection = $state<InspectionSource | null>(null);
   let body = $state<HTMLDivElement>();
-  let restoreTop = 0;
-  let origin: HTMLElement | null = null;
-  function inspect(source: InspectionSource, view: 'audit' | 'approvals' = 'audit'): void {
-    origin = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    restoreTop = body?.querySelector('.page-body')?.scrollTop ?? 0;
+  let origin: { route: string; top: number; el: HTMLElement | null } | null = null;
+  const scroller = (): Element | null | undefined => body?.querySelector('[data-mcp-scroll]');
+  /** The queue narrows to one server only for an inspection; the plain link is the whole tab. */
+  const part = $derived(view.tab !== 'requests' ? null : view.part !== 'queue' ? view.part : inspection && 'server' in inspection ? 'queue' : 'all');
+  function inspect(source: InspectionSource, to: 'audit' | 'approvals' = 'audit'): void {
+    origin = {
+      route: router.parts.join('/'),
+      top: scroller()?.scrollTop ?? 0,
+      el: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
     inspection = source;
-    go(view);
+    router.go('mcp/' + to);
   }
   $effect(() => {
     void wsId;
@@ -270,19 +274,18 @@
   });
   $effect(() => {
     const from = untrack(() => inspection);
-    if (section === 'audit' || (section === 'approvals' && from && 'server' in from)) return;
-    if (!from) return;
+    if (part === 'history' || part === 'queue' || !from) return;
     inspection = null;
-    if (section !== ('server' in from ? 'servers' : 'otto')) return;
+    if (tab !== ('server' in from ? 'connections' : 'access')) return;
     void tick().then(() => {
-      const pane = body?.querySelector('.page-body');
-      if (pane) pane.scrollTop = restoreTop;
-      if (origin?.isConnected) origin.focus({ preventScroll: true });
+      const pane = scroller();
+      if (pane && origin) pane.scrollTop = origin.top;
+      if (origin?.el?.isConnected) origin.el.focus({ preventScroll: true });
     });
   });
 
-  function go(id: Section): void {
-    if (id !== section) router.go('mcp/' + id);
+  function go(id: McpTab): void {
+    if (id !== tab) router.go('mcp/' + id);
   }
 
   function toggleRules(): void {
@@ -296,73 +299,56 @@
     if (wsId) void loadServers();
   }
 
-  const hasMore = $derived(!pinned.includes('refresh') || (!pinned.includes('add-server') && canAdd) || (!pinned.includes('rules') && !!wsId));
+  // Add server and Policies are on the bar where they apply, else under ⋯.
+  const onBar = (id: string): boolean => pinned.includes(id) && (id === 'refresh' || tab === 'connections');
   function headerMenu(): MenuItem[] {
     return [
-      ...(!pinned.includes('add-server') && canAdd ? [{ label: 'Add server', icon: 'plus', action: () => { addServerOpen = true; } }] : []),
-      ...(!pinned.includes('rules') && wsId ? [{ label: 'Rules', icon: 'list', checked: rulesOpen, action: toggleRules }] : []),
-      ...(!pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', disabled: loading, action: refresh }] : []),
+      ...(!onBar('add-server') && canAdd ? [{ label: 'Add server…', icon: 'plus', action: () => { addServerOpen = true; } }] : []),
+      ...(!onBar('rules') && wsId ? [{ label: 'Policies', icon: 'listBullet', checked: rulesOpen, action: toggleRules }] : []),
+      ...(!onBar('refresh') ? [{ label: 'Refresh', icon: 'refresh', disabled: loading, action: refresh }] : []),
+      { separator: true },
+      { label: 'Customize view', icon: 'sliders', children: customizeViewItems(customization) },
     ];
   }
 
-  const sectionTabs = $derived<TabItem<Section>[]>(
-    SECTIONS.filter((s) => s.id !== 'activity' || section === 'activity').map((s) => ({
-      ...s,
-      testid: `mcp-nav-${s.id}`,
-      count: s.id === 'servers' && wsId && !loading && !loadError ? servers.length : s.id === 'home' && pending > 0 ? pending : undefined,
-      title: s.id === 'home' && pending > 0 ? `${plural(pending, 'approval')} waiting for you` : undefined,
-    })),
-  );
+  const tabItems = $derived<TabItem<McpTab>[]>(TABS.map((t) => ({
+    ...t,
+    testid: `mcp-nav-${t.id}`,
+    count: t.id === 'requests' && pending > 0 ? pending : undefined,
+    title: t.id === 'requests' && pending > 0 ? `${plural(pending, 'approval')} waiting for you` : undefined,
+  })));
 
   // ⌘K: the page's verbs.
   $effect(() =>
     registry.register('mcp', [
-      { id: 'mcp.home', title: 'Show what waits on you in MCP', group: 'MCP', keywords: 'overview approvals pending summary', run: () => go('home') },
-      { id: 'mcp.otto', title: 'Show Otto’s MCP tools', group: 'MCP', keywords: 'built-in gateway tools catalog expose attach sessions token', run: () => go('otto') },
-      { id: 'mcp.profiles', title: 'Show MCP profiles', group: 'MCP', keywords: 'profile tool set subset database issues default session connection', run: () => go('profiles') },
-      { id: 'mcp.servers', title: 'Show external MCP servers', group: 'MCP', keywords: 'governed servers tools discover allowlist policy', run: () => go('servers') },
-      { id: 'mcp.activity', title: 'Show MCP approvals and audit', group: 'MCP', keywords: 'activity pending approve deny audit log', run: () => go('activity') },
+      { id: 'mcp.home', title: 'Show what waits on you in MCP', group: 'MCP', keywords: 'overview approvals requests pending summary', run: () => router.go('mcp/requests') },
+      { id: 'mcp.otto', title: 'Show what agents may do with Otto’s MCP tools', group: 'MCP', keywords: 'access built-in gateway tools catalog rules auto-approve attach sessions', run: () => router.go('mcp/access') },
+      { id: 'mcp.profiles', title: 'Show MCP profiles', group: 'MCP', keywords: 'profile tool set subset database issues default session connection', run: () => router.go('mcp/profiles') },
+      { id: 'mcp.clients', title: 'Connect a client to Otto’s MCP tools', group: 'MCP', keywords: 'connections expose token network troubleshooting outside setup', run: () => router.go('mcp/connections/clients') },
+      { id: 'mcp.servers', title: 'Show external MCP servers', group: 'MCP', keywords: 'connections governed servers tools discover allowlist policy', run: () => router.go('mcp/servers') },
+      { id: 'mcp.activity', title: 'Show the history of MCP calls', group: 'MCP', keywords: 'activity approvals decided audit log', run: () => router.go('mcp/audit') },
       { id: 'mcp.refresh', title: 'Refresh MCP', group: 'MCP', keywords: 'reload servers approvals audit', run: refresh },
     ]),
   );
 </script>
 
 <div class="mcp-page" bind:this={body}>
-  <PageHeader
-    title="MCP Control Plane"
-    more={hasMore ? headerMenu : undefined}
-  >
-    {#snippet leading()}
-      {#if settingsUi.returnFromMcp}
-        <button class="btn small ghost" aria-label="Back to Settings" title="Back to Settings" onclick={() => {
-          settingsUi.restoreFocus = 'mcp-servers';
-          router.backTo('settings/' + settingsUi.lastPage);
-        }}><Icon name="chevronLeft" size={14} /> Settings</button>
-      {/if}
-    {/snippet}
-    {#snippet titleContent()}MCP<span class="sr-only">{' Control Plane'}</span>{/snippet}
-    {#snippet badge()}
-      {#if ws.current}
-        <span class="workspace-badge">
-          <Badge variant="outline" label={ws.current.name} title="Workspace: {ws.current.name}" />
-        </span>
-      {/if}
-    {/snippet}
+  <PageHeader title="MCP" more={headerMenu} tabsPlacement={viewport.navDrawer ? 'below' : 'inline'}
+    leading={settingsUi.returnFromMcp ? toSettings : undefined}>
     {#snippet tabs()}
-      <Tabs label="MCP sections" tabs={sectionTabs} value={section} onchange={(id) => go(id)} />
+      <Tabs label="MCP sections" tabs={tabItems} value={tab} onchange={go} />
     {/snippet}
     {#snippet actions()}
-      <CustomizeViewButton {...customization} />
-      {#if pinned.includes('refresh')}
+      {#if onBar('refresh')}
         <button type="button" class="icon-btn" aria-label="Refresh MCP" title="Refresh MCP" data-icon="refresh" disabled={loading} onclick={refresh}><Icon name="refresh" size={14} /></button>
       {/if}
-      {#if pinned.includes('rules') && wsId}
+      {#if onBar('rules') && wsId}
         <button type="button" class={viewport.isPhone ? 'icon-btn' : 'btn small'} data-testid="mcp-rules-btn"
-          aria-label="Rules" title="Rules" data-icon="listBullet" aria-pressed={rulesOpen} onclick={toggleRules}>
-          {#if viewport.isPhone}<Icon name="listBullet" size={14} />{:else}Rules{/if}
+          aria-label="Policies" title="Allowlists and policies of every server" data-icon="listBullet" aria-pressed={rulesOpen} onclick={toggleRules}>
+          {#if viewport.isPhone}<Icon name="listBullet" size={14} />{:else}Policies{/if}
         </button>
       {/if}
-      {#if pinned.includes('add-server') && (canAdd || section === 'servers')}
+      {#if onBar('add-server')}
         <button
           class="btn primary add-server"
           aria-label="Add server"
@@ -378,72 +364,43 @@
     {/snippet}
   </PageHeader>
 
-  <!-- The Otto-server panel is a readable page and takes the shared body
-       gutter; the server and activity sections are full-bleed lists whose own
-       toolbars span the pane, so they manage their edges themselves. Home and
-       Profiles fill the body: a list pane / Detail pane beside their content. -->
-  <PageBody padded={section === 'otto'} fill={section === 'profiles' || section === 'home'}>
+  <!-- Access and Connections are list pane | content | Detail pane and fill the
+       body; Requests is one scrolling column. -->
+  <PageBody padded={false} fill={tab !== 'requests'}>
     {#key accessRevision}
-      {#if section === 'otto' || (section === 'audit' && inspection && 'tool' in inspection)}
-        <div hidden={section !== 'otto'}>
+      {#if view.tab === 'access' && view.part === 'profiles'}
+        <LazyMount lazy={ProfilesTab} what="MCP profiles" props={{ refreshKey, onback: () => router.backTo('mcp/access') }} />
+      {:else if tab === 'access' || (part === 'history' && inspection && 'tool' in inspection)}
+        <div class="access" hidden={tab !== 'access'}>
           <LazyMount lazy={OttoServerHome} what="Otto’s tools" props={{ wsId, refreshKey, onaudit: (tool: string, rule: string, name: string) => inspect({tool, rule, name}) }} />
         </div>
       {/if}
-      {#if section === 'home'}
-        <LazyMount lazy={McpHome} what="MCP overview" props={{
-          wsId, refreshKey, approvals, approvalsError, pendingTotal: pending,
-          servers: scopedServers, serversLoaded: mcpUiState.loaded && serversWsId === wsId,
-          serversError: loadError, onretry: () => { reloadApprovals(); void loadServers(false); },
-          ondecided: reloadApprovals,
+      {#if part}
+        <LazyMount lazy={RequestsTab} what="the requests" props={{
+          wsId, refreshKey, part, inspection, onreturn: () => router.backTo(origin?.route ?? 'mcp/requests'),
+          approvals, approvalsError, pendingTotal: pending, hasMore: approvalsHasMore,
+          nextOffset: approvalsNextOffset, nextCursor: approvalsNextCursor,
+          servers: scopedServers, serversLoaded: mcpUiState.loaded && serversWsId === wsId, serversError: loadError,
+          onretry: () => { reloadApprovals(); void loadServers(false); }, ondecided: reloadApprovals,
         }} />
-      {:else if section === 'profiles'}
-        <LazyMount lazy={ProfilesTab} what="MCP profiles" props={{ refreshKey }} />
-      {:else if section === 'servers'}
-        {#if !wsId}
-          <EmptyState
-            variant="page"
-            icon="plug"
-            title={NO_WORKSPACE}
-            body="MCP servers that run through Otto, and their tools, belong to a workspace."
-          />
-        {:else}
-          {#if removedNotice}
-            <Notice title="Server removed" ondismiss={() => (removedNotice = false)}>The server you had open was removed elsewhere.</Notice>
-          {/if}
-          <LazyMount
-            lazy={ServersTab}
-            what="the external servers"
-            props={{
-              wsId, servers: scopedServers, loading, error: loadError, selectedServerId: mcpUiState.selectedServerId,
-              rulesOpen, showRulesButton: !pinned.includes('rules'), onToggleRules: toggleRules,
-              onReload: () => loadServers(false), onPatch: patchServer,
-              onInspect: (server: string, view: 'audit' | 'approvals') => inspect({server}, view),
-              onSelect: (id: string | null) => (mcpUiState.selectedServerId = id),
-            }}
-          />
+      {:else if view.tab === 'connections'}
+        {#if removedNotice}
+          <Notice title="Server removed" ondismiss={() => (removedNotice = false)}>The server you had open was removed elsewhere.</Notice>
         {/if}
-      {:else if section !== 'otto'}
-        <div class="activity">
-          {#if section !== 'audit'}
-            <LazyMount lazy={ApprovalsTab} what="approvals" variant="panel" props={{
-              server: inspection && 'server' in inspection ? inspection.server : undefined,
-              servers: scopedServers, onback: () => router.backTo('mcp/servers'),
-              pendingApprovals: approvals, pendingApprovalsError: approvalsError, pendingTotalCount: pending,
-              pendingHasMore: approvalsHasMore, pendingNextOffset: approvalsNextOffset, pendingNextCursor: approvalsNextCursor,
-              ondecided: reloadApprovals, refreshKey,
-            }} />
-          {/if}
-          {#if section !== 'approvals'}
-            <LazyMount lazy={AuditTab} what="the audit log" variant="panel" props={{
-              servers: scopedServers, refreshKey,
-              initialServer: inspection && 'server' in inspection ? inspection.server : undefined,
-              initialTool: inspection && 'tool' in inspection ? inspection.tool : undefined,
-              initialRule: inspection && 'rule' in inspection ? inspection.rule : undefined,
-              initialRuleName: inspection && 'rule' in inspection ? inspection.name : undefined,
-              onback: inspection ? () => router.backTo(inspection && 'server' in inspection ? 'mcp/servers' : 'mcp/otto') : undefined,
-            }} />
-          {/if}
-        </div>
+        <LazyMount
+          lazy={ServersTab}
+          what="the connections"
+          props={{
+            wsId, servers: scopedServers, loading, loaded: mcpUiState.loaded && serversWsId === wsId, error: loadError,
+            clients: view.clients, routeId: serverId, selectedServerId: mcpUiState.selectedServerId, open: view.open,
+            rulesOpen, refreshKey, onToggleRules: toggleRules,
+            onReload: () => loadServers(false), onPatch: patchServer,
+            onInspect: (server: string, to: 'audit' | 'approvals') => inspect({server}, to),
+            onClients: () => router.go('mcp/connections/clients'),
+            onSelect: (id: string | null) => (id ? router.go('mcp/servers/' + id) : router.replace('mcp/servers')),
+            onBack: () => router.backTo(view.tab === 'connections' && view.clients ? 'mcp/connections' : 'mcp/servers'),
+          }}
+        />
       {/if}
     {/key}
   </PageBody>
@@ -454,6 +411,13 @@
     props={{ wsId, onclose: () => (addServerOpen = false), onsaved: () => void loadServers() }} />
 {/if}
 
+{#snippet toSettings()}
+  <button class="btn small ghost" aria-label="Back to Settings" title="Back to Settings" onclick={() => {
+    settingsUi.restoreFocus = 'mcp-servers';
+    router.backTo('settings/' + settingsUi.lastPage);
+  }}><Icon name="chevronLeft" size={14} /> Settings</button>
+{/snippet}
+
 <style>
   .mcp-page {
     display: flex;
@@ -462,27 +426,26 @@
     min-block-size: 0;
     font-variant-numeric: tabular-nums;
   }
-  .mcp-page :global(.page-header-bar) { --ph-h: 46px; background: var(--surface); }
-  .mcp-page :global(.ph-title) { font-size: var(--fs-xl); font-weight: 600; }
   .add-server { flex: none; }
-  .mcp-page :global(.otab.on) {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    border-block-end-color: transparent;
-    border-radius: var(--radius-s);
-  }
-  .workspace-badge {
-    display: flex;
-    max-inline-size: min(180px, 20vw);
-  }
-  .activity {
+  .access {
+    flex: 1;
     display: flex;
     flex-direction: column;
-    gap: var(--sp-6);
+    min-block-size: 0;
   }
-  @media (max-width: 640px) {
-    .workspace-badge {
-      display: none;
-    }
+  .access[hidden] { display: none; }
+  /* Someone is waiting: the same pill as beside MCP in the sidebar. */
+  .mcp-page :global([data-testid='mcp-nav-requests'] .otab-count) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 18px;
+    block-size: 18px;
+    padding-inline: var(--sp-2);
+    border-radius: 999px;
+    background: var(--badge-needs-bg);
+    color: var(--badge-needs-text);
+    font-size: var(--fs-xs);
+    font-weight: 600;
   }
 </style>

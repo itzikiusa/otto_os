@@ -18,14 +18,15 @@ use std::time::{Duration, Instant};
 
 use http::HeaderMap;
 use otto_core::api::{
-    ApiClientStorage, ApiResolvedRequest, ApiResponse, ApiRunStepResult, ExecuteApiReq,
-    RunSavedRequestReq, RunSavedRequestResp,
+    ApiClientStorage, ApiResolvedRequest, ApiResponse, ApiRunStepResult, ApiSavedKind,
+    ApiSavedPart, ExecuteApiReq, RunSavedRequestReq, RunSavedRequestResp, ScriptLang,
 };
 use otto_core::auth::AuthContext;
 #[cfg(test)]
 use otto_core::domain::ApiHistoryEntry;
 use otto_core::domain::{ApiEnvironment, ApiRequest, Connection, ConnectionKind, User};
 use otto_core::event::Event;
+use otto_core::k8s_route::{OpenRoute, RouteAsk};
 use otto_core::secrets::SecretStore;
 use otto_core::Id;
 use otto_ssh::{SshTunnel, SshTunnelConfig};
@@ -34,6 +35,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::rest::{eval_assertion_with, header_value, json_path, percent_decode, StepOutcome};
+use crate::script_run::{Phase, ScriptRunner};
 use crate::scripts::{self as api_scripts, ScriptRequest, ScriptResponse};
 use crate::secrets as api_secrets;
 
@@ -43,7 +45,11 @@ mod client;
 mod env;
 mod execute;
 mod history;
+mod links;
+mod message;
 mod multipart;
+mod pinned_proxy;
+mod route;
 mod runs;
 mod script_secrets;
 mod send;
@@ -57,6 +63,9 @@ pub use client::*;
 pub use env::*;
 pub use execute::*;
 pub use history::*;
+pub use links::*;
+pub use message::*;
+pub use route::*;
 pub use runs::*;
 pub use script_secrets::*;
 pub use send::*;
@@ -70,6 +79,8 @@ use multipart::*;
 
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+mod route_tests;
 #[cfg(test)]
 mod tests;
 
@@ -96,16 +107,36 @@ pub trait ApiClientCtx: Send + Sync + 'static {
     async fn repo_for(&self, _actor: &Id) -> otto_core::Result<ApiClientRepo> {
         Ok(self.repo())
     }
+    /// [`Self::repo`] within every workspace `user` may read: what a list shows.
+    async fn view_repo_for(&self, user: &User) -> otto_core::Result<ApiClientRepo> {
+        self.repo_for(&user.id).await
+    }
     /// The Keychain-backed secret store (request / environment blobs).
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     /// The workspace's `settings` object, `None` when it can't be read.
     async fn workspace_settings(&self, wid: &Id) -> Option<Value>;
     /// Editor role (or better) on `wid` for `user`.
     async fn require_editor(&self, user: &User, wid: &Id) -> otto_core::Result<()>;
+    /// Viewer role (or better) on `wid` for `user`.
+    async fn require_viewer(&self, user: &User, wid: &Id) -> otto_core::Result<()> {
+        self.require_editor(user, wid).await
+    }
     /// The `ssh`-kind connection `conn_id` a request tunnels through, after
     /// checking `actor` may use it as a shell. Errors are human-readable
     /// (surfaced as a 502).
     async fn tunnel_connection(&self, conn_id: &Id, actor: &Id) -> Result<Connection, String>;
+    /// Open a port-forward into a Kubernetes cluster for `actor`, after the
+    /// checks of the Kubernetes page (`otto-k8s` in the daemon). Hosts without
+    /// it: refused.
+    async fn open_k8s_route(
+        &self,
+        _ask: RouteAsk<'_>,
+        _actor: &Id,
+    ) -> otto_core::Result<OpenRoute> {
+        Err(otto_core::Error::Invalid(
+            "Kubernetes routes can't be opened from here".into(),
+        ))
+    }
     /// Broadcast an event to connected clients (history appends).
     fn broadcast(&self, event: Event);
     /// Park a response body in the bounded download cache for `(wid, user)`;
@@ -115,6 +146,14 @@ pub trait ApiClientCtx: Send + Sync + 'static {
     /// debug request rides on it). Hosts without an IDE: none.
     fn live_debug_session(&self, _user: &User, _debug_id: &str) -> bool {
         false
+    }
+    /// Deliver a saved message to its broker (`otto-messaging` in the
+    /// daemon). An error means nothing was sent; anything after that is in the
+    /// answer. Hosts without messaging: refused.
+    async fn send_message(&self, _message: MessageSend<'_>) -> EngineResult<MessageSent> {
+        Err(EngineError::Invalid(
+            "messages can't be sent from here".into(),
+        ))
     }
 }
 
@@ -132,6 +171,10 @@ impl ApiClientCtx for Arc<dyn ApiClientCtx> {
         (**self).repo_for(actor).await
     }
 
+    async fn view_repo_for(&self, user: &User) -> otto_core::Result<ApiClientRepo> {
+        (**self).view_repo_for(user).await
+    }
+
     fn secrets(&self) -> &Arc<dyn SecretStore> {
         (**self).secrets()
     }
@@ -144,8 +187,16 @@ impl ApiClientCtx for Arc<dyn ApiClientCtx> {
         (**self).require_editor(user, wid).await
     }
 
+    async fn require_viewer(&self, user: &User, wid: &Id) -> otto_core::Result<()> {
+        (**self).require_viewer(user, wid).await
+    }
+
     async fn tunnel_connection(&self, conn_id: &Id, actor: &Id) -> Result<Connection, String> {
         (**self).tunnel_connection(conn_id, actor).await
+    }
+
+    async fn open_k8s_route(&self, ask: RouteAsk<'_>, actor: &Id) -> otto_core::Result<OpenRoute> {
+        (**self).open_k8s_route(ask, actor).await
     }
 
     fn broadcast(&self, event: Event) {
@@ -158,6 +209,10 @@ impl ApiClientCtx for Arc<dyn ApiClientCtx> {
 
     fn live_debug_session(&self, user: &User, debug_id: &str) -> bool {
         (**self).live_debug_session(user, debug_id)
+    }
+
+    async fn send_message(&self, message: MessageSend<'_>) -> EngineResult<MessageSent> {
+        (**self).send_message(message).await
     }
 }
 

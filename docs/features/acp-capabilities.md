@@ -17,7 +17,7 @@ embedded files, `sessionCapabilities` resume / close / delete / fork / list /
 additionalDirectories, auth method `opencode-login`; config options `model`
 (95 values from its configured providers: github-copilot, google, openai,
 opencode — default `opencode/tidepool-alpha-free`), `effort`, `mode`
-(build / plan); 4 slash commands. `acp_live` passed on it (Supervised asked
+(build / plan); 4 slash commands. `acp_live` passed on it (Asks before acting: it asked
 for the command and the MCP call; cancel; close + reopen).
 
 Grok: account (no subscription); its column below is the 2026-11-23 record.

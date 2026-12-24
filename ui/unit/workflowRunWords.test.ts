@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ago, attentionWord, childWord, deliverableWord, deliverablesInOrder, errorParts, fromHistory, inboxFolds, orbitTime, ordinal, originIds, originLabel, originLink, retentionNote, runContext, runLine3, runTitle, runWord,
+  ago, attentionWord, childWord, deliverableWord, deliverablesInOrder, errorParts, fromHistory, inboxFolds, orbitTime, ordinal, originIds, originLabel, originLink, retentionNote, rowReason, runContext, runTitle, runWord,
   runMetrics, stepDuration, stepRowTiming, stepWord, subLine, summarizerWaitWord, waitingThreadLabel, type InboxRun,
 } from '../src/modules/workflows/runs/runWords.ts';
 import type { RunOverview, RunState } from '../src/lib/api/types';
@@ -28,7 +28,7 @@ test('every run state has its word and tone', () => {
     const o = ov(state, state === 'needs_you' ? { attention: [approval] } : {});
     assert.deepEqual(runWord(o), { word, tone }, state);
   }
-  assert.equal(runWord(ov('running'), { startedAt: at(0), now: NOW }).word, 'Working 12m');
+  assert.equal(runWord(ov('running'), { startedAt: at(0), now: NOW }).word, 'Working 12 min');
   assert.equal(runWord(ov('queued', { queue: { position: 2, ahead: 1, cap: 2 } })).word, 'Queued · 2nd');
   assert.deepEqual(runWord(ov('unknown'), { raw: 'rolling_back' }), { word: 'Rolling back', tone: '' });
 });
@@ -41,46 +41,46 @@ test('the oldest wait names the needs-you word', () => {
 test('run metrics tick until finish and fall back to stored steps on old runs', () => {
   const nodes = [node('done', 'success', 0, 300), node('active', 'running', 0, null), node('unused', 'skipped', null, null)];
   const run = { started_at: at(0), nodes };
-  assert.equal(runMetrics(run, T0 + 14_200), '1/2 steps · 14.2s');
-  assert.equal(runMetrics({ ...run, overview: ov('running', { steps_done: 3, steps_total: 5 }) }, T0 + 15_200), '3/5 steps · 15.2s');
-  assert.equal(runMetrics({ ...run, finished_at: new Date(T0 + 14_200).toISOString() }, NOW), '1/2 steps · 14.2s');
+  assert.equal(runMetrics(run, T0 + 14_200), '1/2 steps · 14 s');
+  assert.equal(runMetrics({ ...run, overview: ov('running', { steps_done: 3, steps_total: 5 }) }, T0 + 15_200), '3/5 steps · 15 s');
+  assert.equal(runMetrics({ ...run, finished_at: new Date(T0 + 14_200).toISOString() }, NOW), '1/2 steps · 14 s');
 });
 
 test('step rows keep status separate from measured time', () => {
   const active = node('active', 'running', 0, null, { phase: 'starting' });
   assert.equal(stepWord(active, { now: T0 + 4200, showDuration: false }).word, 'Starting');
-  assert.equal(stepRowTiming(active, T0 + 4200), '4.2s');
+  assert.equal(stepRowTiming(active, T0 + 4200), '4 s');
   const failed = node('failed', 'error', 0, 14_200, { error_class: 'timeout' });
   assert.equal(stepWord(failed, { now: NOW, showDuration: false }).word, 'Timed out');
-  assert.equal(stepRowTiming(failed, NOW), '14.2s');
+  assert.equal(stepRowTiming(failed, NOW), '14 s');
   assert.equal(stepRowTiming(node('idle', 'pending', null, null), NOW), '');
 });
 
 test('step words follow phase, status and error class', () => {
   const w = (n: Parameters<typeof stepWord>[0], run: RunState = 'running', kind?: string) => stepWord(n, { now: NOW, run, kind });
-  assert.equal(w(node('a', 'running', 10, null, { phase: 'working' })).word, 'Working 2m');
+  assert.equal(w(node('a', 'running', 10, null, { phase: 'working' })).word, 'Working 2 min');
   assert.equal(w(node('a', 'running', 10, null, { phase: 'queued' })).word, 'Queued');
-  assert.equal(w(node('a', 'running', 11, null, { phase: 'waiting', wait: { code: 'slots', text: 'Waiting for a free agent slot', since: at(11) } })).word, 'Waiting 1m');
+  assert.equal(w(node('a', 'running', 11, null, { phase: 'waiting', wait: { code: 'slots', text: 'Waiting for a free agent slot', since: at(11) } })).word, 'Waiting 1 min');
   assert.equal(w(node('a', 'running', 10, null, { phase: 'starting' })).word, 'Starting');
   assert.equal(w(node('a', 'running', 10, null, { phase: 'finishing' })).word, 'Finishing');
   assert.deepEqual(w(node('a', 'running', 10, null, { phase: 'needs_you', attention: { kind: 'question', text: '?', since: at(11) } })), { word: 'Question', tone: 'warning', glyph: 'needs' });
-  assert.equal(w(node('a', 'success', 0, 192_000)).word, '3m 12s');
-  assert.equal(w(node('a', 'success', 0, 400)).word, '0.4s');
+  assert.equal(w(node('a', 'success', 0, 192_000)).word, '3 min 12 s');
+  assert.equal(w(node('a', 'success', 0, 400)).word, '0.4 s');
   assert.equal(w(node('a', 'success', 0, 10, { output: { result: true } }), 'running', 'condition').word, 'Yes');
-  assert.deepEqual(w(node('a', 'error', 0, 26 * 60_000)), { word: 'Failed · 26m', tone: 'danger', glyph: 'failed' });
-  assert.equal(w(node('a', 'error', 0, 60_000, { error_class: 'timeout' })).word, 'Timed out · 1m');
+  assert.deepEqual(w(node('a', 'error', 0, 26 * 60_000)), { word: 'Failed · 26 min', tone: 'danger', glyph: 'failed' });
+  assert.equal(w(node('a', 'error', 0, 60_000, { error_class: 'timeout' })).word, 'Timed out · 1 min');
   assert.equal(w(node('a', 'error', 0, null, { error_class: 'auth' })).word, 'Signed out');
   assert.equal(w(node('a', 'skipped', 0, 10, { error_class: 'canceled' }), 'canceled').word, 'Stopped');
   assert.equal(w(node('a', 'skipped', null, null, { brief: 'Only one repository' })).word, 'Skipped');
   assert.equal(w(node('a', 'skipped', null, null), 'canceled').word, 'Not run');
   assert.equal(w(node('a', 'pending', null, null), 'failed').word, 'Not run');
   assert.equal(w(node('a', 'pending', null, null), 'running').word, '');
-  assert.equal(stepDuration(60_000), '1m');
+  assert.equal(stepDuration(60_000), '1 min');
 });
 
 test('children and deliverables have their words', () => {
   const c = { id: 'x', label: 'Correctness · Codex', provider: 'codex' };
-  assert.equal(childWord({ ...c, status: 'running', started_at: at(6) }, NOW).word, 'Working 6m');
+  assert.equal(childWord({ ...c, status: 'running', started_at: at(6) }, NOW).word, 'Working 6 min');
   assert.equal(childWord({ ...c, status: 'success', note: '14 findings' }, NOW).word, 'Done · 14 findings');
   assert.deepEqual(['queued', 'pending', 'error', 'skipped', 'needs_you'].map((status) => childWord({ ...c, status: status as never }, NOW).word), ['Queued', 'Queued', 'Failed', 'Skipped', 'Needs you']);
   const d = (state: string, detail?: string) => deliverableWord({ label: 'x', state: state as never, detail });
@@ -95,22 +95,22 @@ test('children and deliverables have their words', () => {
 
 test('the sub line, one row per state', () => {
   const run = { startedAt: at(0), now: NOW };
-  assert.equal(subLine(ov('running', { typical_ms: 25 * 60_000 }), run), 'Usually about 25m');
-  assert.equal(subLine(ov('running', { typical_ms: 25 * 60_000 }), { ...run, waitingSteps: 1 }), 'Usually about 25m · 1 waiting');
-  assert.equal(subLine(ov('needs_you', { attention: [approval] }), run), 'Waiting 3m · the run continues when you decide');
-  assert.equal(subLine(ov('needs_you', { attention: [{ ...approval, kind: 'question' }] }), run), 'Waiting 3m · the run continues when you answer');
+  assert.equal(subLine(ov('running', { typical_ms: 25 * 60_000 }), run), 'Usually about 25 min');
+  assert.equal(subLine(ov('running', { typical_ms: 25 * 60_000 }), { ...run, waitingSteps: 1 }), 'Usually about 25 min · 1 waiting');
+  assert.equal(subLine(ov('needs_you', { attention: [approval] }), run), 'Waiting 3 min · the run continues when you decide');
+  assert.equal(subLine(ov('needs_you', { attention: [{ ...approval, kind: 'question' }] }), run), 'Waiting 3 min · the run continues when you answer');
   assert.match(subLine(ov('needs_you', { attention: [{ ...approval, kind: 'usage_limit', resets_at: at(90) }] }), run), /^Otto continues it at /);
   assert.equal(subLine(ov('queued', { queue: { position: 2, ahead: 1, cap: 2 } }), run), 'Both run slots are busy');
-  assert.equal(subLine(ov('failed', { typical_ms: 25 * 60_000 }), { startedAt: at(0), finishedAt: at(31), now: ms(91) }), 'After 31m · 1h ago · usually about 25m');
-  assert.match(subLine(ov('succeeded', { typical_ms: 25 * 60_000 }), { startedAt: at(0), finishedAt: at(18), now: NOW }), /^Finished at .+ · 7m faster than usual$/);
+  assert.equal(subLine(ov('failed', { typical_ms: 25 * 60_000 }), { startedAt: at(0), finishedAt: at(31), now: ms(91) }), 'After 31 min · 1 h ago · usually about 25 min');
+  assert.match(subLine(ov('succeeded', { typical_ms: 25 * 60_000 }), { startedAt: at(0), finishedAt: at(18), now: NOW }), /^Finished at .+ · 7 min faster than usual$/);
   assert.doesNotMatch(subLine(ov('succeeded', { typical_ms: 19 * 60_000 }), { startedAt: at(0), finishedAt: at(18), now: NOW }), /usual/);
-  assert.equal(subLine(ov('canceled'), { startedAt: at(0), finishedAt: at(14), now: ms(134) }), 'After 14m · 2h ago');
+  assert.equal(subLine(ov('canceled'), { startedAt: at(0), finishedAt: at(14), now: ms(134) }), 'After 14 min · 2 h ago');
 });
 
 test('a finished run waiting 25 % of its time on the machine says so', () => {
   const fin = { startedAt: at(0), finishedAt: at(40), now: ms(41) };
   assert.doesNotMatch(subLine(ov('canceled', { time: { ...ZERO, waiting_ms: 9.9 * 60_000 } }), fin), /machine/);
-  assert.match(subLine(ov('canceled', { time: { ...ZERO, waiting_ms: 10 * 60_000 } }), fin), /· 10m of it waiting for the machine$/);
+  assert.match(subLine(ov('canceled', { time: { ...ZERO, waiting_ms: 10 * 60_000 } }), fin), /· 10 min of it waiting for the machine$/);
 });
 
 const row = (id: string, state: RunState, extra: Partial<InboxRun> = {}): InboxRun => ({
@@ -171,20 +171,25 @@ test('who started a run, one phrase: the name first, the ids only in the title',
   assert.equal(runContext(fromHistory({ ...item, origin: undefined })), 'PR Reviewer · go_deposit');
 });
 
-test('row titles and line 3 say what the run is about, in names', () => {
+test('row titles and the reason line say what the run is about, in names', () => {
   const pr = ov('running', { headline: 'Multi-agent PR review — 9 of 12 reviewers done', typical_ms: 25 * 60_000, subject: { pr: { repo: 'accounts-service', number: 88, url: 'u', title: 'Refresh tokens' } }, origin: { kind: 'chat', user_name: 'Eli Cohen', channel_name: '#pr-reviews' } });
   assert.equal(runTitle(row('a', 'running', { overview: pr })), 'PR #88 · Refresh tokens');
   assert.equal(runTitle(row('a', 'running', { overview: ov('running', { subject: { pr: { repo: 'api', number: 4, url: 'u' } } }) })), 'api #4');
   assert.equal(runTitle(row('a', 'running', { overview: ov('running', { subject: { ticket: { key: 'WEB-1', url: 'u' } } }) })), 'WEB-1');
   assert.equal(runTitle(row('a', 'running', { message: '\n fix the login page\nmore' })), 'fix the login page');
   assert.equal(runTitle(row('a', 'running')), 'PR Reviewer run');
-  assert.equal(runLine3(row('a', 'running', { overview: pr }), NOW), 'Multi-agent PR review — 9 of 12 reviewers done · usually ~25m', 'who started it is line 1');
-  assert.equal(runLine3(row('a', 'queued', { overview: ov('queued', { headline: 'Queued — 2nd in line' }) }), NOW), '2nd in line');
-  assert.equal(runLine3(row('a', 'succeeded', { finishedAt: at(10), overview: ov('succeeded', { headline: 'Passed — 86/100' }) }), ms(130)), 'Passed — 86/100 · 2h ago');
-  assert.equal(runLine3(row('a', 'failed', { error: 'boom\nstack' }), NOW), 'Failed: boom');
+  const reason = (r: InboxRun, now = NOW): string => { const { text, when } = rowReason(r, now); return [text, when].filter(Boolean).join(', '); };
+  const branch = { subject: { branch: 'main' } };
+  assert.equal(reason(row('a', 'running', { startedAt: at(0), overview: ov('running', { ...branch, steps_done: 2, steps_total: 8 }) }), ms(2)), 'Step 3 of 8, 2 min, main');
+  assert.equal(reason(row('a', 'queued', { overview: ov('queued', { headline: 'Queued — 2nd in line' }) })), 'Queued, 2nd in line');
+  assert.equal(reason(row('a', 'succeeded', { finishedAt: at(10), overview: ov('succeeded', { headline: 'Passed — 86/100' }) }), ms(130)), 'Passed — 86/100, 2 h ago', 'a score stays');
+  assert.equal(reason(row('a', 'succeeded', { finishedAt: at(10), durationMs: 54_000, overview: ov('succeeded', { ...branch, headline: 'Done — 11 steps' }) }), ms(31)), 'main, 54 s, 21 min ago', 'a plain Done says nothing the group doesn’t');
+  assert.equal(reason(row('a', 'failed', { error: 'boom\nstack' })), 'boom');
+  assert.equal(reason(row('a', 'failed', { branch: 'release/rc2', error: 'signature does not match' })), 'release/rc2: signature does not match');
+  assert.equal(reason(row('a', 'canceled', { finishedAt: at(10) }), ms(130)), '2 h ago');
   const waits = ov('needs_you', { headline: 'Needs you — approve posting 6 comments', attention: [approval] });
-  assert.equal(runLine3(row('a', 'needs_you', { overview: waits }), NOW), 'Approve posting 6 comments · 3m ago', 'the word says "needs you"; the rest starts a sentence');
-  assert.equal(ago(25 * 3_600_000), '1d ago');
+  assert.equal(reason(row('a', 'needs_you', { overview: waits })), 'Approve posting 6 comments, 3 min ago', 'the group says "needs you"; the rest starts a sentence');
+  assert.equal(ago(25 * 3_600_000), '1 day ago');
   assert.equal(ago(30_000), 'just now');
 });
 
@@ -218,8 +223,8 @@ test('the ring centre time labels elapsed duration unmistakably per state', () =
 });
 
 test('waitingThreadLabel and summarizerWaitWord name threads and reviewer counts concisely', () => {
-  assert.equal(waitingThreadLabel({ label: 'Correctness', provider: 'codex', startedAt: at(8) }, NOW), 'Correctness · codex · 4m');
-  assert.equal(waitingThreadLabel({ label: 'Security · Claude', provider: 'claude', startedAt: at(10) }, NOW), 'Security · Claude · 2m');
+  assert.equal(waitingThreadLabel({ label: 'Correctness', provider: 'codex', startedAt: at(8) }, NOW), 'Correctness · codex · 4 min');
+  assert.equal(waitingThreadLabel({ label: 'Security · Claude', provider: 'claude', startedAt: at(10) }, NOW), 'Security · Claude · 2 min');
   assert.equal(waitingThreadLabel({ label: 'Run tests', provider: '' }, NOW), 'Run tests');
   assert.equal(summarizerWaitWord(3, 0), 'After 3 running');
   assert.equal(summarizerWaitWord(2, 1), 'After 2 running, 1 queued');

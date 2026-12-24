@@ -33,6 +33,7 @@ fn cached_canonical_home(home: Option<&Path>) -> Option<PathBuf> {
 
 use crate::types::IdeFsCompleteItem;
 
+pub use self::complete_git::repo_files;
 use self::complete_git::{collect_git_ls_files, has_fresh_git_ls_cache};
 use super::{
     clean_lexical, is_allowed_entry_in_canonical_dir, is_within_workspace_roots, score_candidate,

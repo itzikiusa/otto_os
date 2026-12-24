@@ -9,6 +9,8 @@
   // A `child` row is one tree line: status dot, title, word and `line3`.
   // Compact inboxes lead with the title and status, then put context and
   // secondary metadata on one quieter line.
+  // With an `icon` a compact row leads with it (its colour is the status) and
+  // the word starts the second line: "Working: running tests".
   // A `twoLine` row (a list with no project, e.g. connections)
   // drops line 1: the title carries the status word at its end, then `line3`. Hover/focus actions (`actions`) sit over line 3's end; on
   // touch they live in the row's long-press menu (use:rowMenu → oncontextmenu),
@@ -23,7 +25,7 @@
   // handlers. The `tr-*` class names are kept (specs and the sidebar keyboard
   // walk select them).
   import type { Snippet } from 'svelte';
-  import Icon from './Icon.svelte';
+  import Icon, { type IconName } from './Icon.svelte';
   import ProjectBadge from './ProjectBadge.svelte';
   import { rowMenu } from '../rowMenu';
   import { inboxDensity } from '../stores/inboxDensity.svelte';
@@ -38,6 +40,10 @@
     word?: string | null;
     tone?: WordTone;
     time?: string;
+    /** Compact rows: what the row is, coloured by its status. */
+    icon?: IconName;
+    /** With `icon`: continues the word ("Working: <detail>"). */
+    detail?: string | null;
     /** Hover tooltip of the row button. */
     tip?: string;
     child?: boolean;
@@ -63,6 +69,9 @@
     context?: Snippet;
     /** After the title on line 2 (a count). */
     titleEnd?: Snippet;
+    /** With `icon`: where the row is (its branch), after the project. What the
+     *  status sentence leaves no room for is left out whole. */
+    place?: Snippet;
     /** Third-line metadata, or trailing metadata for a child row. */
     line3?: Snippet;
     actions?: Snippet;
@@ -83,6 +92,8 @@
     word = null,
     tone = '',
     time = '',
+    icon,
+    detail = null,
     tip,
     childKind,
     child: nested = false,
@@ -99,6 +110,7 @@
     cls,
     context,
     titleEnd,
+    place,
     line3,
     actions,
     fold,
@@ -110,16 +122,19 @@
 
   const selecting = $derived(checked !== undefined);
   const child = $derived(nested || childKind !== undefined);
+  const lead = $derived(compact && !child && !!icon);
+  const working = $derived(state === 'working' || cls === 'working' || word === 'Working');
 </script>
 
 <div
   class="tr-row reveal-host"
   class:child
   class:compact
+  class:lead
   class:active={compact && selected}
   class:two-line={twoLine}
   class:tr-family={!!fold}
-  class:gutter={gutter || !!fold || selecting}
+  class:gutter={!lead && (gutter || !!fold || selecting)}
   class:selecting
   class:checked={checked === true}
   class:strong
@@ -141,6 +156,9 @@
     {#if selecting}
       <span class="side-check tr-check" class:on={checked} aria-hidden="true">{#if checked}<Icon name="check" size={12} />{/if}</span>
     {/if}
+    {#if lead && icon && !selecting}
+      <span class="tr-lead {tone}" class:working aria-hidden="true"><Icon name={icon} size={14} /></span>
+    {/if}
     {#if !compact && !child && !twoLine}
       <span class="tr-line tr-l1">
         {#if project}
@@ -152,21 +170,29 @@
       </span>
     {/if}
     <span class="tr-line tr-l2">
-      {#if child || compact}<span class="tr-dot {tone}" class:working={state === 'working' || cls === 'working' || word === 'Working'} aria-hidden="true"></span>{/if}
+      {#if child || (compact && !lead)}<span class="tr-dot {tone}" class:working aria-hidden="true"></span>{/if}
       <span class="tr-title ellipsis" dir="auto">{title}</span>
       {#if !compact || child}{@render titleEnd?.()}{/if}
       {#if compact && child}{@render line3?.()}{/if}
-      {#if compact || child || twoLine}
+      {#if !lead && (compact || child || twoLine)}
         <span class="tr-status {tone}" dir="auto" data-testid={statusTestid}>{word ?? time}</span>
       {/if}
       {#if !compact && child}{@render line3?.()}{/if}
     </span>
     {#if !child}
       <span class="tr-line tr-l3">
+        {#if lead}
+          <span class="tr-state ellipsis" dir="auto"><span class="tr-status {tone}" data-testid={statusTestid}>{word ?? time}</span>{#if detail}: <span class="tr-detail" dir="auto">{detail}</span>{/if}</span>
+        {/if}
         {#if compact}
           {@render titleEnd?.()}
           {@render context?.()}
-          {#if project}
+          {#if lead}
+            <span class="tr-places">
+              {#if project}<span class="tr-place"><ProjectBadge name={project} /><span class="tr-proj ellipsis" dir="auto">{project}</span></span>{/if}
+              {#if place}<span class="tr-place tr-whole">{@render place()}</span>{/if}
+            </span>
+          {:else if project}
             <ProjectBadge name={project} />
             <span class="tr-proj ellipsis" dir="auto">{project}</span>
           {/if}
@@ -513,6 +539,41 @@
   .compact .tr-status:not(.warning, .danger, .success) { color: var(--text-dim); }
   .compact .tr-dot { inline-size: 5px; block-size: 5px; }
   .compact.child .tr-main { padding-block: 0; }
+  /* The icon column: the check takes the icon's place while selecting, and the
+     fold chevron sits under it, on the second line. */
+  .tr-row.compact.lead:not(.child) .tr-main,
+  .tr-row.compact.lead.selecting.tr-family:not(.child) .tr-main { padding-inline: 32px 10px; }
+  .tr-row.compact.lead:is(.active, .checked) {
+    --tr-tint: var(--sel-fill);
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
+  }
+  .tr-lead {
+    position: absolute;
+    inset-inline-start: 10px;
+    inset-block-start: 8px;
+    display: flex;
+    color: var(--text-dim);
+  }
+  .tr-lead.working { color: var(--success); }
+  .tr-lead.warning { color: var(--warning); }
+  .tr-lead.danger { color: var(--danger); }
+  .tr-lead.success { color: var(--success); }
+  .lead .tr-title { font-weight: 600; }
+  /* The status sentence comes first. The project and the branch share what it
+     leaves; one with no room wraps out of the line and is not drawn. */
+  .tr-state { flex: 0 1 auto; min-inline-size: 0; }
+  .tr-places { flex: 1 1 0; min-inline-size: 0; display: flex; flex-wrap: wrap; column-gap: var(--sp-3); block-size: 14px; overflow: hidden; }
+  .tr-place { display: inline-flex; align-items: center; gap: var(--sp-2); block-size: 14px; min-inline-size: 0; max-inline-size: max(calc(50% - var(--sp-2)), 64px); }
+  .tr-place:empty { display: none; }
+  /* The branch shows whole or not at all (the row's tooltip has it): the empty
+     box before it lets it wrap away even when it stands alone. */
+  .tr-places::before { content: ''; inline-size: 0; block-size: 14px; margin-inline-end: calc(-1 * var(--sp-3)); }
+  .tr-whole { max-inline-size: none; }
+  .lead .tr-state .tr-status { margin: 0; padding: 0; background: none; font-size: inherit; }
+  .lead.compact:not(.child) .tr-fold,
+  .lead.compact.selecting:not(.child) .tr-fold { inset-inline-start: 9px; inset-block-start: 24px; --tr-fold-h: 18px; }
+  .lead.compact:not(.child) .tr-check { inset-inline-start: 9px; }
   .compact .tr-actions:empty { display: none; }
   .compact:not(.child) .tr-actions { inset-block-end: 3px; }
   .compact .tr-actions :global(.icon-btn) { inline-size: 20px; block-size: 18px; min-block-size: 18px; }
@@ -524,6 +585,11 @@
     .tr-row.compact { --tr-fold-h: var(--hit-min); }
     .compact:not(.child) .tr-fold { inset-block-start: calc(50% - var(--tr-fold-h) / 2); }
     .compact:not(.child) .tr-check { inset-block-start: calc(50% - 8px); }
+    /* A finger-sized chevron does not fit under the icon: it goes to the end. */
+    .lead.compact:not(.child) .tr-fold,
+    .lead.compact.selecting:not(.child) .tr-fold { inset-inline: auto 0; inset-block-start: calc(50% - var(--hit-min) / 2); --tr-fold-h: var(--hit-min); }
+    .tr-row.compact.lead.tr-family:not(.child) .tr-main,
+    .tr-row.compact.lead.selecting.tr-family:not(.child) .tr-main { padding-inline-end: var(--hit-min); }
   }
   /* Spacing never changes content, wrapping rules, row identity, or the
      separate compact-inbox layout. Keep touch and phone geometry intact. */
@@ -541,6 +607,12 @@
     }
     .compact:not(.child):is([data-inbox-density="compact"], [data-inbox-density="comfortable"]) .tr-check {
       inset-block-start: calc(var(--tr-pad-block) + 1px);
+    }
+    .lead:not(.child):is([data-inbox-density="compact"], [data-inbox-density="comfortable"]) .tr-lead {
+      inset-block-start: calc(var(--tr-pad-block) + 2px);
+    }
+    .lead.compact:not(.child):is([data-inbox-density="compact"], [data-inbox-density="comfortable"]) .tr-fold {
+      inset-block-start: calc(var(--tr-pad-block) + 18px);
     }
     .tr-row.child[data-inbox-density="comfortable"] .tr-main { min-block-size: 40px; }
   }

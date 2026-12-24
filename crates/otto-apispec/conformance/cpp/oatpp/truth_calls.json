@@ -1,0 +1,39 @@
+{
+ "GET /api/v1/mills": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/mills": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "stone_no": 2,
+   "sails": [
+    {
+     "cloth": "x",
+     "area": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/v1/mills/{mill-id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "stone_no": 2,
+   "sails": [
+    {
+     "cloth": "x",
+     "area": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ }
+}

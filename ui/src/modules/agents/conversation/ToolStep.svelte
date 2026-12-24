@@ -21,7 +21,7 @@
   import Markdown from './Markdown.svelte';
   import McpToolCard from './McpToolCard.svelte';
   import { linkifyOutput, splitLocation } from './chatMarkdown';
-  import { activatePathLink, showPathLinkMenu, PATH_LINK_CTX, type PathLinkTarget } from '../../../lib/pathLinks/open';
+  import { activatePathLink, linkPoint, showPathLinkMenu, PATH_LINK_CTX, type PathLinkTarget } from '../../../lib/pathLinks/open';
   import { openExternal } from '../../../lib/external';
   import { TOOL_CHROME, editInputPatch, fmtDuration, relPath, lastLine, patchToDiff, toolLine, toolStatus } from './format';
   import { extractRichMcpCard } from './mcpToolInfo';
@@ -222,7 +222,7 @@
     if (!a) return;
     e.preventDefault();
     if (a.classList.contains('file-ref') && a.dataset.path) {
-      void activatePathLink(outFileRef(a), linkTarget(), linkOpts());
+      void activatePathLink(outFileRef(a), linkTarget(), { ...linkOpts(), at: linkPoint(e, a) });
     } else if (a.getAttribute('href')) {
       const href = a.getAttribute('href') ?? '';
       if (ctx.openUrl) ctx.openUrl(href, e.altKey);

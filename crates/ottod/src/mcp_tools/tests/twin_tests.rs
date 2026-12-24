@@ -336,6 +336,20 @@ fn twin_cases() -> Vec<(&'static str, Value)> {
             "otto_api_upsert_request",
             json!({"name": "n", "method": "GET", "url": "http://example.test"}),
         ),
+        ("otto_api_list_presets", json!({})),
+        ("otto_api_list_presets", json!({"preset": ID})),
+        (
+            "otto_api_save_preset",
+            json!({"kind": "headers", "name": "n", "data": {"headers": []}}),
+        ),
+        (
+            "otto_api_save_preset",
+            json!({"preset": ID, "data": {"code": "x"}, "lang": "python"}),
+        ),
+        (
+            "otto_api_use_preset",
+            json!({"preset": ID, "request_ids": [ID], "when": "after"}),
+        ),
         ("otto_api_run_automation", json!({"automation_id": ID})),
     ]
 }
@@ -350,7 +364,7 @@ fn every_twin_has_a_dispatch_case() {
         .map(governed_stdio_name)
         .filter(|n| NATIVE_TOOL_NAMES.contains(n))
         .collect();
-    assert_eq!(twins.len(), 62, "{twins:?}");
+    assert_eq!(twins.len(), 65, "{twins:?}");
     let missing: Vec<&String> = twins
         .iter()
         .filter(|n| !cased.contains(n.as_str()))

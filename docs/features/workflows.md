@@ -469,12 +469,12 @@ do simple `{key}` substitution from the incoming object (see §4).
   started yet logs `waiting for <step> to start (run order)`.
 - **The machine.** An agent step then waits for a place at the machine's
   admission gate, shared with every background agent Otto runs. While it
-  waits it is **Waiting 2m** (phase `waiting`) and its second line is the
+  waits it is **Waiting 2 min** (phase `waiting`) and its second line is the
   reason: "Waiting for a free agent slot — 3 ahead in line", "Waiting for a
   free agent slot — 5 of 5 running", "Waiting for the machine — load 9.2
   (limit 8.0), 3 Otto agents are running" or "Waiting for memory — 3 Otto
   agents are running". The step's phase bar keeps how long it waited, and a
-  finished run whose steps waited a quarter of its time or more says so ("4m
+  finished run whose steps waited a quarter of its time or more says so ("4 min
   of it waiting for the machine").
 - **What a step is told to read.** A step's `[workflow context]` preamble
   lists the step files of the steps it descends from (and its own earlier
@@ -664,7 +664,7 @@ lens* skills (below) rather than prompt-prepended text.
 ### Watching the review summarizer
 
 On the run page a review step lists its reviewers and its **Summarizer** as named
-rows under the step, each with its word (Working 6m, Done · 14 findings…); the
+rows under the step, each with its word (Working 6 min, Done · 14 findings…); the
 step's **Summarizer** tab shows the summarizer's conversation, and a reviewer
 opens its own conversation and **Findings**. An empty provider setting defaults
 to Claude, and the configured model is preserved.
@@ -858,7 +858,7 @@ Seatbelt confinement as a scheduled shell task.
   outcome is unknown and the run stops for you (§7 *Restart resume*).
 
 **Editing review prompts through MCP.** Enable `update_workflow` in
-**MCP → Otto server**. Read the workflow with `get_workflow` first. For example,
+**MCP → Access**. Read the workflow with `get_workflow` first. For example,
 on a copy of PR Reviewer, identify the gathering and posting nodes by their
 stable IDs (`n4` and `n6` in the example workflow) and use field `prompt`.
 Use `summarizer.instructions` on the review node (`n5`). Send the complete
@@ -1555,7 +1555,7 @@ branch or the current commit, or *Research — no repository*), the **Budget**
 ("Up to N iterations and 1h of active time") and the **Models** for **Work**
 and **Check**. **Start goal** creates the goal's workflow
 (`POST /workspaces/{wid}/goals`) and opens its run page: the goal card
-("Criteria 2 of 3 met", each criterion's evidence, "Iteration 2 of 5 · 18m of
+("Criteria 2 of 3 met", each criterion's evidence, "Iteration 2 of 5 · 18 min of
 1h active"), the loop's iterations as rows under the loop step, the
 **Criteria** tab, and — when the run is held — **Resume**, **Extend and
 resume…**, or **Record** / **Not met…** for a criterion you check. Goal
@@ -1852,7 +1852,7 @@ hold.
 | `overview.state` | The run's word | When |
 |---|---|---|
 | `queued` | **Queued** | waiting for a run slot |
-| `running` | **Working 12m** | at least one step works |
+| `running` | **Working 12 min** | at least one step works |
 | `waiting` | **Waiting** | every running step waits for a step slot or the machine |
 | `needs_you` | **Approval** · **Question** · **Verify** · **Limited** | a step waits on a person, or on a usage-limit reset (the oldest wait names it) |
 | `succeeded` | **Done** | |
@@ -1862,7 +1862,7 @@ hold.
 | `blocked` | **Blocked** | a goal's loop stopped and needs a person |
 | `exhausted` | **Out of budget** | a goal's loop used its iterations or active time |
 
-A step's word: **Queued** · **Waiting 2m** · **Starting** · **Working 4m** ·
+A step's word: **Queued** · **Waiting 2 min** · **Starting** · **Working 4 min** ·
 **Finishing** · **Approval** / **Question** / **Verify** / **Limited** while
 it waits on you; then its duration (a condition shows **Yes** / **No**),
 **Failed** · **Timed out** · **Signed out**, **Skipped**, **Stopped** (it was
@@ -1903,44 +1903,53 @@ start), when a step starts or stops **waiting on a person**, on the
   Finished runs refresh when a run ends.
 
 ### Inspect: Runs and the run page
-**Workflows opens on Runs** (`#/workflows`). On a wide screen, select a run
-to see its progress, approval cards and steps beside the queue. Pick a step
-or **Open run** for the complete view. On a phone, tap a row to open the run.
-The inbox keeps the search, filters and position when you return.
+**Workflows opens on Runs** (`#/workflows`). A row leads with the workflow's
+name; the line under it is one plain reason: what it asks for, how far it is
+("Step 3 of 8, 2 min"), why it failed, or what it ran on and for how long. On a
+wide screen, select a run to see it beside the queue: a sentence that says
+what happened, who started it, approval cards, and its steps. A failed step is
+open in place with its error, the end of its log, **Copy error** and **Full
+log**; the steps that never started fold into one line. Pick a step or **Open
+full run** for the complete view: the ring, the timeline, notes and exports.
+On a phone, tap a row to open the run. The inbox keeps the search, filters and
+position when you return.
 
 - **Needs you** — runs waiting on a person (an approval, a question, a
   criterion you check, a usage limit) and goals held **Blocked** or **Out of
   budget**, the oldest wait first. The tab shows how many.
 - **Running** — working, waiting and paused runs; queued ones last.
-- **Failed**, **Completed** and **Canceled** group finished runs. Use **Search runs**
+- **Failed**, **Finished** and **Canceled** group ended runs. Use the search
   (the workflow's name, the ask, repository, branch, PR, step names and
-  errors), a **Failed** chip and a workflow filter ("Runs of this workflow"
-  sets it).
+  errors) and the filter button beside it, which holds the statuses and the
+  workflows ("Runs of this workflow" sets it). What narrows the list shows as
+  a chip you can remove.
 
 **New thread access** defaults to **Full access** for fresh workflow agent
 threads. This lets the agent edit files and run commands without permission
-prompts. In the step inspector, choose **Supervised** or **Auto-accept edits**
+prompts. In the step inspector, choose **Asks before acting** or **Auto-accept edits**
 to restrict new threads. A continued thread keeps its original access. Workflow
 approval steps, folder trust and sandbox rules still apply.
 
-Each row says in words what the run is doing and what it is about (the PR or
-ticket, else the branch or the ask). A row's menu: **Copy
+A run that a chat, a schedule, a webhook or an event started says so beside
+its name; the row's tooltip has the repository and who started it. A row's
+menu: **Copy
 link**, **Open workflow**, **Run again with these inputs…**, **Stop run…**.
 On a wide desktop, **↑** and **↓** from search or a run row move the preview.
 **Enter** opens the focused run. If it failed, the preview shows where it
-stopped. Use **Jump to failed step** to inspect details or **Copy error** to
-copy the full message.
+stopped, and **Retry from step N…** starts again there.
 
-The **Workflows** tab (`#/workflows/all`) shows the latest result for each
-definition. Goals fold under **Goals**. **Older goal loops (n)** at the foot
+The **Workflows** tab (`#/workflows/all`) lists the definitions: what starts
+each one (**By hand**, **Every day at 09:00**, **On review changed**,
+**Webhook**, **From Slack**; also a Scheduled task that launches it), its last
+run, and **Edit**, **Run** and ⋯. Goals fold under **Goals**. **Older goal loops (n)** at the foot
 of Runs opens the read-only history.
 
 A run has its own page, `#/workflows/<wf>/runs/<run>` (the address notices,
 chat links and **Copy link** hand out):
 - **The top**: a ring of the steps with the elapsed time, one sentence — the
-  engine's headline — and a sub line that ticks ("2 waiting", "Waiting 4m ·
+  engine's headline — and a sub line that ticks ("2 waiting", "Waiting 4 min ·
   the run continues when you decide", "Otto continues it at 14:02", "Every
-  run slot is busy", "Finished at 14:20", "After 12m · 4m of it waiting for
+  run slot is busy", "Finished at 14:20", "After 12 min · 4 min of it waiting for
   the machine").
 - **One card** for the run's state: the failing step's **own** error; an
   approval ("<step> asks to go ahead", where it goes and who sees it,
@@ -1967,8 +1976,8 @@ A step opens beside the list on a wide screen (880 px or more) and as a
 pushed screen on a narrow one (`…/runs/<run>/<node>[/<child>]`). Its header
 has "Step 4 of 9", the word, **what ran** (provider · model · effort — the
 ones the thread actually used) and a bar of **where the step's time went**
-("Queued 3s · Waited 40s — Waiting for a free agent slot … · Working 4m ·
-With you 2m · Finishing 5s"). Its tabs depend on the kind:
+("Queued 3 s · Waited 40 s — Waiting for a free agent slot … · Working 4 min ·
+With you 2 min · Finishing 5 s"). Its tabs depend on the kind:
 
 | Step | Tabs |
 |---|---|
@@ -2369,7 +2378,7 @@ are **append-only** — never edit or renumber an existing one.
 - **Two steps with no path between them may run together.** Order outward
   steps with an edge.
 - **Not shown yet: the place in line and the usual duration.** The run page
-  and the chat message have words for them ("Queued · 2nd", "usually 12m"),
+  and the chat message have words for them ("Queued · 2nd", "usually 12 min"),
   but the engine does not fill `overview.queue` or `overview.typical_ms`, so
   a queued run reads **Queued** and no run says how long it usually takes.
   A chat run's origin shows the sender's and the chat's ids as the channel
@@ -2461,7 +2470,7 @@ are **append-only** — never edit or renumber an existing one.
   draft, queueing a note (`/steer`) and recording a criterion (`/verify`)
   need a person's credential — an agent credential gets 403. From MCP,
   `otto.control_workflow_run` (pause / resume / extend) is off by default and
-  approval-gated ([MCP control plane](./mcp-control-plane.md)).
+  approval-gated ([MCP](./mcp-control-plane.md)).
 - **Reserved run-input keys.** `attachments` and a non-boolean
   `research_dir` are set by the engine only and dropped from every trigger's
   input; `chat_updates` is dropped from a webhook body. Files sent with a
@@ -2494,7 +2503,7 @@ are **append-only** — never edit or renumber an existing one.
 | A `review_run` node "passes" too easily / never passes | `score = 100 − 20×must-fix − 5×should-fix (optional findings deduct 0 by default)` (optionally blended with a goals score), `passed` needs `score ≥ threshold` **and** complete reviewer coverage, a nonempty diff, and no open must-fix findings. Tune `threshold` (default 80) or check the finding counts in the node output. |
 | A Slack/Telegram workflow trigger does nothing — no reply, no run | Almost always the integration's `allowed_users` list: the sender is not on it, and the bridge drops the message silently before any parsing (by design; it never answers strangers). The binding's Triggers row reads *Last attempt rejected: sender … is not on the integration's allowed users* and the bell shows *Workflow trigger blocked*; add the sender's id in Settings → Channels (the rejected sender is listed there with an **Allow** action). A trigger with no binding on that chat leaves only a warn log line. |
 | A scheduled run never starts | The schedule scheduler **is** spawned at boot now (§5). Check the trigger is **enabled**, the cadence/`timezone` is right, and `last_run` shows it isn't mid-window; for cron, validate the `expr`. |
-| A step says **Waiting 6m** — "Waiting for a free agent slot — 5 of 5 running" / "Waiting for the machine — load …" / "Waiting for memory — …" | The machine's agent admission gate (§3 *Scheduling*): other background agents hold the places, or the Mac is under load or memory pressure. The step starts by itself; its phase bar keeps how long it waited. Fewer agents at once (a lower `wf_max_parallel_steps`, fewer reviewers) shortens the wait for the rest. |
+| A step says **Waiting 6 min** — "Waiting for a free agent slot — 5 of 5 running" / "Waiting for the machine — load …" / "Waiting for memory — …" | The machine's agent admission gate (§3 *Scheduling*): other background agents hold the places, or the Mac is under load or memory pressure. The step starts by itself; its phase bar keeps how long it waited. Fewer agents at once (a lower `wf_max_parallel_steps`, fewer reviewers) shortens the wait for the rest. |
 | A step says **Queued** — log `waiting for a step slot (4 of 4 in use)` | Four steps of this run already hold an agent or a process (`wf_max_parallel_steps`). It starts when one settles. |
 | The run says **Limited** — "Otto continues it at 14:02, when the limit resets." | The provider's plan limit stopped a step and the reset time is known: the step is parked and continues on the same thread at the reset (§3). Nothing to do. |
 | A step failed with `usage_limit` | The plan limit hit and no reset time was known (or it came straight back). **Retry step** when the limit has reset, or give the step another provider. |

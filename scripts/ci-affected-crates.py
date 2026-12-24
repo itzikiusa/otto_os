@@ -48,6 +48,8 @@ GUARD_INPUTS: dict[str, tuple[str, ...]] = {
     "ui/src/lib/sidebar.ts": ("otto-mcp",),
     "ui/src/lib/sidePane.ts": ("otto-mcp",),
     "ui/src/lib/uiCommands": ("otto-mcp",),
+    "ui/src/lib/api/scriptCryptoVectors.json": ("otto-apiclient",),
+    "ui/src/modules/api/saved/scriptExamples.ts": ("otto-apiclient",),
     "examples/ide-plugins/": ("otto-ide",),
     "dev/jenkins-sandbox/": ("otto-jenkins",),
 }

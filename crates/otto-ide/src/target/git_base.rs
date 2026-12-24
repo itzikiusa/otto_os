@@ -59,7 +59,7 @@ fn hardened_git_ro() -> tokio::process::Command {
     cmd
 }
 
-fn ssh_git_env() -> BTreeMap<String, String> {
+pub(super) fn ssh_git_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("GIT_OPTIONAL_LOCKS".into(), "0".into());
     env.insert(
@@ -815,7 +815,7 @@ fn is_broad_remote_git_root(top: &str, remote_home: &str) -> bool {
 
 /// `Ok(None)` = genuinely not in a repo (the probe script exits 0 then); an
 /// SSH failure is an error, so the UI never caches a missing baseline for it.
-async fn resolve_ssh_git_toplevel_and_rel(
+pub(super) async fn resolve_ssh_git_toplevel_and_rel(
     mgr: &TargetManager,
     target: &ResolvedTarget,
     remote_file: &str,

@@ -54,7 +54,7 @@ test('overlap compares recorded edits once, separates a linked worktree and open
   await page.setViewportSize({ width: 1440, height: 850 });
   await page.goto('/#/agents/' + first);
   await expect(page.getByText('Finished Release notes', { exact: true })).toBeVisible({ timeout: 30_000 });
-  await page.getByTestId('agents-inbox-more').click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
   await page.getByRole('menuitem', { name: 'Session overview…' }).click();
   await expect(page.getByRole('dialog', { name: 'Session overview' })).toContainText('Open two agent conversations');
   await page.keyboard.press('Escape');
@@ -69,7 +69,7 @@ test('overlap compares recorded edits once, separates a linked worktree and open
     if (req.method() === 'POST' && /\/(?:sessions|runtime-sessions|input|message|prompt|worktrees|setup)$/.test(path)) writes.push(path);
     if (req.method() === 'GET' && /\/(?:transcript|events)$/.test(path)) reads++;
   });
-  await page.getByTestId('agents-inbox-more').click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
   await page.getByRole('menuitem', { name: 'Session overview…' }).click();
   const modal = page.getByRole('dialog', { name: 'Session overview' });
   const record = modal.getByTestId('shared-edit');
@@ -147,7 +147,7 @@ test('a shared file without line overlap drops out when recorded edits expire', 
   await page.getByTestId('agents-row-' + runtimeId).click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Open beside' }).click();
   await expect(page.getByTestId('runtime-thread-' + runtimeId)).toBeVisible();
-  await page.getByTestId('agents-inbox-more').click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
   await page.getByRole('menuitem', { name: 'Session overview…' }).click();
   const modal = page.getByRole('dialog', { name: 'Session overview' });
   const record = modal.getByTestId('shared-edit');

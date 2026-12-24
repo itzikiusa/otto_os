@@ -42,7 +42,7 @@
     } else startedAt = 0;
   });
   const elapsedSec = $derived(sending && startedAt ? Math.max(0, Math.floor((now() - startedAt) / 1000)) : 0);
-  const elapsedLabel = $derived(elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s` : `${elapsedSec}s`);
+  const elapsedLabel = $derived(elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)} min ${elapsedSec % 60} s` : `${elapsedSec} s`);
 
   const QUICK_PROMPTS = [
     { label: 'Tighten & clarify', text: 'Tighten the wording and improve clarity while preserving all technical details.' },

@@ -1,0 +1,49 @@
+{
+ "GET /api/v1/trees": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/trees": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "row_no": 2,
+   "apples": [
+    {
+     "kind": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/v1/trees/{path}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "row_no": 2,
+   "apples": [
+    {
+     "kind": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/v1/trees/{path}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/v1/trees/{path}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

@@ -1,0 +1,108 @@
+{
+ "POST /{gallery}-{gallery_id}/edit/": {
+  "form": {
+   "title": "East"
+  },
+  "path": {
+   "gallery": "east"
+  }
+ },
+ "GET /{gallery}-{gallery_id}/history/": {
+  "path": {
+   "gallery": "east"
+  }
+ },
+ "GET /search/": {
+  "query": {
+   "q": "vase",
+   "tag": "old"
+  },
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "GET /api/v1/exhibits/": {
+  "query": {
+   "limit": 1
+  }
+ },
+ "POST /api/v1/exhibits/": {
+  "json": {
+   "name": "Bowl"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "PATCH /api/v1/exhibits/{pk}/": {
+  "json": {
+   "name": "Bowl"
+  }
+ },
+ "POST /api/v1/exhibits/{pk}/photo/": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "POST /api/v1/exhibits/{pk}/labels/": {
+  "json": {
+   "text": "Fragile"
+  },
+  "untyped": [
+   "text"
+  ]
+ },
+ "POST /api/v1/tickets/book": {
+  "form": {
+   "guest": "Kim",
+   "seats": 2,
+   "note": "aisle"
+  }
+ },
+ "GET /api/v1/tickets/{code}/check": {
+  "path": {
+   "code": "ABC123"
+  }
+ },
+ "GET /loans/{loan_id}/": {
+  "path": {
+   "loan_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "GET /articles/{year}/": {
+  "path": {
+   "year": "2024"
+  }
+ },
+ "GET /articles/{year}/{month}/": {
+  "path": {
+   "year": "2024"
+  }
+ },
+ "GET /articles/{year}/{month}/{slug}/": {
+  "path": {
+   "year": "2024"
+  }
+ },
+ "PUT /articles/{year}/{month}/{slug}/": {
+  "path": {
+   "year": "2024"
+  }
+ },
+ "DELETE /articles/{year}/{month}/{slug}/": {
+  "path": {
+   "year": "2024"
+  }
+ },
+ "GET /maps/{0}/": {
+  "path": {
+   "0": "east"
+  }
+ }
+}

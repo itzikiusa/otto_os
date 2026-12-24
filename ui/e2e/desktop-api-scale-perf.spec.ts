@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
-import { openApiEditor, openPage } from './helpers';
+import { chooseBodyView, openApiEditor, openPage } from './helpers';
 import {
   budgetMs,
   dist,
@@ -319,9 +319,9 @@ test('response Body↔Headers and Pretty↔Tree keep the one response editor', a
     await expect(resp).toBeHidden();
     await tabs.getByRole('tab', { name: /^Body/ }).click();
     await expect(resp).toBeVisible();
-    await page.getByRole('button', { name: 'Tree', exact: true }).click();
+    await chooseBodyView(page, 'Tree');
     await expect(resp).toBeHidden();
-    await page.getByRole('button', { name: 'Pretty', exact: true }).click();
+    await chooseBodyView(page, 'Pretty');
     await expect(resp).toBeVisible();
   }
   expect(await domCount(page, '.cm-editor:not([data-perf-seen])'), 'new CodeMirror views').toBe(0);
@@ -339,7 +339,7 @@ test('dragging the API sidebar splitter persists once, on release', async ({ pag
     };
   });
   await openApiEditor(page);
-  const handle = page.getByLabel('Resize Collections');
+  const handle = page.getByLabel('Resize Requests');
   const box = await handle.boundingBox();
   expect(box).not.toBeNull();
   const x = box!.x + box!.width / 2;

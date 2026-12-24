@@ -53,6 +53,20 @@ export function ciRecheck<T extends { state: string; ci_status?: string | null }
   return [...running.slice(0, cap - places), ...rest.slice(0, places)];
 }
 
+/** How many checks failed when a commit's were last read: the list row says "2 failed". */
+const failedCount = new Map<string, number>();
+/** Remember it; true when the count changed. */
+export function noteChecksFailed(key: string, n: number | null | undefined): boolean {
+  const was = failedCount.get(key) ?? 0;
+  const now = n ?? 0;
+  if (was === now) return false;
+  failedCount.delete(key);
+  if (now > 0) failedCount.set(key, now);
+  if (failedCount.size > ASKED_MAX) failedCount.delete(failedCount.keys().next().value!);
+  return true;
+}
+export const checksFailed = (key: string): number => failedCount.get(key) ?? 0;
+
 export function getCachedPrChecks(key: string): PrChecksResp | null {
   const hit = memo.get(key);
   if (!hit) return null;
@@ -69,5 +83,6 @@ export function setCachedPrChecks(key: string, data: PrChecksResp): void {
     if (oldest !== undefined) memo.delete(oldest);
   }
   memo.set(key, { at: Date.now(), data });
+  noteChecksFailed(key, data.ci?.failed);
   noteChecksAsked(key);
 }

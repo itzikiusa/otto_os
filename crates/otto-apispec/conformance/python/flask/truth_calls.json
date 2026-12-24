@@ -1,0 +1,183 @@
+{
+ "PUT /buoys/{buoy_id}": {
+  "json": {
+   "colour": "red"
+  },
+  "untyped": [
+   "colour"
+  ]
+ },
+ "PATCH /buoys/{buoy_id}": {
+  "json": {
+   "colour": "red"
+  },
+  "untyped": [
+   "colour"
+  ]
+ },
+ "GET /api/v1/berths": {
+  "query": {
+   "area": "north",
+   "limit": 1
+  }
+ },
+ "GET /api/v2/berths": {
+  "query": {
+   "area": "north",
+   "limit": 1
+  }
+ },
+ "POST /api/v1/berths": {
+  "json": {
+   "name": "A2",
+   "length": 9.5
+  }
+ },
+ "POST /api/v2/berths": {
+  "json": {
+   "name": "A2",
+   "length": 9.5
+  }
+ },
+ "POST /api/v1/berths/{berth_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "POST /api/v2/berths/{berth_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "POST /api/v1/berths/{berth_id}/bookings": {
+  "form": {
+   "guest": "Kim",
+   "nights": 2
+  }
+ },
+ "POST /api/v2/berths/{berth_id}/bookings": {
+  "form": {
+   "guest": "Kim",
+   "nights": 2
+  }
+ },
+ "GET /api/v1/berths/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "GET /api/v2/berths/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "PATCH /sloops/{id}": {
+  "json": {
+   "name": "Ada"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "PATCH /ketches/{id}": {
+  "json": {
+   "name": "Ada"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "POST /sloops/": {
+  "json": {
+   "name": "Ada"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "POST /ketches/": {
+  "json": {
+   "name": "Ada"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "GET /admin/users/audit/log": {
+  "query": {
+   "page": 2
+  }
+ },
+ "GET /crew/search": {
+  "query": {
+   "name": "Kim",
+   "skill": "knots"
+  }
+ },
+ "POST /charts/{chart_id}/notes": {
+  "json": {
+   "text": "shoal",
+   "tags": [
+    "depth"
+   ]
+  },
+  "untyped": [
+   "text",
+   "tags.0"
+  ]
+ },
+ "GET /depth/{metres}": {
+  "path": {
+   "metres": "2.5"
+  }
+ },
+ "GET /permits/{permit_id}": {
+  "path": {
+   "permit_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "GET /zones/{zone}": {
+  "path": {
+   "zone": "north"
+  }
+ },
+ "GET /docks/{dock}/moorings/{numbers}": {
+  "path": {
+   "dock": "a1",
+   "numbers": "1+2"
+  }
+ },
+ "GET /{lang_code}/guide/": {
+  "path": {
+   "lang_code": "en"
+  }
+ },
+ "GET /{lang_code}/guide/chapters/{number}": {
+  "path": {
+   "lang_code": "en"
+  }
+ },
+ "GET /ferries/{origin}-{target}": {
+  "path": {
+   "origin": "x",
+   "target": "y"
+  }
+ },
+ "GET /codes/{code}": {
+  "path": {
+   "code": "abc"
+  }
+ }
+}

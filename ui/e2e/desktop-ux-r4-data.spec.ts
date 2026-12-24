@@ -4,6 +4,8 @@ import { openPage, openApiEditor, expectNoHorizontalOverflow, expectFullyInViewp
 import { mkdirSync } from 'node:fs';
 test.use({serviceWorkers:'block'});
 const shots='/tmp/otto-ux-r4-data-screenshots';
+// A cluster's views are the tabs of its one header.
+const clusterView = (page: Page, name: string) => page.getByRole('tablist', { name: 'Kafka cluster views' }).getByRole('tab', { name });
 // Connection tabs can restore a previous synthetic broker during navigation.
 test.beforeEach(async ({page}) => {
   await page.route('**/brokers/clusters/*/**', r => r.fulfill({json:[]}));
@@ -46,7 +48,7 @@ test('query save ignores repeated keyboard submission while a response is pendin
   });
   await database(page);await page.locator('.qe-edit .cm-content').fill('SELECT 41');
   await queryMenu(page);await page.getByRole('menuitem',{name:/^Save query…/}).click();
-  const name=page.getByPlaceholder('Query name');await name.fill('Only once');
+  const name=page.getByLabel('Query name',{exact:true});await name.fill('Only once');
   await name.press('Enter');await expect.poll(()=>posts).toBe(1);await name.press('Enter');
   await expect(page.locator('.save-bar').getByRole('button',{name:/Saving|Save/,exact:false}).first()).toBeDisabled();
   expect(posts).toBe(1);release();await expect(page.locator('.save-bar')).toBeHidden();
@@ -61,7 +63,7 @@ test('saved query response stays associated with its original connection after s
     sent=true;await held;const row={...r.request().postDataJSON(),id:'saved-original',created_at:'2026-09-26'};saved.push(row);return r.fulfill({json:row});
   });
   const rows=await database(page);await page.locator('.qe-edit .cm-content').fill('SELECT primary_draft');
-  await queryMenu(page);await page.getByRole('menuitem',{name:/^Save query…/}).click();await page.getByPlaceholder('Query name').fill('Primary saved query');
+  await queryMenu(page);await page.getByRole('menuitem',{name:/^Save query…/}).click();await page.getByLabel('Query name',{exact:true}).fill('Primary saved query');
   await page.locator('.save-bar').getByRole('button',{name:'Save',exact:true}).click();await expect.poll(()=>sent).toBe(true);
   await showConnections(page);
   await page.locator('.conn-list .tr-title',{hasText:rows[1].name}).dblclick();
@@ -73,7 +75,9 @@ test('saved query response stays associated with its original connection after s
   await expect(page.locator('.qe-edit .cm-content')).toHaveText('SELECT primary_draft');
   await expect(page.getByRole('tablist',{name:'Query tabs'}).getByRole('tab',{selected:true})).toContainText('Primary saved query');
   await queryMenu(page);
-  await expect(page.getByRole('menuitem',{name:/^Update saved query…/})).toBeVisible();
+  // Only a tab linked to its saved query offers a second copy; ⌘S updates the first.
+  await expect(page.getByRole('menuitem',{name:/^Save as new…/})).toBeVisible();
+  await expect(page.getByRole('menuitem',{name:/^Save query(?!…)/})).toBeEnabled();
 });
 
 for(const variant of [
@@ -128,14 +132,14 @@ async function broker(page:Page) {
   await page.route('**/topics',r=>r.fulfill({json:[{name:'customer-events',internal:false,partition_count:1,replication_factor:1}]}));
   await page.route('**/topics/customer-events/stats',r=>r.fulfill({json:{message_count:1,cleanup_policy:'delete'}}));
   await page.route('**/topics/customer-events',r=>r.fulfill({json:{name:'customer-events',message_count:1,partitions:[{id:0,leader:1,replicas:[1],isr:[1],low:0,high:1,message_count:1}],configs:[]}}));
-  await openPage(page,'brokers');await page.locator('.cluster .cn',{hasText:cluster.name}).click();
+  await page.goto(`/#/brokers/${cluster.id}`);await expect(page.locator('.brokers-page')).toBeVisible({timeout:30_000});
 }
 
 test('Kafka consume validates selectors before reading and produce preserves failed drafts',async({page,isMobile})=>{
   let read:any;let produced:any;let fail=true;
   await page.route('**/topics/customer-events/consume',r=>{read=r.request().postDataJSON();return r.fulfill({json:{messages:[{partition:0,offset:0,timestamp_ms:1790377200000,key:{format:'utf8',text:'customer-1'},value:{format:'json',text:'{"name":"Synthetic customer"}'},headers:[],size_bytes:28},{partition:0,offset:1,timestamp_ms:1790377200001,key:{format:'utf8',text:'customer-2'},value:{format:'json',text:'{"name":"Second synthetic customer"}'},headers:[],size_bytes:35}],partitions:[{partition:0,low:0,high:2}],truncated:false}});});
   await page.route('**/topics/customer-events/produce',r=>{produced=r.request().postDataJSON();return fail?r.fulfill({status:503,json:{code:'upstream',message:'Synthetic broker unavailable'}}):r.fulfill({json:{partition:0,offset:1}});});
-  await broker(page);await page.locator('.tabs button',{hasText:'Topics'}).click();await page.getByText('customer-events',{exact:true}).click();
+  await broker(page);await clusterView(page,'Topics').click();await page.getByText('customer-events',{exact:true}).click();
   const peek=page.getByRole('button',{name:'Peek',exact:true});
   await page.getByLabel('Start position').selectOption('timestamp');await expect(peek).toBeDisabled();
   await page.getByLabel('Start time').fill('2026-09-26T10:00');await expect(peek).toBeEnabled();
@@ -155,7 +159,9 @@ test('Kafka consume validates selectors before reading and produce preserves fai
   await rows.nth(1).locator('.pos-bar-wrap').click();await expect(page.locator('.msg-detail')).toContainText('Second synthetic customer');
   await rows.nth(0).locator('td').first().click({button:'right'});
   await expect(page.getByRole('button',{name:'Inspect partition 0 offset 1',exact:true})).toHaveAttribute('aria-pressed','true');
+  await expect(page.getByRole('menu')).toBeVisible();
   await page.keyboard.press('Escape'); // close the row menu before dragging across the key
+  await expect(page.getByRole('menu')).toHaveCount(0);
   if (!isMobile) {
     const key=await rows.nth(0).locator('.key').boundingBox();expect(key).not.toBeNull();
     await page.mouse.move(key!.x+3,key!.y+key!.height/2);await page.mouse.down();
@@ -171,7 +177,7 @@ test('Kafka consume validates selectors before reading and produce preserves fai
   await expect(secondInspect).toHaveAttribute('aria-pressed','true');
   mkdirSync(shots,{recursive:true});await page.screenshot({animations:'disabled',path:`${shots}/kafka-consume.png`});
   await page.locator('.subtabs').getByRole('tab',{name:'Produce',exact:true}).click();
-  await page.getByLabel('Key (optional)',{exact:true}).fill('customer-2');await page.getByLabel('Value',{exact:true}).fill('{"name":"Second fixture"}');
+  await page.getByRole('group',{name:'Key mode'}).getByRole('button',{name:'Value',exact:true}).click();await page.getByLabel('Key',{exact:true}).fill('customer-2');await page.getByLabel('Value',{exact:true}).fill('{"name":"Second fixture"}');
   await page.getByRole('button',{name:'Produce message',exact:true}).click();await expect(page.getByRole('tabpanel',{name:'Produce'}).getByText('Synthetic broker unavailable',{exact:true})).toBeVisible();
   await expect(page.getByLabel('Value',{exact:true})).toHaveValue('{"name":"Second fixture"}');
   fail=false;await page.getByRole('button',{name:'Produce message',exact:true}).click();await expect(page.getByLabel('Value',{exact:true})).toHaveValue('');
@@ -184,9 +190,12 @@ test('Kafka masked live tail keeps masking incremental reads and labels mixed re
     const req=r.request().postDataJSON();reads.push(req);const offset=reads.length-1;
     return r.fulfill({json:{messages:[{partition:0,offset,timestamp_ms:1790377200000,key:{format:'utf8',text:`event-${offset}`},value:{format:'utf8',text:req.mask?'[MASKED]':'Synthetic unmasked value'},headers:[],size_bytes:16}],partitions:[{partition:0,low:0,high:offset+1}],truncated:false,masked:req.mask===true}});
   });
-  await broker(page);await page.locator('.tabs button',{hasText:'Topics'}).click();await page.getByText('customer-events',{exact:true}).click();
+  await broker(page);await clusterView(page,'Topics').click();await page.getByText('customer-events',{exact:true}).click();
   await page.clock.install();
-  await page.getByRole('checkbox',{name:'Mask',exact:true}).check();await page.getByRole('checkbox',{name:'Live',exact:true}).check();
+  // Opening a topic reads it, and so does switching the mask; the live tail starts after those.
+  await page.getByRole('checkbox',{name:'Mask',exact:true}).check();
+  await expect(page.locator('.masked-note')).toBeVisible();expect(reads.at(-1).mask).toBe(true);reads.length=0;
+  await page.getByRole('checkbox',{name:'Live',exact:true}).check();
   await expect(page.locator('.msg-list tbody tr')).toHaveCount(1);expect(reads[0].mask).toBe(true);
   await expect(page.locator('.masked-note')).toBeVisible();
   await page.clock.fastForward(60_000);await expect(page.locator('.msg-list tbody tr')).toHaveCount(2);
@@ -240,16 +249,16 @@ test('API gRPC reflection and invocation recovers after a failed call',async({pa
 test('Kafka schema tablet gives versions usable width and supports keyboard navigation',async({page})=>{
   await page.setViewportSize({width:834,height:1112});await page.addInitScript(()=>{localStorage.setItem('otto_theme','warm');localStorage.setItem('otto_scheme','dark');localStorage.setItem('otto_direction','rtl');});
   const schema=JSON.stringify({type:'record',name:'CustomerEvent',fields:[{name:'customer_identifier',type:'string'}]});
-  await page.route('**/schema-registry/subjects',r=>r.fulfill({json:[{subject:'customer-reporting-events-value',id:1,version:2,schema_type:'AVRO',schema}]}));
+  await page.route(/\/schema-registry\/subjects\?/,r=>r.fulfill({json:{total:1,items:[{subject:'customer-reporting-events-value',id:1,version:2,schema_type:'AVRO'}]}}));
   let fail=true;
   await page.route('**/schema-registry/subjects/*/versions',r=>fail?r.fulfill({status:503,json:{code:'upstream',message:'Synthetic versions unavailable'}}):r.fulfill({json:[{version:1,id:1,schema_type:'AVRO',schema:'{"type":"record","name":"CustomerEvent","fields":[]}'},{version:2,id:2,schema_type:'AVRO',schema}]}));
   // The list carries version numbers only; each compared body is its own detail fetch.
   const bodies:Record<string,string>={'1':'{"type":"record","name":"CustomerEvent","fields":[]}','2':schema};
-  await page.route('**/schema-registry/subjects/*/versions/*',r=>{const v=r.request().url().split('/').pop()!;return r.fulfill({json:{subject:'customer-reporting-events-value',version:Number(v),id:Number(v),schema_type:'AVRO',schema:bodies[v]}});});
+  await page.route('**/schema-registry/subjects/*/versions/*',r=>{const last=r.request().url().split('/').pop()!,v=last==='latest'?'2':last;return r.fulfill({json:{subject:'customer-reporting-events-value',version:Number(v),id:Number(v),schema_type:'AVRO',schema:bodies[v]}});});
   let checked:any;await page.route('**/schema-registry/subjects/*/compatibility',r=>{checked=r.request().postDataJSON();return r.fulfill({json:{compatible:true,messages:[]}});});
-  await broker(page);await page.locator('.tabs button',{hasText:'Schema Registry'}).click();
-  // A tablet beside the cluster list has no room for both lists: the subjects are the page, a subject is pushed.
-  await page.locator('.srow',{hasText:'customer-reporting-events-value'}).click();await expect(page.getByRole('button',{name:'Back to Subjects',exact:true})).toBeVisible();
+  await broker(page);await clusterView(page,'Schema Registry').click();
+  // Clusters are listed in Connections, not beside the subjects: a subject opens next to its list.
+  await page.locator('.srow',{hasText:'customer-reporting-events-value'}).click();await expect(page.locator('.srow',{hasText:'customer-reporting-events-value'})).toBeVisible();
   await expect(page.locator('.schema .view .payload')).toContainText('customer_identifier');
   mkdirSync(shots,{recursive:true});await page.screenshot({animations:'disabled',path:`${shots}/schema-tablet.png`});
   const width=await page.locator('.schema .view').evaluate(el=>el.getBoundingClientRect().width);expect(width).toBeGreaterThan(300);

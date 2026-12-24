@@ -13,7 +13,7 @@ async function prepare(page: Page, workspace: string) {
   }, workspace);
 }
 
-test('B10/E7: failed work updates prevent All quiet, show inline Retry, and recover without mutating tasks', async ({ page }) => {
+test('B10/E7: failed work updates are said on the line, show inline Retry, and recover without mutating tasks', async ({ page }) => {
   const { ctx, base } = await apiCtx();
   const wsId = await seedWorkspace(ctx, base, 'Home Freshness');
   await ctx.dispose();
@@ -40,10 +40,10 @@ test('B10/E7: failed work updates prevent All quiet, show inline Retry, and reco
   });
 
   await page.goto('/#/home');
-  // Must NOT claim "All quiet" while notifications failed
+  // The line must say that notifications failed
   await expect(page.locator('.today .line')).toContainText('Some sources unavailable');
   await expect(page.locator('.today .line')).not.toContainText('All quiet');
-  const updates = page.getByRole('region', { name: 'Work updates (0)' });
+  const updates = page.getByRole('region', { name: 'Updates (0)' });
   await expect(updates).toBeVisible();
   await taskEvidence(page, 'b10e7-stale-updates', true);
 
@@ -56,12 +56,12 @@ test('B10/E7: failed work updates prevent All quiet, show inline Retry, and reco
   // Retry recovers and shows the real work update
   failNotices = false;
   await retryBtn.click();
-  await expect(page.getByRole('region', { name: 'Work updates (1)' })).toContainText('Nightly build failed');
-  await expect(page.locator('.today .line')).toContainText('1 work update');
+  await expect(page.getByRole('region', { name: 'Updates (1)' })).toContainText('Nightly build failed');
+  await expect(page.locator('.today .line')).not.toContainText('Some sources unavailable');
   await expectNoHorizontalOverflow(page);
 });
 
-test('B10/E7 integrated: Home Recent, Needs you, Work updates, Morning briefing and Work timeline share state and preserve layout + default route', async ({ page }) => {
+test('B10/E7 integrated: Home Recent, Needs you, Updates, Catch up and Timeline share state and preserve layout + default route', async ({ page }) => {
   const { ctx, base } = await apiCtx();
   const wsId = await seedWorkspace(ctx, base, 'Home Integrated');
   const user = (await (await ctx.get(base + '/api/v1/auth/me')).json()).user.id as string;
@@ -114,14 +114,15 @@ test('B10/E7 integrated: Home Recent, Needs you, Work updates, Morning briefing 
   await page.goto('/');
   await expect(page).not.toHaveURL(/#\/home/);
 
-  // Home preserves custom Operations space, deduplicates approval across Home + Briefing, and shows Recent + Work updates
+  // Home preserves custom Operations space, deduplicates approval across Home + Catch up, and shows Recent + Updates
   await page.goto('/#/home');
   await expect(page.getByRole('tab', { name: 'Operations' })).toBeVisible();
   await expect(page.getByTestId('home-row-approval:ap-int')).toHaveCount(1);
-  await expect(page.getByRole('region', { name: 'Work updates (1)' })).toContainText('Staging deploy blocked');
+  await expect(page.locator('.today .hello')).toHaveText('1 thing needs you');
+  await expect(page.getByRole('region', { name: 'Updates (1)' })).toContainText('Staging deploy blocked');
   await expect(page.locator('[data-card="recent"]')).toContainText('Continue Release check');
 
-  // Open Morning briefing and snooze the approval -> clears from BOTH Briefing and Home Needs you, appears once in Snoozed
+  // Open Catch up and snooze the approval -> clears from BOTH Briefing and Home Needs you, appears once in Snoozed
   await page.getByTestId('home-briefing-toggle').click();
   const briefing = page.getByTestId('morning-briefing');
   await expect(briefing.locator('[data-briefing-item="approval:ap-int"]')).toHaveCount(1);
@@ -129,6 +130,8 @@ test('B10/E7 integrated: Home Recent, Needs you, Work updates, Morning briefing 
   await briefing.getByRole('button', { name: 'Snooze Approve prod migration for 15 minutes' }).click();
   await expect(briefing.locator('[data-briefing-item="approval:ap-int"]')).toHaveCount(0);
   await expect(page.getByTestId('home-row-approval:ap-int')).toHaveCount(0);
+  await page.getByTestId('home-now-tab').click();
+  await expect(page.locator('.today .hello')).toHaveText('Nothing needs you');
   await expect(page.getByText('Snoozed (1)', { exact: true })).toBeVisible();
 
   // Custom dashboard layout stayed completely untouched

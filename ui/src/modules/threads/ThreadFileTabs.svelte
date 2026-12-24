@@ -435,6 +435,6 @@
   @media (pointer: coarse) {
     .tf-strip > button, .tf-mode > button { min-inline-size: var(--hit-min); min-block-size: var(--hit-min); }
   }
-  .tf-strip > button[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); }
+  .tf-strip > button[aria-pressed="true"] { color: var(--text); background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .tf-limit { font-size: var(--fs-s); color: var(--text-dim); padding: 6px 10px; }
 </style>

@@ -1,7 +1,7 @@
 <script lang="ts">
   // Phone (or one on its side), a session pushed from the list (`#/agents/<id>`):
   // the pane header is the page's ONE header row (design.md §7.1) — no shell
-  // bar above it. `lead` is the standard ‹ Sessions (pageNav.back, from the
+  // bar above it. `lead` is the standard ‹ Agents (pageNav.back, from the
   // page's ListDetail); `trail` claims the row (the shell bar steps aside)
   // and ends it with the Side panel button; `below` is the agent-driving
   // strip a PageHeader would carry under its row. Nothing on desktop / tablet.

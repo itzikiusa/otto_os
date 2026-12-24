@@ -23,7 +23,7 @@ function pane() {
     measuredGrid: {...term}, preferredGrid: {...term}, resizeSendTimer: null, resizeForcePending: false, confirmGrid: null,
     gridSync: {settle() {}}, mirroring: () => false, MIN_FIT_COLS: 80, effFontSize: 13,
     fit: {proposeDimensions: () => ({cols: 80, rows: Math.floor(container.clientHeight / 16.5)})},
-    stabilizeAutoFontSize: () => 13, fittedFontSize: 13, onfontfit: null,
+    stabilizeAutoFontSize: () => 13, fittedFontSize: 13, onfontfit: null, maxFont: Infinity,
     measureTerminalGrid: (_t: unknown, _c: unknown, dims: unknown) => dims,
     applyGrid(g: typeof term) {
       if (term.rows !== g.rows) { reflows.push(g.rows); p.localReflowed = true; }

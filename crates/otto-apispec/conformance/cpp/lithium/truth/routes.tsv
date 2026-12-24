@@ -1,0 +1,16 @@
+GET	/
+GET	/api/pots
+POST	/api/pots/new
+GET	/api/pots/{id}
+PUT	/api/pots/{id}/glaze
+POST	/api/search
+ANY	/ping
+GET	/files/{path...}
+GET	/assets/{path...}	static
+GET	/staff/rota
+POST	/staff/people/{name}
+GET	/kilns/{from}/to/{to}
+GET	/old
+GET	/sides/east
+GET	/sides/west
+POST	/from-env/hook

@@ -2,14 +2,14 @@
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural'; import { INT_FMT } from '../../lib/dateFmt';
   import { pullToRefresh } from '../../lib/pullToRefresh';
-  // The working tree, shared by History, Threads and the Git side panel.
+  // The working tree, shared by Changes, Threads and the Git side panel.
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { onDestroy, tick, untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import { api, isAbortError } from '../../lib/api/client';
   import { gitApi } from '../../lib/api/git';
   import type {
-    CommitConfig, CommitInfo, DiffResp, DiscardReq, DraftCommitMessageResp, FileChange, HeadRemotesResp, RepoStatusResp, StageHunkResp,
+    CommitConfig, CommitInfo, DiffResp, DiscardReq, DraftCommitMessageResp, FileChange, HeadRemotesResp, Hunk, RepoStatusResp, StageHunkReq, StageHunkResp,
   } from '../../lib/api/types';
   import { amendPublishedAt } from './refTracking';
   import { wipDiffUrl, wipFileLoader } from './wip/wipDiffUrl';
@@ -24,16 +24,17 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { lsGet, lsSet } from '../../lib/storage';
-  import ChangedFileFilter from './wip/ChangedFileFilter.svelte';
+  import WipHead from './wip/WipHead.svelte';
+  import WipPlainList from './wip/WipPlainList.svelte';
   import WipSection from './wip/WipSection.svelte';
   import WipComposer from './wip/WipComposer.svelte';
   import { wipRowNav } from './wip/wipRowNav';
-  import { wipLineCounts } from './wip/wipLineCounts.svelte';
+  import { leavePartOut } from './wip/leavePartOut'; import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, bucketChanges, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, splitCommitMessage, treeRows, wipCountInputs, wipTarget,
-    type LineCounts, type Row, type TFolder, type WipSection as Section,
+    AUTO_COLLAPSE_FILES, PLAIN_MAX, bucketChanges, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, plainRows, splitCommitMessage, sumLines, treeRows, wipCountInputs, wipTarget,
+    type LineCounts, type PlainRow, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
-  import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
+  import { openWipFileMenu, openWipFolderMenu, wipFileActions } from './wip/wipMenus';
   import WipReviewBar from './wip/WipReviewBar.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -53,7 +54,7 @@
     /** The repo has a remote: an unpublished branch can still "Commit and
      *  push" (publish). Unknown/false → only a branch with an upstream does. */
     remote?: boolean;
-    /** Open the first file's diff on mount (History on a desktop, wide
+    /** Open the first file's diff on mount (Changes on a desktop, wide
      *  enough to show it beside the list). */
     selectFirst?: boolean;
     /** Every change counts as included while nothing is staged — without
@@ -305,6 +306,9 @@
     if (r.backup_stash) toasts.info('Backup kept in Recovery', r.backup_stash.slice(0, 8));
   }
 
+  /** While all changes are only virtually included, hunks are left out through wip/leavePartOut.ts. */
+  const leaveOut = (req: StageHunkReq, hunk: Hunk) => leavePartOut(repoId, inStaged.map((c) => c.path), status.changes, req, hunk).then((r) => { stagedView = true; return r; });
+
   // Agent UI control (lib/uiCommands/git.ts): a pending WIP request for this
   // repo selects a file's diff and/or prefills the composer — so the user sees
   // what the agent is looking at, and the message it is about to commit.
@@ -342,8 +346,8 @@
   let panelEl = $state<HTMLDivElement | null>(null);
   let announcement = $state('');
   const diffId = `wp-diff-${Math.random().toString(36).slice(2, 10)}`;
-  const rowsOf = (section: Section): Row[] =>
-    section === 'unstaged' ? unstagedRows : section === 'untracked' ? untrackedRows : stagedRows;
+  const rowsOf = (section: Section): { key: string }[] =>
+    plain ? plainList.map((r) => ({ key: `f:${r.file.change.path}` })) : section === 'unstaged' ? unstagedRows : section === 'untracked' ? untrackedRows : stagedRows;
   const indexOf = (origin: Origin | undefined): number =>
     origin ? Math.max(0, rowsOf(origin.section).findIndex((r) => r.key === origin.key)) : -1;
 
@@ -353,6 +357,8 @@
     announcement = message;
     if (!origin) return;
     const rows = rowsOf(origin.section);
+    // A plain row stays where it is, and so does the focus in it.
+    if (plain && rows.some((r) => r.key === origin.key) && document.activeElement?.closest('.wp-plain')) return;
     // An emptied Untracked section unmounts: fall back to the Staged header.
     const head =
       panelEl?.querySelector<HTMLElement>(`[data-wp-head="${origin.section}"]`) ??
@@ -361,8 +367,8 @@
       head?.focus();
       return;
     }
-    const key = rows[Math.min(before, rows.length - 1)].key;
-    const list = panelEl?.querySelector(`.wp-rows[data-section="${origin.section}"]`);
+    const key = plain && rows.some((r) => r.key === origin.key) ? origin.key : rows[Math.min(before, rows.length - 1)].key;
+    const list = panelEl?.querySelector(plain ? '.wp-plain' : `.wp-rows[data-section="${origin.section}"]`);
     const boxes = Array.from(list?.querySelectorAll<HTMLInputElement>('input[type="checkbox"][data-row-key]') ?? []);
     (boxes.find((b) => b.dataset.rowKey === key) ?? boxes.at(-1) ?? head)?.focus();
   }
@@ -473,14 +479,14 @@
     }
   }
 
-  function fileMenu(e: MouseEvent, c: FileChange, section: Section): void {
-    openWipFileMenu(e, c, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec), repoId);
+  function fileMenu(e: MouseEvent, c: FileChange, section: Section, mixed = false): void {
+    openWipFileMenu(e, c, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec), repoId, mixed);
   }
   function folderMenu(e: MouseEvent, node: TFolder, section: Section): void {
     openWipFolderMenu(e, node, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec));
   }
 
-  // ── Rows: the folder tree (default, ordered by folder) or a flat list ─────────────────────
+  // ── Rows: a plain list, or for a large change the folder tree or a flat list ───────
   // The view is a per-viewer convenience (lib/storage swallows a blocked
   // localStorage). Folders fold by "section:path" so the same folder can fold
   // independently per section; one never toggled auto-collapses past
@@ -490,8 +496,15 @@
   // On a short phone, two ancestor folders can fill the visible list.
   // Preserve an explicit grouping preference through rotation.
   let chosenView = $state(lsGet(VIEW_KEY));
-  const treeView = $derived(chosenView ? chosenView === 'tree' : !viewport.isShort);
+  const plain = $derived(chosenView !== 'tree' && !reviewing && status.changes.length + hiddenUntracked <= PLAIN_MAX);
+  const plainList = $derived(plain ? plainRows(vStaged, vUnstaged, vUntracked) : []);
+  const treeView = $derived(!plain && (chosenView ? chosenView === 'tree' : !viewport.isShort));
   const folders = $derived(changeBuckets.folders);
+  /** The list's bulk actions, in the commit card's ⋯. */
+  const fileActions = () => wipFileActions({
+    staged: vStaged, unstaged: vUnstaged, untracked: vUntracked, filtered: !!filter.trim(), treeView, folders, toggleView,
+    stage: (paths, stage) => void stagePaths(paths, stage), discard: (paths, label, section) => void discardPaths(paths, label, section),
+  });
   function toggleView(): void {
     chosenView = treeView ? 'list' : 'tree';
     lsSet(VIEW_KEY, chosenView);
@@ -547,17 +560,17 @@
    *  the side the diff shows. */
   const isSelected = (section: Section) => (path: string): boolean =>
     selectedPath === path && (!partial.has(path) || (section === 'staged') === stagedView);
-  /** A partially staged path is in both lists: open the side clicked. A
-   *  second click on the open row closes the diff. */
-  function selectFile(path: string, section: Section): void {
-    const same = isSelected(section)(path);
-    stagedView = section === 'staged';
+  const plainSelected = (r: PlainRow): boolean => (r.mixed ? selectedPath === r.file.change.path : isSelected(r.section)(r.file.change.path));
+  /** A partially staged path is in both lists: open the side clicked. A second click closes the diff. */
+  function selectFile(path: string, section: Section, same = isSelected(section)(path)): void {
+    stagedView = section === 'staged'; selfOpened = null;
     selectedPath = same ? null : path;
     // Narrow (the diff stacked under the list): bring the opened diff into view.
     if (selectedPath !== null) void tick().then(() => panelEl?.querySelector('.wp-diff')?.scrollIntoView({ block: 'nearest' }));
   }
 
   const counts = wipLineCounts(() => wipCountInputs(repoId, unstaged, staged, git.liveRev[repoId], status.branch, status.ahead, indexRev + (git.indexRev[repoId] ?? 0), untracked, !includeAll));
+  const includedCounts = $derived(virtualAll ? counts.unstaged : counts.staged);
   const totals = $derived(includeAll || conflicted.length || hiddenUntracked ? null : counts.totals);
 
   const rowNav = wipRowNav(() => selectedPath !== null, (section, path) => {
@@ -635,7 +648,7 @@
           ? 'Write a summary to commit'
           : '',
   );
-  /** ⌘/Ctrl+Enter follows the primary button. Plain Enter keeps its usual meaning. */
+  /** ⌘/Ctrl+Enter pushes too when there is somewhere to push, as its hint says. Plain Enter keeps its usual meaning. */
   function commitKey(e: KeyboardEvent): void {
     if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.isComposing) return;
     e.preventDefault();
@@ -646,8 +659,10 @@
   }));
   const pushTo = $derived(formatPushTargetLabel(preview.target, status.branch, status.upstream, false));
 
-  // History opens the WIP panel on the first file's diff (once per mount).
-  let firstPicked = false;
+  // Changes opens on the first file's diff (once per mount). On a phone a diff is a page
+  // of its own: one that opened by itself gives way to the files when the window narrows.
+  let firstPicked = false, selfOpened: string | null = null;
+  $effect(() => { if (viewport.navDrawer && untrack(() => !reviewing && selectedPath === selfOpened)) selectedPath = null; });
   $effect(() => {
     if (firstPicked) return;
     if (reviewFirst && remaining.length && !conflicted.length) {
@@ -656,18 +671,17 @@
       return;
     }
     if (!selectFirst) return;
-    const first = inStaged[0] ?? inUnstaged[0] ?? inUntracked[0];
+    const row = plainList[0], first = row?.file.change ?? inStaged[0] ?? inUnstaged[0] ?? inUntracked[0];
     if (!first) return;
     firstPicked = true;
     untrack(() => {
-      if (selectedPath === null) selectFile(first.path, inStaged[0] ? 'staged' : first.kind === 'untracked' ? 'untracked' : 'unstaged');
+      if (selectedPath === null) { selectFile(first.path, row?.section ?? (inStaged[0] ? 'staged' : first.kind === 'untracked' ? 'untracked' : 'unstaged')); selfOpened = selectedPath; }
     });
   });
 
   // The agent drafts the message ONLY when the person asks ("Draft with
   // agent"): never on open, on a change to the included files, or on a
   // timer — each draft is an agent turn that spends the person's tokens.
-  // Leaving every file out ends the draft: there is nothing left for it to describe.
   $effect(() => {
     if (drafting && inStaged.length === 0) untrack(stopDraft);
   });
@@ -833,34 +847,9 @@
 
 <div class="wip-panel" class:reading={(viewport.navDrawer || reviewing) && selectedPath !== null} bind:this={panelEl}>
   <div class="sr-only" role="status" aria-live="polite">{announcement}</div>
-  <!-- The Changes badge counts the files and the Included header carries the
-       +/− totals; the row holds only what it can do here (never a lone icon). -->
-  {#if !includeAll || inUnstaged.length + inUntracked.length > 0 || folders > 1 || onclose || showFilter}
-  <div class="wp-head">
-    {#if !includeAll}<span class="wp-count">{plural(status.changes.length + hiddenUntracked, 'file')} changed</span>{/if}
-    {#if totals?.incomplete}
-      <span class="wp-count">Incomplete line count</span>
-    {:else if totals}
-      <span class="wp-totals" title="{INT_FMT.format(totals.added)} lines added, {INT_FMT.format(totals.deleted)} deleted">
-        <span class="wp-add">+{INT_FMT.format(totals.added)}</span>
-        <span class="wp-del">−{INT_FMT.format(totals.deleted)}</span>
-      </span>
-    {/if}
-    {#if showFilter}<ChangedFileFilter bind:filter hiddenIncluded={inStaged.length - vStaged.length} />{/if}
-    <span class="grow"></span>
-    {#if inUnstaged.length + inUntracked.length > 0}
-      <button
-        type="button"
-        class="btn ghost small wp-stage-all" disabled={committing || staging || !(vUnstaged.length + vUntracked.length)}
-        title={filter.trim() ? 'Include only the matching changed and new files' : 'Include every changed and new file in the commit'}
-        onclick={() => void stagePaths([...vUnstaged, ...vUntracked].map((c) => c.path), true)}
-      >{filter.trim() ? 'Include shown' : 'Include all'}</button>
-    {/if}
-    <!-- Grouping helps only when the changes span folders. -->
-    {#if folders > 1}<button type="button" class="btn ghost small wp-view-btn" aria-pressed={treeView} onclick={toggleView} title={treeView ? 'Show the files as one list' : 'Group the files by folder'}>By folder</button>{/if}
-    {#if onclose}<button class="icon-btn wp-close" onclick={onclose} title="Close the changes panel" aria-label="Close the changes panel"><Icon name="x" size={14} /></button>{/if}
-  </div>
-  {/if}
+  <WipHead bind:filter {showFilter} hiddenIncluded={inStaged.length - vStaged.length} total={includeAll ? undefined : status.changes.length + hiddenUntracked} {totals}
+    {plain} open={inUnstaged.length + inUntracked.length} shown={vUnstaged.length + vUntracked.length} locked={committing || staging}
+    oninclude={() => void stagePaths([...vUnstaged, ...vUntracked].map((c) => c.path), true)} {folders} {treeView} ontoggleview={toggleView} {onclose} />
 
   {#if reviewing && !selectedPath}
     <WipReviewBar count={remaining.length} onready={finishReview} onnext={() => nextChange()} />
@@ -873,8 +862,16 @@
 
       <!-- Checked = in the commit (staged); uncheck to leave a file out. -->
       {#snippet included()}
-        {@render section('staged', 'Included', vStaged, stagedRows, stagedWin, filter.trim() ? 'No matching files.' : 'Nothing included yet — check a file below.', virtualAll ? counts.unstaged : counts.staged)}
+        {@render section('staged', 'Included', vStaged, stagedRows, stagedWin, filter.trim() ? 'No matching files.' : 'Nothing included yet — check a file below.', includedCounts)}
       {/snippet}
+      {#if plain}
+        <WipPlainList rows={plainList} selected={plainSelected} {partial} counts={{ staged: includedCounts, unstaged: counts.unstaged, untracked: counts.untracked }}
+          {diffId} {busy} locked={committing || hunkBusy} {waiting} large={status.large_files}
+          onstage={(paths, stage, r) => void stagePaths(paths, stage, { section: r.section, key: `f:${r.file.change.path}` })}
+          ondiscard={(r) => void discardPaths([r.file.change.path], r.file.change.path, r.section, { section: r.section, key: `f:${r.file.change.path}` })}
+          onselect={(r) => selectFile(r.file.change.path, r.section, plainSelected(r))} onmenu={(e, c, r) => fileMenu(e, c, r.section, r.mixed)} />
+        {#if !plainList.length && !conflicted.length}<p class="wp-none">{filter.trim() ? 'No matching files.' : 'No changes.'}</p>{/if}
+      {:else}
       {#if !reviewing && (!filter.trim() || vStaged.length || !matches)}{@render included()}{/if}
       {#if vUnstaged.length > 0}
         {@render section('unstaged', 'Not included', vUnstaged, unstagedRows, unstagedWin, filter.trim() ? 'No matching files.' : 'Everything is included.', counts.unstaged)}
@@ -883,6 +880,7 @@
         {@render section('untracked', 'New files, not included', vUntracked, untrackedRows, untrackedWin, filter.trim() ? 'No matching files.' : 'No new files shown.', counts.untracked)}
       {/if}
       {#if reviewing}{@render included()}{/if}
+      {/if}
     </div>
 
     <!-- Sibling scroll regions keep the diff reachable on long changesets. -->
@@ -893,7 +891,7 @@
           count: remaining.length, onnext: () => nextChange(), onready: finishReview,
           oninclude: selTarget !== 'staged' && !staging && !conflicted.length ? () => void stagePaths([path], true) : undefined,
         } : undefined} id={diffId} both={partial.has(path)} bind:stagedView {diff} loading={diffLoading} error={diffError} refreshError={diffRefreshError} {repoId}
-          loadFile={loadWipFile} wip={selTarget === 'working' || virtualAll || diffRefreshError || diffLoading || committing || staging ? undefined : { target: selTarget, onapplied, onbusy: (v: boolean) => (hunkBusy = v) }}
+          loadFile={loadWipFile} wip={selTarget === 'working' || diffRefreshError || diffLoading || committing || staging ? undefined : { target: virtualAll ? 'staged' : selTarget, apply: virtualAll ? leaveOut : undefined, onapplied, onbusy: (v: boolean) => (hunkBusy = v) }}
           onretry={() => { diffRefreshError = null; diffRetry++; }} onclose={() => (selectedPath = null)} onpickhunks={virtualAll && selTarget !== 'working' ? () => (materialized = true) : undefined} />
       {/snippet}</LazyMount>
     {/if}
@@ -905,7 +903,8 @@
     <WipComposer bind:this={composer} {reviewFirst} ontogglereview={toggleReview} {otherDraft} reading={selectedPath !== null}
       bind:subject bind:body bind:amend bind:signOn
       {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
-      {committing} {staging} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} staleDestination={preview.stale} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
+      {committing} {staging} {canCommit} {commitHint} stagedCount={inStaged.length} partly={partial.size} totalCount={status.changes.length + hiddenUntracked} {fileActions}
+      lines={plain && includeAll && includedCounts ? sumLines(inStaged.map((c) => c.path), includedCounts) : null} {pushTo} staleDestination={preview.stale} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
       onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
       onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
     />
@@ -914,49 +913,22 @@
 
 <style>
   .wip-panel {
+    --wp-list: clamp(300px, 26%, 360px);
     container: wip / inline-size;
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
     min-height: 0;
-    background: var(--surface);
+    background: var(--bg);
   }
-  .wp-head {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 4px 8px;
-    min-height: 40px;
-    padding-block: 4px;
-    padding-inline: 14px 8px;
-    border-block-end: 1px solid var(--border);
-    flex-shrink: 0;
-    min-width: 0;
-  }
-  .wp-count { font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
-  .wp-totals {
-    display: inline-flex; gap: 4px; white-space: nowrap;
-    font-family: var(--font-mono); font-size: var(--fs-xs); font-variant-numeric: tabular-nums;
-  }
-  .wp-add { color: var(--success); }
-  .wp-del { color: var(--danger); }
-  .wp-stage-all { flex-shrink: 0; }
-  .wp-view-btn[aria-pressed='true'] {
-    color: var(--accent-text);
-    background: var(--accent-soft);
-  }
-  /* .icon-btn; only placement is local. */
-  .wp-close { flex-shrink: 0; }
-  .grow { flex: 1; }
-
   /* A phone cannot stack three scroll regions. Keep the files and draft
      mounted behind the reader, preserving the list position on return. */
-  .reading { position: relative; }
-  .wip-panel:has(:global(.wp-composer.editor-only)) :is(.wp-head, .wp-body) { display: none; }
-  .reading:has(:global(.wp-diff)) :is(.wp-head, .wp-scroll, :global(.wp-composer)) { visibility: hidden; }
+  .wip-panel:has(:global(.wp-composer.editor-only)) :is(:global(.wp-head), .wp-body) { display: none; }
+  .reading:has(:global(.wp-diff)) :is(:global(.wp-head), .wp-scroll, :global(.wp-composer)) { visibility: hidden; }
   .reading .wp-body.has-diff { display: flex; }
   .reading .wp-body.has-diff .wp-scroll { flex: 1; max-height: none; }
-  .reading .wp-body.has-diff :global(.wp-diff) { position: absolute; inset: 0; background: var(--surface); }
+  .reading .wp-body.has-diff :global(.wp-diff) { position: absolute; inset: 0; background: var(--bg); }
   .wp-body {
     flex: 1;
     min-height: 0;
@@ -972,30 +944,19 @@
   /* With a diff open the list yields (capped, still scrollable) and the diff keeps half the body (the composer squeezed it to a header); the body scrolls. */
   .wp-body.has-diff .wp-scroll { flex: 0 1 auto; max-height: 45%; }
   .wp-body.has-diff { overflow-y: auto; overscroll-behavior: contain; } .wp-body.has-diff :global(.wp-diff) { min-height: 50%; }
+  /* Wide: files and message in one column, the diff full height beside them. */
   @container wip (min-width: 760px) {
-    .wp-body.has-diff {
-      display: grid;
-      grid-template-columns: minmax(260px, 30%) minmax(0, 1fr);
-      grid-template-rows: minmax(0, 1fr);
-      grid-template-areas: 'list diff';
-    }
-    .wp-body.has-diff .wp-scroll {
-      grid-area: list;
-      max-height: none;
-    }
-    .wp-body.has-diff :global(.wp-diff) {
-      grid-area: diff;
+    .wip-panel:not(.reading):has(.wp-body.has-diff) > :is(:global(.wp-head), .wp-body, :global(.wp-composer)) { inline-size: var(--wp-list); }
+    .wip-panel:not(.reading) .wp-body.has-diff .wp-scroll { flex: 1; max-height: none; }
+    .wip-panel:not(.reading) .wp-body.has-diff :global(.wp-diff) {
+      position: absolute;
+      inset-block: 0;
+      inset-inline: var(--wp-list) 0;
       border-block-start: none;
       border-inline-start: 1px solid var(--border);
     }
   }
-  @container wip (max-width: 420px) {
-    .wp-totals {
-      display: none;
-    }
-  }
-
-
+  .wp-none { margin: 0; padding: 8px 16px; font-size: var(--fs-s); color: var(--text-dim); }
   .wp-untracked-cap {
     display: flex;
     align-items: flex-start;
@@ -1009,9 +970,4 @@
     line-height: 1.4;
   }
   .wp-untracked-cap code { font-size: var(--fs-xs); }
-
-  @media (pointer: coarse) {
-    .wp-head { padding-block: 0; }
-    .wp-view-btn, .wp-stage-all { min-block-size: 44px; }
-  }
 </style>

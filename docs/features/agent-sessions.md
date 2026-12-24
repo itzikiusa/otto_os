@@ -27,7 +27,7 @@ process the daemon owns. Two kinds exist (`SessionKind`):
   the same PTY, terminal-WS, lifecycle, suspend, and trail machinery described
   here. See [Connections](./connections-ssh-sftp.md).
 
-In **Agents → Sessions → ⋯ → Session overview**, check the open work in
+In **Agents → ⋯ → Session overview…**, check the open work in
 your current scope, including delegated workers. Inbox searches and collapsed
 groups do not hide pending items here. The workspace and Hide threads settings
 still apply. **Needs review** shows sessions that need input or have failed.
@@ -223,7 +223,7 @@ trail, transcripts, shares — works unchanged. What differs:
   tabs, panes, status dots, archive and rename behave as usual; with zero
   workspaces the tab/pane layout is persisted under the `scratch` key
   (`otto_tabs_scratch` / `otto_panes_scratch`) so it survives reloads too. The
-  **tiled grid** stays the current workspace's, though: a scratch session joins
+  **tiled grid** leaves them out, though: a scratch session joins
   it once you open it (it is then an open tab), and with no workspace selected
   the grid is made of them alone.
 - **Handover stays same-workspace.** The daemon rejects cross-workspace
@@ -490,11 +490,23 @@ Return to the bottom and clear the selection to follow output again.
   the current one. Under it, **needs you** and **working** count the listed
   sessions, Telegram and Slack included; press a count to show only those, and
   again to show everything.
-  Each row names its workspace unless it sits under that workspace's heading, and
-  a session without one says **No workspace**. A worker nested under its parent
-  names its workspace when it is not the parent's. While All workspaces is on,
-  every pane header names its workspace too; a very narrow pane has it in the
-  title's tooltip.
+  The list starts with search and its filter menu, which also holds **Select
+  sessions**; the page's ⋯ has the rest (Session overview, Refresh sessions, New
+  session (no workspace), Usage, Add workspace, Removed workspaces, Hide
+  Sessions). On a phone they are in the page header's ⋯.
+  Rows sit under their workspace's heading in both scopes, sessions without one
+  under **No workspace**, last. Where a list has no such headings (grouped by
+  status, or not at all) each row names its workspace. A worker nested under its parent
+  names its workspace when it is not the parent's. Every pane header names its
+  workspace too; a very narrow pane has it in the title's tooltip.
+  A row says what its session is about: what it works on and for how long
+  ("Working: running tests, 3 min"), what it asks ("Needs you: keep the old
+  chip?", "Approval: wants to run git push"), when it finished ("Idle: finished
+  07:08") or where it runs and since when. It says only what the agent
+  reported; Otto keeps no exit code for a turn, so none is shown.
+  Pending approvals of the workspace are counted beside the two counts.
+- **Next that needs you** — The page header counts the sessions that wait for
+  you and says which workspace the next one is in; press it to open that one.
 - **Sidebar order** — Rows keep their place. The default order is newest created
   first in both scopes, so an agent that starts, stops or asks changes its status
   word and never its position, and a worker appears under its parent without
@@ -502,6 +514,7 @@ Return to the bottom and clear the selection to follow output again.
   working, idle, then done, latest activity first), *Manual order*, and *Tokens*.
   With All workspaces on, the menu groups by workspace, status or nothing;
   without workspace headings it also offers *Newest first* and *Recent activity*.
+  The workspaces themselves never change places because of activity.
   Dragging a row switches a single workspace to *Manual order*, where sessions
   the order has never seen go on TOP, newest created first. Sessions without a
   workspace and threads follow your terminals there, also newest created first.
@@ -509,11 +522,14 @@ Return to the bottom and clear the selection to follow output again.
   the All workspaces list cannot be reordered, nor can a filtered list. Persisted
   as `otto_session_order_<ws>` (`otto_session_order_all` for All workspaces); a
   choice saved before this default existed is kept.
-- **Pane header** — The status word and title share one row with the folder,
-  task count and available controls. When a provider offers both views, use
+- **Pane header** — The title leads, then its workspace, the status word, ⋯ and
+  **End**. End is the only button that ends a session; a **×** only closes a
+  view. When a provider offers both views, use
   **Terminal** or **Chat** to switch. In a narrow split the ⋯ menu picks up
-  controls that no longer fit, including the view switch and Close session.
-  The title keeps its full text in its tooltip.
+  controls that no longer fit, including the view switch and **End session…**.
+  The title keeps its full text in its tooltip. In a split or a tile the view
+  switch, zoom, the folder and the task counter show when the pointer or the
+  keyboard focus is in the header, and are always in ⋯.
 - **Session menu** — Open ⋯ or right-click the session title. Find, rename
   and copy transcript are direct actions where available. **Details** shows
   the provider, folder, usage and task information. **Session settings** holds
@@ -522,8 +538,10 @@ Return to the bottom and clear the selection to follow output again.
   issue, product story or canvas. **Manage session** contains pinning,
   restart, archive and delete. Available actions depend on access and provider.
   On a terminal, `⌘+`, `⌘−` and `⌘0` still change or reset font size.
-- **Tiled view** (`TiledView.svelte`) — see every session at once in a grid (1→2
-  →3→4 columns by count). Drag a tile onto another to reorder; the order is
+- **Tiles** (`TiledView.svelte`; **One | Tiles** in the page header) — see every session at once in a grid (1→2
+  →3→4 columns by count). With **All workspaces** selected above the list the
+  sessions of every workspace are tiles; using one keeps your workspace. All
+  tiles share one text size. Drag a tile onto another to reorder; the order is
   remembered per workspace (`otto_tile_order_<ws>`). To preserve the idle-suspend
   memory design, **at most `MAX_LIVE_TILES` = 15 tiles are live** (open a WS + resume): always the focused
   tile, then user-pinned tiles, then visible tiles (tracked by an
@@ -544,17 +562,42 @@ slash (`marketing/videos/tour/`) is a link too: clicking it opens the side
 panel's Files tree at that folder. Version tags (`v0.2.2`), numbers and
 fractions (`1/2`) are never links.
 
-The printed text is relative to wherever the agent was standing, so Otto does
-not guess: on click (or hover) it asks the daemon (`GET /fs/stat`) about the
-path under each candidate folder **in order** and opens the first that exists —
-the session's working folder, its additional folders (`--add-dir`), the
-registered repository that holds that folder, the workspace's other
-repositories, then the workspace folder. Absolute and `~` paths are checked as
-printed. A path found nowhere opens nothing: a toast says it was not found,
-how many places were checked, and offers **Copy path**. Hover shows the
-resolved target. Otto does not track `cd` inside a running agent; a basename
-printed for a nested file is found only if it sits directly in one of those
-folders.
+These forms are links as well:
+
+| Printed | Opens |
+|---|---|
+| `[the plan](docs/plan.md)` | the target, from the label or the target |
+| `file:///tmp/a.md`, `vscode://file/work/b.ts:12` (also Cursor, Windsurf) | the file |
+| `$HOME/notes/a.md` | the file in your home folder |
+| `src/{lib,held}.rs` | one link per name in the braces |
+| `…/lib/Icon.svelte` | the file whose path ends that way |
+| `src/a.rs, line 12`, `File "a.py", line 12` | the file at that line |
+| `packages/ui`, `scripts/shared-cargo`, `app/[id]/page.tsx` | the folder or file, when it exists |
+
+**A path is a link when it exists.** When the pointer reaches a row, Otto asks
+the daemon (`POST /fs/resolve`) about every path in it, and leaves the ones
+that exist nowhere as plain text. While the answer is late (0.25 s), or output
+is still pouring in, what is certainly a path is marked without it; a click then
+looks it up, and a toast says when it was not found.
+
+The printed text is relative to wherever the agent was standing, so Otto looks
+in this order and stops at the first place that has it:
+
+1. the agent's own worktree of the repository, when it works in one;
+2. the session's working folder, its additional folders (`--add-dir`), the
+   workspace folder and the repository that holds the working folder;
+3. the other repositories the agent works in, read from the end of its
+   transcript;
+4. repositories next to those;
+5. any file or folder in those repositories whose path **ends** with the printed
+   one, so a bare `mod.rs:14` or `transcript/places.rs` is found deep down;
+6. other worktrees of those repositories, then the workspace's other
+   repositories.
+
+When a name fits several files, hover says how many and a click asks which one.
+Absolute and `~` paths are checked as printed; one that starts with `/` but is
+not on disk (`/crates/x/src`) is also tried inside the repositories. Files that
+git ignores are found only by their full path from one of the folders in 1 to 4.
 
 In the desktop app, URLs open through the opener plugin, whose `open_url` grant
 in `apps/desktop/src-tauri/capabilities/default.json` is scoped to `http://`,
@@ -573,7 +616,9 @@ Soft-wrapped paths remain clickable across rows. Explicit filesystem paths can
 include spaces, such as `/Users/me/Library/Application Support/report.md`.
 Provider-rendered paths may also span hard terminal rows: Otto recognizes bounded
 continuations of a single styled or delimited path, retaining the complete target
-when either fragment is clicked. Separate file references are not concatenated.
+when either fragment is clicked. A path that a program broke at the edge of the
+screen without any styling is joined only when the joined file exists. Separate
+file references are not concatenated.
 Quoted paths, Markdown destinations and OSC 8 hyperlinks make ambiguous filename
 boundaries explicit. Native OSC 8 destinations take
 precedence over their visible labels. Only HTTP(S) and local file destinations
@@ -1129,14 +1174,16 @@ the updated `Session`.
 
 - **Close pane** (the pane `×`, tooltip *"Close pane (keeps running)"*) only
   detaches the UI; the session keeps running on the daemon.
-- **Close tab** — closing a tab whose session is still LIVE (the `live` flag on
-  the session payload, status heuristic as fallback) asks what you mean:
-  *Close tab* (UI only, session keeps running), *Archive session* (stop it,
-  keep history), or Cancel — with a "remember my choice" checkbox (reset under
-  **Settings → Appearance**). A dead/suspended session's tab closes without
-  asking. Bulk closes (Close Others / Close to the Right / Close All in the
-  tab's context menu) show ONE dialog for the whole set. Closed tabs are
-  reopenable with **⌘⇧T** (close never deletes anything).
+- **Close tab** — a tab's ×, a middle-click, **⌘W** or Delete on a focused tab
+  closes the view without asking;
+  the session keeps running and stays in the list. *Close others*, *Close tabs
+  after this* and *Close all tabs* in the tab's menu do the same. Closed tabs
+  are reopenable with **⌘⇧T**.
+- **End session** — the pane's **End**, or *End session…* in a tab or row menu.
+  It asks whether to archive (stop it, keep
+  its history) or delete, with a "remember my choice" checkbox (reset under
+  **Settings → Appearance**). *End other sessions…* shows ONE dialog for the
+  whole set.
 - **Archive** — `POST /sessions/{id}/archive` kills any live PTY and keeps the
   row + history, hidden in the "Archived" section; `…/unarchive` restores it as
   `reconnectable`. Both return the updated `Session`. Channel-spawned sessions

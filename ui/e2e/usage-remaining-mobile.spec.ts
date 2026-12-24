@@ -32,13 +32,13 @@ test('the loaded Codex row fits a phone and keeps every window readable', async 
   await row.scrollIntoViewIfNeeded();
   for (const id of ['primary', 'secondary']) {
     const win = row.getByTestId(`limits-window-${id}`);
-    await expect(win).toContainText(/% left · resets in/);
+    await expect(win).toContainText(/% left\s*Resets in/);
     const bar = win.getByRole('meter');
     const box = await bar.boundingBox();
     expect(box, `${id} bar`).not.toBeNull();
     expect(box!.width, `${id} bar keeps a usable width`).toBeGreaterThan(40);
   }
-  await expectInsideWidth(page, '.win, .win-text, .acct-head');
+  await expectInsideWidth(page, '.left-row, .main, .note');
   await expectNoHorizontalOverflow(page);
 });
 
@@ -49,28 +49,27 @@ test('stale and unknown rows stay legible on a phone', async ({ page }) => {
   const section = remaining(page);
   const stale = section.getByTestId('limits-row-codex:account:acc-work');
   await expect(stale.getByTestId('limits-stale')).toBeVisible();
-  await expect(stale.getByTestId('limits-window-secondary')).toContainText('8% left 5 h ago');
+  await expect(stale.getByTestId('limits-window-secondary')).toContainText(/8% left\s*Resets in .*\. Read 5 h ago/);
   const unknown = section.getByTestId('limits-row-claude:account:acc-max');
-  await expect(unknown.getByTestId('limits-unknown')).toBeHidden();
-  await unknown.locator('summary').tap();
+  // No tap needed: a phone shows the whole reason.
   await expect(unknown.getByTestId('limits-unknown')).toBeVisible();
   await expect(unknown).toContainText('does not write its plan limits');
   await expect(unknown).not.toContainText('Unknown');
-  await expectInsideWidth(page, '.acct, .reason');
-  // Refresh stays on the title's row (the subtitle wraps beside it).
-  const title = (await section.getByRole('heading', { name: 'Remaining' }).boundingBox())!;
-  const refresh = (await section.getByRole('button', { name: 'Refresh remaining limits' }).boundingBox())!;
-  expect(Math.abs(refresh.y + refresh.height / 2 - (title.y + title.height / 2))).toBeLessThan(24);
+  await expectInsideWidth(page, '.acct, .why');
+  // Reading only the limits again is a ⋯ row.
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).tap();
+  await expect(page.locator('.ctx-menu').getByRole('menuitem', { name: 'Refresh limits only' })).toBeVisible();
+  await page.keyboard.press('Escape');
   await expectNoHorizontalOverflow(page);
 });
 
-test('the phone light version shows Remaining on its Usage tab', async ({ page }) => {
+test('the phone light version shows what is left on its Usage tab', async ({ page }) => {
   await routeLimits(page, cannedLimits());
   await page.addInitScript(() => localStorage.setItem('otto_phone_light', '1'));
   await page.goto('/#/usage');
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
   test.skip(!(await phone(page)), 'phone layouts only');
-  await expect(remaining(page).getByRole('heading', { name: 'Remaining' })).toBeVisible();
+  await expect(remaining(page).getByRole('heading', { name: 'What’s left' })).toBeVisible();
   await expect(remaining(page).getByTestId('limits-row-codex:account:acc-work')).toBeVisible();
   await expectNoHorizontalOverflow(page);
 });
@@ -83,15 +82,15 @@ test('a checked Claude login, its two weekly windows and its switch fit a phone'
   await row.scrollIntoViewIfNeeded();
   for (const id of ['seven_day', 'seven_day_fable']) {
     const win = row.getByTestId(`limits-window-${id}`);
-    await expect(win).toContainText('% left · resets in');
+    await expect(win).toContainText(/% left\s*(Not in effect now\. )?Resets in/);
     const box = await win.getByRole('meter').boundingBox();
     expect(box, `${id} bar`).not.toBeNull();
     expect(box!.width, `${id} bar keeps a usable width`).toBeGreaterThan(40);
   }
-  await expect(row.getByTestId('limits-window-seven_day_fable')).toContainText('not in effect now');
+  await expect(row.getByTestId('limits-window-seven_day_fable')).toContainText('Not in effect now');
   const sw = row.getByRole('switch', { name: 'Check Max with Anthropic' });
   await expect(sw).toHaveAttribute('aria-checked', 'true');
   await expect(row.getByRole('button', { name: 'Check now' })).toBeVisible();
-  await expectInsideWidth(page, '.acct, .check, .win');
+  await expectInsideWidth(page, '.acct, .check, .left-row');
   await expectNoHorizontalOverflow(page);
 });

@@ -1,0 +1,752 @@
+{
+ "framework": "gorilla/mux",
+ "version": "v1.8.1",
+ "how_obtained": "Router.Walk over the running router; every route called without and with a login",
+ "verified_by_running": true,
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/orders",
+   "raw_path": "/api/v1/orders",
+   "parameters": [],
+   "auth": {
+    "required": true
+   },
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "state",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "buyer": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "recipe": {
+             "type": "string"
+            },
+            "count": {
+             "type": "integer"
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/orders",
+   "raw_path": "/api/v1/orders",
+   "parameters": [],
+   "auth": {
+    "required": true
+   },
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "buyer": {
+        "type": "string"
+       },
+       "lines": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "recipe": {
+           "type": "string"
+          },
+          "count": {
+           "type": "integer"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "buyer": {
+         "type": "string"
+        },
+        "lines": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "recipe": {
+            "type": "string"
+           },
+           "count": {
+            "type": "integer"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/orders/{id}",
+   "raw_path": "/api/v1/orders/{id:[0-9]+}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "pattern": "[0-9]+",
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": true
+   },
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/orders/{id}",
+   "raw_path": "/api/v1/orders/{id:[0-9]+}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "pattern": "[0-9]+",
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": true
+   },
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "buyer": {
+         "type": "string"
+        },
+        "lines": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "recipe": {
+            "type": "string"
+           },
+           "count": {
+            "type": "integer"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/staff",
+   "raw_path": "/api/v1/staff",
+   "parameters": [],
+   "auth": {
+    "required": true
+   },
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/basket",
+   "raw_path": "/basket",
+   "host": "shop.bakery.test",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/echo",
+   "raw_path": "/echo",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/files/{path}",
+   "raw_path": "/files/{path:.*}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "pattern": ".*",
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/menu",
+   "raw_path": "/menu",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/menu/today",
+   "raw_path": "/menu/today",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "PATCH",
+   "path": "/ovens/{ovenId}/temperature",
+   "raw_path": "/ovens/{ovenId:[0-9]+}/temperature",
+   "parameters": [
+    {
+     "name": "ovenId",
+     "in": "path",
+     "required": true,
+     "pattern": "[0-9]+",
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "PUT",
+   "path": "/ovens/{ovenId}/temperature",
+   "raw_path": "/ovens/{ovenId:[0-9]+}/temperature",
+   "parameters": [
+    {
+     "name": "ovenId",
+     "in": "path",
+     "required": true,
+     "pattern": "[0-9]+",
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/pictures/{path}",
+   "raw_path": "/pictures/*",
+   "kind": "static",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/recipes",
+   "raw_path": "/recipes",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "string"
+         },
+         "steps": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/recipes/{recipeId}",
+   "raw_path": "/recipes/{recipeId}",
+   "parameters": [
+    {
+     "name": "recipeId",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "steps": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/search",
+   "raw_path": "/search",
+   "parameters": [
+    {
+     "name": "q",
+     "in": "query",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "parameters": [
+     {
+      "name": "q",
+      "in": "query"
+     },
+     {
+      "name": "page",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/upload",
+   "raw_path": "/upload",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "multipart/form-data": {
+      "type": "object",
+      "properties": {
+       "note": {
+        "type": "string"
+       },
+       "recipe": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "X-Bakery",
+      "in": "header"
+     }
+    ],
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   },
+   "file": "router.go",
+   "line": 60
+  }
+ ],
+ "implicit": []
+}

@@ -1,0 +1,10 @@
+{
+ "POST /offers": {
+  "json": {
+   "price": 3.5
+  },
+  "untyped": [
+   "price"
+  ]
+ }
+}

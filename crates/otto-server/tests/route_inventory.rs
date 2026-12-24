@@ -54,9 +54,14 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
             // Skip build artifacts and integration-test trees. Test files may
             // register throwaway stub routes (e.g. the RBAC guard matrix mounts
             // a minimal router at the real templates) that are NOT daemon routes
-            // and must not be held to the api.md contract.
+            // and must not be held to the api.md contract. otto-apispec reads
+            // other projects' routes: its source and samples spell them out,
+            // but it serves none.
             let name = path.file_name();
-            if name.map(|n| n == "target" || n == "tests").unwrap_or(false) {
+            if name
+                .map(|n| n == "target" || n == "tests" || n == "otto-apispec")
+                .unwrap_or(false)
+            {
                 continue;
             }
             rust_files(&path, out);

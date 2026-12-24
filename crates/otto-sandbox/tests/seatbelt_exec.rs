@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use otto_sandbox::{NetworkPolicy, SandboxPolicy};
+use otto_sandbox::{NetworkPolicy, SandboxPolicy, ScriptAccess};
 
 /// `SandboxPolicy::for_agent` on the `$HOME` defaults: no test reads the
 /// real `$XDG_*` (a CI runner with `XDG_CONFIG_HOME` set must not differ).
@@ -939,4 +939,70 @@ fn seatbelt_codex_shadow_home_reopened_without_its_config() {
         &pol,
         &shadow.parent().unwrap().join("CONTEXT.md")
     ));
+}
+
+/// A script reads and writes the folders it was given, and nothing beside them.
+#[test]
+fn a_script_is_confined_to_its_folders() {
+    if !otto_sandbox::is_supported() {
+        eprintln!("sandbox-exec unavailable; skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    for (name, text) in [("given", "given"), ("own", ""), ("beside", "private")] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join("file"), text).unwrap();
+    }
+    let policy = |fork| {
+        SandboxPolicy::for_script(&ScriptAccess {
+            tool: &[],
+            read: &[root.join("given")],
+            write: &[root.join("own")],
+            fork,
+            marks: &["otto.script.test".into()],
+        })
+    };
+    let at = |path: &str| root.join(path).display().to_string();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    for (script, works) in [
+        (format!("cat '{}'", at("given/file")), true),
+        (
+            format!("echo x > '{}' && cat '{}'", at("own/file"), at("own/file")),
+            true,
+        ),
+        (format!("echo x > '{}'", at("given/file")), false),
+        (format!("cat '{}'", at("beside/file")), false),
+        // Not even whether it exists.
+        (format!("stat '{}'", at("beside/file")), false),
+        (
+            format!("cp /bin/echo '{0}' && '{0}'", at("own/echo")),
+            false,
+        ),
+        ("cat /etc/passwd".into(), false),
+        ("printf x | /usr/bin/openssl dgst -sha256".into(), true),
+        (format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}"), false),
+        ("/bin/launchctl list".into(), false),
+    ] {
+        let (ok, err) = run_sandboxed(&policy(true), &script);
+        assert_eq!(ok, works, "{script}: {err}");
+    }
+    // A shell builtin needs no other program; anything else does.
+    assert!(run_sandboxed_bash(&policy(false), "echo alive"));
+    assert!(!run_sandboxed_bash(&policy(false), "/bin/ls /; true"));
+}
+
+/// `/bin/bash` itself, as the tool of the policy would be started.
+fn run_sandboxed_bash(pol: &SandboxPolicy, script: &str) -> bool {
+    let mut pol = pol.clone();
+    pol.trailing_rules
+        .push("(allow process-exec (literal \"/bin/bash\"))".into());
+    let (prog, args) = pol.wrap("/bin/bash", &["-c".to_string(), script.to_string()]);
+    Command::new(prog)
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success()
 }

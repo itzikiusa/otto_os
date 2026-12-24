@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, platform, arch, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 import { apiCtx } from './seed';
 import {
   editorSelectAll,
@@ -538,6 +539,7 @@ async function openFileFromTree(page: Page, ...segments: string[]): Promise<void
       await filesTab.first().click();
     }
   }
+  await expandTreeRoot(page);
 
   for (let i = 0; i < segments.length; i++) {
     const relPath = segments.slice(0, i + 1).join('/');
@@ -597,7 +599,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
     await bootIdePage(page, { startHash: 'home' });
 
     // Navigate via Sidebar Rail to `#/ide`
-    const railIde = page.getByTestId('rail-ide').or(page.locator('[data-nav-id="ide"]')).first();
+    const railIde = page.getByTestId('rail-ide').or(page.locator('[data-nav-id="ide"]')).filter({ visible: true }).first();
     await expect(railIde).toBeVisible({ timeout: 15_000 });
     await railIde.click();
     await expect(page).toHaveURL(/#\/ide/);
@@ -610,6 +612,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
     await expectContentHasHeight(page, 400);
 
     // Seeded polyglot workspace folders auto-load in the tree
+    await expandTreeRoot(page);
     for (const entry of ['calc', 'pyapp', 'web', 'rustlib', 'java']) {
       await expect(page.getByText(entry, { exact: true }).first()).toBeVisible({ timeout: 15_000 });
     }
@@ -631,10 +634,11 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
       '',
     ].join('\n');
 
+    // In the folder picked last (`calc`).
     await page.getByTestId('ide-project-tree').getByRole('button', { name: 'New file' }).click();
     const promptDialog = page.locator('.sheet[role="dialog"]').last();
     await expectFullyInViewport(page, promptDialog, 'New file prompt dialog');
-    await promptDialog.locator('input').first().fill('calc/subtract.go');
+    await promptDialog.locator('input').first().fill('subtract.go');
     await promptDialog.getByRole('button', { name: /^Create$/i }).click();
     await expect(promptDialog).toBeHidden();
 
@@ -1494,7 +1498,9 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
       path: ktPath,
       content: ktContent,
     });
-    expect(ktGutterActive.items.length).toBeGreaterThan(0);
+    // The daemon finds Kotlin tests by itself too: the pack's own items read "Test <name>".
+    const fromPack = (r: IdeGutterResp) => r.items.filter((i) => i.label.startsWith('Test '));
+    expect(fromPack(ktGutterActive).length).toBeGreaterThan(0);
 
     // Disable `kotlin-ide` -> gutter detector deactivates immediately
     await daemon(page.request, 'POST', '/ide/plugins/kotlin-ide/toggle', { enabled: false });
@@ -1503,7 +1509,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
       path: ktPath,
       content: ktContent,
     });
-    expect(ktGutterDisabled.items.length).toBe(0);
+    expect(fromPack(ktGutterDisabled)).toEqual([]);
 
     // Re-enable `kotlin-ide` -> gutter detector re-activates immediately
     await daemon(page.request, 'POST', '/ide/plugins/kotlin-ide/toggle', { enabled: true });
@@ -1512,7 +1518,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
       path: ktPath,
       content: ktContent,
     });
-    expect(ktGutterReenabled.items.length).toBeGreaterThan(0);
+    expect(fromPack(ktGutterReenabled).length).toBeGreaterThan(0);
 
     await page.keyboard.press('Escape');
     await expect(modal).toBeHidden();
@@ -1628,8 +1634,11 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
         '',
       ].join('\n'),
     );
-    const shellVarKey = process.env.GO_DEBUGGING_PARAMS ? 'GO_DEBUGGING_PARAMS' : 'HOME';
+    // Not HOME: the test daemon has a home folder of its own.
+    const shellVarKey = process.env.GO_DEBUGGING_PARAMS ? 'GO_DEBUGGING_PARAMS' : 'USER';
     const expectedShellVal = process.env[shellVarKey] ?? '';
+    // As the editor shows it: the parameter's inlay hint sits before the argument.
+    const shellVarRead = new RegExp(`os\\.Getenv\\((key:)?"${shellVarKey}"\\)`);
     expect(expectedShellVal.length).toBeGreaterThan(0);
 
     writeFileSync(
@@ -1796,6 +1805,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
       await expect(activeEditorContent(page)).toContainText('func NormalizeTenant');
 
       // Expand `internal` -> `admission` and create `New Go file…` (`policy` -> `policy.go` with `package admission` auto-header!)
+      await expandTreeRoot(page);
       for (const seg of ['internal', 'internal/admission']) {
         const dirBtn = tree.locator(`button.tree-item[title="${seg}"]`).first();
         await expect(dirBtn).toBeVisible({ timeout: 10_000 });
@@ -1877,6 +1887,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
       }
 
       // 5. Inspect Login Shell Env in UI + create `Admission Server` Run Config + verify Shell/.env/Config env in Run!
+      await page.getByTestId('ide-run-config-select').click();
       await page.getByTestId('ide-edit-configs-btn').click();
       const envModal = page.locator('.sheet[role="dialog"]').last();
       await expectFullyInViewport(page, envModal, 'Environments & Run Configurations modal');
@@ -1894,7 +1905,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
 
       // Switch to Run / debug configurations tab & save `Admission Server`
       await envModal.getByRole('tab', { name: /Run \/ debug configurations/i }).click();
-      await envModal.getByRole('button', { name: /^New$/i }).click();
+      await envModal.getByRole('button', { name: 'New configuration' }).click();
       await envModal.locator('#cfg-name').fill('Admission Server');
       await envModal.locator('#cfg-runner').selectOption('go_run');
       await envModal.locator('#cfg-target').fill('./cmd/server');
@@ -2030,7 +2041,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
           const callerFrame = dbgPanel.locator('.dbg-frame', { hasText: /main\.main/ }).first();
           await expect(callerFrame).toBeVisible();
           await callerFrame.click();
-          await expect(activeEditorContent(page)).toContainText(`os.Getenv(${JSON.stringify(shellVarKey)})`, {
+          await expect(activeEditorContent(page)).toContainText(shellVarRead, {
             timeout: 10_000,
           });
           await dbgPanel.locator('.dbg-frame', { hasText: /EvaluateAdmission/ }).first().click();
@@ -2104,7 +2115,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
       // Navigate Back via `ide-nav-back` (`Cmd+[`) -> returns to `main.go`!
       await expect(page.getByTestId('ide-nav-back')).toBeEnabled();
       await page.getByTestId('ide-nav-back').click();
-      await expect(activeEditorContent(page)).toContainText(`os.Getenv("${shellVarKey}")`, {
+      await expect(activeEditorContent(page)).toContainText(shellVarRead, {
         timeout: 10_000,
       });
 
@@ -2136,14 +2147,14 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
       for (let right = 0; right < 7; right++) await page.keyboard.press('ArrowRight');
       await page.keyboard.press('F12');
 
-      const subbar = page.locator('.ide-subbar');
+      const subbar = page.getByTestId('ide-path-crumbs');
       await expect(subbar).toContainText('Go SDK', { timeout: 15_000 });
       await expect(subbar).toContainText('Read-only', { timeout: 15_000 });
       await expect(activeEditorContent(page)).toContainText('func Printf(', { timeout: 15_000 });
 
       // Navigate Back (`Cmd+[`) from `$GOROOT/src/fmt/print.go` -> returns directly to `main.go`!
       await page.getByTestId('ide-nav-back').click();
-      await expect(activeEditorContent(page)).toContainText(`os.Getenv("${shellVarKey}")`, {
+      await expect(activeEditorContent(page)).toContainText(shellVarRead, {
         timeout: 10_000,
       });
 
@@ -2409,8 +2420,8 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
     await page.keyboard.press('Home');
     for (let r = 0; r < 24; r++) await page.keyboard.press('ArrowRight');
     await page.keyboard.press('F12');
-    await expect(page.locator('.ide-subbar')).toContainText('node_modules', { timeout: 10_000 });
-    await expect(page.locator('.ide-subbar')).toContainText('Read-only');
+    await expect(page.getByTestId('ide-path-crumbs')).toContainText('node_modules', { timeout: 10_000 });
+    await expect(page.getByTestId('ide-path-crumbs')).toContainText('Read-only');
     await expect(activeEditorContent(page)).toContainText('export declare function parseToken');
   });
 
@@ -2482,6 +2493,7 @@ test.describe('Desktop IDE — Full End-to-End Workflows', () => {
       }
 
       // (c) Edit Run/Debug Configurations modal showing Env Vars & Shell Env + SDK selector
+      await page.getByTestId('ide-run-config-select').click();
       await page.getByTestId('ide-edit-configs-btn').click();
       const envModal = page.locator('.sheet[role="dialog"]').last();
       await expect(envModal).toBeVisible();

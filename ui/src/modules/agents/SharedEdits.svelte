@@ -97,7 +97,7 @@
             <div class="owner">
               <button type="button" class="btn small" onclick={() => onopen(owner.session)}>Open <bdi>{owner.session.title}</bdi></button>
               {#each owner.edits as edit}
-                <p>{rel(edit.time)}{edit.patch ? '' : ' · No patch recorded'}</p>
+                <p>{rel(edit.time, { long: true })}{edit.patch ? '' : ' · No patch recorded'}</p>
                 {#if edit.patch}<pre dir="ltr">{edit.patch}</pre>{/if}
               {/each}
             </div>

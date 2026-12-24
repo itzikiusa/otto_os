@@ -58,13 +58,13 @@ export function stageErrorToast(e: unknown): void {
   const status = e instanceof ApiError ? e.status : 0;
   if (status === 400 && msg.includes('stage the whole file')) {
     toasts.error(
-      'Partial staging unavailable',
-      "This hunk can’t be staged partially (renamed/binary file) — stage the whole file.",
+      'Include the whole file',
+      'Part of a renamed or binary file can’t be included on its own — include the whole file.',
     );
   } else if (status === 409 && msg.includes('changed since the diff')) {
     toasts.error(
-      'Hunk out of date',
-      'The hunk no longer applies — the file changed since the diff was shown; refresh and retry.',
+      'This part is out of date',
+      'The file changed since the diff was shown. Refresh and try again.',
     );
   } else {
     toasts.error('Couldn’t stage', loadErrorText(e));

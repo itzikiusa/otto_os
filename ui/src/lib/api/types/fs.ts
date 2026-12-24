@@ -39,6 +39,12 @@ export interface FsResolveRequest {
   candidates: string[];
   cwd?: string;
   roots?: string[];
+  /** Also look up what no folder has under the printed path: sibling
+   *  repositories, the end of a path in the repositories' file lists, other
+   *  worktrees. */
+  search?: boolean;
+  /** Who printed it: with `search`, the folders its agent works in count. */
+  session_id?: string;
 }
 
 export interface FsResolveResult {
@@ -46,6 +52,8 @@ export interface FsResolveResult {
   exists: boolean;
   path?: string;
   is_dir: boolean;
+  /** Every file the name fits (best first, at most 20) when more than one. */
+  matches?: string[];
 }
 
 export interface FsResolveResponse {

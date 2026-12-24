@@ -1,0 +1,76 @@
+{
+ "GET /api/v1/fish": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/fish": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "fins": [
+    {
+     "colour": "y",
+     "length": 2.5
+    }
+   ],
+   "caught": "2026-01-02T03:04:05.000Z"
+  }
+ },
+ "PUT /api/v1/fish/{id}": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "fins": [
+    {
+     "colour": "y",
+     "length": 2.5
+    }
+   ],
+   "caught": "2026-01-02T03:04:05.000Z"
+  }
+ },
+ "PATCH /api/v1/fish/{id}/name": {
+  "json": {
+   "name": "x"
+  }
+ },
+ "POST /photos": {
+  "files": {
+   "photo": [
+    "a.png",
+    "image/png"
+   ]
+  },
+  "form": {
+   "caption": "c"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ },
+ "GET /races/{year}": {
+  "path": {
+   "year": "2026"
+  }
+ },
+ "GET /tanks/search": {
+  "query": {
+   "litres": "8"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /plants": {
+  "json": {
+   "name": "x"
+  }
+ }
+}

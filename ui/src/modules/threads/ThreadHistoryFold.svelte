@@ -22,7 +22,7 @@
 </script>
 
 <div class="th-folds">
-  <InboxFold label="History" ariaLabel="History and archived threads" {count} {expanded} testid="threads-history-toggle" ontoggle={() => threads.setHistoryExpanded(!expanded)}>
+  <InboxFold label="History" ariaLabel="History and archived threads" {count} {expanded} folder flat testid="threads-history-toggle" ontoggle={() => threads.setHistoryExpanded(!expanded)}>
     {#if expanded && error && shown === 0}
       <LoadState what="archived threads" variant="compact" {error} empty onretry={() => void onload(ws.archivedLoaded)} />
     {:else}
@@ -61,6 +61,7 @@
 <style>
   .th-folds { flex-shrink: 0; max-block-size: 40%; display: flex; flex-direction: column; padding-block: var(--sp-2); border-block-start: 1px solid var(--separator); }
   .th-folds :global(.if-group) { flex: 0 1 auto; min-block-size: 0; }
+  .th-folds :global(.if-children) { min-block-size: 0; }
   .th-list { display: flex; flex-direction: column; gap: 2px; min-block-size: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; }
   .th-history-scope { margin: 4px 8px 0; font-size: var(--fs-s); color: var(--text-dim); }
   .th-more { margin: 6px 8px; }

@@ -9,10 +9,12 @@ import { api } from '../../api/client';
 import { toasts } from '../../toast.svelte';
 import { loadErrorText } from '../../loadError';
 import { forDuplicate, unmaskHistory } from '../../api/apiSecretShapes';
+import { asRoute, sameRoute } from '../../api/k8sRoute';
+import { sanitizeMessage, withoutHeaderSecrets } from '../../api/messageShape';
 import type { ApiHistoryEntry, ApiKeyVal, ApiRequest, ExecuteApiReq, Id } from '../../api/types';
 import type { ApiClientStore } from '../apiClient.svelte';
 import {
-  blankDraft, defaultSettings, draftToExtras, extrasToDraft, FULL_REQUESTS_MAX, hasDraftInput, historyResponse, requestItem, type ApiDraft,
+  blankDraft, defaultSettings, draftToExtras, extrasToDraft, FULL_REQUESTS_MAX, hasDraftInput, historyResponse, requestItem, withMessage, type ApiDraft,
 } from './model';
 import { authKey, editedSince, rowDraft } from './revisions';
 import { newId } from '../../id';
@@ -332,6 +334,7 @@ export class ApiDrafts {
       d.url !== saved.url ||
       d.body_mode !== saved.body_mode ||
       (d.ssh_connection_id ?? null) !== (saved.ssh_connection_id ?? null) ||
+      !sameRoute(d.k8s_route, saved.k8s_route) ||
       d.body.length !== saved.body.length ||
       d.body !== saved.body
     ) {
@@ -373,6 +376,8 @@ export class ApiDrafts {
       request_truncated?: boolean;
       transport?: string;
       grpc_method?: string;
+      sent_through?: string;
+      message?: unknown;
     };
     const isGrpc = snap.transport === 'grpc' || h.method?.toUpperCase() === 'GRPC';
     const resultOnly = snap.source === 'automation_run';
@@ -395,11 +400,18 @@ export class ApiDrafts {
       { auth: snap.auth ?? { type: 'none' }, headers: snap.headers ?? [], query: snap.query ?? [] },
       saved,
     );
+    const message = snap.transport === 'message'
+      ? withoutHeaderSecrets(sanitizeMessage(snap.message), saved?.extras?.message && sanitizeMessage(saved.extras.message))
+      : null;
     const newTabId = newId();
-    const grpcSettings =
-      isGrpc && typeof snap.timeout_ms === 'number' && snap.timeout_ms > 0
-        ? { ...defaultSettings(), timeout_ms: snap.timeout_ms }
-        : undefined;
+    const grpcTimeout = isGrpc && typeof snap.timeout_ms === 'number' && snap.timeout_ms > 0 ? snap.timeout_ms : null;
+    // Send again the way it went: directly, also when the environment has a
+    // route by now. (The snapshot names the route it took, whoever chose it.)
+    const route = asRoute(snap.k8s_route);
+    const direct = !route && !snap.ssh_connection_id && !!this.host.activeEnv?.k8s_route;
+    const settings = grpcTimeout !== null || direct
+      ? { ...defaultSettings(), timeout_ms: grpcTimeout, ...(direct ? { send_direct: true } : {}) }
+      : undefined;
     // Unwrap the `{ query, variables, operationName }` JSON envelope stored by
     // GraphQL history entries so replay populates Query + Variables cleanly
     // instead of double-wrapping on resend (UX #77).
@@ -422,7 +434,7 @@ export class ApiDrafts {
         /* non-JSON or truncated preview — keep raw body */
       }
     }
-    this.placeDraft({
+    const draft: ApiDraft = {
       tabId: newTabId,
       requestId: null,
       name: '',
@@ -440,11 +452,15 @@ export class ApiDrafts {
           ? {reason:'History retained only a body preview. Replace the body before sending or saving.',body:restoredBody}
           : undefined,
       auth: un.auth,
+      // The headers are already the merged ones; the login is used again as it is now.
+      ...(typeof snap.saved_auth === 'string' && snap.saved_auth ? { saved: { auth: snap.saved_auth } } : {}),
       ssh_connection_id: snap.ssh_connection_id ?? null,
+      k8s_route: route,
       proto: '',
       grpc_method: isGrpc ? (snap.grpc_method ?? '') : '',
-      ...(grpcSettings ? { settings: grpcSettings } : {}),
-    });
+      ...(settings && !message ? { settings } : {}),
+    };
+    this.placeDraft(message ? withMessage(draft, message) : draft);
     const activeTabId = this.host.draft.tabId;
     if (activeTabId) {
       if (snap.environment_id) this.historyEnvs.set(activeTabId, snap.environment_id);
@@ -456,7 +472,7 @@ export class ApiDrafts {
     this.host.tabSet.patchSlot(this.host.draft.tabId, {
       resp: stored.resp, error: stored.error, tests: [], logs: [],
       history: stored.resp || stored.error
-        ? { at: h.executed_at, truncated: stored.resp?.truncated ?? false }
+        ? { at: h.executed_at, truncated: stored.resp?.truncated ?? false, through: snap.sent_through }
         : null,
     });
     const replayIssue = this.host.replayIssue();
@@ -471,7 +487,7 @@ export class ApiDrafts {
           : `This request originally ran against a different environment (currently “${activeName}”).`,
       );
     }
-    if (un.blanked) {
+    if (un.blanked || message?.headers.some((row) => !row.enabled && row.key.trim() && !row.value)) {
       toasts.info('Re-enter credentials', 'History stores secrets masked — fill the blanked credential fields before sending.');
     }
   }

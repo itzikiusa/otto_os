@@ -82,7 +82,7 @@ for (const width of [320, 390]) test(`${width} target menus, draft and filtered 
   }
   if (process.env.OTTO_E2E_SHOTS) await page.screenshot({animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/conn-list-' + width + '.png'});
   await search.fill('staging');
-  await row(page, 0).locator('.tr-main').getByText('Open', { exact: true }).tap();
+  await row(page, 0).locator('.row-open').getByText('Open', { exact: true }).tap();
   await type(page, 'SELECT 42');
   await expect(page.getByTestId('db-conn-state')).toBeVisible();
   const scope = page.getByTitle('Query database: default');
@@ -308,11 +308,15 @@ test('returning to a scrolled list retains the saved position and highlighted ro
   const body = page.locator('.conn-root .page-body');
   await body.evaluate(el => el.scrollTop = 96);
   await expect.poll(() => body.evaluate(el => el.scrollTop)).toBe(96);
+  // Rows are two lines tall here, so reaching the row scrolls further than that.
+  await row(page, 4).locator('.tr-main').scrollIntoViewIfNeeded();
+  const top = await body.evaluate(el => el.scrollTop);
+  expect(top).toBeGreaterThanOrEqual(96);
   await row(page, 4).locator('.tr-main').tap();
   await expect(editor(page)).toBeVisible();
   await library(page).tap();
   await expect(row(page, 4)).toHaveAttribute('aria-selected', 'true');
-  await expect.poll(() => body.evaluate(el => el.scrollTop)).toBe(96);
+  await expect.poll(() => body.evaluate(el => el.scrollTop)).toBe(top);
 });
 
 for (const mode of ['pointer', 'keyboard', 'narrow']) test(`Back keeps the unopened connection preview by ${mode}`, async ({ page }) => {
@@ -364,7 +368,7 @@ for (const mode of ['pointer', 'keyboard', 'narrow']) test(`Back keeps the unope
   else await expect(search).toBeFocused();
   if (mode === 'narrow') {
     for (const profile of [target, row(page, 0)]) {
-      await expectFullyInViewport(page, profile.locator('.tr-main').getByText('Open', { exact: true }));
+      await expectFullyInViewport(page, profile.locator('.row-open'));
     }
   } else {
     await page.getByRole('button', { name: 'Details for ' + names[4], exact: true }).press('Enter');
@@ -571,8 +575,11 @@ for (const width of [1400, 390]) test(`Search shows the target and opens the nam
   await expect(results).toHaveCount(4);
   if (width === 1400) {
     await expect(results.first().locator('.conn-route')).toHaveText('127.0.0.1:9');
-    await expect(results.first().locator('.db')).toContainText('default');
-  } else await expect(results.first()).toContainText('127.0.0.1:9 · default');
+    await expect(results.first().locator('.engine')).toHaveText('PostgreSQL, default');
+  } else {
+    await expect(results.first()).toContainText('PostgreSQL, default');
+    await expect(results.first()).toContainText('127.0.0.1:9');
+  }
   const hint = page.locator('.conn-search-hint');
   await expect(hint).toContainText('4 matches');
   await expect(hint).toContainText('127.0.0.1:9 · default');
@@ -700,8 +707,8 @@ for (const width of [320, 390, 820]) test(`Selected connection details without o
   await expect(search).toHaveValue('staging');
   await expect(search).toHaveAttribute('aria-activedescendant', (await target.getAttribute('id'))!);
   await expect(target).toHaveAttribute('aria-selected', 'true');
-  await page.keyboard.press(tab);
-  await page.keyboard.press(tab);
+  // Details, then the environments (one stop), then More filters.
+  for (let n = 0; n < 3 && !(await page.getByTestId('conn-filter').evaluate(el => el === document.activeElement)); n++) await page.keyboard.press(tab);
   await expect(page.getByTestId('conn-filter')).toBeFocused();
   if (width === 820) {
     // Select a unique match so the walk covers only this row.

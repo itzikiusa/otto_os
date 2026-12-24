@@ -6,8 +6,8 @@
 // the value the daemon reported, never to a guessed tick.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { componentFunctions } from './componentFunctions.ts';
+import { everyTool } from './everyToolView.ts';
 import { attachView, builtInToolsLine, gatewayView } from '../src/modules/mcp/sessionAttach.ts';
 
 const HOME = new URL('../src/modules/mcp/OttoServerHome.svelte', import.meta.url);
@@ -101,12 +101,21 @@ test('a failed attach save puts the box back to the reported value', async () =>
   }
 });
 
-test('(structure) the panel renders from the derived views, with no guessed fallbacks', () => {
-  const s = readFileSync(HOME, 'utf8');
-  assert.match(s, /\{builtInToolsLine\(attachState, attach\)\}/);
-  const loading = s.indexOf("{:else if gatewayState === 'loading'}");
-  assert.ok(loading > 0, 'a gateway loading branch');
-  assert.match(s.slice(loading, loading + 200), /<LoadState what="the gateway tools" variant="compact" loading empty rows=\{1\}/);
-  assert.ok(loading < s.indexOf('Gateway tools from governed external servers'), 'loading branch before the count');
-  assert.doesNotMatch(s, /attached \?\? true/, 'no guessed attach value');
+test('the panel shows the reported values, and never a guessed one', () => {
+  const what = 'the gateway tools';
+  const loading = everyTool({ attachState: 'loading', gatewayLoading: true });
+  assert.match(loading.text, /Built-in tools: checking…/);
+  assert.equal(loading.placeholder(what), 'loading');
+  assert.doesNotMatch(loading.text, /governed external servers: \d/, 'no count before the answer');
+
+  const failed = everyTool({ attachState: 'error', attachError: 'boom', gatewayError: 'daemon unreachable' });
+  assert.match(failed.text, /Built-in tools: unknown \(see above\)/);
+  assert.equal(failed.placeholder(what), 'error');
+
+  const ready = everyTool({ attachState: 'ready', attach: { attached: false }, gatewayTools: [{ name: 'jira.search' }] });
+  assert.match(ready.text, /Built-in tools: not attached/);
+  assert.equal(ready.placeholder(what), null);
+  assert.match(ready.text, /governed external servers: 1/);
+  assert.match(ready.text, /jira\.search/);
+  assert.match(everyTool({ attachState: 'ready', attach: { attached: true } }).text, /Built-in tools: attached/);
 });

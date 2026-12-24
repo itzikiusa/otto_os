@@ -1,13 +1,12 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
-import { expectNoHorizontalOverflow, showThreadList, hideThreadList } from './helpers';
+import { expectNoHorizontalOverflow, openThreadPanel, showThreadList, hideThreadList } from './helpers';
 import { ITEMS, mockThread, TURNS } from './threadsReadingFixture';
 
-// The floating thread details card beside the 760 px reading column
-// (ThreadDetailsCard + RuntimeThread's .rt-col): at 1280, 1440, 1600 and 1920
-// with the thread list open and closed, the card floats exactly when one
-// reading column fits beside it, and then nothing of the conversation — the
-// messages, the end-of-turn changes card, the composer card — runs under it.
+// The 760 px reading column (RuntimeThread's .rt-col) and the right panel: at
+// 1280, 1440, 1600 and 1920 with the thread list open and closed, nothing
+// floats over the conversation, and an inline panel stands beside it — the
+// messages, the end-of-turn changes card, the composer card — never on it.
 // THRC_SHOTS=<dir> keeps the integrated page at 1600 and on a phone.
 
 test.use({ serviceWorkers: 'block' });
@@ -36,7 +35,7 @@ async function shots(page: Page, name: string): Promise<void> {
   await page.emulateMedia({ colorScheme: 'light' });
 }
 
-test('the details card never covers the reading column, at any width, list open or closed', async ({ page }) => {
+test('the thread details never cover the reading column, at any width, list open or closed', async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1600, height: 1000 });
   await mockThread(page, workspaceId, 'lay-1', ITEMS, TURNS);
@@ -49,28 +48,37 @@ test('the details card never covers the reading column, at any width, list open 
     for (const listOpen of [true, false]) {
       await page.setViewportSize({ width, height: 1000 });
       if ((await list.isVisible()) !== listOpen) await (listOpen ? showThreadList(page) : hideThreadList(page));
-      const centre = (await page.locator('.th-center-col').boundingBox())!;
-      const shouldFloat = centre.width >= 760 + 48 + 296;
-      // A wide window floats it, list open or not (at 1440 the Side panel's rail
-      // and the list leave the column just under the card's room: it heads the panel).
-      if (width >= 1600) expect(shouldFloat, `${width} list ${listOpen ? 'open' : 'closed'}: room to float`).toBe(true);
+      const where = `${width} list ${listOpen ? 'open' : 'closed'}`;
       const card = page.getByTestId('thread-details-card');
-      await expect(card, `${width} list ${listOpen ? 'open' : 'closed'}: floats`).toHaveCount(shouldFloat ? 1 : 0);
-      if (!shouldFloat) continue;
-      const c = (await card.boundingBox())!;
-      const parts = [
-        thread.locator('.rt-composer'),
-        thread.getByTestId('runtime-turn-changes'),
-        thread.getByText('Offline edits now survive'),
-        thread.locator('[data-testid^="runtime-fold-"]').first(),
-      ];
-      for (const el of parts) {
-        const b = (await el.boundingBox())!;
-        expect(overlaps(b, c), `${width} list ${listOpen ? 'open' : 'closed'}: the conversation runs under the card`).toBe(false);
+      await expect(card, `${where}: nothing floats while the panel is closed`).toHaveCount(0);
+      // The column gets its full measure wherever the page has it.
+      const centre = (await page.locator('.th-center-col').boundingBox())!;
+      if (width >= 1600) expect(centre.width, `${where}: room for a full column`).toBeGreaterThanOrEqual(760 + 48);
+      if (centre.width >= 760 + 48) expect((await thread.locator('.rt-col').boundingBox())!.width).toBeGreaterThanOrEqual(760);
+
+      const panel = await openThreadPanel(page, 'more');
+      await expect(panel.getByTestId('thread-details-card')).toBeVisible();
+      // Too narrow for both, the panel is a sheet over the page; else it stands
+      // beside, whatever the width, and leaves the conversation its floor.
+      const sheet = await panel.evaluate((el) => el.classList.contains('sheet'));
+      if (width >= 1600) expect(sheet, `${where}: room for both`).toBe(false);
+      if (!sheet) {
+        expect((await page.locator('.th-center-col').boundingBox())!.width, `${where}: the conversation's floor`).toBeGreaterThanOrEqual(599);
+        const p = (await panel.boundingBox())!;
+        const parts = [
+          thread.locator('.rt-composer'),
+          thread.getByTestId('runtime-turn-changes'),
+          thread.getByText('Offline edits now survive'),
+          thread.locator('[data-testid^="runtime-fold-"]').first(),
+        ];
+        for (const el of parts) {
+          const b = (await el.boundingBox())!;
+          expect(overlaps(b, p), `${where}: the conversation runs under the panel`).toBe(false);
+        }
       }
-      // The column still gets its full measure beside the card.
-      expect((await thread.locator('.rt-col').boundingBox())!.width).toBeGreaterThanOrEqual(760);
       await expectNoHorizontalOverflow(page);
+      await page.keyboard.press('Escape');
+      await expect(panel).toBeHidden();
     }
   }
   await page.setViewportSize({ width: 390, height: 844 });

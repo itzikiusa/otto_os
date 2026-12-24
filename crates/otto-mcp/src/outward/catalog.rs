@@ -98,6 +98,7 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     "api_list",
     "api_get_request",
     "api_history",
+    "api_list_presets",
     "list_repos",
     "git_status",
     "list_prs",
@@ -249,6 +250,8 @@ pub const DANGEROUS: &[&str] = &[
     // API client writers send real HTTP requests and/or persist saved requests.
     "api_execute",
     "api_upsert_request",
+    "api_save_preset",
+    "api_use_preset",
     "api_run_automation",
     // Confluence page writes publish to a real wiki everyone reads — same tier
     // as commenting on an issue or opening a PR.
@@ -375,8 +378,9 @@ pub const IRREVERSIBLE: &[&str] = &[
 /// governed caller gets. Since the bridge always offered them, a session-bound
 /// credential may call these through the governed path even when the operator
 /// has not ticked them in the Otto-server catalog (they are still gated).
-/// `api_upsert_request` is not irreversible but rides the same path: a saved
-/// request is what `api_execute` later sends, credentials included.
+/// `api_upsert_request` and the preset writers are not irreversible but ride the
+/// same path: a saved request is what `api_execute` later sends, credentials
+/// included.
 pub const NATIVE_SESSION_WRITERS: &[&str] = &[
     "close_session",
     "k8s_action",
@@ -385,6 +389,8 @@ pub const NATIVE_SESSION_WRITERS: &[&str] = &[
     "aws_sqs_peek",
     "api_execute",
     "api_upsert_request",
+    "api_save_preset",
+    "api_use_preset",
     "api_run_automation",
     // Vault v3 doc writers: approval-gated + audited like `otto.vault_*`.
     "vault_write",
@@ -867,7 +873,7 @@ pub fn otto_tool_specs() -> Vec<Value> {
             "description":"READ-ONLY: discover a workspace's API client collections, saved requests, environments and automations. Request URLs remain templates; environment secret values and tokens are never returned.",
             "inputSchema":{"type":"object","required":["workspace_id"],"properties":{
                 "workspace_id":{"type":"string"},"q":{"type":"string","description":"optional substring filter"},
-                "collection_id":{"type":"string"},"kind":{"type":"string","enum":["all","requests","environments","automations"]}}}}),
+                "collection_id":{"type":"string"},"kind":{"type":"string","enum":["all","requests","environments","automations","presets"]}}}}),
         json!({"name":"otto.api_get_request","mutating":false,"category":"API Client",
             "description":"READ-ONLY: get one saved API request by id, including its agent-facing body and extras. Auth and sensitive header/query values are masked; a body over 64 KiB is capped and ends with `…[truncated]`.",
             "inputSchema":{"type":"object","required":["workspace_id","request_id"],"properties":{
@@ -886,12 +892,12 @@ pub fn otto_tool_specs() -> Vec<Value> {
                 "confirm":{"type":"boolean"},"confirm_new_host":{"type":"boolean"},
                 "decode_jwt":{"type":"boolean","description":"Return safe JWT claims (default true), never tokens."}}}}),
         json!({"name":"otto.api_upsert_request","mutating":true,"category":"API Client",
-            "description":"Create or update a saved API request. Pass `request_id` (id or name) to update; `name`, `method`, and `url` are required for both. On update every omitted field (headers, query, body_mode, body, collection_id, auth, extras) KEEPS its stored value — only what you pass changes. Returns the saved request in the masked agent shape. DANGEROUS: persists a saved request — approval-gated.",
+            "description":"Create or update a saved API request. Pass `request_id` (id or name) to update; `name`, `method`, and `url` are required for both. On update every omitted field (headers, query, body_mode, body, collection_id, auth, extras) KEEPS its stored value — only what you pass changes. `presets` (names or ids): exactly the shared logins, headers and scripts it uses. Returns the saved request in the masked agent shape. DANGEROUS: persists a saved request — approval-gated.",
             "inputSchema":{"type":"object","required":["workspace_id","name","method","url"],"properties":{
                 "workspace_id":{"type":"string"},"request_id":{"type":"string","description":API_REQUEST_REF_DESC},"collection_id":{"type":["string","null"]},
                 "name":{"type":"string"},"method":{"type":"string"},"url":{"type":"string"},
                 "headers":{"type":"array"},"query":{"type":"array"},"body_mode":{"type":"string"},
-                "body":{"type":"string"},"auth":{"type":"object"},"extras":{"type":"object"}}}}),
+                "body":{"type":"string"},"auth":{"type":"object"},"extras":{"type":"object"},"presets":{"type":"array","items":{"type":"string"}}}}}),
         json!({"name":"otto.api_run_automation","mutating":true,"category":"API Client",
             "description":"Run a saved API automation and return its per-step report. DANGEROUS: sends the automation's real HTTP requests — approval-gated.",
             "inputSchema":{"type":"object","required":["workspace_id","automation_id"],"properties":{
@@ -1369,6 +1375,7 @@ fn scheduled_task_specs() -> [Value; 8] {
 fn extra_tool_specs() -> impl Iterator<Item = Value> {
     agent_admin_specs()
         .into_iter()
+        .chain(super::api_presets::specs())
         .chain(super::flows::specs())
         .chain(super::goals::specs())
         .chain(super::simulators::specs())
@@ -2344,6 +2351,7 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
     let short = tool.strip_prefix("otto.").unwrap_or(tool);
     if let Some(d) = slack_detail(short, args)
         .or_else(|| media_detail(short, args))
+        .or_else(|| super::api_presets::detail(short, args, &Default::default()))
         .or_else(|| super::flows::dangerous_detail(short, args))
         .or_else(|| super::goals::dangerous_detail(short, args))
         .or_else(|| super::simulators::dangerous_detail(short, args))
@@ -2582,13 +2590,14 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
             args.get("workspace_id").and_then(Value::as_str).unwrap_or("?")
         ),
         "api_upsert_request" => format!(
-            "Save API request '{}' ({} {}) in workspace '{}'",
+            "Save API request '{}' ({} {}){} in workspace '{}'",
             args.get("name").and_then(Value::as_str).unwrap_or("?"),
             args.get("method")
                 .and_then(Value::as_str)
                 .unwrap_or("?")
                 .to_ascii_uppercase(),
             args.get("url").and_then(Value::as_str).unwrap_or("?"),
+            super::api_presets::named_in(args),
             args.get("workspace_id").and_then(Value::as_str).unwrap_or("?")
         ),
         "api_run_automation" => format!(

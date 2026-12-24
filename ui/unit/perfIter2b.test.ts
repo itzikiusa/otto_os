@@ -103,6 +103,7 @@ test('personal-agents/cadence, scheduled-tasks/taskEdits & firePreview: cached I
     new URL('../src/modules/personal-agents/cadence.ts', import.meta.url),
     {
       '../../lib/cadenceFields.ts': loadSource(new URL('../src/lib/cadenceFields.ts', import.meta.url), {}),
+      '../../lib/zonedTime.ts': loadSource(new URL('../src/lib/zonedTime.ts', import.meta.url), {}, { Intl: countingIntl }),
       '../../lib/cadence.ts': loadSource(new URL('../src/lib/cadence.ts', import.meta.url), {
         './cadenceFields.ts': loadSource(new URL('../src/lib/cadenceFields.ts', import.meta.url), {}),
         './plural.ts': loadSource(new URL('../src/lib/plural.ts', import.meta.url), {}),

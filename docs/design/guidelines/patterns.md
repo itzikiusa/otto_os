@@ -139,7 +139,7 @@ for a short message. Use a `Modal` when there is a preview. The Design Hall
 "Publish as claude.ai artifact" sheet is the model: a warning callout, a page /
 size / embed summary, then Cancel · Publish.
 
-**Approval queues** (Mission Control, MCP → Approvals, a workflow's
+**Approval queues** (Mission Control, MCP → Requests, a workflow's
 `human_approval` step, Run with Otto's approval gate) all use one shape:
 
 - a pending count in `--warning` wherever the queue is surfaced
@@ -349,7 +349,9 @@ text.
 ### Inbox rows — `InboxRow` + `InboxFold`
 
 `lib/components/InboxRow.svelte`: three lines, the whole row one button
-(min 64 px; a nested `child` row is two lines, 46 px).
+(min 64 px; a nested `child` row is two lines, 46 px). The Agents and Threads
+lists use its two-line form with `icon` and `detail`: title, then the status
+word and what it is about (`lib/sessionRow.ts`).
 
 1. `ProjectBadge` + context (`--fs-s`, dim) … the status **word**, else the time;
 2. the title at `--fs-l` (bold when `strong`: needs you / finished unread);
@@ -368,10 +370,14 @@ row's end (a sidebar row keeps them in the long-press menu only).
 ("Pinned"), or a fold line ("Working 3 ›", "History 12 ›") when it has
 `ontoggle`; a calm heading may carry an `actions` snippet (a section's ⋯). Order every list the same way: needs you first, then Failed,
 then finished unread (Done), then most recent; running and finished items go
-to Working / History folds. **Exception: the Agents list.** Its rows keep their
-place (newest created first) while agents start, stop and ask. Counts above the
-list filter it by "needs you" and "working", and status order is a choice in its
-filter menu. A row outside a workspace heading names its workspace.
+to Working / History folds. **Exception: the Agents and Threads lists.** Their
+rows keep their place (newest created first) while agents start, stop and ask.
+Both use `lib/components/side/{SessionSearch,SessionCounts,WorkspaceGroup}`:
+the counts above the list filter it by "needs you" and "working" without moving
+a row, and Agents offers status order in its filter menu. Their panes have no
+header row (`ListPane head={false}`): search and filter come first, and what the
+header held is in the filter menu or the page's ⋯. A row outside a
+workspace heading names its workspace.
 
 **Don't:** a one-line row with a bare dot; a row that is several small
 buttons; a per-row request to fill line 3 (read it from the list you have).
@@ -387,7 +393,8 @@ Use the existing mappings in [statusWords.ts](../../../ui/src/lib/statusWords.ts
 `lib/components/DetailsCard.svelte`: ONE card of facts and the next action for
 the open object. It floats beside a reading column when there is room
 (`floating`, never covering text) and heads the right panel otherwise; a phone
-gets it from ⋯ / the right panel. Content uses the shell's row vocabulary:
+gets it from ⋯ / the right panel. In Threads it is the side panel's foot
+(`foot`): plain rows with hairlines, no card. Content uses the shell's row vocabulary:
 `.dc-group` sections, `.dc-row` facts/doors (a `<button>` when it opens
 something, `.dc-static` when not), `.dc-line` + `.dc-end-btn` / `.dc-more`
 for a row with an end control, `.dc-label`, `.dc-stat`, `.dc-cap`,

@@ -133,6 +133,6 @@ App-wide shortcuts are listed in [Keyboard shortcuts](#/walkthroughs/keyboard-sh
 - [AWS](#/walkthroughs/aws)
 - [Personal Agents](#/walkthroughs/personal-agents)
 - [Usage](#/walkthroughs/usage)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Agents](#/walkthroughs/agents)
 - [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts)

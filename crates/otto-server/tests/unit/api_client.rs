@@ -1,4 +1,5 @@
 use super::*;
+use otto_apiclient::request_auth::stamp_agent;
 use otto_core::auth::AuthContext;
 use serde_json::json;
 use std::sync::Mutex as StdMutex;
@@ -71,6 +72,7 @@ fn legacy_request(ws: &Id, name: &str, auth: Value) -> NewApiRequest {
         body: String::new(),
         auth,
         ssh_connection_id: None,
+        k8s_route: None,
         extras: None,
         position: 0,
     }
@@ -96,6 +98,7 @@ async fn secure_all_sweeps_and_is_idempotent() {
             name: "prod".into(),
             variables: json!({"base":"https://x","api_token":"sekret"}),
             secret_keys: Vec::new(),
+            k8s_route: None,
         })
         .await
         .unwrap();
@@ -194,8 +197,12 @@ async fn resolve_exec_auth_resolves_own_and_rejects_foreign() {
         verify_ssl: None,
         vars: None,
         ssh_connection_id: None,
+        k8s_route: None,
         confirm_new_host: false,
         debug_session_id: None,
+        send_direct: false,
+        confirm_target: None,
+        saved_auth: None,
     };
     // Same-workspace marker resolves in-memory only.
     let resolved = resolve_exec_auth(
@@ -292,6 +299,7 @@ fn domain_request(id: &str, url: &str, extras: Option<Value>) -> ApiRequest {
         body: String::new(),
         auth: json!({"type":"none"}),
         ssh_connection_id: None,
+        k8s_route: None,
         extras,
         position: 0,
         created_at: chrono::Utc::now(),
@@ -341,6 +349,7 @@ fn build_overview_filters_and_masks() {
         name: "Staging".into(),
         variables: json!({"base_url":"https://api.test","api_token":"legacy-secret"}),
         secret_keys: vec!["client_secret".into()],
+        k8s_route: None,
         is_active: true,
         created_at: now,
     }];
@@ -403,6 +412,7 @@ fn overview_row(request: &ApiRequest) -> ApiOverviewRequest {
             .unwrap_or("none")
             .to_string(),
         has_ssh: request.ssh_connection_id.is_some(),
+        has_k8s: request.k8s_route.is_some(),
         agent_authored: is_agent_authored(request),
         updated_at: request.updated_at,
         position: request.position,
@@ -463,8 +473,12 @@ fn exec_req(url: &str) -> ExecuteApiReq {
         verify_ssl: None,
         vars: None,
         ssh_connection_id: None,
+        k8s_route: None,
         confirm_new_host: false,
         debug_session_id: None,
+        send_direct: false,
+        confirm_target: None,
+        saved_auth: None,
     }
 }
 
@@ -547,7 +561,7 @@ fn renaming_a_secret_moves_its_keychain_value() {
     // Rename without retyping: the value follows the new name.
     let mut blob = stored(&[("API_TOKEN", "tk"), ("OTHER", "o")]);
     let renames = stored(&[("API_TOKEN", "API_TOKEN_PROD")]);
-    apply_secret_changes(
+    api_secrets::apply_secret_changes(
         &mut blob,
         &keys(&["API_TOKEN_PROD", "OTHER"]),
         &renames,
@@ -557,7 +571,7 @@ fn renaming_a_secret_moves_its_keychain_value() {
 
     // A freshly typed value for the new name wins over the moved one.
     let mut blob = stored(&[("A", "old")]);
-    apply_secret_changes(
+    api_secrets::apply_secret_changes(
         &mut blob,
         &keys(&["B"]),
         &stored(&[("A", "B")]),
@@ -568,12 +582,12 @@ fn renaming_a_secret_moves_its_keychain_value() {
     // Without a rename, a key dropped from secret_keys loses its value
     // (explicit un-marking), and untouched secrets are kept.
     let mut blob = stored(&[("A", "a"), ("B", "b")]);
-    apply_secret_changes(&mut blob, &keys(&["B"]), &BTreeMap::new(), BTreeMap::new());
+    api_secrets::apply_secret_changes(&mut blob, &keys(&["B"]), &BTreeMap::new(), BTreeMap::new());
     assert_eq!(blob, stored(&[("B", "b")]));
 
     // A rename onto a key that is not secret moves nothing.
     let mut blob = stored(&[("A", "a")]);
-    apply_secret_changes(
+    api_secrets::apply_secret_changes(
         &mut blob,
         &keys(&[]),
         &stored(&[("A", "PLAIN")]),

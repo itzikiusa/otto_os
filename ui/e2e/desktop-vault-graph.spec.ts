@@ -52,7 +52,7 @@ async function paintedFraction(page: import('@playwright/test').Page): Promise<n
 
 test('graph renders 300+ nodes on canvas with live controls', async ({ page }) => {
   await openPage(page, 'vault');
-  await page.locator('button[title="Graph view"]').click();
+  await page.getByRole('tab', { name: 'Graph', exact: true }).click();
   await expectNoHorizontalOverflow(page);
 
   const canvas = page.locator('.center canvas');

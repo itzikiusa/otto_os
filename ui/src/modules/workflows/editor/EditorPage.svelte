@@ -666,8 +666,8 @@
       <button type="button" class="icon-btn" data-icon="clock" data-label="Runs of this workflow" aria-label="Runs of this workflow" title="Runs of this workflow" data-testid="wf-editor-runs" onclick={() => onrunsof?.(workflowId)}><Icon name="clock" size={14} /></button>
       <button type="button" class="icon-btn" data-icon="info" data-label={inspectorOpen ? 'Hide inspector' : 'Show inspector'} aria-pressed={inspectorOpen} aria-label={inspectorOpen ? 'Hide inspector' : 'Show inspector'} title="{inspectorOpen ? 'Hide' : 'Show'} inspector (⌥⌘B)" onclick={() => (inspectorOpen = !inspectorOpen)}><Icon name="info" size={14} /></button>
       <button type="button" class="btn" data-icon="plus" data-label="Add step…" aria-haspopup="menu" disabled={!wf} onclick={stepMenu}><Icon name="plus" size={12} /> Step</button>
-      <button type="button" class="btn" data-icon="check" data-label={saving ? 'Saving…' : 'Save'} disabled={!wf || saving} onclick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
     {/if}
+    <button type="button" class="btn" data-keep data-label={saving ? 'Saving…' : 'Save'} disabled={!wf || saving} onclick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
     <button type="button" class="btn primary" disabled={!wf} onclick={() => (starting = true)}><Icon name="play" size={12} /> Run…</button>
   {/snippet}
 </PageHeader>
@@ -788,7 +788,7 @@
   .ed-main { position: relative; display: flex; flex-direction: column; flex: 1; min-inline-size: 0; }
   .ed-side { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-5); }
   .ed-outline { overflow-y: auto; }
-  .ed-h, :global(.wf-editor-header .ph-title) { margin: 0; font-size: var(--fs-xl); font-weight: 600; }
+  .ed-h { margin: 0; font-size: var(--fs-xl); font-weight: 600; }
   .ed-desc { margin: 0; font-size: var(--fs-s); color: var(--text); }
   .ed-clip { display: -webkit-box; -webkit-line-clamp: 4; line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; color: var(--text-dim); }
   .ed-instr { inline-size: 100%; font: inherit; font-size: var(--fs-m); padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); resize: vertical; }

@@ -26,32 +26,35 @@ for (const route of ['personal-agents']) {
   });
 }
 
-/** The home opens on the workspace's main agent (the page is its chat): open
- *  that agent's settings from the header, or from its ⋯ below desktop width. */
+/** The home opens on the workspace's main agent (a phone: on the list). Open
+ *  the first agent's setup, in the panel beside its chat, from the page's ⋯. */
 async function openFirstAgentSettings(page: Page): Promise<void> {
-  await expect(page.getByTestId('pa-agent-switcher')).toBeVisible();
-  const header = page.getByTestId('page-header');
-  if (page.viewportSize()!.width > 1024) await header.getByRole('button', { name: /^Settings for / }).click();
-  else {
-    await header.getByRole('button', { name: 'More actions', exact: true }).click();
-    await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
-  }
-  await expect(page.getByRole('dialog', { name: /^Settings · / })).toBeVisible();
+  const first = page.getByTestId('pa-agent-row').first();
+  await expect(first).toBeVisible();
+  if (page.viewportSize()!.width <= 640) await first.locator('.side-row-main').click();
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await expect(page.getByTestId('pa-routines-pane').getByRole('tab', { name: 'Setup', exact: true })).toHaveAttribute('aria-selected', 'true');
 }
 
 test('agent detail: arrow keys and End move focus with selection', async ({ page }) => {
   await workspace(page);
   await page.goto('/#/personal-agents');
   await openFirstAgentSettings(page);
-  const about = page.getByRole('tab', { name: 'About', exact: true });
-  await about.focus();
+  const setup = page.getByRole('tab', { name: 'Setup', exact: true });
+  await setup.focus();
+  await page.keyboard.press('ArrowLeft');
+  // Setup's neighbour is Memory (Routines · Runs · Memory · Setup).
+  const memory = page.getByRole('tab', { name: 'Memory', exact: true });
+  await expect(memory).toHaveAttribute('aria-selected', 'true');
+  await expect(memory).toBeFocused();
   await page.keyboard.press('ArrowRight');
-  // About's neighbour is Runs (About · Runs · Memory).
-  const activity = page.getByRole('tab', { name: 'Runs', exact: true });
-  await expect(activity).toHaveAttribute('aria-selected', 'true');
-  await expect(activity).toBeFocused();
+  await expect(setup).toHaveAttribute('aria-selected', 'true');
+  await expect(setup).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(memory).toBeFocused();
   await page.keyboard.press('End');
-  await expect(page.getByRole('tab', { name: 'Memory', exact: true })).toBeFocused();
+  await expect(setup).toBeFocused();
 });
 
 test('agent form: losing workspace preserves typed fields and explains how to save', async ({ page }) => {
@@ -129,6 +132,7 @@ test.describe('loaded automation visual and interaction fixtures', () => {
         localStorage.setItem('otto_rail_expanded', '0');
         localStorage.setItem('otto_theme', theme);
         localStorage.setItem('otto_scheme', scheme);
+        localStorage.setItem('otto.schedule.view', 'list'); // the task is paused: not in the week
       }, { wsId, theme, scheme });
       const shot = async (name: string) => {
         await expectNoHorizontalOverflow(page);
@@ -143,9 +147,8 @@ test.describe('loaded automation visual and interaction fixtures', () => {
       await shot('rooms');
       await page.goto('/#/personal-agents');
       await openFirstAgentSettings(page);
-      // The sheet is titled History while it shows the runs.
-      await page.getByRole('dialog', { name: /^Settings · / }).getByRole('tab', { name: 'Runs', exact: true }).click();
-      const runs = page.getByRole('dialog', { name: /^History · / }).getByRole('tab', { name: 'Runs', exact: true });
+      const runs = page.getByTestId('pa-routines-pane').getByRole('tab', { name: 'Runs', exact: true });
+      await runs.click();
       await expect(runs).toHaveAttribute('aria-selected', 'true');
       await expectFullyInViewport(page, runs);
       await shot('agent-schedules');
@@ -166,7 +169,7 @@ test.describe('loaded automation visual and interaction fixtures', () => {
       // Beside the desktop list the run opens in a details pane first.
       const details = page.getByTestId('wf-inbox-details');
       await expect(details.or(page.getByTestId('wf-run-page'))).toBeVisible();
-      if (await details.isVisible()) await details.getByRole('button', { name: 'Open run', exact: true }).click();
+      if (await details.isVisible()) await details.getByRole('button', { name: 'Open full run', exact: true }).click();
       await expect(page.getByTestId('wf-run-page')).toBeVisible();
       await shot('workflow-run');
       await page.route(`**/api/v1/workspaces/${wsId}/goal-loops`, route => route.fulfill({ json: Array.from({ length: 12 }, (_, i) => ({
@@ -185,9 +188,11 @@ test('agent detail: RTL arrow keys follow visual tab direction', async ({ page }
   await page.goto('/#/personal-agents');
   await openFirstAgentSettings(page);
   await page.evaluate(() => document.documentElement.dir = 'rtl');
-  await page.getByRole('tab', { name: 'About', exact: true }).focus();
+  await page.getByRole('tab', { name: 'Setup', exact: true }).focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: 'Memory', exact: true })).toBeFocused();
   await page.keyboard.press('ArrowLeft');
-  await expect(page.getByRole('tab', { name: 'Runs', exact: true })).toBeFocused();
+  await expect(page.getByRole('tab', { name: 'Setup', exact: true })).toBeFocused();
 });
 
 test('rooms: phone conversation keeps its header and composer in view', async ({ page }) => {

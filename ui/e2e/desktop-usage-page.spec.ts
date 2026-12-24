@@ -1,10 +1,10 @@
-// Usage, first screen in words (spec E): what is left, "This month ≈ $X · on
-// track for $Y", one chart (tokens first), one "Where it went" table with a
-// switch and one Export; the forecast, attribution and system metrics are
+// Usage, first screen in words (spec E): what is left, one chart (tokens
+// first; in cost "This month ≈ $X · on track for $Y"), one "Where it went"
+// table with a switch and its Export; the forecast, attribution and system metrics are
 // fetched only when their view opens. Canned data (usage-page-fixture.ts).
 import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
-import { routeUsage } from './usage-page-fixture';
+import { routeUsage, usageMore } from './usage-page-fixture';
 import { expectNoHorizontalOverflow, expectFullyInViewport } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
@@ -16,19 +16,29 @@ test('opening Usage asks for four things and says the month in words', async ({ 
   const r = await routeUsage(page, { budgetRows: [{ scope: 'provider', key: 'claude', label: 'Claude', limit_usd: 500, spent_usd: 460, used_fraction: 0.92, warning: true, exceeded: false }] });
   await page.goto('/#/usage');
   const spend = page.getByTestId('usage-spend');
-  await expect(page.getByRole('heading', { name: 'Tokens per day' })).toBeVisible();
-  await expect(spend.locator('.headline')).not.toContainText('$');
+  await expect(spend.getByRole('heading', { name: /tokens in 30 days/ })).toBeVisible();
+  await expect(spend.locator('.totals')).not.toContainText('$');
   await expect(page.getByTestId('usage-where')).not.toContainText('$');
   await page.getByRole('button', { name: 'Est. cost' }).click();
   await expect(spend).toContainText(/This month ≈ \$[\d,.]+ · on track for \$[\d,.]+/);
   await expect(spend).toContainText('≈ $854.23');
-  await expect(spend).toContainText('Claude budget 92 % used');
-  await expect(page.getByRole('heading', { name: 'Cost per day' })).toBeVisible();
+  await expect(page.getByTestId('usage-remaining').getByText('Claude budget 92 % used')).toHaveCount(1);
+  await expect(spend.getByRole('heading', { name: /estimated in 30 days/ })).toBeVisible();
   // Where it went: provider first, biggest cost on top, cost on the row.
   const where = page.getByTestId('usage-where');
   await expect(where.locator('.cost-row').first()).toContainText('Claude Code');
   await expect(where.locator('.cost-row').first()).toContainText('$529.62');
-  await expect(page.getByTestId('usage-details')).toContainText('$460.00 of $500.00');
+  const budget = page.getByTestId('usage-budget-provider:claude');
+  await expect(budget).toContainText('$460 of $500 used');
+  // Worst first: 8% left of a login comes before 92% used of a budget, and
+  // the names of both start at the same place, after their provider's icon.
+  const login = page.getByTestId('limits-row-codex:account:acc-work');
+  await expect(login).toContainText('8% left');
+  await expect(budget.locator('.who svg')).toBeVisible();
+  const [loginName, budgetName] = [(await login.locator('.acct-name').boundingBox())!, (await budget.locator('.budget-name').boundingBox())!];
+  expect(loginName.y).toBeLessThan(budgetName.y);
+  expect(Math.abs(loginName.x - budgetName.x)).toBeLessThan(1);
+  await page.screenshot({ animations: 'disabled', path: test.info().outputPath('usage-first-view.png') });
   // Nothing below the fold was fetched: no metrics, forecast or attribution.
   await expect.poll(() => opened(r.calls)).toEqual(['/usage/budgets', '/usage/status', '/usage/summary']);
   expect(r.calls.some((c) => c.includes('/usage/limits'))).toBe(true);
@@ -69,33 +79,31 @@ test('each view fetches its own data only when it opens, and Export saves what i
   expect((await download).suggestedFilename()).toMatch(/^otto-attribution-origin-30d-otto-\d{4}-\d{2}-\d{2}\.csv$/);
 
   expect(r.calls.some((c) => c.includes('/usage/metrics'))).toBe(false);
-  await page.getByTestId('usage-system-toggle').click();
+  await usageMore(page, 'System load…');
   await expect(page.getByTestId('usage-system-load')).toContainText('CPU');
   expect(r.calls).toContain('GET /usage/metrics');
 });
 
-test('Report and Diagnostics stay one visible click away', async ({ page }) => {
+test('Report and Diagnostics stay in the ⋯ menu', async ({ page }) => {
   await routeUsage(page);
   await page.goto('/#/usage');
-  await page.getByTestId('usage-diagnostics').click();
+  await usageMore(page, 'Diagnostics');
   await expect(page).toHaveURL(/#\/usage\/otto/);
   await page.locator('[data-testid="page-header"]').getByRole('button', { name: 'Usage', exact: true }).click();
   await expect(page.getByTestId('usage-spend')).toBeVisible();
-  await page.locator('[data-testid="page-header"] .ph-more').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Report…' }).click();
+  await usageMore(page, 'Report…');
   await expect(page.getByTestId('usage-report')).toBeVisible();
 });
 
-// The window's cost is said once (design review 2, N9): without a month
-// outlook (a 7-day window past the 7th) the headline is that figure, and the
-// line under it does not repeat it.
+// The window's total is said once (design review 2, N9): the heading is that
+// figure, and the line under it does not repeat it.
 test('the window cost is said once', async ({ page }) => {
   await routeUsage(page);
   await page.goto('/#/usage');
   const spend = page.getByTestId('usage-spend');
   await expect(spend).toBeVisible();
   await page.getByText('7d', { exact: true }).click();
-  await expect(spend.getByText(/Last 7 days/)).toHaveCount(1);
+  await expect(spend.getByText(/in 7 days/)).toHaveCount(1);
 });
 
 // The headline counts every session of the window (the daemon lists only
@@ -109,12 +117,12 @@ test('the session count is the window’s and a seen range is not fetched again'
   const summaries = () => r.calls.filter((c) => c.endsWith('/usage/summary')).length;
   await expect.poll(summaries).toBe(1);
   await page.getByText('7d', { exact: true }).click();
-  await expect(spend.getByText(/Last 7 days/)).toHaveCount(1);
+  await expect(spend.getByText(/in 7 days/)).toHaveCount(1);
   await expect.poll(summaries).toBe(2);
   await page.getByText('30d', { exact: true }).click();
-  await expect(spend).toContainText('Last 30 days');
+  await expect(spend).toContainText('in 30 days');
   await page.getByText('7d', { exact: true }).click();
-  await expect(spend.getByText(/Last 7 days/)).toHaveCount(1);
+  await expect(spend.getByText(/in 7 days/)).toHaveCount(1);
   expect(summaries()).toBe(2);
 });
 
@@ -173,7 +181,7 @@ test('the visible allowance matches the label, refresh and exact account', async
   await expect(work).toHaveAttribute('aria-valuenow', '87');
   expect(await fill()).toBe(87);
   await expect(page.getByTestId('usage-refreshed')).toContainText('Updated');
-  await page.getByRole('button', { name: 'Refresh remaining limits' }).click();
+  await usageMore(page, 'Refresh limits only');
   await expect(work).toHaveAttribute('aria-valuenow', '21');
   expect(await fill()).toBe(21);
   await expect(page.getByTestId('limits-row-codex:account:home')).toContainText('67% left');
@@ -193,8 +201,8 @@ test('budget says how far over the limit, with the full fraction in the accessib
     { scope: 'provider', key: 'codex', label: 'Codex', spent_usd: 120, limit_usd: 100, used_fraction: 1.2, exceeded: true, warning: true },
   ] });
   await page.goto('/#/usage');
-  const details = page.getByTestId('usage-details');
-  await expect(details).toContainText('· 20% over');
+  const details = page.getByTestId('usage-remaining');
+  await expect(details).toContainText('$120 of $100 used');
   await expect(details.getByRole('meter', { name: 'Codex spend' })).toHaveAttribute('aria-valuetext', /120% of budget/);
 });
 
@@ -202,8 +210,7 @@ test('opening Report fetches its tables once and keeps the summary warm', async 
   const { calls } = await routeUsage(page);
   await page.goto('/#/usage');
   await expect(page.getByTestId('usage-spend')).toBeVisible();
-  await page.locator('[data-testid="page-header"] .ph-more').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Report…' }).click();
+  await usageMore(page, 'Report…');
   await expect(page.getByTestId('usage-report')).toContainText('No usage in this window');
   expect(calls.filter((c) => c.endsWith('/usage/summary'))).toHaveLength(1);
   expect(calls.filter((c) => c.endsWith('/usage/report'))).toHaveLength(1);
@@ -218,25 +225,25 @@ test('the selected period drives the cost headline and a failed switch identifie
     : route.fallback());
   await page.goto('/#/usage');
   const spend = page.getByTestId('usage-spend');
-  const heading = spend.locator('.headline');
+  const heading = spend.getByRole('heading');
   await page.getByRole('button', { name: 'Est. cost' }).click();
-  await expect(heading).toContainText('Last 30 days');
+  await expect(heading).toContainText('in 30 days');
   await expect(heading).toContainText('≈ $854.23');
-  await expect(spend).toContainText('Otto sessions only');
+  await expect(page.getByRole('combobox', { name: 'Session scope' })).toHaveValue('otto');
   await page.getByRole('button', { name: '90d', exact: true }).click();
-  await expect(heading).toContainText('Last 90 days');
+  await expect(heading).toContainText('in 90 days');
   fail = true;
   await page.getByRole('button', { name: '7d', exact: true }).click();
   const scope = page.getByTestId('usage-scope-status');
   await expect(scope).toContainText(/90d.*7d.*failed/);
   await expectFullyInViewport(page, scope);
   expect(await scope.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.clientHeight >= 12)).toBe(true);
-  await expect(heading).toContainText('Last 90 days');
-  await expect(spend.getByTestId('usage-refreshed')).toContainText('Last updated');
+  await expect(heading).toContainText('in 90 days');
+  await expect(page.getByTestId('usage-refreshed')).toContainText('Last updated');
   await expectNoHorizontalOverflow(page);
   fail = false;
   await page.getByRole('button', { name: 'Retry', exact: true }).click();
-  await expect(heading).toContainText('Last 7 days');
+  await expect(heading).toContainText('in 7 days');
   await expect(scope).toHaveCount(0);
-  await expect(spend.getByTestId('usage-refreshed')).toContainText('Updated');
+  await expect(page.getByTestId('usage-refreshed')).toContainText('Updated');
 });

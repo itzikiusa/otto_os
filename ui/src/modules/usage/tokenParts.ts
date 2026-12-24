@@ -1,8 +1,8 @@
-import { formatNumber } from '../../lib/intlCache.ts';
+import { clockText, formatNumber } from '../../lib/intlCache.ts';
+import { shortDay } from './shortDay.ts';
 // Token buckets (input · cache write · cache read · output) and the labels the
 // Usage page's pieces share, so the chart, the "Where it went" rows and the
 // sessions list split tokens the same way and in the same colours.
-import { kindLabel } from '../../lib/labels';
 
 export interface TokenParts {
   input_tokens: number;
@@ -12,13 +12,14 @@ export interface TokenParts {
 }
 
 const TOKEN_CATS = [
-  { label: 'Input', color: 'var(--cat-1)', pick: (o: TokenParts) => o.input_tokens },
-  { label: 'Cache write', color: 'var(--cat-2)', pick: (o: TokenParts) => o.cache_write_tokens },
-  { label: 'Cache read', color: 'var(--cat-3)', pick: (o: TokenParts) => o.cache_read_tokens },
-  { label: 'Output', color: 'var(--cat-4)', pick: (o: TokenParts) => o.output_tokens },
+  { id: 'input', label: 'Input', color: 'var(--cat-1)', pick: (o: TokenParts) => o.input_tokens },
+  { id: 'cache_write', label: 'Cache write', color: 'var(--cat-2)', pick: (o: TokenParts) => o.cache_write_tokens },
+  { id: 'cache_read', label: 'Cache read', color: 'var(--cat-3)', pick: (o: TokenParts) => o.cache_read_tokens },
+  { id: 'output', label: 'Output', color: 'var(--cat-4)', pick: (o: TokenParts) => o.output_tokens },
 ] as const;
 
 export interface Seg {
+  id: (typeof TOKEN_CATS)[number]['id'];
   label: string;
   color: string;
   v: number;
@@ -29,7 +30,7 @@ export function tokenSegs(o: TokenParts): Seg[] {
   const total = o.input_tokens + o.output_tokens + o.cache_read_tokens + o.cache_write_tokens;
   return TOKEN_CATS.map((c) => {
     const v = c.pick(o);
-    return { label: c.label, color: c.color, v, pct: total > 0 ? (v / total) * 100 : 0 };
+    return { id: c.id, label: c.label, color: c.color, v, pct: total > 0 ? (v / total) * 100 : 0 };
   });
 }
 
@@ -55,45 +56,24 @@ export function summaryParts(s: {
   };
 }
 
-// The by-kind buckets the server emits that read better than the shared kind
-// label; every other kind (goal_loop, scheduled_task …) takes lib/labels'.
-const FEATURE_LABELS: Record<string, string> = {
-  review: 'Code review',
-  product: 'Product AI',
-  channel: 'Channels',
-  agent: 'Agents',
-  workflow: 'Workflows',
-  ide: 'IDE',
-  personal_agent: 'Personal agents',
-  commit: 'Commit messages',
-  commit_message: 'Commit messages',
-  commit_draft: 'Commit drafts',
-  connection: 'Connections',
-  thread: 'Threads',
-  git_commit: 'Commit messages',
-  git_pr: 'Pull requests',
-  external: 'Unattributed',
-  deleted: 'Unmatched sessions',
-  unmatched: 'Unmatched sessions',
-};
+export { shortDay };
 
-export function featureLabel(k: string): string {
-  return FEATURE_LABELS[k] ?? (k ? kindLabel(k) : 'Other');
+/** An activity time as "2026-06-16 14:32:05.123" wall time, to show and to sort
+ *  by. Measured sessions carry the daemon's own wall time and no zone, so that
+ *  stays as stored. Sessions without token data carry an instant ("…Z"), which
+ *  moves to the reader's time zone, date included. */
+export function activityTime(at: string): string {
+  const wall = at.replace('T', ' ');
+  if (!/T\d{2}:\d{2}.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(at)) return wall;
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return wall;
+  const two = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}`;
 }
 
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-/** "2026-06-16" → "Jun 16" (a bare "06-16" reads as either order). */
-export function shortDay(iso: string): string {
-  const m = iso.match(/^\d{4}-(\d{2})-(\d{2})/);
-  if (!m) return iso;
-  return `${MONTHS[parseInt(m[1], 10) - 1] ?? m[1]} ${parseInt(m[2], 10)}`;
-}
-
-/** "2026-06-16 14:32:05.123" → "Jun 16, 14:32" (formatted as stored, no
- *  timezone shift; the date matters in a window of up to 180 days). */
-export function fmtLastActive(iso: string): string {
-  const m = iso.match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}:\d{2})/);
-  if (!m) return iso;
-  return `${MONTHS[parseInt(m[2], 10) - 1] ?? m[2]} ${parseInt(m[3], 10)}, ${m[4]}`;
+/** "16 Jun, 14:32", or "Jun 16, 2:32 PM" where the reader's locale writes it so
+ *  (the date matters in a window of up to 180 days). */
+export function fmtLastActive(at: string, locale?: Intl.LocalesArgument): string {
+  const m = activityTime(at).match(/^\d{4}-\d{2}-\d{2} (\d{2}:\d{2})/);
+  return m ? `${shortDay(m[0], locale)}, ${clockText(m[1], locale)}` : at;
 }

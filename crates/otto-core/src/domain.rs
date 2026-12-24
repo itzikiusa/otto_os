@@ -176,7 +176,7 @@ pub struct Session {
 /// kept byte-identical, and every engine that stamps a `meta.source` on the
 /// sessions it owns must list that source here — otherwise its sessions render
 /// as foreground agents AND become durable (exempt from volume cleanup).
-pub const BACKGROUND_SESSION_SOURCES: [&str; 28] = [
+pub const BACKGROUND_SESSION_SOURCES: [&str; 29] = [
     "channel",
     "review",
     "review_summarizer",
@@ -212,6 +212,9 @@ pub const BACKGROUND_SESSION_SOURCES: [&str; 28] = [
     "production_plan",
     // Thread Flows orchestrator worker threads (owned by their flow run).
     "thread_flow",
+    // Fill gaps in an API read from a repository: one throwaway session per
+    // run, owned by its collection.
+    "api_repo_gaps",
 ];
 
 impl Session {
@@ -1443,6 +1446,10 @@ pub struct Review {
     pub summary_fallback: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_plan: Option<ReviewScopePlan>,
+    /// The branch the run compared against ("main"), when it recorded one:
+    /// working-tree reviews and the reviews a workflow runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 // ===========================================================================
@@ -2588,6 +2595,11 @@ pub struct ApiRequest {
     /// directly.
     #[serde(default)]
     pub ssh_connection_id: Option<Id>,
+    /// Send through a Kubernetes cluster by port-forward instead; never
+    /// together with `ssh_connection_id`. None = the environment's route, if it
+    /// has one (`extras.settings.send_direct` keeps the request direct).
+    #[serde(default)]
+    pub k8s_route: Option<crate::k8s_route::ForwardTarget>,
     /// Versioned extension object holding the once-draft-only fields:
     /// `{ v, transport, graphql_variables, docs_md, scripts:{pre,post},
     ///    settings:{timeout_ms,follow_redirects,tls_verify} }`.
@@ -2614,6 +2626,10 @@ pub struct ApiEnvironment {
     /// happens server-side at execute time only.
     #[serde(default)]
     pub secret_keys: Vec<String>,
+    /// The Kubernetes route of requests that choose none themselves, so one
+    /// collection runs against several clusters.
+    #[serde(default)]
+    pub k8s_route: Option<crate::k8s_route::ForwardTarget>,
     pub is_active: bool,
     pub created_at: DateTime<Utc>,
 }
@@ -3255,7 +3271,7 @@ mod tests {
         ] {
             assert!(BACKGROUND_SESSION_SOURCES.contains(&src), "{src}");
         }
-        assert_eq!(BACKGROUND_SESSION_SOURCES.len(), 28);
+        assert_eq!(BACKGROUND_SESSION_SOURCES.len(), 29);
     }
 
     /// Every `"source": "<literal>"` / `"source":"<literal>"` in `text`.

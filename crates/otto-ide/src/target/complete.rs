@@ -18,6 +18,7 @@ use crate::types::{IdeFsCompleteReq, IdeFsCompleteResp};
 
 use self::complete_query::resolve_scoped_query;
 pub(super) use self::complete_query::TokenFormat;
+pub use self::complete_scan::repo_files;
 use self::complete_scan::{complete_in_dir, search_across_roots};
 
 const BLOCKED_ABS_PREFIXES: &[&str] = &["/proc", "/dev", "/System/Volumes"];

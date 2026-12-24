@@ -6,19 +6,14 @@ import { getDateTimeFormat } from '../../../lib/intlCache.ts';
 import type { IconName } from '../../../lib/components/Icon.svelte';
 import type { Block, DiffLine, DiffResp, FileDiff, Hunk, ToolKind, Turn, TurnUsage, SystemNote } from '../../../lib/api/types';
 import { formatCount, formatUsd } from '../../../lib/metric-format.ts';
+import { durationText, elapsedText } from '../../../lib/durationText.ts';
 
-/** "21m 17s" / "4.2s" / "850ms". */
+/** "21 min 17 s" / "4.2 s" / "850 ms". */
 export function fmtDuration(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return '';
-  if (ms < 1000) return `${Math.round(ms)}ms`;
   const s = Math.round(ms / 1000);
-  if (s < 60) return `${(ms / 1000).toFixed(s < 10 ? 1 : 0)}s`;
-  const m = Math.floor(s / 60);
-  const rs = s % 60;
-  if (m < 60) return rs ? `${m}m ${rs}s` : `${m}m`;
-  const h = Math.floor(m / 60);
-  const rm = m % 60;
-  return rm ? `${h}h ${rm}m` : `${h}h`;
+  if (ms >= 1000 && s < 10) return `${Number((ms / 1000).toFixed(1))} s`;
+  return ms < 1000 ? durationText(ms) : elapsedText(s * 1000);
 }
 
 /** Turn cost via the shared {@link formatUsd}; '' when unknown. */

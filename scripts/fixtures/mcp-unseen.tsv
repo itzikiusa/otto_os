@@ -28,6 +28,9 @@ otto.api_history	When did I last hit this REST endpoint?
 otto.api_execute	Try our saved inventory API call
 otto.api_upsert_request	Persist this edited API call in the collection
 otto.api_run_automation	Run the API test automation for signup
+otto.api_list_presets	Do we already have a reusable script for API calls?
+otto.api_save_preset	Make a reusable JWT login for our internal API
+otto.api_use_preset	Put the internal login on the whole Orders collection
 otto.list_repos	What git repositories has Otto picked up?
 otto.git_status	What's dirty in my checkout?
 otto.list_prs	What pull requests are waiting on our repo?

@@ -4,7 +4,7 @@ import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { holdResponse } from './controlled-transport';
 import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
-import { routeUsage, usageSummary, USAGE_STATUS } from './usage-page-fixture';
+import { routeUsage, usageMore, usageSummary, USAGE_STATUS } from './usage-page-fixture';
 import { cannedLimits } from './usage-remaining-fixture';
 
 test.use({ serviceWorkers: 'block' });
@@ -32,7 +32,8 @@ test('phone keeps a scrolled model, period and CSV consistent through a failed s
   const retry = page.getByRole('button', { name: 'Retry', exact: true });
   await held.failUntil(503, 'Weekly summary unavailable', () => expect(retry).toBeVisible());
   await expectFullyInViewport(page, retry);
-  await expect(page.getByTestId('usage-export-summary')).toContainText(/Model.*Codex.*30d.*7d.*failed/i);
+  await expect(page.getByTestId('usage-export')).toHaveAttribute('title', /Model · Codex, last 30 days/);
+  await expect(page.getByTestId('usage-scope-status')).toContainText(/30d.*7d.*failed/i);
   expect(Math.abs((await model.boundingBox())!.y - before)).toBeLessThan(2);
   await page.screenshot({ path: info.outputPath('phone-retained.png') });
   const download = page.waitForEvent('download');
@@ -44,7 +45,7 @@ test('phone keeps a scrolled model, period and CSV consistent through a failed s
   expect(data).not.toContain('claude');
   await retry.click();
   await expect(period(7)).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByTestId('usage-spend')).toContainText('Last 7 days');
+  await expect(page.getByTestId('usage-spend')).toContainText('in 7 days');
   await expectNoHorizontalOverflow(page);
 });
 
@@ -56,10 +57,10 @@ test('explicit refresh waits for limits and a failed reading is historical', asy
   await expect(page.getByTestId('usage-spend')).toBeVisible();
   await refresh.click();
   await held.pending;
-  await expect(page.getByTestId('usage-export-summary')).toContainText('Refreshing limits');
+  await expect(page.getByTestId('page-header')).toContainText('Refreshing limits');
   await expect(refresh).toBeDisabled();
   await expect(page.getByTestId('usage-where-model')).toBeEnabled();
-  await held.failUntil(503, 'Limits unavailable', () => expect(page.getByTestId('usage-export-summary')).toContainText('Limits stale'));
+  await held.failUntil(503, 'Limits unavailable', () => expect(page.getByTestId('page-header')).toContainText('Limits stale'));
   const retry = await holdResponse(page, { path: /usage\/limits\?refresh=1/, scope: 'Retry limits only' });
   await page.getByTestId('usage-remaining').getByRole('button', { name: 'Retry', exact: true }).click();
   await retry.pending;
@@ -77,16 +78,16 @@ test('a failed budget refresh marks retained spend and removes the current proje
   const held = await holdResponse(page, { path: '**/usage/budgets', scope: 'Budget read' });
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await held.pending;
-  const details = page.getByTestId('usage-details');
-  await held.failUntil(503, 'Could not read budgets', () => expect(page.getByTestId('budget-stale')).toContainText('Last updated'));
-  await expect(details).toContainText('$460.00');
+  const details = page.getByTestId('usage-remaining');
+  await held.failUntil(503, 'Could not read budgets', () => expect(page.getByTestId('budget-stale')).toContainText('last updated'));
+  await expect(details).toContainText('$460 of $500');
   await expect(page.getByTestId('budget-forecast')).toHaveCount(0);
-  await expect(page.getByTestId('usage-spend')).not.toContainText('92 %');
+  await expect(details.getByRole('status').filter({ hasText: '92 %' })).toHaveCount(0);
   await page.route('**/usage/budgets', route => route.fulfill({ json: {
     config: { window_days: 30 }, rows: [{ ...cap, spent_usd: 200, used_fraction: 0.4, warning: false }],
   } }));
   await details.getByRole('button', { name: 'Retry' }).click();
-  await expect(details).toContainText('$200.00');
+  await expect(details).toContainText('$200 of $500');
   await expect(page.getByTestId('budget-stale')).toHaveCount(0);
   await expect(page.getByTestId('budget-forecast')).toBeVisible();
 });
@@ -126,7 +127,7 @@ test('feature drilldown includes dated historical sessions and cannot reopen a d
   const rows = page.locator('.sess-row');
   await expect(rows).toHaveCount(1);
   await expect(rows).toContainText('Archived checkout fix');
-  await expect(rows).toContainText('Dec 2, 10:30 – Dec 3, 12:00');
+  await expect(rows).toContainText('Dec 2, 10:30 AM – Dec 3, 12:00 PM');
   await expect(rows.getByRole('button')).toHaveCount(0);
   await page.getByLabel('Session feature').selectOption('all');
   await expect(rows).toHaveCount(3);
@@ -165,9 +166,8 @@ test('All sessions keeps unattributed provider rows separate from deleted and ID
   });
   await page.goto('/#/usage');
   await expect(page.getByTestId('usage-spend')).toBeVisible();
-  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
-  await page.getByRole('menuitemcheckbox', { name: 'Otto sessions only' }).click();
-  await expect(page.getByTestId('usage-spend')).toContainText('All sessions');
+  await page.getByRole('combobox', { name: 'Session scope' }).selectOption('all');
+  await expect(page.getByRole('combobox', { name: 'Session scope' })).toHaveValue('all');
   await page.getByTestId('usage-where-feature').click();
   const panel = page.getByTestId('usage-where');
   for (const label of ['IDE', 'Personal agents', 'Commit messages', 'Pull requests', 'Workflows', 'Unattributed', 'Unmatched sessions']) {
@@ -192,18 +192,18 @@ test('a temporary engine outage preserves the last totals without asking to rein
   await routeUsage(page);
   await page.goto('/#/usage');
   const spend = page.getByTestId('usage-spend');
-  await expect(spend).toContainText('Last 30 days');
+  await expect(spend).toContainText('in 30 days');
   await page.route('**/usage/status', route => route.fulfill({ json: {
     ...USAGE_STATUS, available: false, enabled: true, outage_since: new Date().toISOString(),
   } }), { times: 1 });
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(page.getByTestId('usage-health-outage')).toBeVisible();
-  await expect(spend).toContainText('Last updated');
-  await expect(spend).toContainText('Last 30 days');
+  await expect(page.getByTestId('usage-refreshed')).toContainText('Last updated');
+  await expect(spend).toContainText('in 30 days');
   await expect(page.getByText('Install ClickHouse')).toHaveCount(0);
   await page.getByTestId('usage-scope-status').getByRole('button', { name: 'Retry' }).click();
   await expect(page.getByTestId('usage-health-outage')).toHaveCount(0);
-  await expect(spend).not.toContainText('Last updated');
+  await expect(page.getByTestId('usage-refreshed')).not.toContainText('Last updated');
 });
 
 test('Storage makes title retention explicit, persists opt-out and hides deleted titles', async ({ page }) => {
@@ -222,8 +222,8 @@ test('Storage makes title retention explicit, persists opt-out and hides deleted
   await page.goto('/#/usage');
   await page.getByTestId('usage-where-session').click();
   await expect(page.locator('.sess-row')).toContainText('Private title');
-  const open = page.getByTitle('Storage and retention settings');
-  await open.click();
+  const open = () => usageMore(page, 'Storage and retention…');
+  await open();
   const setting = page.getByRole('checkbox', { name: 'Keep titles in Usage after deleting sessions' });
   await expect(setting).toBeChecked();
   await expect(page.getByRole('dialog')).toContainText('Titles can include part of the first message.');
@@ -233,7 +233,7 @@ test('Storage makes title retention explicit, persists opt-out and hides deleted
   expect(retain).toBe(false);
   await expect(page.locator('.sess-row')).toContainText('History');
   await expect(page.locator('.sess-row')).not.toContainText('Private title');
-  await open.click();
+  await open();
   await expect(setting).not.toBeChecked();
   await expectNoHorizontalOverflow(page);
 });

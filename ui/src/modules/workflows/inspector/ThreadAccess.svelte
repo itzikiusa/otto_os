@@ -10,7 +10,7 @@
   <select aria-label="New thread access" value={access} onchange={(e) => onchange(e.currentTarget.value)}>
     <option value="full-access">Full access</option>
     <option value="auto-accept-edits">Auto-accept edits</option>
-    <option value="approval-required">Supervised</option>
+    <option value="approval-required">Asks before acting</option>
   </select>
 </label>
 <p class="node-hint">{access === 'full-access' ? 'The agent can run commands and edit files without asking.' : access === 'auto-accept-edits' ? 'The agent can edit files and may ask before running commands.' : 'The agent asks before actions that need approval.'}

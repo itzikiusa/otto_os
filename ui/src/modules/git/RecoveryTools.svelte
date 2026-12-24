@@ -292,7 +292,7 @@
       <button type="button" class="btn" disabled={busy || !more} onclick={() => run(() => loadHistory())}>Load more</button>
     {:else if mode === 'rebase'}
       {#if op === 'rebase'}
-        <p>A rebase is in progress. At an Edit stop, amend the current commit from the graph’s WIP row, then continue.</p>
+        <p>A rebase is in progress. At an Edit stop, amend the current commit in Changes, then continue.</p>
         <div class="actions">
           <button class="btn primary" disabled={busy} onclick={() => rebaseAction('continue')}>Continue rebase</button>
           <button class="btn" disabled={busy} onclick={onresolve}>Open conflict resolver</button>

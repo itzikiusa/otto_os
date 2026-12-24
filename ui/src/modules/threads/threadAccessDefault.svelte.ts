@@ -1,8 +1,8 @@
 // The saved default a new thread's access starts from: Settings › Providers ›
 // "Skip permission prompts" (`agent_skip_permissions`, on by default) is the
-// daemon's default too — on means Full access, off means Supervised. `GET
+// daemon's default too — on means Full access, off means Asks before acting. `GET
 // /settings` needs Settings admin; anyone else (and any failure) gets null,
-// which the stage shows as Supervised and sends explicitly, so what the chip
+// which the stage shows as Asks before acting and sends explicitly, so what the chip
 // says is what the first turn runs with. Read once per app session.
 import { api } from '../../lib/api/client';
 import { auth } from '../../lib/stores/auth.svelte';
@@ -22,7 +22,7 @@ class ThreadAccessDefault {
         this.skipPermissions = typeof v === 'boolean' ? v : true;
       })
       .catch(() => {
-        /* unknown: the stage starts Supervised */
+        /* unknown: the stage starts on Asks before acting */
       });
   }
 }

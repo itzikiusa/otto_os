@@ -1,4 +1,6 @@
 <script lang="ts">
+  // The extra operations Code Mode may reach (session tools, or REST), in the
+  // dialog behind their line under "For every tool".
   import { tick } from 'svelte';
   import type { McpOttoToolInfo } from '../../lib/api/types';
   import { fuzzyScoreLower } from '../../lib/commandSearch';
@@ -14,7 +16,6 @@
   let query = $state('');
   let debouncedQuery = $state('');
   let enabledOnly = $state(false);
-  let expanded = $state(false);
   $effect(() => {
     const q = query;
     if (!q.trim()) {
@@ -66,7 +67,6 @@
   let count = $state(25);
   let searchField = $state<HTMLInputElement>();
   export async function reveal(name: string) {
-    expanded = true;
     enabledOnly = false;
     query = name;
     debouncedQuery = name;
@@ -91,13 +91,11 @@
   }
 </script>
 
-<details bind:open={expanded}>
-  <summary>Code Mode · {native ? 'Session tools' : 'REST API'} <span class="muted small">{enabled.length} of {operations.length} on</span></summary>
-  {#if expanded}
+<div class="access">
     {#if native}
-      <p class="muted small">Session-only tools across all workspaces. Changes and agent actions require approval. Classic sessions keep their existing permissions.</p>
+      <p class="muted small">{enabled.length} of {operations.length} on. Session-only tools across all workspaces. Changes and agent actions require approval. Classic sessions keep their existing permissions.</p>
     {:else}
-    <p class="muted small">Additional operations for v2 across all workspaces. Each call needs approval, including reads. External MCP tokens must name the operation explicitly and have no workspace pin.</p>
+    <p class="muted small">{enabled.length} of {operations.length} on. Additional operations for v2 across all workspaces. Each call needs approval, including reads. External MCP tokens must name the operation explicitly and have no workspace pin.</p>
     {/if}
     <div class="controls">
       <input bind:this={searchField} dir="ltr" class="input" type="search" aria-label={native ? 'Search session tools' : 'Search REST operations'} placeholder="Search names or descriptions, use | for alternatives" bind:value={query} oninput={() => count = 25} />
@@ -116,16 +114,13 @@
         <button class="btn small" onclick={() => count += 25}>Show more ({matches.length - count} left)</button>
       {/if}
     </div>
-  {/if}
-</details>
+</div>
 
 <style>
-  details { padding: var(--sp-4) var(--sp-5); }
-  summary { font-weight: 600; cursor: pointer; line-height: 2; }
-  summary span { margin-inline-start: var(--sp-4); font-weight: 400; }
+  .access > p { margin-block-start: 0; }
   .controls, label { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .controls input[type="search"] { flex: 1 1 220px; min-inline-size: 0; }
-  .operations { overflow-y: auto; max-block-size: min(45vh, 400px); margin-block-start: 8px; }
+  .operations { overflow-y: auto; max-block-size: min(60vh, 520px); margin-block-start: 8px; }
   label { min-block-size: 40px; }
   .operations label { padding-block: 6px; border-block-start: 1px solid var(--border); flex-wrap: nowrap; }
   .operations span { min-inline-size: 0; overflow-wrap: anywhere; }

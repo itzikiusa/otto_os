@@ -694,7 +694,9 @@ test.describe('Desktop IDE — Auto-Save, Modal Lifecycle, Live DB Watch & 7-Pro
     await expandTreeRoot(page);
     await expect(tree).toContainText('main.go');
     await expect(tree).toContainText('dao');
-    await expect(tree).not.toContainText('__debug_bin');
+    // The rows: git still counts the files, and the root's hidden description names them.
+    await expect(tree.getByRole('treeitem', { name: 'main.go' })).toBeVisible();
+    await expect(tree.getByRole('treeitem', { name: /^\s*__debug_bin/ })).toHaveCount(0);
 
     // 1b) Open & close all IDE LazyMount modals via UI & Escape with ZERO `b.onclose` errors
     // Modal 1: IdeSettingsModal (`⌘,` button)
@@ -791,7 +793,7 @@ test.describe('Desktop IDE — Auto-Save, Modal Lifecycle, Live DB Watch & 7-Pro
     await cmContent.click();
     await page.keyboard.press('Meta+ArrowDown');
     await page.keyboard.type('// autosave-close-tab-verified\n');
-    await page.getByRole('button', { name: 'Close main.go' }).click();
+    await page.getByRole('button', { name: 'Close main.go', includeHidden: true }).click();
     await expect(page.locator('[role="dialog"]')).toHaveCount(0);
     await expect
       .poll(() => readFileSync(mainGoPath, 'utf8'), { timeout: 5_000 })

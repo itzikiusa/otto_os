@@ -1,0 +1,6 @@
+source 'https://rubygems.org'
+
+gem 'rackup'
+gem 'sinatra', '4.2.2'
+gem 'sinatra-contrib', '4.2.2'
+gem 'webrick'

@@ -1,8 +1,17 @@
-// The thread details card's pure half (ThreadDetailsCard.svelte): where the
-// card may float. The ONE git action it offers (Commit → Push → Create PR →
-// "PR #N") is shared with Git's commit card: lib/gitNextStep.ts.
+// The pure half of a thread's details (ThreadDetailsCard.svelte): how they show
+// at the panel's foot, and what the Changes row says. The ONE git action beside it (Commit → Push → Create PR →
+// "PR #N", ThreadGitSteps.svelte) is shared with Git's commit card:
+// lib/gitNextStep.ts.
 import { plural } from '../../lib/plural.ts';
 import type { DiffResp } from '../../lib/api/types/git.ts';
+
+/** The thread's details at the foot of the right panel: its rows, one line of
+ *  them when they are switched off, or nothing (a file reads full height, and
+ *  without a folder there is nothing to say). */
+export function panelFoot(tab: string, cwd: string | null | undefined, rowsOn: boolean): 'rows' | 'line' | null {
+  if (tab === 'files' || !cwd) return null;
+  return rowsOn ? 'rows' : 'line';
+}
 
 export { gitAction, type GitAction, type GitActionKind, type GitActionState } from '../../lib/gitNextStep.ts';
 
@@ -26,19 +35,4 @@ export function changeStats(files: number | undefined, totals: { added: number; 
   const lines = files !== 0 && totals && (totals.added || totals.deleted) ? totals : null;
   const fileLabel = !lines && files ? plural(files, noun) : null;
   return { clean: files === 0, lines, fileLabel };
-}
-
-/** The card's inline size and the room it takes beside the conversation
- *  (card + a gap on each side): `--thread-card-reserve` while it floats. */
-// 264 + 32 + the 808 column = 1104: floats at 1440 with the sidebar open (~1123).
-export const CARD_INLINE = 264;
-export const CARD_RESERVE = CARD_INLINE + 32;
-/** The reading column the card must never cover, plus its side padding. */
-export const READING_COLUMN = 760 + 48;
-
-/** The card floats top-right only beside ONE conversation (or the new-thread
- *  stage), with the right panel closed and a full reading column left over;
- *  everywhere else it heads the right panel. */
-export function cardFloats(o: { centerWidth: number; compact: boolean; rightPanel: boolean; panes: number; altView: boolean }): boolean {
-  return !o.compact && !o.rightPanel && !o.altView && o.panes <= 1 && o.centerWidth >= READING_COLUMN + CARD_RESERVE;
 }

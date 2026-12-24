@@ -1,0 +1,27 @@
+{
+ "GET /api/v1/stamps": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/stamps": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "album_no": 2
+  }
+ },
+ "PUT /api/v1/stamps/{path}": {
+  "json": {
+   "name": "Bo",
+   "album_no": 2
+  },
+  "untyped": [
+   "album_no"
+  ]
+ }
+}

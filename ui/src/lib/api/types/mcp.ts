@@ -4,7 +4,7 @@
 import type {
   Id,
 } from './core';
-import type { McpSlackAsMeRef } from './mcpSlack';
+import type { McpAutoApproveRef } from './mcpAutoApprove';
 
 /** A user-configured MCP server for a workspace. Enabled servers are merged into
  *  the workspace's `.mcp.json` (alongside Otto's managed entries) on agent spawn.
@@ -120,6 +120,19 @@ export interface McpServerDetail {
   shared_workspace_ids: Id[];
 }
 
+/** What an agent session in one workspace meets when it calls a registered
+ *  server's tool, and the setting that decided it (CP8 with `workspace_id`). */
+export interface McpToolEffect {
+  effect: 'runs' | 'asks' | 'previews' | 'refused' | 'direct';
+  source:
+    | 'default' | 'server_direct' | 'server_off' | 'workspace' | 'access' | 'allowlist'
+    | 'server_default' | 'tool_off' | 'policy' | 'changed' | 'tool' | 'dangerous';
+  /** The deciding policy's name (`source: 'policy'`). */
+  policy?: string;
+  /** `previews` only: repeating the call then asks a person. */
+  then_asks: boolean;
+}
+
 /** A discovered tool + its governance metadata (`McpTool` in Rust). */
 export interface McpToolView {
   id: Id;
@@ -144,6 +157,8 @@ export interface McpToolView {
   changed_since_review: boolean;
   created_at: string;
   updated_at: string;
+  /** Only when the list was read with a `workspace_id`. */
+  when_called?: McpToolEffect;
 }
 
 /** `GET /mcp/servers/{id}` body. */
@@ -335,8 +350,12 @@ export interface McpEvaluatePreview {
   tool: string;
   risk_label: string;
   injection_risk: string;
+  /** The policy rules alone; the approval gate can still ask. */
   policy_decision: string;
   reason: string | null;
+  /** What the call would get: `allow` | `deny` | `require_approval` |
+   *  `require_dry_run` (absent from an older daemon). */
+  final_decision?: string;
 }
 
 export interface McpApproval {
@@ -468,10 +487,25 @@ export interface McpOttoToolInfo {
   person_only?: boolean;
   /** Every enabled auto-approve rule (any scope) that covers this tool. */
   auto_approved_by?: McpAutoApproveRef[];
+  // What a call leads to. Absent from daemons that predate these facts.
+  /** Asks a person unless a rule or a token's write grant answers first. */
+  gated?: boolean;
+  /** Sessions in Otto can call it even while it is off here. */
+  session_writer?: boolean;
+  /** The case, in words, in which a person decides whatever the rules say. */
+  asks_when?: string | null;
+  /** Unexpired access tokens whose scope reaches the tool. */
+  tokens_allowed?: number;
+  /** Those whose write grant runs it without asking. */
+  tokens_skip_approval?: number;
 }
 
 export type { McpCodeCall, McpFindToolsReq, McpFindToolsResp } from './mcpCode';
 export type { McpSlackAsMeRef, McpSlackPreview } from './mcpSlack';
+export type {
+  CreateMcpAutoApproveReq, McpAutoApproveList, McpAutoApproveRef, McpAutoApproveRule,
+  McpAutoApproveScope, McpAutoApproveTargetKind, UpdateMcpAutoApproveReq,
+} from './mcpAutoApprove';
 
 /** `GET /mcp/otto-server` (+ `PATCH` reply, which may also carry `token` once). */
 export interface McpOttoServerStatus {
@@ -564,97 +598,6 @@ export interface McpToolFilter {
   /** Names joined with " + ". */
   label: string;
   profiles: Pick<McpProfile, 'id' | 'name' | 'all_tools' | 'groups' | 'include_tools' | 'exclude_tools'>[];
-}
-
-// --- MCP auto-approve rules (`/mcp/auto-approve`) ---------------------------
-// The explicit, opt-in policy under which a mutating `otto.*` tool call skips
-// the per-call human approval. Mirrors `otto_state::McpAutoApproveRule`.
-
-export type McpAutoApproveScope = 'global' | 'workspace' | 'session';
-export type McpAutoApproveTargetKind = 'tool' | 'category';
-
-/** The short rule reference on a catalog tool / a governed envelope
- *  (`auto_approved_by`). */
-export interface McpAutoApproveRef {
-  id: Id;
-  name: string;
-  scope: McpAutoApproveScope;
-  workspace_id?: Id | null;
-  session_id?: Id | null;
-  target_kind: McpAutoApproveTargetKind;
-  /** Bare tool name (`create_pr`) or category label (`Git`). */
-  target: string;
-  /** Only calls matching a particular argument filter are covered. */
-  narrowed?: boolean;
-  /** Catalog only: the rule lets agents act AS A PERSON in Slack. Only that
-   *  person's own calls are covered (`mine` = the signed-in user). */
-  slack_as_me?: McpSlackAsMeRef;
-}
-
-export interface McpAutoApproveRule extends McpAutoApproveRef {
-  enabled: boolean;
-  /** The second explicit toggle — only ever true on a per-tool rule for an
-   *  irreversible tool. */
-  allow_irreversible: boolean;
-  note?: string | null;
-  created_by: Id;
-  created_at: string;
-  updated_at: string;
-  /** Display labels (GET/POST/PATCH responses). */
-  workspace_name?: string;
-  session_title?: string;
-  /** True when the rule's tool is in the irreversible tier. */
-  irreversible?: boolean;
-  /** Narrowing: the rule covers only calls whose resolved arguments carry
-   *  these values (per-tool rules; set on create). */
-  args_match?: Record<string, string> | null;
-  /** The rule can reach a production-tagged connection (`argocd_action`). */
-  includes_production?: boolean;
-}
-
-/** `GET /mcp/auto-approve`. */
-export interface McpAutoApproveList {
-  rules: McpAutoApproveRule[];
-  /** The categories a category rule may name (each has ≥1 mutating tool),
-   *  with their mutating tools and which are irreversible. */
-  categories: { category: string; tools: {
-    name: string;
-    irreversible: boolean;
-    workspace_eligible?: boolean;
-    person_only?: boolean;
-  }[] }[];
-}
-
-/** `POST /mcp/auto-approve`. */
-export interface CreateMcpAutoApproveReq {
-  /** Defaults to "<target> — <scope>". */
-  name?: string;
-  enabled?: boolean;
-  scope: McpAutoApproveScope;
-  /** Required iff scope = workspace. */
-  workspace_id?: Id;
-  /** Required iff scope = session. */
-  session_id?: Id;
-  target_kind: McpAutoApproveTargetKind;
-  /** Bare or `otto.`-prefixed tool name, or a category label. */
-  target: string;
-  /** Required (true) for an irreversible tool; refused on a category rule. */
-  allow_irreversible?: boolean;
-  note?: string;
-  /** Per-tool narrowing, e.g. `{ connection_id, app, action }`. */
-  args_match?: Record<string, string>;
-  /** Slack post / reaction only, scope `global`: let agents act as the
-   *  signed-in person in every channel and direct message. Otto fills in the
-   *  account; `team` is needed when several are connected. */
-  slack_as_me?: { team?: string };
-}
-
-/** `PATCH /mcp/auto-approve/{id}`. */
-export interface UpdateMcpAutoApproveReq {
-  name?: string;
-  enabled?: boolean;
-  allow_irreversible?: boolean;
-  note?: string;
 }
 
 /** `PATCH /mcp/otto-server`. */

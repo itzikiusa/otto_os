@@ -6,15 +6,20 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { componentFunctions } from './componentFunctions.ts';
 
 const read = (p: string): string => readFileSync(join(import.meta.dirname, '..', p), 'utf8');
 
 const ARCHIVE_ENTRY_POINTS = [
   'src/modules/agents/SessionView.svelte',
   'src/shell/TabBar.svelte',
-  'src/modules/agents/AgentsInbox.svelte',
+  'src/modules/agents/agentsRowMenu.ts', // the Agents list's row menu
+  'src/modules/agents/TiledView.svelte',
+  'src/modules/threads/threadMenu.ts',
   'src/shell/App.svelte',
 ];
+// Only bulk archive here: it asks once for the whole selection.
+const BULK_ONLY = 'src/modules/agents/AgentsInbox.svelte';
 
 test('every user-facing archive goes through ws.requestArchive', () => {
   for (const f of ARCHIVE_ENTRY_POINTS) {
@@ -22,6 +27,26 @@ test('every user-facing archive goes through ws.requestArchive', () => {
     assert.doesNotMatch(src, /ws\.archiveSession\(/, `${f} archives without the working-guard`);
     assert.match(src, /ws\.requestArchive\(/, `${f} should use ws.requestArchive`);
   }
+  assert.doesNotMatch(read(BULK_ONLY), /ws\.archiveSession\(/, `${BULK_ONLY} archives without the working-guard`);
+});
+
+test('archiving selected sessions asks before one that is mid-turn, and a No archives nothing', async () => {
+  const run = async (working: string[], answer: boolean) => {
+    const asked: number[] = [];
+    const archived: string[][] = [];
+    const list = componentFunctions(new URL(`../${BULK_ONLY}`, import.meta.url), ['runBulkAction', 'askClose'], {
+      ws: { isAgentMidTurn: (id: string) => working.includes(id), archiveSessions: async (ids: string[]) => { archived.push(ids); return 0; }, killSessions: assert.fail },
+      selectable: [{ id: 'a', title: 'Alpha' }, { id: 'b', title: 'Beta' }], liveSel: ['a', 'b'], selIds: ['a', 'b'],
+      sel: { active: true }, bulkBusy: false, bulkFailed: null, toasts: { info: assert.fail },
+      closeConfirm: (o: { working: number }) => { asked.push(o.working); return { message: 'Archive?' }; },
+      confirmer: { ask: async () => answer }, checkOpenTabs() {}, setSelectMode() {},
+    });
+    await list.runBulkAction('archive', ['a', 'b'], false);
+    return { asked, archived: archived.map((ids) => [...ids]) };
+  };
+  assert.deepEqual(await run(['b'], false), { asked: [1], archived: [] });
+  assert.deepEqual(await run(['b'], true), { asked: [1], archived: [['a', 'b']] });
+  assert.deepEqual(await run([], false), { asked: [], archived: [['a', 'b']] }, 'nothing works: archiving can be undone');
 });
 
 // Static pin only; the behaviour (fake confirmer, rows unknown to statusMap,

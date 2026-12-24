@@ -13,6 +13,8 @@ for (const appearance of [
   await page.addInitScript(id => {
     localStorage.setItem('otto_workspace', id);
     localStorage.setItem('otto_firstrun_dismissed', '1');
+    // Everything this page can pin: the row has to run out of room on a phone.
+    localStorage.setItem('otto.pagePrefs', JSON.stringify({ api: { actions: ['quick-look', 'environments', 'automation', 'import', 'git'] } }));
   }, workspace);
   await page.addInitScript(value => {
     localStorage.setItem('otto_theme', value.theme);

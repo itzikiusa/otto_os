@@ -1,0 +1,23 @@
+GET	/
+GET	/files/{path...}
+GET	/bends/{wood}/to/{degrees}
+ANY	/any
+HEAD	/probe
+OPTIONS	/probe
+GET	/sides/east
+GET	/sides/west
+PURGE	/cache
+GET	/assets/**	static
+GET	/logo.txt
+GET	/live	websocket
+GET	/old
+GET	/staff/rota
+DELETE	/staff/{name}
+GET	/api/v1/casks
+POST	/api/v1/casks
+GET	/api/v1/casks/{}
+PUT	/api/v1/casks/{}
+DELETE	/api/v1/casks/{}
+PATCH	/api/v1/casks/{}/name
+POST	/api/v1/casks/{}/photo
+POST	/from-env/hook

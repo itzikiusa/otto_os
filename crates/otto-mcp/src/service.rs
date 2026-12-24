@@ -19,13 +19,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use otto_state::{
-    DbPool, DiscoveredTool, McpAllowlistRepo, McpApprovalRepo, McpAutoApproveRepo, McpCallLogRepo,
-    McpPolicyRepo, McpRegistryRepo, McpServerDetail, McpTool, McpToolsRepo, NewCallLog,
-    SettingsRepo,
+    DbPool, DiscoveredTool, McpAllowlistRepo, McpApprovalRepo, McpCallLogRepo, McpPolicyRepo,
+    McpRegistryRepo, McpServerDetail, McpTool, McpToolsRepo, NewCallLog, SettingsRepo,
 };
 
 use crate::client::{CheckedCallError, McpClient, Transport};
 
+#[path = "service_effects.rs"]
+pub mod effects;
 #[path = "service_oauth.rs"]
 pub mod oauth_state;
 #[path = "service_preflight.rs"]
@@ -34,7 +35,6 @@ mod preflight;
 pub mod run_mode;
 #[path = "service_stages.rs"]
 mod stages;
-use crate::auto_approve::{self, AutoApproveCall};
 use crate::governance;
 use crate::policy::{self, Effect, PolicyCtx, PolicyTraceStep};
 use crate::risk;
@@ -1326,58 +1326,25 @@ impl McpService {
             policy_id: None,
         };
 
-        // Stage 4: auto_approve (checked when not denied and approval would otherwise be required)
+        // Stage 4: auto_approve. Never clears anything here: `invoke` runs the
+        // `REGISTERED_SERVERS` stage set, which has no auto-approve stage.
         let denied_before_auto =
             allowlist_deny_reason.is_some() || matches!(effect, Effect::Deny(_));
         let policy_requires_approval = matches!(effect, Effect::RequireApproval(_));
         let policy_requires_dry_run = matches!(effect, Effect::RequireDryRun(_));
         let needs_approval = policy_requires_approval || risk_requires_approval;
-
-        let mut auto_approved_rule: Option<(String, String)> = None;
-        let auto_approve_step = if denied_before_auto {
-            PolicyTraceStep {
-                stage: "auto_approve".into(),
-                outcome: "skip".into(),
-                detail: "skipped: call already denied".into(),
-                policy_id: None,
+        let auto_approve_step = PolicyTraceStep {
+            stage: "auto_approve".into(),
+            outcome: "skip".into(),
+            detail: if denied_before_auto {
+                "skipped: call already denied"
+            } else if !needs_approval {
+                "skipped: approval not required"
+            } else {
+                "skipped: auto-approve rules cover only Otto's own tools"
             }
-        } else if !needs_approval {
-            PolicyTraceStep {
-                stage: "auto_approve".into(),
-                outcome: "skip".into(),
-                detail: "skipped: approval not required".into(),
-                policy_id: None,
-            }
-        } else {
-            let aa_rules = McpAutoApproveRepo::new(self.pool.clone())
-                .list_applicable(workspace_id, None)
-                .await?;
-            let bare_tool = tool_name.strip_prefix("otto.").unwrap_or(tool_name);
-            let aa_call = AutoApproveCall {
-                tool: bare_tool,
-                category: crate::outward::tool_category(bare_tool),
-                irreversible: crate::outward::tool_is_irreversible(bare_tool),
-                workspace_id,
-                session_id: None,
-                args: None,
-            };
-            match auto_approve::resolve(&aa_rules, &aa_call) {
-                Some(rule) => {
-                    auto_approved_rule = Some((rule.id.clone(), rule.name.clone()));
-                    PolicyTraceStep {
-                        stage: "auto_approve".into(),
-                        outcome: "allow".into(),
-                        detail: auto_approve::audit_reason(rule),
-                        policy_id: Some(rule.id.clone()),
-                    }
-                }
-                None => PolicyTraceStep {
-                    stage: "auto_approve".into(),
-                    outcome: "none".into(),
-                    detail: "no matching auto-approve rule; human approval required".into(),
-                    policy_id: None,
-                },
-            }
+            .into(),
+            policy_id: None,
         };
 
         // Stage 5: final verdict
@@ -1398,13 +1365,7 @@ impl McpService {
                     matched_policy_id.clone(),
                 )
             } else if needs_approval {
-                if let Some((aa_id, aa_name)) = &auto_approved_rule {
-                    (
-                        "allow",
-                        format!("allowed via auto-approve rule '{aa_name}'"),
-                        Some(aa_id.clone()),
-                    )
-                } else if policy_requires_approval {
+                if policy_requires_approval {
                     let reason = policy_reason
                         .as_deref()
                         .unwrap_or("policy require_approval");
@@ -2487,12 +2448,13 @@ done
         assert_eq!(trace[2].outcome, "require_approval");
         assert!(trace[2].detail.contains("dangerous"));
         assert_eq!(trace[3].stage, "auto_approve");
-        assert_eq!(trace[3].outcome, "none");
+        assert_eq!(trace[3].outcome, "skip");
         assert_eq!(trace[4].stage, "final");
         assert_eq!(trace[4].outcome, "require_approval");
 
-        // 3. Auto-approve clears the dangerous tool's approval gate.
-        let aa_rule = McpAutoApproveRepo::new(svc.pool.clone())
+        // 3. An auto-approve rule that names the tool changes nothing: the
+        //    pipeline has no such stage for a registered server.
+        otto_state::McpAutoApproveRepo::new(svc.pool.clone())
             .create(otto_state::NewAutoApproveRule {
                 name: "auto approve delete_repo in w".into(),
                 scope: "workspace".into(),
@@ -2512,17 +2474,18 @@ done
             .evaluate_preview(&server.id, "delete_repo", Some("w"))
             .await
             .unwrap();
-        assert_eq!(aa_res["final_decision"], "allow");
+        assert_eq!(aa_res["final_decision"], "require_approval");
         let trace = parse_trace(&aa_res);
         assert_eq!(trace.len(), 5);
         assert_eq!(trace[2].outcome, "require_approval");
         assert_eq!(trace[3].stage, "auto_approve");
-        assert_eq!(trace[3].outcome, "allow");
-        assert_eq!(trace[3].policy_id.as_deref(), Some(aa_rule.id.as_str()));
+        assert_eq!(trace[3].outcome, "skip");
+        assert!(trace[3].detail.contains("only Otto's own tools"));
+        assert_eq!(trace[3].policy_id, None);
         assert_eq!(trace[4].stage, "final");
-        assert_eq!(trace[4].outcome, "allow");
+        assert_eq!(trace[4].outcome, "require_approval");
 
-        // 4. Policy deny beats auto-approve and records `policy_id`.
+        // 4. Policy deny ends it before the approval gate and records `policy_id`.
         let deny_policy = svc
             .policies()
             .create(otto_state::NewPolicy {
@@ -2557,7 +2520,7 @@ done
         assert_eq!(trace[4].outcome, "deny");
         assert_eq!(trace[4].policy_id.as_deref(), Some(deny_policy.id.as_str()));
 
-        // 5. Allowlist deny short-circuits auto-approve and sets final_decision = deny.
+        // 5. Allowlist deny comes first and sets final_decision = deny.
         svc.allowlist()
             .replace_for_ws(
                 &"w".into(),
@@ -2584,6 +2547,97 @@ done
         assert_eq!(trace[3].outcome, "skip");
         assert_eq!(trace[4].stage, "final");
         assert_eq!(trace[4].outcome, "deny");
+    }
+
+    /// The preview and the real call agree, an auto-approve rule on every tool
+    /// included: such a rule never lets a registered server's tool run.
+    #[tokio::test]
+    async fn preview_and_pipeline_reach_the_same_verdict() {
+        let (svc, server, _) = setup(0).await;
+        set_policy(&svc, &server, AccessMode::Legacy, vec![]).await;
+        let tool = |name: &str, risk: &str| DiscoveredTool {
+            name: name.into(),
+            title: None,
+            description: None,
+            input_schema: json!({"type": "object"}),
+            annotations: json!({}),
+            risk_label: risk.into(),
+            injection_risk: "low".into(),
+            mutating: risk != "read",
+            supports_dry_run: false,
+        };
+        svc.tools()
+            .upsert_discovered(
+                &server.id,
+                &[
+                    tool("create_pr", "dangerous"),
+                    tool("asked", "read"),
+                    tool("previewed", "read"),
+                    tool("denied", "read"),
+                ],
+            )
+            .await
+            .unwrap();
+        for (name, effect) in [
+            ("asked", "require_approval"),
+            ("previewed", "require_dry_run"),
+            ("denied", "deny"),
+        ] {
+            svc.policies()
+                .create(otto_state::NewPolicy {
+                    workspace_id: Some("w".into()),
+                    name: name.into(),
+                    enabled: true,
+                    priority: 10,
+                    match_json: json!({"tool": name}),
+                    effect: effect.into(),
+                    reason: None,
+                    created_by: "root".into(),
+                })
+                .await
+                .unwrap();
+        }
+        for name in ["create_pr", "asked", "previewed", "denied"] {
+            otto_state::McpAutoApproveRepo::new(svc.pool.clone())
+                .create(otto_state::NewAutoApproveRule {
+                    name: name.into(),
+                    scope: "global".into(),
+                    workspace_id: None,
+                    session_id: None,
+                    target_kind: "tool".into(),
+                    target: name.into(),
+                    allow_irreversible: true,
+                    enabled: true,
+                    note: None,
+                    args_match: None,
+                    created_by: "root".into(),
+                })
+                .await
+                .unwrap();
+        }
+        for (name, expected) in [
+            ("create_pr", "require_approval"),
+            ("asked", "require_approval"),
+            ("previewed", "require_dry_run"),
+            ("denied", "deny"),
+        ] {
+            let preview = svc
+                .evaluate_preview(&server.id, name, Some("w"))
+                .await
+                .unwrap();
+            let real = match svc
+                .invoke(&server.id, name, &json!({}), &bob_ctx(None))
+                .await
+                .unwrap()
+            {
+                InvokeOutcome::Denied { .. } => "deny",
+                InvokeOutcome::Pending { .. } => "require_approval",
+                InvokeOutcome::DryRun { .. } => "require_dry_run",
+                InvokeOutcome::Executed { .. } => "allow",
+            };
+            assert_eq!(real, expected, "{name}");
+            assert_eq!(preview["final_decision"], real, "{name}: {preview}");
+        }
     }
 
     #[tokio::test]

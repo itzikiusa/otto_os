@@ -100,6 +100,8 @@ class GitStore extends GitRepoTabs {
   private autoFetchInFlight = false;
   private autoFetchGen = 0;
   private lastFetchAt: Record<string, number> = {};
+  /** The same times for display ("Fetched 2 min ago"); the fetch loop reads the plain record, so no effect of its depends on this. */
+  fetchedAt: Record<string, number> = $state.raw({});
   /** Last time each repo was opened/selected/manually fetched (see RECENT_USE_MS). */
   private repoUsedAt: Record<string, number> = {};
   private retryFetchAt: Record<string, number> = {};
@@ -205,6 +207,7 @@ class GitStore extends GitRepoTabs {
     opts?: { fetchPrimaryStatus?: boolean },
   ): Promise<void> {
     if (!force && this.loadedFor === workspaceId) return;
+    const again = this.loadedFor === workspaceId;
     this.loadedFor = workspaceId;
     this.reposLoading = true;
     this.loading = true;
@@ -216,7 +219,8 @@ class GitStore extends GitRepoTabs {
       this.listedHere = new Set(repos.map((r) => r.id));
       this.reposError = null;
       const kept = this.primary && !isBroadRepo(this.primary) ? this.primary : null;
-      if (kept && kept.workspace_id === workspaceId && (kept.id === this.detectedRepoId || repos.some((r) => r.id === kept.id))) {
+      // Read again, the folder's repository stays even when it is registered in another workspace.
+      if (kept && (kept.workspace_id === workspaceId || (again && kept.id === this.detectedRepoId)) && (kept.id === this.detectedRepoId || repos.some((r) => r.id === kept.id))) {
         const row = repos.find((r) => r.id === kept.id);
         this.repos = row ? repos : [...repos, kept];
         if (row) this.primary = keepIfSame(kept, row); // renamed / rebound elsewhere
@@ -492,6 +496,7 @@ class GitStore extends GitRepoTabs {
             this.setStatus(repoId, status);
             this.bumpRefs(repoId);
             this.lastFetchAt[repoId] = Date.now();
+            this.fetchedAt = { ...this.fetchedAt, [repoId]: this.lastFetchAt[repoId] };
             this.autoFetchFailStreak[repoId] = 0;
             this.retryFetchAt[repoId] = 0;
             resolve(status);

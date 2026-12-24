@@ -50,17 +50,97 @@ pub async fn run_saved(
     headers: &HeaderMap,
     req: RunSavedRequestReq,
 ) -> EngineResult<RunSavedRequestResp> {
+    run_saved_within(ctx, wid, id, user, auth, headers, req, None).await
+}
+
+/// `scheme://host[:port]` of an HTTP address; the port only when it is not the
+/// scheme's own.
+pub fn origin_of(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    url.host_str()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+}
+
+/// The origin a redirect of `url` with this `Location` leads to; `None` when it
+/// is not an HTTP address.
+pub fn redirect_origin(url: &str, location: &str) -> Option<String> {
+    let next = reqwest::Url::parse(url).ok()?.join(location).ok()?;
+    origin_of(next.as_str())
+}
+
+/// Headers that make a server read another host or method than the address and
+/// the method say.
+pub fn is_override_header(name: &str) -> bool {
+    [
+        "host",
+        "x-http-method",
+        "x-http-method-override",
+        "x-method-override",
+    ]
+    .contains(&name.trim().to_ascii_lowercase().as_str())
+}
+
+/// Hold a send to a GET of the `origin` a person approved, as the request and
+/// its environment are NOW, and to no redirect at all: its own setting is
+/// ignored, so the answer's `Location` is shown and never visited.
+fn hold_to(
+    origin: &str,
+    exec: &mut ExecuteApiReq,
+    vars: &serde_json::Map<String, Value>,
+) -> EngineResult<()> {
+    let same = origin_of(&substitute(&exec.url, vars)).as_deref() == Some(origin);
+    let overrides = enabled_kv(&exec.headers)
+        .iter()
+        .any(|(name, _)| is_override_header(&substitute(name, vars)));
+    let get = exec.method.eq_ignore_ascii_case("GET");
+    if !same || !get || overrides || exec.k8s_route.is_some() {
+        return Err(EngineError::Conflict(format!(
+            "The request no longer is a GET to {origin}, so it was not sent"
+        )));
+    }
+    exec.follow_redirects = Some(false);
+    Ok(())
+}
+
+/// [`run_saved`], held to the `only` origin when one is given ([`hold_to`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_saved_within(
+    ctx: &dyn ApiClientCtx,
+    wid: &Id,
+    id: &Id,
+    user: &User,
+    auth: &AuthContext,
+    headers: &HeaderMap,
+    req: RunSavedRequestReq,
+    only: Option<&str>,
+) -> EngineResult<RunSavedRequestResp> {
     let repo = ctx.repo_for(&user.id).await?;
     let (request, (mut vars, environment, env_blob)) = tokio::try_join!(
         async { repo.get_request(id).await.map_err(EngineError::from) },
         resolve_environment(ctx, &repo, wid, req.environment_id.as_ref()),
     )?;
     ensure_in_workspace(&repo, &request.workspace_id, wid)?;
+    let request = with_saved_parts(&repo, wid, request).await?;
     let extras = request.extras.clone().unwrap_or(Value::Null);
     let transport = extras
         .get("transport")
         .and_then(Value::as_str)
         .unwrap_or("http");
+    if transport == MESSAGE_TRANSPORT && only.is_none() {
+        return run_saved_message(
+            ctx,
+            wid,
+            user,
+            request,
+            vars,
+            environment,
+            env_blob,
+            auth,
+            headers,
+            req,
+        )
+        .await;
+    }
     if transport != "http" {
         return Err(EngineError::Invalid(format!(
             "'{transport}' requests are not runnable through saved execute (HTTP only)"
@@ -68,7 +148,12 @@ pub async fn run_saved(
     }
 
     let mut exec = request_to_execute(&request);
+    put_saved_login(&repo, wid, &mut exec, is_agent_caller(headers, auth)).await?;
     apply_extras_settings(&extras, &mut exec);
+    choose_route(
+        &mut exec,
+        environment.as_ref().and_then(|env| env.k8s_route.as_ref()),
+    )?;
     let graphql_vars = if exec.body_mode == "graphql" {
         Some(parse_graphql_variables(&extras).map_err(EngineError::Invalid)?)
     } else {
@@ -93,46 +178,29 @@ pub async fn run_saved(
         .as_ref()
         .map(|env| env.secret_keys.clone())
         .unwrap_or_default();
-    // Scripts see `{{KEY}}` placeholders, never Keychain values (they are
-    // substituted at send, after the binding check below).
-    let script_secrets = ScriptSecrets::new(&vars, &env_blob, &secret_keys);
-
-    // Pre-request script: same mutable request + variables surface as automation steps.
-    let pre_code = extras
-        .pointer("/scripts/pre")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !pre_code.trim().is_empty() {
-        let script_req = ScriptRequest {
-            method: exec.method.clone(),
-            url: exec.url.clone(),
-            headers: exec.headers.clone(),
-            body: exec.body.clone(),
-        };
-        let svars = script_secrets.script_vars(&vars);
-        let mut out = api_scripts::run_pre_request_isolated(pre_code, &script_req, &svars).await;
-        if let Some(error) = out.error.take() {
-            let error =
-                api_secrets::scrub_str(&error, &env_blob.values().cloned().collect::<Vec<_>>());
-            return Err(EngineError::Invalid(format!(
-                "pre-request script failed: {error}"
-            )));
-        }
-        script_secrets
-            .check_pre(pre_code, &script_req, &out)
-            .map_err(EngineError::Invalid)?;
-        script_secrets.restore(&mut out.vars);
-        if let Some(mutated) = out.request {
-            exec.method = mutated.method;
-            exec.url = mutated.url;
-            exec.headers = mutated.headers;
-            exec.body = mutated.body;
-        }
-        merge_string_vars(&mut vars, &out.vars);
-    }
+    // Scripts before sending: same mutable request + variables surface as
+    // automation steps.
+    let runner = ScriptRunner::new(ctx, wid, &user.id);
+    run_pre_scripts(
+        &runner,
+        &scripts_of(&extras, "pre"),
+        &mut exec,
+        &mut vars,
+        &env_blob,
+        &secret_keys,
+    )
+    .await
+    .map_err(|error| {
+        let values = env_blob.values().cloned().collect::<Vec<_>>();
+        EngineError::Invalid(api_secrets::scrub_str(&error, &values))
+    })?;
 
     if let Some(gql_vars) = graphql_vars {
         exec.body = json!({"query": exec.body, "variables": gql_vars}).to_string();
+    }
+
+    if let Some(origin) = only {
+        hold_to(origin, &mut exec, &vars)?;
     }
 
     let env_secret_values: Vec<String> = env_blob.values().cloned().collect();
@@ -196,20 +264,12 @@ pub async fn run_saved(
         .await;
     }
 
-    exec =
-        resolve_exec_auth_with_prefetched(&repo, ctx.secrets(), wid, &exec, &checked.marker_owners)
-            .await
-            .map_err(EngineError::Invalid)?;
-    let (secret_names, secret_values) = collect_secrets(
-        &env_blob,
-        environment
-            .as_ref()
-            .map(|env| env.secret_keys.as_slice())
-            .unwrap_or(&[]),
-        &exec.auth,
-    );
+    exec = resolve_exec_auth_with_prefetched(&repo, wid, &exec, &checked.marker_owners)
+        .await
+        .map_err(EngineError::Invalid)?;
+    let (secret_names, mut secret_values) = collect_secrets(&env_blob, &secret_keys, &exec.auth);
     let resolved_url = api_secrets::scrub_str(&substitute(&exec.url, &vars), &secret_values);
-    let request_snapshot = json!({
+    let mut request_snapshot = json!({
         "request_id": request.id,
         "name": request.name,
         "method": exec.method,
@@ -221,16 +281,20 @@ pub async fn run_saved(
         "auth": api_secrets::redact_auth(&exec.auth),
         "environment_id": req.environment_id,
         "ssh_connection_id": exec.ssh_connection_id,
+        "k8s_route": exec.k8s_route,
     });
+    note_saved_login(&mut request_snapshot, &exec);
+    secret_values.extend(sign_login(&mut exec, &vars).map_err(EngineError::Invalid)?);
     let (source, session_id) = caller_source(headers);
-    let (proxy_res, allow_local) = tokio::join!(
-        resolve_socks_proxy_leased(ctx, exec.ssh_connection_id.as_ref(), &user.id),
+    let (route, allow_local) = tokio::join!(
+        open_route(ctx, &exec, &vars, &user.id, !agent),
         workspace_allows_local(ctx, wid),
     );
-    let proxy = match proxy_res {
-        Ok(proxy) => proxy,
+    let route = match route {
+        Ok(route) => route,
+        Err(error) if is_route_refusal(&error) => return Err(saved_run_refusal(error)),
         Err(error) => {
-            let error = api_secrets::scrub_str(&error, &secret_values);
+            let error = api_secrets::scrub_str(&route_error_text(error), &secret_values);
             record_history(
                 ctx,
                 &repo,
@@ -251,13 +315,15 @@ pub async fn run_saved(
             return Err(EngineError::Upstream(error));
         }
     };
-    let mut response = match build_and_send_with(
+    route.record(&mut request_snapshot);
+    let mut response = match build_and_send_captured(
         &jar_scope(wid, &user.id),
         &exec,
         &vars,
-        proxy.as_ref().map(LeasedSocksProxy::url),
+        route.via(),
         allow_local,
         checked.uses_env_secret,
+        BodyCapture::Full,
     )
     .await
     {
@@ -292,47 +358,22 @@ pub async fn run_saved(
 
     let mut warnings = Vec::new();
     let mut tests = Vec::new();
-    let post_code = extras
-        .pointer("/scripts/post")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !post_code.trim().is_empty() {
-        let mut response_headers = BTreeMap::new();
-        if let Some(headers) = response.headers.as_array() {
-            for header in headers {
-                let key = header.get("key").and_then(Value::as_str).unwrap_or("");
-                let value = header.get("value").and_then(Value::as_str).unwrap_or("");
-                if !key.is_empty() {
-                    response_headers.insert(key.to_ascii_lowercase(), value.to_string());
-                }
-            }
-        }
-        let script_response = ScriptResponse {
-            code: response.status,
-            status: response.status_text.clone(),
-            response_time: response.duration_ms,
-            headers: response_headers,
-            body_text: response.body.clone(),
-        };
-        let script_secrets = ScriptSecrets::new(&vars, &env_blob, &secret_keys);
-        let mut out = api_scripts::run_post_response_isolated(
-            post_code,
-            &script_response,
-            &script_secrets.script_vars(&vars),
-        )
-        .await;
-        if out.error.is_none() {
-            script_secrets.restore(&mut out.vars);
-            merge_string_vars(&mut vars, &out.vars);
-        }
+    let scripts = scripts_of(&extras, "post");
+    let done = run_post_scripts(
+        &runner,
+        &scripts,
+        &response,
+        &mut vars,
+        &env_blob,
+        &secret_keys,
+    );
+    for done in done.await {
+        warnings.extend(done.failure("post-response script failed"));
         tests.extend(
-            out.tests
+            done.tests
                 .into_iter()
                 .map(|test| json!({"desc": test.name, "passed": test.passed})),
         );
-        if let Some(error) = out.error {
-            warnings.push(format!("post-response script failed: {error}"));
-        }
     }
 
     api_secrets::scrub_secrets(&mut response, &secret_values);
@@ -409,7 +450,7 @@ pub async fn run_saved(
 /// rows masked by name, and url/body scrubbed against `secret_values` — the
 /// same treatment the saved-request snapshot in [`run_saved`] applies.
 pub(crate) fn adhoc_request_snapshot(req: &ExecuteApiReq, secret_values: &[String]) -> Value {
-    json!({
+    let mut snapshot = json!({
         "method": req.method,
         "url": api_secrets::scrub_str(&req.url, secret_values),
         "headers": api_secrets::mask_kv_rows(&req.headers),
@@ -419,7 +460,18 @@ pub(crate) fn adhoc_request_snapshot(req: &ExecuteApiReq, secret_values: &[Strin
         "auth": api_secrets::redact_auth(&req.auth),
         "environment_id": req.environment_id,
         "ssh_connection_id": req.ssh_connection_id,
-    })
+        "k8s_route": req.k8s_route,
+    });
+    note_saved_login(&mut snapshot, req);
+    snapshot
+}
+
+/// Note in a history snapshot which saved login the send used, so opening it
+/// again uses that login and not its redacted fields.
+fn note_saved_login(snapshot: &mut Value, req: &ExecuteApiReq) {
+    if let (Some(id), Some(snapshot)) = (&req.saved_auth, snapshot.as_object_mut()) {
+        snapshot.insert("saved_auth".into(), json!(id));
+    }
 }
 
 pub async fn execute_service(
@@ -428,10 +480,11 @@ pub async fn execute_service(
     user: &User,
     auth: &AuthContext,
     headers: &HeaderMap,
-    req: ExecuteApiReq,
+    mut req: ExecuteApiReq,
 ) -> EngineResult<ApiResponse> {
     ctx.require_editor(user, wid).await?;
     let repo = ctx.repo_for(&user.id).await?;
+    put_saved_login(&repo, wid, &mut req, is_agent_caller(headers, auth)).await?;
 
     // Resolve the environment variable map (Keychain-backed secrets included),
     // then layer runtime overrides (from post-response scripts / chaining).
@@ -452,7 +505,10 @@ pub async fn execute_service(
     // An IDE debug request: this Mac only, and it counts as the agent's send.
     let debug = req.debug_session_id.clone();
     if let Some(debug_id) = &debug {
-        if !is_loopback_url(&substitute(&req.url, &vars)) || req.ssh_connection_id.is_some() {
+        if !is_loopback_url(&substitute(&req.url, &vars))
+            || req.ssh_connection_id.is_some()
+            || req.k8s_route.is_some()
+        {
             return Err(EngineError::Invalid(
                 "a debug request goes to this Mac only (http(s) to localhost, 127.0.0.1 or [::1], no tunnel)".into(),
             ));
@@ -463,6 +519,12 @@ pub async fn execute_service(
             )));
         }
     }
+    // This Mac's own app is not in the environment's cluster.
+    let environment_route = environment
+        .as_ref()
+        .and_then(|env| env.k8s_route.as_ref())
+        .filter(|_| debug.is_none());
+    choose_route(&mut req, environment_route)?;
     let agent = is_agent_caller(headers, auth) || debug.is_some();
     let secret_keys: &[String] = environment
         .as_ref()
@@ -519,22 +581,18 @@ pub async fn execute_service(
 
     // Resolve `$secret` auth markers in-memory, immediately before send. The
     // referenced request must live in this workspace.
-    let mut exec_req = match resolve_exec_auth_with_prefetched(
-        &repo,
-        ctx.secrets(),
-        wid,
-        &req,
-        &checked.marker_owners,
-    )
-    .await
-    {
-        Ok(r) => {
+    let resolved = resolve_exec_auth_with_prefetched(&repo, wid, &req, &checked.marker_owners)
+        .await
+        .and_then(|mut r| {
             // Resolved `$secret` auth members are secret values too: scrub
             // them from the stored url/body as the saved-request path does.
-            let (_, resolved) = collect_secrets(&env_blob, secret_keys, &r.auth);
-            request_snapshot = adhoc_request_snapshot(&req, &resolved);
-            r
-        }
+            let (_, mut values) = collect_secrets(&env_blob, secret_keys, &r.auth);
+            request_snapshot = adhoc_request_snapshot(&req, &values);
+            values.extend(sign_login(&mut r, &vars)?);
+            Ok((r, values))
+        });
+    let (mut exec_req, secret_values) = match resolved {
+        Ok(ready) => ready,
         Err(msg) => {
             let secret_values: Vec<String> = env_blob.values().cloned().collect();
             record_history(
@@ -561,51 +619,43 @@ pub async fn execute_service(
         exec_req.follow_redirects = Some(false); // a hop could leave this Mac
     }
 
-    // Resolve the optional SSH tunnel and workspace allow-local concurrently;
-    // a tunnel resolution failure flows through the same error/history path as
-    // a network failure below. The leased `Arc<SshTunnel>` stays alive for the
-    // entire duration of `build_and_send_with`.
+    // Open the route (SSH tunnel, cluster) and read the workspace allow-local
+    // concurrently; a route that fails to open flows through the same
+    // error/history path as a network failure below, unless it only asks or
+    // refuses. The route stays alive for the entire send.
     let debug_allows_local = debug.is_some() && !is_agent_credential(auth);
-    let (proxy_res, ws_allow_local) = tokio::join!(
-        resolve_socks_proxy_leased(ctx, req.ssh_connection_id.as_ref(), &user.id),
-        async {
+    let (route, ws_allow_local) =
+        tokio::join!(open_route(ctx, &exec_req, &vars, &user.id, !agent), async {
             if debug_allows_local {
                 true
             } else {
                 workspace_allows_local(ctx, wid).await
             }
-        }
-    );
+        });
     let capture = if agent {
         BodyCapture::PreviewOnly
     } else {
         BodyCapture::Full
     };
-    let send = match proxy_res {
-        Ok(proxy) => {
+    let send = match route {
+        Ok(route) => {
+            route.record(&mut request_snapshot);
             build_and_send_captured(
                 &jar_scope(wid, &user.id),
                 &exec_req,
                 &vars,
-                proxy.as_ref().map(LeasedSocksProxy::url),
+                route.via(),
                 ws_allow_local,
                 credentialed,
                 capture,
             )
             .await
         }
-        Err(msg) => Err(msg),
+        Err(error) if is_route_refusal(&error) => return Err(error),
+        Err(error) => Err(route_error_text(error)),
     };
     match send {
         Ok((mut resp, raw)) => {
-            let (_, secret_values) = collect_secrets(
-                &env_blob,
-                environment
-                    .as_ref()
-                    .map(|env| env.secret_keys.as_slice())
-                    .unwrap_or(&[]),
-                &exec_req.auth,
-            );
             // Truncate to HISTORY_BODY_MAX (64 KB) BEFORE to_value + scrubbing
             // so we neither serialize nor scrub up to 512 KB for history.
             let stored_resp = history_response_value(&mut resp, &secret_values, true);
@@ -644,14 +694,6 @@ pub async fn execute_service(
             Ok(resp)
         }
         Err(err) => {
-            let (_, secret_values) = collect_secrets(
-                &env_blob,
-                environment
-                    .as_ref()
-                    .map(|env| env.secret_keys.as_slice())
-                    .unwrap_or(&[]),
-                &exec_req.auth,
-            );
             let err = api_secrets::scrub_str(&err, &secret_values);
             // Record the failure too, then surface as a 502.
             record_history(
@@ -673,5 +715,61 @@ pub async fn execute_service(
             .await;
             Err(EngineError::Upstream(err))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exec(over: Value) -> ExecuteApiReq {
+        let mut req = json!({
+            "method": "GET", "url": "{{base}}/orders", "follow_redirects": true,
+        });
+        for (key, value) in over.as_object().unwrap() {
+            req[key] = value.clone();
+        }
+        serde_json::from_value(req).unwrap()
+    }
+
+    #[test]
+    fn a_held_send_is_a_get_to_one_origin_that_follows_nothing() {
+        let vars = json!({"base": "https://a.test"});
+        let vars = vars.as_object().unwrap();
+        let mut ok = exec(json!({}));
+        hold_to("https://a.test", &mut ok, vars).unwrap();
+        assert_eq!(
+            ok.follow_redirects,
+            Some(false),
+            "its own setting is ignored"
+        );
+
+        for over in [
+            json!({"method": "POST"}),
+            json!({"url": "https://b.test/orders"}),
+            json!({"url": "http://a.test/orders"}),
+            json!({"url": "https://a.test:8443/orders"}),
+            json!({"url": "https://a.test@b.test/orders"}),
+            json!({"url": "{{missing}}/orders"}),
+            json!({"headers": [{"key": "Host", "value": "b.test"}]}),
+            json!({"headers": [{"key": "x-http-method-override", "value": "DELETE"}]}),
+        ] {
+            let refused = hold_to("https://a.test", &mut exec(over.clone()), vars);
+            assert!(matches!(refused, Err(EngineError::Conflict(_))), "{over}");
+        }
+    }
+
+    #[test]
+    fn an_origin_leaves_out_the_schemes_own_port() {
+        assert_eq!(
+            origin_of("https://A.test:443/x").as_deref(),
+            Some("https://a.test")
+        );
+        assert_eq!(
+            origin_of("http://a.test:81").as_deref(),
+            Some("http://a.test:81")
+        );
+        assert_eq!(origin_of("ftp://a.test"), None);
+        assert_eq!(origin_of("a.test/x"), None);
     }
 }

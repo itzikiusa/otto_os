@@ -130,11 +130,12 @@ Object.assign(log(), {
     providers.set(sid, provider_thread);
     emit(sid, { type: 'provider_thread.updated', provider_thread });
   },
-  /** Add a thread row as the daemon would list it (meta and all). */
+  /** Add a thread row as the daemon would list it (meta and all). With only
+   *  its last activity given, it was started then: the lists sort by that. */
   seed: (row: Partial<RuntimeSession> & { id: string; title: string }): string => {
     threads.push({
       workspace_id: 'wsp_otto', provider: 'claude', cwd: '/Users/dev/otto', status: 'idle', access_mode: 'approval-required',
-      created_by: 'usr_root', created_at: now(), last_active_at: now(), last_sequence: 0, meta: null, ...row,
+      created_by: 'usr_root', created_at: row.last_active_at ?? now(), last_active_at: now(), last_sequence: 0, meta: null, ...row,
     } as RuntimeSession);
     return row.id;
   },

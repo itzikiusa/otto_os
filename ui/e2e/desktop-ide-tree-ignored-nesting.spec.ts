@@ -107,6 +107,7 @@ test.describe('Desktop IDE tree: ignored files + file nesting', () => {
     await expect(mod).toHaveAttribute('aria-expanded', 'false');
     await expect(row(page, 'go.sum')).toHaveCount(0);
 
+    await page.getByTestId('ide-tree-filter-btn').click();
     await page.getByTestId('ide-tree-filter').fill('go.sum');
     await expect(row(page, 'go.sum')).toBeVisible();
     await expect(row(page, 'go.mod')).toBeVisible(); // kept as its context

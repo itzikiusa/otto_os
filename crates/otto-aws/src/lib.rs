@@ -19,6 +19,7 @@ pub mod eks;
 pub mod http;
 pub mod install;
 pub mod logs;
+pub mod messages;
 pub mod metrics;
 pub mod native;
 pub mod paths;

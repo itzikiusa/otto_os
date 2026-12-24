@@ -10,7 +10,7 @@ function switcher(lookup: (query: string) => Promise<unknown>) {
     createNote: (path: string) => { created.push(path); }, open(path: string) { opened.push(path); } };
   const state = componentFunctions(new URL('../src/modules/vault/Switcher.svelte', import.meta.url),
     ['refresh', 'close', 'pick', 'createFromQuery', 'onKey'], { vault, query: 'Existing note', hits: [], sel: 0, seq: 0,
-      loading: false, lookupError: '', resolvedQuery: null });
+      loading: false, lookupError: '', resolvedQuery: null, textRows: [], textPending: false, filtered: false });
   return { state, vault, created, opened };
 }
 const enter = { key: 'Enter', shiftKey: false, preventDefault() {} };

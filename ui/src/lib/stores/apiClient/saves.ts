@@ -305,6 +305,7 @@ export class ApiSaves {
       body: d.body,
       auth: d.auth,
       ssh_connection_id: d.ssh_connection_id ?? null,
+      k8s_route: d.k8s_route ?? null,
       // Scripts / docs / settings / GraphQL variables / transport persist with
       // the request now — a reload no longer discards them.
       extras: draftToExtras(d),
@@ -336,6 +337,7 @@ export class ApiSaves {
         this.host.tabSet.persist();
       }
       toasts.success('Request saved', saved.name);
+      if (d.pre_lang || d.post_lang) void import('./scriptRuns.svelte').then((m) => m.scriptRuns.approveDraft(d));
     }
     return saved;
   }

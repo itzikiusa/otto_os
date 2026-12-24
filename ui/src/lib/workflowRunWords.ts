@@ -1,5 +1,5 @@
 // Shared by Home and Workflows so both show the engine's run state consistently.
-import type { AttentionKind, RunOverview, RunState } from './api/types';
+import type { ActiveWorkflowRun, AttentionKind, RunOverview, RunState } from './api/types';
 import { elapsed, type StatusWord } from './statusWords.ts';
 
 const calm = (word: string): StatusWord => ({ word, tone: '' });
@@ -35,16 +35,26 @@ export function fallbackState(status: string, waitingApproval = false): RunState
   }
 }
 
+/** Run states that wait on a person (a held run blocked or out of budget too). */
+const RUN_NEEDS: ReadonlySet<string> = new Set(['needs_you', 'blocked', 'exhausted']);
+
+/** Does a workflow run wait on a person? The one rule behind the sidebar's
+ *  counts, Home and the Triage list. (An older daemon sends no overview: its
+ *  approval flag.) */
+export function runWaits(r: Pick<ActiveWorkflowRun, 'overview' | 'waiting_approval'>): boolean {
+  return r.overview ? RUN_NEEDS.has(r.overview.state) : !!r.waiting_approval;
+}
+
 /** The fields of an overview the words read. */
 export type OverviewLike = Pick<RunOverview, 'state' | 'attention' | 'queue'> & Partial<Pick<RunOverview, 'hold'>>;
 
 /** The run's word (ux.md §2.1). `startedAt`/`now` tick "Working 12m". `raw`:
- *  the state as sent, for a state this build does not know. */
-export function runWord(ov: OverviewLike, opts: { startedAt?: string | null; now?: number; raw?: string } = {}): StatusWord {
+ *  the state as sent, for a state this build does not know. `span`: how to write a time. */
+export function runWord(ov: OverviewLike, opts: { startedAt?: string | null; now?: number; raw?: string; span?: (ms: number) => string } = {}): StatusWord {
   const since = (iso?: string | null): string => {
     if (!opts.now || !iso) return '';
     const parsed = Date.parse(iso);
-    return Number.isFinite(parsed) && opts.now >= parsed ? elapsed(opts.now - parsed) : '';
+    return Number.isFinite(parsed) && opts.now >= parsed ? (opts.span ?? elapsed)(opts.now - parsed) : '';
   };
   switch (ov.state) {
     case 'needs_you': {

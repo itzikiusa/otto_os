@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TerminalTouch } from '../src/lib/components/termTouch.ts';
+import * as termBidi from '../src/lib/components/termBidi.ts';
 
 function setup(coast = false) {
   const moves: number[][] = [];
@@ -80,7 +81,7 @@ test('pointer event prototype properties are captured and updated', () => {
 
 test('terminal adapter uses actual row height and pans the attached grid', async () => {
   const { loadSource } = await import('./sourceHarness.ts');
-  const { createTerminalTouch } = loadSource(new URL('../src/lib/components/termTouch.ts', import.meta.url), {}, {
+  const { createTerminalTouch } = loadSource(new URL('../src/lib/components/termTouch.ts', import.meta.url), { './termBidi.ts': termBidi }, {
     window: { matchMedia: () => ({ matches: true }) },
   });
   const lines: number[] = [];
@@ -100,7 +101,7 @@ test('terminal adapter uses actual row height and pans the attached grid', async
 test('full-screen application gets xterm wheel input, but read-only viewers never send it', async () => {
   const { loadSource } = await import('./sourceHarness.ts');
   const wheels: unknown[] = [];
-  const { createTerminalTouch } = loadSource(new URL('../src/lib/components/termTouch.ts', import.meta.url), {}, {
+  const { createTerminalTouch } = loadSource(new URL('../src/lib/components/termTouch.ts', import.meta.url), { './termBidi.ts': termBidi }, {
     WheelEvent: class { type: string; init: unknown; constructor(type: string, init: unknown) { this.type = type; this.init = init; } },
   });
   const term = { rows: 10, buffer: { active: { type: 'alternate' } }, modes: { mouseTrackingMode: 'none' },

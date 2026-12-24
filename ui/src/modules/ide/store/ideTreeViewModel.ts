@@ -136,7 +136,8 @@ export function buildVisibleTreeNodes(opts: BuildVisibleTreeOpts): FlatTreeNode[
       isProjectRoot: true,
       isPrimaryRoot: root.isPrimary,
       defaultExpanded: false,
-      subtitle: formatTreeRootPath(root.path, scratchesRoot),
+      // The path tells several roots apart; one root says it in its tooltip.
+      subtitle: opts.projectRoots.length > 1 ? formatTreeRootPath(root.path, scratchesRoot) : '',
     });
     if (isExpanded || Boolean(q)) walk(rootKids, 1);
     if (isExpanded && !root.isPrimary && !opts.childrenByDir[root.path]) pushDirError(root.path, 1);
@@ -194,7 +195,8 @@ export function buildTreeGitMeta(
       return { gitLetter: null, dirtyDir: Boolean(overlay && ideTreeDirIsDirty(overlay, node.entry.path)) };
     }
     const live = overlay ? ideTreeGitLetter(overlay, node.entry.path) : undefined;
-    if (live !== undefined) return { gitLetter: live, dirtyDir: false };
+    // Git ignores a file inside an untracked folder like anywhere else.
+    if (live !== undefined) return { gitLetter: live === 'U' && node.entry.ignored ? null : live, dirtyDir: false };
     const raw = node.entry.git_status;
     const gitLetter: IdeGitLetter | null =
       raw === 'M' || raw === 'A' || raw === 'D' || raw === 'U' || raw === 'R' || raw === 'C'

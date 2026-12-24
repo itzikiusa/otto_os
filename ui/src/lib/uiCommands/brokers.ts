@@ -1,7 +1,7 @@
 import { getCollator } from '../intlCache.ts';
 // Agent UI control — Message Brokers (Kafka) handlers (`otto.ui_brokers_*`).
-// The Brokers page (`#/brokers`, part of the Connections pane) keeps its view
-// state in components — the cluster sub-tab in BrokersPage, the open topic in
+// A cluster opens in the Connections workbench (`#/database/<id>`), which keeps
+// its view state in components — the sub-tab in ClusterViewer, the open topic in
 // TopicsTab, the peek form in TopicDetail — so each binds a page port (see
 // pagePort.ts) and the handlers drive the page through it: the user watches
 // the tab switch, the topic open and the peek run in their own grid.
@@ -30,8 +30,8 @@ import { agentLabel, asUiError, capList, dismissOnAbort, createPagePort, highlig
 
 const BROKER_CMD_COLLATOR = getCollator();
 
-/** BrokersPage: the cluster sub-tab strip. */
-export const brokersPagePort = createPagePort<{ setTab(view: ClusterView): void }>('the Message Brokers page');
+/** ClusterViewer: the cluster sub-tab strip. */
+export const brokersPagePort = createPagePort<{ clusterId: string; setTab(view: ClusterView): void }>('the Kafka cluster');
 
 /** TopicsTab (per cluster): which topic's detail is open. */
 export const brokersTopicsPort = createPagePort<{
@@ -67,13 +67,20 @@ async function clusterFor(key: string, ctx: UiCommandCtx): Promise<BrokerCluster
 
 const guarded = (c: BrokerCluster): boolean => c.read_only || c.environment === 'prod';
 
-/** Show the Brokers page with `c` open on `view`. */
+/** Show `c` in the workbench, open on `view`. */
 async function showCluster(c: BrokerCluster, view: ClusterView, ctx: UiCommandCtx): Promise<void> {
-  if (router.parts[0] !== 'brokers') router.go('brokers');
-  const page = await brokersPagePort.get(ctx.signal);
-  brokers.select(c.id);
-  // BrokersPage resets its tab to Overview when the selection changes — let
-  // that effect flush first, then switch.
+  if (router.parts[0] !== 'database' || router.parts[1] !== c.id) router.go(`database/${c.id}`);
+  const page = await waitFor(
+    () => {
+      const p = brokersPagePort.peek();
+      return p && p.clusterId === c.id ? p : null;
+    },
+    ctx.signal,
+    10_000,
+    'the Kafka cluster',
+  );
+  // The viewer restores the cluster's last tab when it changes — let that
+  // effect flush first, then switch.
   await tick();
   page.setTab(view);
   await tick();
@@ -124,9 +131,10 @@ function summarizeMessages(r: ConsumeResp) {
 
 registerUiCommands('connections', {
   async brokers_list_clusters(_args, ctx) {
-    if (router.parts[0] !== 'brokers') router.go('brokers');
+    // The list holds them with every other connection; stay on an open cluster.
+    if (router.parts[0] !== 'connections' && !brokersPagePort.peek()) router.go('connections');
     if (ws.currentId) await brokers.load(ws.currentId);
-    void highlightWhenReady(ctx, '.clusters, [aria-label="Kafka cluster views"]');
+    void highlightWhenReady(ctx, '.conn-list, [aria-label="Kafka cluster views"]');
     return {
       clusters: brokers.clusters.map((c) => ({
         id: c.id,

@@ -35,19 +35,19 @@ const labels = (items: { label?: string; separator?: boolean }[]) => items.map((
 
 test('toolbar ⋯ holds what left the toolbar: related, terminal, a View flyout for layout and card', () => {
   const items = threadsPageMenu({ threadItems: [{ label: 'Rename…' }], layout: 'split', terminalOpen: true, cardOn: false, threadId: 'x', sidebarVisible: true }, acts);
-  assert.deepEqual(labels(items), ['Rename…', '—', RELATED_LABEL, 'Terminal drawer', 'View']);
+  assert.deepEqual(labels(items), ['Rename…', '—', RELATED_LABEL, 'Terminal', 'View']);
   const view = items.find((i) => i.label === 'View')?.children ?? [];
   assert.deepEqual(labels(view), ['Single thread', 'Split', 'Grid', '—', 'Thread details']);
   assert.equal(view.find((i) => i.label === 'Split')?.checked, true);
-  assert.equal(items.find((i) => i.label === 'Terminal drawer')?.checked, true);
+  assert.equal(items.find((i) => i.label === 'Terminal')?.checked, true);
 });
 
 test('toolbar ⋯ on the stage and on a phone; Related appears once', () => {
   // The sidebar's pencil (and ⌘T) start a thread while it shows.
   const stage = threadsPageMenu({ threadItems: [], layout: 'single', terminalOpen: false, cardOn: null, threadId: null, sidebarVisible: true }, acts);
-  assert.deepEqual(labels(stage), ['Terminal drawer', 'View']);
+  assert.deepEqual(labels(stage), ['Terminal', 'View']);
   const phone = threadsPageMenu({ threadItems: [], layout: 'single', terminalOpen: false, cardOn: null, threadId: null, compact: true }, acts);
-  assert.deepEqual(labels(phone), ['New thread', 'Terminal drawer']);
+  assert.deepEqual(labels(phone), ['New thread', 'Terminal']);
   const legacy = threadsPageMenu({ threadItems: [{ label: RELATED_LABEL }], layout: 'single', terminalOpen: false, cardOn: true, threadId: 'x' }, acts);
   assert.equal(legacy.filter((i) => i.label === RELATED_LABEL).length, 1);
 });

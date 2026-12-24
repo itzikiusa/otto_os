@@ -15,15 +15,17 @@
   import { scrollFocus } from './scrollFocus';
   import type { AttributionQuery, AttributionRow, AttributionDim } from './types';
   import { DIM_LABELS } from './types';
+  import { shortDay } from './tokenParts';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import { INT_FMT } from '../../lib/dateFmt';
   import { TableWindow } from '../../lib/tableWindow.svelte';
 
   // The current look-back window; `onrows` hands the rows and dimension shown
   // to the page so its Export saves exactly what is on screen.
-  let { days = 30, onrows }: { days?: number; onrows?: (rows: AttributionRow[], dim: AttributionDim) => void } = $props();
+  // `day`: one day instead of the window.
+  let { days = 30, day = '', onrows }: { days?: number; day?: string; onrows?: (rows: AttributionRow[], dim: AttributionDim) => void } = $props();
   const rawRetentionDays = $derived(usage.status?.retention_days ?? null);
-  const partialRetention = $derived(rawRetentionDays !== null && rawRetentionDays > 0 && days > rawRetentionDays);
+  const partialRetention = $derived(rawRetentionDays !== null && rawRetentionDays > 0 && !day && days > rawRetentionDays);
   let selectedDim: AttributionDim = $state('origin');
   let rows: AttributionRow[] = $state.raw([]);
   let wrapEl = $state<HTMLDivElement | null>(null);
@@ -66,7 +68,7 @@
   async function load(): Promise<void> {
     const mine = ++seq;
     const query: AttributionQuery = { by: selectedDim, days, otto_only: usage.summaryOttoOnly };
-    const key = `${query.by}:${query.days}:${query.otto_only}`;
+    const key = `${query.by}:${query.days}:${query.otto_only}:${day}`;
     if (key !== rowsKey) {
       rows = [];
       rowsKey = key;
@@ -74,7 +76,7 @@
     loading = true;
     try {
       const next = await api.get<AttributionRow[]>(
-        `/usage/attribution?by=${query.by}&days=${query.days}&otto_only=${query.otto_only}`,
+        `/usage/attribution?by=${query.by}&days=${query.days}&otto_only=${query.otto_only}${day ? `&day=${day}` : ''}`,
         undefined, { noDedupe: true },
       );
       if (mine === seq) {
@@ -175,7 +177,7 @@
     {#snippet emptyView()}
       <EmptyState
         icon="chart"
-        title="No tagged usage by {DIM_LABELS[selectedDim].toLowerCase()} in the last {partialRetention ? rawRetentionDays : days} days"
+        title="No tagged usage by {DIM_LABELS[selectedDim].toLowerCase()} {day ? `on ${shortDay(day)}` : `in the last ${partialRetention ? rawRetentionDays : days} days`}"
         body={ATTRIBUTION_EMPTY_BODY}
       />
     {/snippet}

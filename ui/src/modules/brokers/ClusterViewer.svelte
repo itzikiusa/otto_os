@@ -6,18 +6,18 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toastError } from '../../lib/toastError';
-  // Embeddable Kafka cluster viewer: the header + per-cluster tab strip
-  // (Overview / Topics / Consumer Groups / Schema Registry / Replay / Lag Alerts)
-  // that the standalone Message Brokers page renders, factored out so the unified
-  // Connections workbench can open a cluster as a first-class tab (next to the DB
-  // connections) instead of navigating away. Self-contained: it owns its sub-tab
-  // + warm-tunnel state and does the Test call itself; Edit/Remove are delegated
-  // to the host via callbacks so each page can wire them to its own flow.
+  // The Kafka cluster page: the header + per-cluster tab strip (Overview /
+  // Topics / Consumer Groups / Schema Registry / Replay / Lag Alerts) the
+  // Connections workbench shows for a cluster's tab, next to the DB connections.
+  // Self-contained: it owns its sub-tab + warm-tunnel state and does the Test
+  // call itself; Edit/Remove are delegated to the host via callbacks.
   import { untrack } from 'svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import { api } from '../../lib/api/client';
   import { brokers } from '../../lib/stores/brokers.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
+  import { brokersPagePort } from '../../lib/uiCommands/brokers';
+  import { rememberSelection } from '../../lib/lastSelection';
   import { loadErrorText } from '../../lib/loadError';
   import { toasts } from '../../lib/toast.svelte';
   import type { BrokerCluster, TestClusterResp } from '../../lib/api/types';
@@ -68,7 +68,10 @@
     replayPrefill = null;
     topicJump = null;
     lastLatencyMs = null;
+    rememberSelection('brokers', id); // where `#/brokers` goes
   });
+  // Agent UI control (lib/uiCommands/brokers.ts) switches the sub-tab here.
+  $effect(() => brokersPagePort.bind({ clusterId: cluster.id, setTab }));
 
   // Share cluster tunnel / reachability state between background warm-up and
   // manual Test so a failed warm-up never stays stuck on "Connecting…" and
@@ -165,11 +168,11 @@
   }
 </script>
 
-<div class="cv">
+<div class="cv brokers-page">
   <header class="cv-head" class:embedded>
     <div class="cv-title">
+      {#if !embedded || cluster.color}<span class="dot" style="background: {cluster.color || 'var(--accent)'}"></span>{/if}
       {#if !embedded}
-        <span class="dot" style="background: {cluster.color || 'var(--accent)'}"></span>
         <span class="name ellipsis" title={cluster.name}>{cluster.name}</span>
       {/if}
       <EnvBadge env={cluster.environment} />

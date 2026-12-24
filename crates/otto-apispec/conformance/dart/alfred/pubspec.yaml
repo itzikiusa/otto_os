@@ -1,0 +1,6 @@
+name: garage
+publish_to: none
+environment:
+  sdk: ^3.5.0
+dependencies:
+  alfred: ^1.1.4

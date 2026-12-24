@@ -36,12 +36,19 @@
   import { runReason, runSummary } from './runRow';
   import { destLabel, destTitle } from './destLabel';
   const FiresNextRadarLazy = lazyComponent(() => import('./FiresNextRadar.svelte'));
+  const ScheduleWeekLazy = lazyComponent(() => import('./ScheduleWeek.svelte'));
   import Notice from '../../lib/components/Notice.svelte';
-  import TaskForm from './TaskForm.svelte';
+  import type TaskForm from './TaskForm.svelte';
+  import { hasStagedTaskDraft } from './actionDraft';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import { lazyComponent, whenIdle } from '../../lib/lazy-component.svelte';
   const TaskReportModal = lazyComponent(() => import('./TaskReportModal.svelte'));
+  const TaskFormLazy = lazyComponent(() => import('./TaskForm.svelte'));
   import ScheduledTasksHeader from './ScheduledTasksHeader.svelte';
+  import ScheduleViewBar from './ScheduleViewBar.svelte';
+  import { savedScheduleView, type ScheduleView } from './firesNext';
+  import { lsGet, lsSet } from '../../lib/storage';
+  import { personalAgents } from '../../lib/stores/personalAgents.svelte';
 
   const automateView = {
     pageId: 'personal-agents',
@@ -50,7 +57,7 @@
       { id: 'routines', label: 'Routines' },
       { id: 'history', label: 'History' },
     ],
-    defaultActions: ['new', 'routines', 'history'],
+    defaultActions: ['new'],
     views: AUTOMATE_TASKS_TABS,
     fallbackView: 'agents',
   } satisfies ViewCustomization;
@@ -60,6 +67,21 @@
   let formBusy = $state(false);
   let taskForm = $state<ReturnType<typeof TaskForm> | null>(null);
   let expandedId = $state<string | null>(null);
+
+  // Week or List: the choice is remembered. A task's runs live in the list, so
+  // opening one shows the list without changing the remembered choice.
+  const VIEW_KEY = 'otto.schedule.view';
+  let view = $state<ScheduleView>(savedScheduleView(lsGet(VIEW_KEY)));
+  let week = $state(0);
+  $effect(() => { if (expandedId) view = 'list'; });
+  function pickView(next: ScheduleView): void {
+    lsSet(VIEW_KEY, next);
+    if (next === 'week') expandedId = null;
+    view = next;
+  }
+  /** Agent routines to lay out beside the tasks (the radar above loads them). */
+  const hasRoutines = $derived(personalAgents.agents.some((a) => a.workspace_id === ws.currentId && (personalAgents.schedulesByAgent[a.id]?.length ?? 0) > 0));
+  const viewerTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   // Agent UI control (lib/uiCommands/scheduled.ts) expands a task's runs.
   $effect(() => scheduledTasksPort.bind({ expand: (id) => (expandedId = id) }));
 
@@ -176,16 +198,38 @@
         commands.push(
           { id: 'scheduled-tasks.run', title: `Run ${task.name} once`, group: 'Scheduled Tasks', keywords: 'run now', run: () => void runNow(task) },
           { id: 'scheduled-tasks.toggle', title: task.enabled ? `Pause ${task.name}` : `Resume ${task.name}`, group: 'Scheduled Tasks', run: () => void toggle(task) },
-          { id: 'scheduled-tasks.edit', title: `Edit ${task.name}…`, group: 'Scheduled Tasks', run: () => taskForm?.startEdit(task) },
+          { id: 'scheduled-tasks.edit', title: `Edit ${task.name}…`, group: 'Scheduled Tasks', run: () => openForm(task) },
         );
       }
     }
     return registry.register('scheduled-tasks', commands);
   });
 
-  function startCreate(): void {
-    taskForm?.startCreate();
+  // The form loads with the first task created or edited (or when the page is
+  // idle) and stays mounted. What was asked for waits until it is there.
+  let formWanted = $state(false);
+  let formAsk = $state.raw<{ task: ScheduledTask | null; wsId: string | null } | null>(null);
+  function openForm(task: ScheduledTask | null): void {
+    formAsk = { task, wsId: ws.currentId };
+    formWanted = true;
   }
+  function startCreate(): void {
+    openForm(null);
+  }
+  function answerFormAsk(form: ReturnType<typeof TaskForm>): void {
+    const ask = formAsk;
+    formAsk = null;
+    // Asked in another workspace, or on a page left while the form loaded.
+    if (!ask || ask.wsId !== ws.currentId || !isPageActive()) return;
+    if (ask.task) form.startEdit(ask.task);
+    else form.startCreate();
+  }
+  $effect(() => {
+    const form = taskForm;
+    if (form && formAsk) untrack(() => answerFormAsk(form));
+  });
+  $effect(() => { if (ws.currentId && isPageActive() && hasStagedTaskDraft()) formWanted = true; });
+  $effect(() => { if (canEdit) return whenIdle(() => TaskFormLazy.prefetch()); });
 
   // The list only receives run events. Another window can edit the task
   // while the row or its confirmation is open, even without a run.
@@ -317,7 +361,7 @@
   /** The row's ⋯ menu: everything past Run now / Runs (guidelines: >2 row actions → a menu). */
   function rowMenu(e: MouseEvent, t: ScheduledTask): void {
     const items: MenuItem[] = [
-      { label: 'Edit…', icon: 'edit', action: () => taskForm?.startEdit(t) },
+      { label: 'Edit…', icon: 'edit', action: () => openForm(t) },
     ];
     // Resume is the leading button while paused, so it is not repeated here.
     if (t.enabled) items.push({ label: 'Pause', icon: 'pause', action: () => void toggle(t) });
@@ -446,8 +490,8 @@
 
 <div class="sched-page">
 <ScheduledTasksHeader
-  title={creating || editId ? (editId ? `Edit “${list.find((t) => t.id === editId)?.name ?? 'task'}”` : 'New scheduled task') : 'Scheduled Tasks'}
-  formOpen={!!(creating || editId)} {formBusy} {canEdit} tasks={list} {automateView}
+  title={creating || editId ? (editId ? `Edit “${list.find((t) => t.id === editId)?.name ?? 'task'}”` : 'New scheduled task') : 'Personal Agents'}
+  formOpen={!!(creating || editId)} {formBusy} {canEdit} tasks={list} showNew={list.length > 0 || (view === 'week' && hasRoutines)} {automateView}
   onclose={() => void taskForm?.closeForm()} oncreate={startCreate} onrefresh={() => void refreshTasks()}
 />
 <PageBody width="readable">
@@ -469,7 +513,13 @@
   {#if editingGone}
     <Notice title="This task was deleted" testid="task-deleted-elsewhere">It was deleted on another device, so saving can’t update it. Your edits stay in the form until you close it.</Notice>
   {/if}
-  <TaskForm bind:this={taskForm} bind:creating bind:editId bind:busy={formBusy} />
+  {#if formWanted}
+    {#if TaskFormLazy.component}
+      <TaskFormLazy.component bind:this={taskForm} bind:creating bind:editId bind:busy={formBusy} />
+    {:else}
+      <LoadState what="the task form" variant="compact" error={TaskFormLazy.error} loading={!TaskFormLazy.error} empty onretry={() => TaskFormLazy.retry()} />
+    {/if}
+  {/if}
   {#if !(creating || editId)}
     {#if !ws.currentId}
       {@render addWorkspace(true)}
@@ -489,12 +539,18 @@
       {/if}
 
       <LazyMount lazy={FiresNextRadarLazy} what="upcoming tasks" variant="compact" props={{ wsId: ws.currentId, tasks: list, onopentask: expandLinked }} />
-      <LoadState what="scheduled tasks" variant="page" loading={scheduledTasks.loadingList} error={scheduledTasks.listError} empty={list.length === 0} onretry={() => ws.currentId && void scheduledTasks.loadList(ws.currentId)}>
+      {#if list.length || hasRoutines}
+        <ScheduleViewBar {view} {week} tz={viewerTz} onview={pickView} onweek={(n) => (week = n)} />
+      {/if}
+      <LoadState what="scheduled tasks" variant="page" loading={scheduledTasks.loadingList || (view === 'week' && list.length === 0 && personalAgents.loadingAgents)} error={scheduledTasks.listError} empty={list.length === 0 && !(view === 'week' && hasRoutines)} onretry={() => ws.currentId && void scheduledTasks.loadList(ws.currentId)}>
         {#snippet emptyView()}
           <EmptyState variant="page" icon="calendar" title="No scheduled tasks yet" body="Choose when to run a prompt and where to send the report." actionLabel={canEdit ? 'New task' : undefined} actionIcon="plus" onaction={startCreate}>
             <AutomateGuide current="scheduled-tasks" open />
           </EmptyState>
         {/snippet}
+        {#if view === 'week'}
+          <LazyMount lazy={ScheduleWeekLazy} what="the week" variant="panel" props={{ wsId: ws.currentId, tasks: list, week, tz: viewerTz, onopentask: expandLinked, onlist: () => pickView('list') }} />
+        {:else}
         <ul class="tasks">
           {#each list as t (t.id)}
             {@const live = taskRunLive(t)}
@@ -518,7 +574,7 @@
                     <span aria-hidden="true">·</span>
                     <span class="dest" title={destTitle(t)}>{destLabel(t)}</span>
                     {#if keepJobs}<span aria-hidden="true">·</span><span>Background jobs may continue after success</span>{/if}
-                    {#if t.enabled && t.next_run_at}<span aria-hidden="true">·</span><span>Next <RelTime iso={t.next_run_at} /></span>{/if}
+                    {#if t.enabled && t.next_run_at}<span aria-hidden="true">·</span><span>Next <RelTime long iso={t.next_run_at} /></span>{/if}
                   </div>
                 </div>
                 <div class="task-actions">
@@ -545,7 +601,7 @@
                   {#each scheduledTasks.runsByTask[t.id] ?? [] as r (r.id)}
                     <div class="run">
                       <StatusBadge status={runStatus(r.status)} />
-                      <span class="run-when"><RelTime iso={r.started_at} /></span>
+                      <span class="run-when"><RelTime long iso={r.started_at} /></span>
                       <span class="run-sum" class:none={!r.summary} title={r.summary || undefined}>{runSummary(r)}</span>
                       {#if (r.attempts ?? 1) > 1}<Badge tone="warn" label={plural(r.attempts ?? 1, 'attempt')} />{/if}
                       {#if r.delivered}<Badge tone="ok" label="Delivered" />{/if}
@@ -563,6 +619,7 @@
             </li>
           {/each}
         </ul>
+        {/if}
       </LoadState>
     {/if}
   {/if}
@@ -583,18 +640,14 @@
      fields the global `.input` / `.checkbox-row`. */
   @media (max-width: 640px) {
     .sched :global(.empty.page) { padding-block: var(--sp-3); }
-    .sched-page :global(.page-header-bar .otab),
     .sched :global(.empty.page .btn), .task-actions button, .run button { min-block-size: 44px; }
     .task-actions button, .run button { min-inline-size: 44px; }
   }
   .sched-page { display: flex; flex-direction: column; block-size: 100%; min-block-size: 0; font-variant-numeric: tabular-nums; }
   .sched-page :global(.page-header-bar) { --ph-h: 46px; background: var(--surface); }
-  .sched-page :global(.ph-title) { font-size: var(--fs-xl); font-weight: 600; }
-  .sched-page :global(.otab.on) { background: var(--accent-soft); color: var(--accent-text); border-block-end-color: transparent; border-radius: var(--radius-s); }
   .tasks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border-block-start: 1px solid var(--separator); }
   .task { border-block-end: 1px solid var(--separator); padding-block: 10px; padding-inline: 12px; color: var(--text); text-align: start; }
-  .task.expanded { background: var(--accent-soft); }
-  .task.expanded .name, .task-actions button[aria-expanded='true'] { color: var(--accent-text); }
+  .task.expanded { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .task-main { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
   .task-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
   .task-title { display: flex; align-items: center; gap: 8px; min-width: 0; }

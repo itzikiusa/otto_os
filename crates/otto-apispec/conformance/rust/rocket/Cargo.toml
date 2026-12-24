@@ -1,0 +1,14 @@
+[package]
+name = "lantern"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rocket = { version = "0.5.4", features = ["json"] }
+
+[lib]
+name = "lantern"
+path = "src/lib.rs"

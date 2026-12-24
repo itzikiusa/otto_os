@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { environmentLabel } from './environmentLabels.svelte';
   // The sidebar lists collections, automations and history. Open the
   // corresponding editor in the main area only when the user selects it.
   import { paneResizer, RESIZE_TITLE, RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
@@ -8,28 +7,26 @@
   import Tabs from '../../lib/components/Tabs.svelte';
   import { untrack, tick } from 'svelte';
   import { scrollBehavior } from '../../lib/motion';
-  import Icon from '../../lib/components/Icon.svelte';
-  import CustomizeViewButton, { customizeViewItems, type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
+  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
+  import { customizeViewItems, type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import EnvBadge from '../../lib/components/EnvBadge.svelte';
-  import { isProdApiEnv } from './prodGuard';
+  import EnvironmentButton from './EnvironmentButton.svelte';
   import RequestBuilder from './RequestBuilder.svelte';
-  import ResponseViewer from './ResponseViewer.svelte';
+  import ResponseViewer from './ResponsePane.svelte';
   import CollectionsTree from './CollectionsTree.svelte';
   import HistoryList from './HistoryList.svelte';
   import AutomationsView from './AutomationsView.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const AutomationEditorLazy = lazyComponent(() => import('./AutomationEditor.svelte'));
-  import EnvironmentsView from './EnvironmentsView.svelte';
-  import ImportDialog from './LazyImport.svelte';
+  import ApiDialogs, { EnvironmentsLazy, warm } from './ApiDialogs.svelte';
   import { syncUrlToParams } from './urlParams';
   import ApiStart from './ApiStart.svelte';
-  import GitSyncDialog from './GitSyncDialog.svelte';
-  import EnvQuickLookModal from './EnvQuickLookModal.svelte';
+  import RepoHost from './repo/RepoHost.svelte'; import MessageHost from './message/MessageHost.svelte'; import PresetHost from './saved/PresetHost.svelte';
+  import RepoPane from './repo/RepoPane.svelte'; import { repoLinks } from './repo/repoLinks.svelte';
   import ApiTabBar from './ApiTabBar.svelte';
   import ResumeRequestDraft from './ResumeRequestDraft.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
@@ -43,7 +40,7 @@
   import { startMouseDrag } from '../../lib/dragCursor';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { keyContext } from '../../lib/keys';
   import { router } from '../../lib/router.svelte';
@@ -53,7 +50,7 @@
   type Side = 'collections' | 'automations' | 'history';
   const SIDE_KEY = 'otto_api_side';
   const SIDES: { id: Side; label: string }[] = [
-    { id: 'collections', label: 'Collections' },
+    { id: 'collections', label: 'Requests' },
     { id: 'automations', label: 'Automations' },
     { id: 'history', label: 'History' },
   ];
@@ -69,9 +66,10 @@
     pageId: 'api',
     actions: [
       { id: 'quick-look', label: 'Quick look' }, { id: 'environments', label: 'Environments' },
-      { id: 'automation', label: 'Automations' }, { id: 'import', label: 'Import' },
+      { id: 'automation', label: 'Automations' }, { id: 'import', label: 'Import' }, { id: 'git', label: 'Sync with Git' },
     ],
-    defaultActions: ['quick-look', 'import'],
+    // Quick look and Environments live in the environment button, the rest in ⋯.
+    defaultActions: [],
     views: [
       { id: 'requests', label: 'Requests' }, { id: 'environments', label: 'Environments' },
       { id: 'automation', label: 'Automations' },
@@ -98,12 +96,12 @@
   $effect(() => {
     apiPageState.view = view;
   });
-  // Phone: the list is the page until something is opened (pushed, "‹ Collections").
+  // Phone: the list is the page until something is opened (pushed, "‹ Requests").
   // A `#/api/<id>` link opens on the request.
   let drawerOpen = $state(false);
   let phoneOpen = $state(untrack(() => (router.parts[0] === 'api' && !!router.parts[1]) || view.kind === 'environments'));
   // Beside the list (desktop / tablet) the request IS open: a window narrowed to a
-  // phone keeps it on screen, draft and focus included, with "‹ Collections".
+  // phone keeps it on screen, draft and focus included, with "‹ Requests".
   $effect(() => {
     if (!viewport.navDrawer) phoneOpen = true;
   });
@@ -261,7 +259,7 @@
   $effect(() => {
     const [mod, id] = router.parts;
     if (mod !== 'api') return;
-    if (!id || id === 'automation') {
+    if (!id || id === 'automation' || id === 'repo') {
       routePending = null;
       return;
     }
@@ -283,25 +281,26 @@
     });
   });
   // `#/api/automation/<automationId>` opens that automation (a Thread Flow
-  // api check links its run here).
+  // api check links its run here); `#/api/repo/<collectionId>` that collection beside its code.
   let routedAutomation: string | null = null;
   $effect(() => {
     const [mod, sub, id] = router.parts;
-    if (mod !== 'api' || sub !== 'automation' || !id) { routedAutomation = null; return; }
+    if (mod !== 'api' || (sub !== 'automation' && sub !== 'repo') || !id) { routedAutomation = null; return; }
     if (id === routedAutomation) return;
     routedAutomation = id; let stale = false;
+    if (sub === 'repo') { untrack(() => void changeView({ kind: 'repo', id })); return; }
     untrack(() => void showAutomations().then(() => { if (!stale) openAutomation(id); }));
     return () => { stale = true; };
   });
   let routedReq: string | null = null;
   $effect(() => {
-    const id = view.kind === 'request' ? (apiClient.draft.requestId ?? null) : null;
+    const id = view.kind === 'request' ? (apiClient.draft.requestId ?? null) : view.kind === 'repo' ? `repo/${view.id}` : null;
     if (routePending) return;
     const was = routedReq;
     routedReq = id;
     if (!id && !was) return;
     untrack(() => {
-      if (router.module === 'api' && (router.parts[1] ?? null) !== id) router.replace(id ? `api/${id}` : 'api');
+      if (router.module === 'api' && (router.parts.slice(1).join('/') || null) !== id) router.replace(id ? `api/${id}` : 'api');
     });
   });
 
@@ -317,7 +316,7 @@
       apiClient.requests.length === 0 &&
       apiClient.history.length === 0 &&
       apiClient.tabs.length === 1 &&
-      !apiClient.isDirty(apiClient.tabs[0]),
+      !apiClient.isDirty(apiClient.tabs[0]) && apiClient.tabs[0].kind !== 'message',
   );
   async function startRequest(text: string, name = ''): Promise<void> {
     if (/^curl\s/i.test(text)) {
@@ -334,7 +333,7 @@
     apiClient.draft = { ...apiClient.draft, url: baseUrl, name, query };
   }
 
-  // ── environment switcher (header) ─────────────────────────────────────────
+  // ── environments ──────────────────────────────────────────────────────────
   async function newEnvironment(): Promise<void> {
     if (view.kind === 'environments' && environmentEditor) return environmentEditor.create();
     const current = apiClient.workspaceOwner();
@@ -342,19 +341,6 @@
     if (!name || !current()) return;
     const saved = await apiClient.saveEnvironment({ name }, undefined);
     if (saved && current()) openEnvironments(saved.id);
-  }
-  function envMenu(e: MouseEvent): void {
-    const canEdit = apiClient.home.canEdit;
-    const items: MenuItem[] = apiClient.environments.map((env) => ({
-      label: environmentLabel(env),
-      icon: env.is_active ? 'check' : 'dot',
-      disabled: !canEdit,
-      action: () => void apiClient.activateEnvironment(env.id),
-    }));
-    if (items.length) items.push({ separator: true });
-    items.push({ label: 'Manage environments…', pinned: true, icon: 'globe', action: () => openEnvironments() });
-    if (canEdit) items.push({ label: 'New environment…', pinned: true, icon: 'plus', action: () => void newEnvironment() });
-    ctxMenu.show(e, items, { filter: apiClient.environments.length >= 8, filterPlaceholder: 'Find an environment', wide: true });
   }
 
   let importOpen = $state(false);
@@ -456,9 +442,12 @@
     ]);
   });
 
-  const activeEnvName = $derived(apiClient.activeEnv ? environmentLabel(apiClient.activeEnv) : null);
-  const activeEnvProd = $derived(isProdApiEnv(apiClient.activeEnv?.name ?? null));
-  const automationName = $derived(view.kind === 'automation' ? (apiClient.automations.find((a) => a.id === (view as { id: Id }).id)?.name ?? 'Automation') : '');
+  /** What the tab of an automation or of a collection beside its code is called. */
+  const viewName = $derived.by(() => {
+    const v = view;
+    if (v.kind === 'automation') return apiClient.automations.find((a) => a.id === v.id)?.name ?? 'Automation';
+    return v.kind === 'repo' ? (apiClient.collections.find((c) => c.id === v.id)?.name ?? '') : '';
+  });
   let requestStrip = $state<HTMLDivElement | null>(null);
   let responsePane = $state<HTMLElement | null>(null);
   let previousResultTab: string | undefined;
@@ -491,56 +480,49 @@
     if (viewport.isPhone) void tick().then(() => builderEl?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' }));
   }
 
-  const sideLabel = $derived(SIDES.find((s) => s.id === side)?.label ?? 'Collections');
+  const sideLabel = $derived(SIDES.find((s) => s.id === side)?.label ?? 'Requests');
   const onPhoneList = $derived(viewport.navDrawer && !!pageNav.listPage);
-  const quickActions = [
+  const viewer = $derived(ws.myRole === 'viewer');
+  const tools: (MenuItem & { id: string; icon: IconName })[] = $derived([
     { id: 'quick-look', label: 'Quick look: environment and session variables', icon: 'eye', action: () => (envQuickLookOpen = true) },
     { id: 'environments', label: 'Manage environments…', icon: 'globe', action: () => void openEnvironments() },
     { id: 'automation', label: 'Automations', icon: 'zap', action: () => void showAutomations() },
     { id: 'import', label: 'Import…', icon: 'download', action: () => (importOpen = true) },
-  ] as const;
-  const showMore = $derived(viewport.isPhone || onPhoneList || quickActions.some(({ id }) => !pinned.includes(id)));
+    { id: 'git', label: 'Sync with Git…', icon: 'branch', disabled: viewer, title: viewer ? 'Viewers can’t sync API collections with Git' : undefined, action: () => (gitOpen = true) },
+  ]);
   function moreItems(): MenuItem[] {
     return [
-      ...quickActions.filter(({ id }) => onPhoneList || !pinned.includes(id)),
-      ...(onPhoneList ? [
-        { label: 'Sync with Git…', icon: 'branch', disabled: ws.myRole === 'viewer', action: () => (gitOpen = true) },
-        { label: 'New request', icon: 'plus', action: () => void newRequest() },
-      ] satisfies MenuItem[] : []),
-      ...(viewport.isPhone || onPhoneList ? [
-        { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(null, customizeViewItems(customization), { align: 'end' }) },
-      ] satisfies MenuItem[] : []),
+      // The phone's list page draws no toolbar and no environment button.
+      ...tools.filter(({ id }) => onPhoneList || (!pinned.includes(id) && id !== 'quick-look' && id !== 'environments')),
+      ...(onPhoneList ? [{ label: 'New request', icon: 'plus', action: () => void newRequest() }] : []),
+      { separator: true },
+      { label: 'Customize view', icon: 'sliders', children: customizeViewItems(customization) },
     ];
   }
 </script>
 
 <!-- The views ARE the pane's header (no room for a + beside them: each view's
-     "New …" is the first row of its ⋯). -->
+     "New …" is the first row of its ⋯, which sits beside the search field). -->
 {#snippet sideViews()}
   <Tabs size="s" label="Show" tabs={SIDES} value={side} onchange={setSide} />
 {/snippet}
 
-{#snippet prodBadge()}<EnvBadge env="prod" />{/snippet}
+{#snippet environment()}
+  <EnvironmentButton onwarm={() => { warm.environments?.(); warm['quick-look']?.(); }} onlook={() => (envQuickLookOpen = true)} onmanage={() => void openEnvironments()} onnew={() => void newEnvironment()} />
+{/snippet}
 
 <div class="api-root">
-  <PageHeader title="API" badge={activeEnvProd ? prodBadge : undefined} more={showMore ? moreItems : undefined}>
+  <!-- A phone's list is the page: its row has the page's name, the views are the row below. -->
+  <PageHeader title="API" badge={environment} more={moreItems} tabs={onPhoneList ? sideViews : undefined} tabsPlacement="below">
     {#snippet actions()}
-      <button class="btn small env-btn" data-keep onclick={envMenu} aria-haspopup="menu"
-        aria-label="Environment: {activeEnvName ?? 'none'}{activeEnvProd ? ' (production)' : ''}" title={activeEnvName || 'Choose an environment for request variables'}>
-        <Icon name="globe" size={12} />
-        {#if !viewport.isPhone}<span class="env-k">Environment</span>{/if}
-        <span class="env-v" class:none={!activeEnvName}>{activeEnvName ?? 'None'}</span>
-        <Icon name="chevronDown" size={12} />
-      </button>
-      {#each quickActions.filter(({ id }) => pinned.includes(id)) as tool (tool.id)}
-        <button class="icon-btn" data-icon={tool.icon} onclick={tool.action} aria-label={tool.label} title={tool.label}>
+      {#each tools.filter(({ id }) => pinned.includes(id)) as tool (tool.id)}
+        <button class="icon-btn" data-icon={tool.icon} data-overflow={tool.id === 'git' ? '-1' : undefined} onpointerenter={warm[tool.id]} onfocus={warm[tool.id]} onclick={tool.action} disabled={tool.disabled} aria-label={tool.label} title={tool.title ?? tool.label}>
           <Icon name={tool.icon} size={14} />
         </button>
       {/each}
-      <button class="icon-btn" aria-label="Sync with Git…" data-icon="branch" data-overflow="-1" onclick={() => (gitOpen = true)} disabled={ws.myRole === 'viewer'} title={ws.myRole === 'viewer' ? 'Viewers can’t sync API collections with Git' : 'Sync with Git…'}><Icon name="branch" size={14} /></button>
-      {#if !viewport.isPhone}<CustomizeViewButton {...customization} />{/if}
       {#if !onboarding}
-        <button class="btn small ghost" onclick={newRequest} title="New request (⌘T)" aria-label="New request"><Icon name="plus" size={12} />{#if !viewport.isPhone}New request{/if}</button>
+        {#if apiClient.home.canEdit}<button class="btn small" data-icon="branch" data-overflow="-2" onclick={() => repoLinks.open()}><Icon name="plus" size={12} />Add a repository…</button>{/if}
+        <button class="btn small" onclick={newRequest} title="New request (⌘T)" aria-label="New request"><Icon name="plus" size={12} />{#if !viewport.isPhone}New request{/if}</button>
       {/if}
     {/snippet}
   </PageHeader>
@@ -560,17 +542,17 @@
               <ResumeRequestDraft onresume={switchRequestTab} />
             {/if}
             {#if side === 'collections'}
-              <CollectionsTree views={sideViews} onopen={showRequest} />
+              <CollectionsTree views={viewport.navDrawer ? undefined : sideViews} besideCode={view.kind === 'repo' ? view.id : null} onopen={showRequest} />
             {:else if side === 'automations'}
-              <AutomationsView views={sideViews} selectedId={view.kind === 'automation' ? view.id : null} onselect={openAutomation} />
+              <AutomationsView views={viewport.navDrawer ? undefined : sideViews} selectedId={view.kind === 'automation' ? view.id : null} onselect={openAutomation} />
             {:else}
-              <HistoryList views={sideViews} onopen={showRequest} />
+              <HistoryList views={viewport.navDrawer ? undefined : sideViews} onopen={showRequest} />
             {/if}
           {/snippet}
           <div class="api-main">
             <ApiTabBar
               viewKind={view.kind}
-              {automationName}
+              {viewName}
               {horizontalSplit}
               onswitch={(i) => void switchRequestTab(i)}
               onclose={(i) => void closeRequestTab(i)}
@@ -581,7 +563,11 @@
 
             {#if view.kind === 'environments'}
               {#key view.envId}
-                <EnvironmentsView bind:this={environmentEditor} initialId={view.envId} />
+                {#if EnvironmentsLazy.component}
+                  <EnvironmentsLazy.component bind:this={environmentEditor} initialId={view.envId} />
+                {:else}
+                  <LoadState what="environments" variant="panel" empty loading={!EnvironmentsLazy.error} error={EnvironmentsLazy.error} onretry={() => EnvironmentsLazy.retry()} />
+                {/if}
               {/key}
             {:else if view.kind === 'automation'}
               {#key view.id}
@@ -592,6 +578,8 @@
                     error={AutomationEditorLazy.error} onretry={() => AutomationEditorLazy.retry()} />
                 {/if}
               {/key}
+            {:else if view.kind === 'repo'}
+              {#key view.id}<RepoPane id={view.id} onclose={() => void showRequest()} />{/key}
             {:else if view.kind === 'automations'}
               <EmptyState icon="zap" title={apiClient.automationsLoading ? 'Loading automations…' : 'Automations'} body="Choose or create an automation in the list." />
             {:else}
@@ -646,15 +634,8 @@
   </PageBody>
 </div>
 
-{#if importOpen}
-  <ImportDialog initial="curl" onclose={() => (importOpen = false)} onimported={() => { started = true; showRequest(); }} />
-{/if}
-{#if gitOpen}
-  <GitSyncDialog onclose={() => (gitOpen = false)} />
-{/if}
-{#if envQuickLookOpen}
-  <EnvQuickLookModal onclose={() => (envQuickLookOpen = false)} onmanage={(id) => void openEnvironments(id)} />
-{/if}
+<ApiDialogs bind:importOpen bind:gitOpen bind:quickLookOpen={envQuickLookOpen} onimported={() => { started = true; showRequest(); }} onmanage={(id) => void openEnvironments(id)} />
+<RepoHost /><MessageHost /><PresetHost />
 
 <style>
   .api-root {
@@ -665,28 +646,7 @@
     min-height: 0;
     overflow: hidden;
   }
-  .api-root :global(.api-main .otab.on) { color: var(--accent-text); background: var(--accent-soft); border-block-end-color: transparent; border-radius: var(--radius-s); }
   .api-root :global(.pill-toggle.on) { color: var(--accent-text); background: var(--accent-soft); border-color: transparent; }
-  .env-btn {
-    gap: 6px;
-    max-width: 260px;
-  }
-  .env-k {
-    color: var(--text-dim);
-  }
-  .env-v {
-    /* A flex item won't shrink below its text without this — the ellipsis never shows. */
-    min-width: 0;
-    font-weight: 600;
-    color: var(--text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .env-v.none {
-    font-weight: 500;
-    color: var(--text-dim);
-  }
   .api-page {
     flex: 1;
     display: flex;
@@ -773,7 +733,6 @@
   }
 
   @media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
-    .env-btn { max-inline-size: clamp(82px, 33vw, 160px); min-block-size: 44px; }
     .request-strip { scroll-margin-block-start: 52px; max-block-size: none; overflow: visible; }
     .work-split { flex: none; }
     .builder-pane, .resp-pane { scroll-margin-block-start: 46px; }

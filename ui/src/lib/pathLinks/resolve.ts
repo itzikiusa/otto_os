@@ -24,7 +24,7 @@ export type StatAnswer = { kind: 'file' | 'dir'; path: string } | 'missing' | 'u
 export type StatFn = (path: string) => Promise<StatAnswer>;
 
 export type PathResolution =
-  | { found: true; path: string; dir: boolean; line?: number; endLine?: number; col?: number; endCol?: number; verified: boolean }
+  | { found: true; path: string; dir: boolean; line?: number; endLine?: number; col?: number; endCol?: number; verified: boolean; /** Every file the name fits, when more than one. */ matches?: string[] }
   | { found: false; path: string; tried: string[] };
 
 export interface BatchResolveResult {
@@ -32,6 +32,7 @@ export interface BatchResolveResult {
   exists: boolean;
   path?: string;
   is_dir: boolean;
+  matches?: string[];
 }
 
 export type BatchResolveFn = (req: {
@@ -53,7 +54,9 @@ export const KNOWN_FILE_EXTS = new Set(
     'groovy gradle tf hcl dockerfile makefile csv tsv svg png jpg jpeg gif ' +
     'webp avif bmp ico pdf wasm d2 mmd pl pm ex exs erl hs ml mli clj cljs ' +
     'vim nix cmake mk properties plist xib storyboard pbxproj prisma sol ' +
-    'tex rst adoc org diff patch map'
+    'tex rst adoc org diff patch map jsonl ndjson ipynb tfvars hbs ejs ' +
+    'tmpl tpl jsp csproj sln cshtml razor ps1 bat mp4 mov webm mp3 wav ' +
+    'ttf otf woff woff2 zip gz tgz dmg docx xlsx pptx rtf db sqlite http snap'
   ).split(' '),
 );
 
@@ -62,7 +65,7 @@ export const KNOWN_EXTENSIONLESS_NAMES = new Set([
   'Makefile', 'GNUmakefile', 'Dockerfile', 'Containerfile', 'Justfile',
   'Rakefile', 'Gemfile', 'Procfile', 'Vagrantfile', 'Brewfile', 'Podfile',
   'Fastfile', 'Caddyfile', 'Cargo.lock', 'Cargo.toml', 'package.json',
-  'LICENSE', 'LICENCE', 'README', 'CHANGELOG', 'CONTRIBUTING', 'AUTHORS',
+  'go.mod', 'go.sum', 'go.work', 'LICENSE', 'LICENCE', 'README', 'CHANGELOG', 'CONTRIBUTING', 'AUTHORS',
   'NOTICE', 'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.gitignore',
   '.gitattributes', '.gitmodules', '.dockerignore', '.editorconfig',
   '.npmrc', '.nvmrc', '.prettierrc', '.eslintrc', '.env', '.env.local',
@@ -150,7 +153,8 @@ export function splitLocation(raw: string): PathRef {
  *  known directory extensions like `.app`, `.d`, `.xcodeproj`, `.github`. */
 export function hasFileExtParentSegment(candidate: string): boolean {
   const trimmed = candidate.replace(/\/+$/, '');
-  if (!trimmed.includes('/')) return false;
+  // A list in prose never starts at a root: `~/go/src/bitbucket.org/x.go`.
+  if (!trimmed.includes('/') || /^(?:~?\/|\.{1,2}\/)/.test(trimmed)) return false;
   const parts = trimmed.split('/');
   for (let i = 0; i < parts.length - 1; i++) {
     const seg = parts[i];
@@ -381,7 +385,9 @@ export async function resolvePathRef(
  *  `POST /api/v1/fs/resolve` verification. */
 export const RESOLVE_CACHE_MAX = 512;
 export const RESOLVE_HIT_TTL_MS = 15_000;
-export const RESOLVE_MISS_TTL_MS = 30_000;
+/** Short: a miss is not marked as a link, and agents name files they are
+ *  about to write. */
+export const RESOLVE_MISS_TTL_MS = 10_000;
 
 interface CacheEntry {
   at: number;
@@ -399,12 +405,13 @@ export class PathResolveCache {
     this.now = now;
   }
 
-  private key(cwd: string, roots: readonly string[], candidate: string): string {
-    return `${cwd}\0${roots.join('\x1f')}\0${candidate}`;
+  /** `scope`: what else the answer depends on (the session that asked). */
+  private key(cwd: string, roots: readonly string[], candidate: string, scope: string): string {
+    return `${scope}\0${cwd}\0${roots.join('\x1f')}\0${candidate}`;
   }
 
-  getCached(cwd: string, roots: readonly string[], candidate: string): BatchResolveResult | null {
-    const k = this.key(cwd, roots, candidate);
+  getCached(cwd: string, roots: readonly string[], candidate: string, scope = ''): BatchResolveResult | null {
+    const k = this.key(cwd, roots, candidate, scope);
     const hit = this.entries.get(k);
     if (!hit) return null;
     const ttl = hit.result.exists ? RESOLVE_HIT_TTL_MS : RESOLVE_MISS_TTL_MS;
@@ -436,22 +443,23 @@ export class PathResolveCache {
   /** Verify a batch of candidates with LRU caching and in-flight deduplication. */
   async resolveBatch(
     candidates: readonly string[],
-    opts: { cwd?: string; roots?: readonly string[]; batchResolve: BatchResolveFn; retryMiss?: boolean },
+    opts: { cwd?: string; roots?: readonly string[]; batchResolve: BatchResolveFn; retryMiss?: boolean; scope?: string },
   ): Promise<Map<string, BatchResolveResult>> {
     const cwd = (opts.cwd ?? '').replace(/\/+$/, '');
     const roots = orderRoots(opts.roots ?? []);
+    const scope = opts.scope ?? '';
     const out = new Map<string, BatchResolveResult>();
     const unique = Array.from(new Set(candidates.filter(Boolean)));
     const waitPromises: [string, Promise<BatchResolveResult>][] = [];
     const toFetch: string[] = [];
 
     for (const cand of unique) {
-      const cached = this.getCached(cwd, roots, cand);
+      const cached = this.getCached(cwd, roots, cand, scope);
       if (cached && (cached.exists || !opts.retryMiss)) {
         out.set(cand, cached);
         continue;
       }
-      const k = this.key(cwd, roots, cand);
+      const k = this.key(cwd, roots, cand, scope);
       const pending = this.inflight.get(k);
       if (pending) {
         waitPromises.push([cand, pending]);
@@ -464,7 +472,7 @@ export class PathResolveCache {
       // Split into chunks of 128 (backend cap) and execute with bounded parallelism (concurrency = 3).
       const resolvers = new Map<string, (r: BatchResolveResult) => void>();
       for (const cand of toFetch) {
-        const k = this.key(cwd, roots, cand);
+        const k = this.key(cwd, roots, cand, scope);
         const p = new Promise<BatchResolveResult>((resolve) => {
           resolvers.set(cand, resolve);
         });
@@ -489,7 +497,7 @@ export class PathResolveCache {
             const byCand = new Map(results.map((r) => [r.candidate, r]));
             for (const cand of chunk) {
               const res = byCand.get(cand) ?? { candidate: cand, exists: false, is_dir: false };
-              const k = this.key(cwd, roots, cand);
+              const k = this.key(cwd, roots, cand, scope);
               this.put(k, res);
               this.inflight.delete(k);
               resolvers.get(cand)?.(res);
@@ -497,7 +505,7 @@ export class PathResolveCache {
           } catch {
             for (const cand of chunk) {
               const res: BatchResolveResult = { candidate: cand, exists: false, is_dir: false };
-              const k = this.key(cwd, roots, cand);
+              const k = this.key(cwd, roots, cand, scope);
               this.inflight.delete(k);
               resolvers.get(cand)?.(res);
             }

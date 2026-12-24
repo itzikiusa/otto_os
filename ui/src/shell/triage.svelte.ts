@@ -58,6 +58,7 @@ class TriageStore {
       otherWsSessions: this.fetchedSessions.length > 0 ? this.fetchedSessions : ws.otherWsSessions,
       needsYou: ws.needsYou,
       runtimeWaiting: runtimeWaiting(),
+      runs: ws.activeWorkflowRuns,
       workspaces: ws.workspaces,
       currentWorkspaceId: ws.currentId,
     }),

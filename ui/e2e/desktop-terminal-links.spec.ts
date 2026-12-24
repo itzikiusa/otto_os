@@ -3,6 +3,8 @@ async function fixture(page: Page, text: string | ((cols: number) => string) = '
   await page.addInitScript(() => { localStorage.setItem('otto_base', location.origin); localStorage.setItem('otto_token', 'fixture'); });
   await page.route('**/api/v1/**', async route => {
     const url = new URL(route.request().url()), path = url.searchParams.get('path') ?? '';
+    // An agent's task name looks like a path; the daemon knows no such file.
+    if (url.pathname.endsWith('/fs/stat') && path === '/root/git_fetch') return route.fulfill({ status: 404, json: { code: 'not_found', message: 'no such path' } });
     if (url.pathname.endsWith('/fs/read')) {
       if (path.startsWith('/slow')) await new Promise(r => setTimeout(r, 450));
       return route.fulfill({ json: { path, content: `FIRST\nCONTENT ${path}\nTHIRD`, language: 'typescript', truncated: false } });

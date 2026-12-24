@@ -140,11 +140,10 @@ test('personal agent: failed save preserves form and a retry creates the agent',
     ? r.fulfill({ status: 503, json: { code: 'upstream', message: 'Agent storage temporarily unavailable' } }) : r.continue());
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto('/#/personal-agents');
-  // A workspace starts with its main agent. On a phone the header's New agent
-  // folds into its ⋯.
-  await expect(page.getByTestId('pa-agent-switcher')).toBeVisible({ timeout: 15_000 });
-  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
-  await page.getByRole('menuitem', { name: 'New agent', exact: true }).click();
+  // A workspace starts with its main agent. A phone opens on the list, whose
+  // one button is New agent.
+  await expect(page.getByTestId('pa-agent-row').first()).toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('page-header').getByRole('button', { name: 'New agent', exact: true }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('Name', { exact: true }).fill('Offline review assistant');
   await dialog.getByRole('button', { name: 'Create', exact: true }).click();
@@ -155,8 +154,10 @@ test('personal agent: failed save preserves form and a retry creates the agent',
   fail = false;
   await dialog.getByRole('button', { name: 'Create', exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  // Creating selects the new agent in the conversation switcher.
-  await expect(page.getByTestId('pa-agent-switcher')).toContainText('Offline review assistant');
+  // Creating opens the new agent's chat, and the list has it.
+  await expect(page.getByTestId('pa-composer')).toHaveAttribute('aria-label', 'Message Offline review assistant');
+  await page.getByTestId('phone-back').click();
+  await expect(page.getByTestId('pa-agents')).toContainText('Offline review assistant');
 });
 
 test('workflow graph: completing Save retains edits made while saving', async ({ page }) => {

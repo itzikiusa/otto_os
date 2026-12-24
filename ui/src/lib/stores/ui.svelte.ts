@@ -79,6 +79,7 @@ const LS = {
   sidebarOrder: 'otto_sidebar_order',
   sidebarHidden: 'otto_sidebar_hidden',
   sidebarCollapsedGroups: 'otto_sidebar_groups_collapsed',
+  sidebarOpenedGroups: 'otto_sidebar_groups_opened',
   sidebarFavorites: 'otto_sidebar_favorites',
   sidebarGroupOrder: 'otto_sidebar_group_order',
   apiBuilderH: 'otto_api_builder_h',
@@ -147,7 +148,7 @@ function savedAutoVertical(): AutoVerticalPrefs {
   return value;
 }
 
-const sidebarPrefs = ['sidebarOrder', 'sidebarHidden', 'sidebarFavorites', 'sidebarCollapsedGroups', 'sidebarGroupOrder'] as const;
+const sidebarPrefs = ['sidebarOrder', 'sidebarHidden', 'sidebarFavorites', 'sidebarCollapsedGroups', 'sidebarOpenedGroups', 'sidebarGroupOrder'] as const;
 
 class UiStore {
   private view = $state(savedLayout(taskLayout(ssGet(ACTIVE_TASK_LAYOUT)), lsGet));
@@ -283,10 +284,10 @@ class UiStore {
   termScreenReader = $state(lsGet(LS.termScreenReader) === '1');
   /** Show the desktop terminal toolbar (font zoom + copy-on-select). */
   termToolbar = $state(lsGet(LS.termToolbar) !== '0'); // default on
-  /** Remembered close-tab choice: '' = ask every time, 'archive' = stop the
+  /** Remembered End choice: '' = ask every time, 'archive' = stop the
    *  session and keep its history, 'delete' = stop it and drop the history.
-   *  Closing a tab always ENDS its session (there is no "keep running"
-   *  outcome — a legacy stored 'close' is treated as unset, so users who had
+   *  End always ENDS the session (closing only its view is the tab's ×, so
+   *  there is no "keep running" outcome here — a legacy stored 'close' is treated as unset, so users who had
    *  remembered it are asked again under the new semantics). Set from the
    *  close-confirm dialog's "remember" checkbox; resettable in Settings →
    *  Appearance. */
@@ -338,6 +339,8 @@ class UiStore {
   /** Navigator sections (SidebarSectionId) the user has folded shut. Per device;
    *  the section holding the current page is re-opened on navigation. */
   sidebarCollapsedGroups: string[] = $state.raw([]);
+  /** Sections opened by hand (navUsage.svelte.ts writes them): with favorites the others start folded. */
+  sidebarOpenedGroups: string[] = $state.raw(lsGetStrings(LS.sidebarOpenedGroups));
   /** Phone-only: the off-canvas Navigator drawer. Deliberately NOT persisted
    *  and NOT `railExpanded` (the desktop sidebar preference) — a phone always
    *  boots onto the page, never under the drawer. */

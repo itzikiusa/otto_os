@@ -52,6 +52,7 @@ export async function promptConnection(
     if (!ok || !current()) return;
     try {
       await brokers.remove(cl.id);
+      toasts.success('Cluster removed');
     } catch (e) {
       toastError('Couldn’t remove', e);
     }

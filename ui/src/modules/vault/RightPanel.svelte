@@ -12,12 +12,13 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const PropertiesLazy = lazyComponent(() => import('./PropertiesEditor.svelte'));
   import KnowledgeMetadata from './KnowledgeMetadata.svelte';
-  import { resolverFrom, slugifyHeading } from '../../lib/render/markdown';
+  import { resolverFrom } from '../../lib/render/markdown';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { plural } from '../../lib/plural';
   import Badge from '../../lib/components/Badge.svelte';
-  import { backlinksRemaining } from './backlinkPaging';
+  import { backlinksRemaining, matchBacklinks, orderBacklinks } from './backlinkPaging';
+  import { outlineRows } from './noteOutline';
 
   const SECTIONS_KEY = 'otto_vault_right_sections';
   type SectionMap = { backlinks: boolean; outgoing: boolean; outline: boolean; props: boolean; okf: boolean };
@@ -95,11 +96,7 @@
     shownOkfWarnings = OKF_PAGE;
   });
 
-  const filteredBacklinks = $derived.by(() => {
-    const q = backlinkFilter.trim().toLowerCase();
-    if (!q) return vault.backlinks;
-    return vault.backlinks.filter((b) => b.title.toLowerCase().includes(q) || b.path.toLowerCase().includes(q) || (b.context ?? '').toLowerCase().includes(q));
-  });
+  const filteredBacklinks = $derived(matchBacklinks(orderBacklinks(vault.backlinks, vault.note?.outgoing ?? []), backlinkFilter));
   const allOutgoing = $derived(vault.note?.outgoing ?? []);
   const filteredOutgoing = $derived.by(() => {
     const q = outgoingFilter.trim().toLowerCase();
@@ -118,16 +115,7 @@
 
   const OKF_FIELDS = new Set(['type', 'title', 'description', 'resource', 'tags', 'timestamp', 'generated', 'verified', 'sources', 'usage_window', 'status', 'stale_after', 'computation', 'executor', 'attester']);
 
-  const outlineHeadings = $derived.by(() => {
-    const counts = new Map<string, number>();
-    return (vault.note?.meta.headings ?? []).map((h) => {
-      const slug = slugifyHeading(h.text);
-      const occ = counts.get(slug) ?? 0;
-      counts.set(slug, occ + 1);
-      const id = occ > 0 ? `h-${slug}--${occ + 1}` : `h-${slug}`;
-      return { ...h, occ, id };
-    });
-  });
+  const outlineHeadings = $derived(outlineRows(vault.note?.meta.headings ?? []));
 
   function jumpToHeading(text: string, occ: number, line?: number): void {
     // Keep user in their current view mode (Read / Split / Edit) instead of forcing Read!
@@ -163,7 +151,7 @@
     </button>
     {#if open.backlinks}
       {#if vault.backlinks.length > 8}
-        <input dir="auto" class="input rp-filter" bind:value={backlinkFilter} placeholder="Filter backlinks…" aria-label="Filter backlinks" />
+        <input type="search" dir="auto" class="input rp-filter" bind:value={backlinkFilter} placeholder="Filter backlinks…" aria-label="Filter backlinks" />
       {/if}
       <LoadState
         what="backlinks"
@@ -214,7 +202,7 @@
         <div class="none">No outgoing links</div>
       {:else}
         {#if allOutgoing.length > 8}
-          <input dir="auto" class="input rp-filter" bind:value={outgoingFilter} placeholder="Filter outgoing links…" aria-label="Filter outgoing links" />
+          <input type="search" dir="auto" class="input rp-filter" bind:value={outgoingFilter} placeholder="Filter outgoing links…" aria-label="Filter outgoing links" />
         {/if}
         {#if visibleOutgoing.length === 0 && outgoingFilter.trim()}
           <div class="none">No matching links</div>
@@ -391,7 +379,7 @@
   }
   .item:hover { background: var(--hover); }
   .item:disabled { cursor: default; }
-  .item.active-h { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+  .item.active-h { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .item .t { font-size: var(--fs-s); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item .ctx { font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item.unresolved .t { color: var(--text-dim); }

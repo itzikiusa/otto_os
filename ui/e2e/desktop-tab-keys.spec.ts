@@ -76,13 +76,19 @@ test('the rename field takes spaces and arrow keys without switching tabs', asyn
     .toBe('Andrea Pirlo');
 });
 
-test('Enter on a focused tab × asks to close the session', async ({ page }) => {
-  const tab = await openTab(page, 'Pirlo');
+test('Delete on a focused tab and Enter on its × only close the view', async ({ page }) => {
+  let tab = await openTab(page, 'Pirlo');
+  await tab.getByRole('tab').focus();
+  await page.keyboard.press('Delete');
+  const dialog = page.getByRole('dialog', { name: 'End session?' });
+  await expect(tab).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
+  expect(((await (await ctx.get(`${base}/api/v1/sessions/${ids.Pirlo}`)).json()) as { archived: boolean }).archived).toBe(false);
+
+  tab = await openTab(page, 'Pirlo');
   await tab.locator('.tab-close').focus();
   await page.keyboard.press('Enter');
-  const dialog = page.getByRole('dialog', { name: 'Close session?' });
-  await expect(dialog).toBeVisible();
-  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(tab).toHaveCount(0);
   await expect(dialog).toHaveCount(0);
-  await expect(tab).toBeVisible();
+  expect((await ctx.get(`${base}/api/v1/sessions/${ids.Pirlo}`)).ok()).toBe(true);
 });

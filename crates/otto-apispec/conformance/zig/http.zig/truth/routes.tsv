@@ -1,0 +1,24 @@
+GET	/
+ANY	/any
+HEAD	/probe
+OPTIONS	/probe
+PURGE	/cache
+GET	/api/v1/mills
+POST	/api/v1/mills
+GET	/api/v1/mills/:id
+PUT	/api/v1/mills/:id
+DELETE	/api/v1/mills/:id
+PATCH	/api/v1/mills/:id/name
+GET	/api/v1/rows/:row/mills/:spot
+GET	/staff/rota
+DELETE	/staff/people/:name
+GET	/safe
+GET	/rooms/{}/key
+GET	/files/*
+POST	/forms
+POST	/photos
+GET	/live	websocket
+GET	/sides/east
+GET	/sides/west
+POST	/from-env/hook
+GET	/tried

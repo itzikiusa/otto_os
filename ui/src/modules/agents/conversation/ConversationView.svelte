@@ -135,8 +135,8 @@
     ctx.readonly = readonly || !sessionId;
     ctx.provider =
       conv.transcript?.provider ??
-      ((sessionId ? (ws.getSession(sessionId)?.provider as TranscriptProvider | undefined) : undefined) ?? 'claude');
-    ctx.cwd = conv.transcript?.cwd || (sessionId ? ws.getSession(sessionId)?.cwd : null) || null;
+      ((sessionId ? (ws.getAnySession(sessionId)?.provider as TranscriptProvider | undefined) : undefined) ?? 'claude');
+    ctx.cwd = conv.transcript?.cwd || (sessionId ? ws.getAnySession(sessionId)?.cwd : null) || null;
     ctx.reusePrompt = canCompose && sessionId ? reusePrompt : null;
     const curTurns = conv.turns;
     if (curTurns !== lastQueuedTurns) {
@@ -178,8 +178,8 @@
   const { loadLater, loadEarlier, scrollToBottomAll, bindScrollTouch } = reading;
   const items = $derived(reading.items);
   const hasLater = $derived(reading.hasLater);
-  const session = $derived(sessionId ? ws.getSession(sessionId) : null);
-  const status = $derived<SessionStatus>(sessionId ? (ws.statusMap[sessionId] ?? ws.getSession(sessionId)?.status ?? 'idle') : 'exited');
+  const session = $derived(sessionId ? ws.getAnySession(sessionId) : null);
+  const status = $derived<SessionStatus>(sessionId ? (ws.statusMap[sessionId] ?? ws.getAnySession(sessionId)?.status ?? 'idle') : 'exited');
   const live = $derived(!!sessionId && (status === 'working' || status === 'running'));
   const canCompose = $derived(!!sessionId && !readonly && ws.myRole !== 'viewer');
   const showSystem = $derived(transcript.showSystem);
@@ -563,7 +563,7 @@
     return segs[segs.length - 1] ?? raw;
   });
   const sessionCfg = $derived(
-    resolveSessionThreadConfig(sessionId ? ws.getSession(sessionId) : null, t?.model ?? null),
+    resolveSessionThreadConfig(sessionId ? ws.getAnySession(sessionId) : null, t?.model ?? null),
   );
   const showPlanActionBar = $derived(
     canCompose &&
@@ -791,7 +791,7 @@
       {pendingCall}
       {waiting}
       onresume={() => void resume()}
-      cwd={ws.getSession(sessionId)?.cwd ?? ''}
+      cwd={ws.getAnySession(sessionId)?.cwd ?? ''}
       branch={conv.liveBranch ?? branchHint}
       model={t?.model ?? null}
       termStatus={conv.liveStatus}

@@ -572,9 +572,10 @@
     color: var(--text);
   }
   .iterm-tab.is-active {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    font-weight: 500;
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
+    color: var(--text);
+    font-weight: 600;
   }
   .iterm-tab.is-split-peer {
     background: var(--surface-2);

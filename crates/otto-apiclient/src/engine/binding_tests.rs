@@ -18,6 +18,7 @@ fn owner(url: &str, agent_written: bool) -> ApiRequest {
         body: String::new(),
         auth: json!({"type":"bearer","token":{"$secret": api_secrets::request_ref("r1")}}),
         ssh_connection_id: None,
+        k8s_route: None,
         extras: agent_written.then(|| json!({"agent": {"session_id": "s1"}})),
         position: 0,
         created_at: chrono::Utc::now(),
@@ -40,8 +41,12 @@ fn exec(url: &str) -> ExecuteApiReq {
         verify_ssl: None,
         vars: None,
         ssh_connection_id: None,
+        k8s_route: None,
         confirm_new_host: false,
         debug_session_id: None,
+        send_direct: false,
+        confirm_target: None,
+        saved_auth: None,
     }
 }
 

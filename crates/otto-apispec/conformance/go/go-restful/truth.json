@@ -1,0 +1,771 @@
+{
+ "framework": "go-restful",
+ "version": "v3.14.0",
+ "how_obtained": "WebService.Routes() of the running container plus the document that go-restful-openapi builds from the same routes; every route called without and with a login",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "PURGE",
+   "path": "/cache",
+   "raw_path": "/cache",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/covers/{subpath}",
+   "parameters": [
+    {
+     "name": "subpath",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "cover",
+   "raw_path": "/covers/{subpath:*}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/hello",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "func1",
+   "raw_path": "/hello",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "HEAD",
+   "path": "/hello",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "empty",
+   "raw_path": "/hello",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/hello",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "empty",
+   "raw_path": "/hello",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/hello/{name}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "empty",
+   "raw_path": "/hello/{name}",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/records",
+   "parameters": [
+    {
+     "name": "genre",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "limit",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer"
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/store.Record"
+      }
+     },
+     "application/xml": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "findAll",
+   "tags": [
+    "records"
+   ],
+   "summary": "get all records",
+   "raw_path": "/records/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "genre",
+      "in": "query"
+     },
+     {
+      "name": "limit",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "string"
+         },
+         "title": {
+          "type": "string"
+         },
+         "year": {
+          "type": "integer"
+         },
+         "tracks": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "no": {
+             "type": "integer"
+            },
+            "title": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/records",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/store.Record"
+     },
+     "application/xml": "unknown"
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/store.Record"
+     },
+     "application/xml": "unknown"
+    }
+   },
+   "auth": {
+    "required": true,
+    "challenge": "Basic realm=Vinyl",
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "create",
+   "tags": [
+    "records"
+   ],
+   "raw_path": "/records/",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "year": {
+         "type": "integer"
+        },
+        "tracks": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "no": {
+            "type": "integer"
+           },
+           "title": {
+            "type": "string"
+           }
+          }
+         },
+         "nullable": true
+        }
+       }
+      }
+     },
+     "400": {
+      "text/plain": {}
+     }
+    }
+   },
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/records/{record-id}",
+   "parameters": [
+    {
+     "name": "record-id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "challenge": "Basic realm=Vinyl",
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "remove",
+   "tags": [
+    "records"
+   ],
+   "raw_path": "/records/{record-id}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/records/{record-id}",
+   "parameters": [
+    {
+     "name": "record-id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/store.Record"
+     },
+     "application/xml": "unknown"
+    },
+    "404": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "find",
+   "tags": [
+    "records"
+   ],
+   "summary": "get a record",
+   "raw_path": "/records/{record-id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "year": {
+         "type": "integer"
+        },
+        "tracks": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "no": {
+            "type": "integer"
+           },
+           "title": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/records/{record-id}",
+   "parameters": [
+    {
+     "name": "record-id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/store.Record"
+     },
+     "application/xml": "unknown"
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "update",
+   "tags": [
+    "records"
+   ],
+   "raw_path": "/records/{record-id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "year": {
+         "type": "integer"
+        },
+        "tracks": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "no": {
+            "type": "integer"
+           },
+           "title": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/sides/a",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "empty",
+   "raw_path": "/sides/a",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/sides/b",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "empty",
+   "raw_path": "/sides/b",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/v2/orders",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "type": "object",
+      "properties": {
+       "record": {
+        "type": "string"
+       },
+       "copies": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "record"
+      ]
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/store.Order"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "placeOrder",
+   "raw_path": "/v2/orders/",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "number": {
+         "type": "integer"
+        },
+        "record": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "415": {
+      "text/plain": {}
+     }
+    }
+   },
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/v2/orders/{order-id}",
+   "parameters": [
+    {
+     "name": "order-id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "showOrder",
+   "raw_path": "/v2/orders/{order-id:[0-9]+}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "number": {
+         "type": "integer"
+        },
+        "record": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "empty",
+   "other_parameters": "declared",
+   "file": "store/container.go",
+   "line": 55
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/apidocs.json",
+   "raw_path": "/apidocs.json/",
+   "kind": "implicit",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "components": {
+  "store.Order": {
+   "type": "object",
+   "properties": {
+    "number": {
+     "type": "integer"
+    },
+    "record": {
+     "type": "string"
+    }
+   }
+  },
+  "store.Record": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "description": "identifier of the record",
+     "type": "string"
+    },
+    "title": {
+     "type": "string"
+    },
+    "tracks": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/store.Track"
+     },
+     "nullable": true
+    },
+    "year": {
+     "type": "integer",
+     "default": 1970
+    }
+   }
+  },
+  "store.Track": {
+   "type": "object",
+   "properties": {
+    "no": {
+     "type": "integer"
+    },
+    "title": {
+     "type": "string"
+    }
+   }
+  }
+ }
+}

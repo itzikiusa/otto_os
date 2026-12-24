@@ -127,12 +127,10 @@
                   />
                 {/if}
                 {#if !f.generated}
-                  <div class="ir-modes" role="group" aria-label={`How to set ${f.name}`}>
+                  <div class="segmented" role="group" aria-label={`How to set ${f.name}`}>
                     {#each MODES as m (m.mode)}
                       <button
                         type="button"
-                        class="ir-mode"
-                        class:on={f.mode === m.mode}
                         aria-pressed={f.mode === m.mode}
                         disabled={m.mode === 'null' && !f.nullable}
                         title={m.mode === 'null' && !f.nullable ? 'NOT NULL column' : m.title}
@@ -260,36 +258,6 @@
     font-size: var(--fs-s);
     font-style: italic;
     color: var(--text-dim);
-  }
-  .ir-modes {
-    display: inline-flex;
-    flex-shrink: 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .ir-mode {
-    padding: 2px 6px;
-    font-size: var(--fs-xs);
-    background: transparent;
-    border: none;
-    color: var(--text-dim);
-    cursor: pointer;
-  }
-  .ir-mode + .ir-mode {
-    border-inline-start: 1px solid var(--border);
-  }
-  .ir-mode.on {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .ir-mode:disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
-  .ir-mode:focus-visible {
-    outline: 2px solid var(--accent-line-strong);
-    outline-offset: -2px;
   }
   .ir-err {
     grid-column: 2;

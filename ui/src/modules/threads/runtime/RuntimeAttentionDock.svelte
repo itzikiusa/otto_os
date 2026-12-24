@@ -232,7 +232,7 @@
           </button>
         {/if}
       </span>
-      {#if cur.at}<time class="ad-when" datetime={cur.at}>{rel(cur.at)}</time>{/if}
+      {#if cur.at}<time class="ad-when" datetime={cur.at}>{rel(cur.at, { long: true })}</time>{/if}
       {#if list.length > 1}
         <span class="ad-step">
           <button type="button" class="icon-btn ad-nav" aria-label="Previous request" title="Previous request" onclick={() => (picked = stepId(list, picked, -1))}><Icon name="chevronLeft" size={12} /></button>

@@ -114,15 +114,18 @@ test('Undo inside the window keeps the session', async () => {
   assert.deepEqual(posted, ['/sessions/s1/archive', 'unarchive']);
 });
 
-test('⌘W under "Always delete" goes through the undoable path', async () => {
-  const { ws, deleted, posted, asked } = store('agents', 'delete');
-  ws.applyArchiveState = () => {};
-  assert.equal(ws.closeActiveTab(), true);
-  await tick();
-  assert.deepEqual(asked, []);
-  assert.deepEqual(posted, ['/sessions/s1/archive']);
-  assert.deepEqual(deleted, [], 'a stray ⌘W is never an immediate irreversible delete');
-  ws.cancelPendingDelete('s1');
+test('⌘W closes the view like the ×: the session keeps running whatever the End preference', async () => {
+  for (const pref of ['', 'archive', 'delete'] as const) {
+    const { ws, deleted, posted, asked } = store('agents', pref);
+    ws.statusMap = { s1: 'working' };
+    assert.equal(ws.closeActiveTab(), true);
+    await tick();
+    assert.deepEqual(asked, [], `${pref}: no question`);
+    assert.deepEqual(posted, [], `${pref}: not archived`);
+    assert.deepEqual(deleted, [], `${pref}: not deleted`);
+    assert.deepEqual([...ws.openTabs], [], `${pref}: the tab is gone`);
+    assert.deepEqual([...ws.recentlyClosed], ['s1'], `${pref}: ⌘⇧T brings it back`);
+  }
 });
 
 test('"Always delete": explicit Delete removes idle and working agents without asking', async () => {

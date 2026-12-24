@@ -64,12 +64,14 @@ test('workspace tasks reopen the chosen session after reload and unlink without 
   await picker.getByRole('button', { name: 'Agent · Task shell' }).click();
   await expect(page).toHaveURL(new RegExp('#/agents/' + id + '$'));
   await expect(picker).toBeHidden();
-  await expect(page.getByText('Task shell').first()).toBeVisible();
+  // Home stays mounted behind Agents, and its rows name the session too.
+  const shown = page.getByText('Task shell').filter({ visible: true }).first();
+  await expect(shown).toBeVisible();
   picker = await showTasks(page);
   await picker.getByRole('button', { name: 'Unlink Task shell' }).click();
   await expect(picker.getByText('This task has no links yet.')).toBeVisible();
   await picker.getByRole('button', { name: 'Done' }).click();
-  await expect(page.getByText('Task shell').first()).toBeVisible();
+  await expect(shown).toBeVisible();
 });
 
 test('the floating command bar saves three local files, restores the active file and leaves file bodies out of the task', async ({ page }) => {
@@ -251,6 +253,7 @@ test('a saved story opens its linked PR after Git consumes the deep link and Bac
   await page.goto('/#/home');
   const recentPr = page.locator('[data-card="recent"] [data-state="recent"]').filter({ hasText: 'PR #42' });
   await expect(recentPr).toHaveCount(1);
+  await page.locator('[data-card="recent"] summary').click();
   await taskEvidence(page, 'recent-pr', true);
   await recentPr.getByRole('button').press('Enter');
   await expect(page).toHaveURL(/#\/git$/);

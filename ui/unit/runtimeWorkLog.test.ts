@@ -48,11 +48,12 @@ test('paths read relative to the thread folder', () => {
 });
 
 test('durations and exit codes read short', () => {
-  assert.equal(wl.formatDuration(820), '820ms');
-  assert.equal(wl.formatDuration(14_000), '14s');
-  assert.equal(wl.formatDuration(134_000), '2m 14s');
-  assert.equal(wl.formatDuration(3_780_000), '1h 3m');
-  assert.equal(wl.itemDuration(cmd('a', 0, 3)), '3s');
+  assert.equal(wl.formatDuration(820), '820 ms');
+  assert.equal(wl.formatDuration(14_000), '14 s');
+  assert.equal(wl.formatDuration(134_000), '2 min 14 s');
+  assert.equal(wl.formatDuration(3_780_000), '1 h 3 min');
+  assert.equal(wl.formatDuration(60_000), '1 min');
+  assert.equal(wl.itemDuration(cmd('a', 0, 3)), '3 s');
   assert.equal(wl.itemDuration(cmd('a', 0, null)), null);
   assert.equal(wl.exitText('Error: Exit code 2'), 'exit 2');
   assert.equal(wl.exitText('Exit code 127'), 'exit 127');
@@ -62,7 +63,7 @@ test('durations and exit codes read short', () => {
 test('a finished stretch of tool calls folds into "Worked for"', () => {
   const entries = [{ item: cmd('a', 0, 60) }, { item: cmd('b', 60, 134) }];
   assert.equal(wl.shouldFold(entries, [turn('completed')], none), true);
-  assert.equal(wl.workedFor(entries), 'Worked for 2m 14s');
+  assert.equal(wl.workedFor(entries), 'Worked for 2 min 14 s');
   // One step has nothing to fold; a running turn or call stays open.
   assert.equal(wl.shouldFold(entries.slice(0, 1), [turn('completed')], none), false);
   assert.equal(wl.shouldFold(entries, [turn('running')], none), false);
@@ -104,7 +105,7 @@ test('thread_open / thread_message calls read as an agent row', () => {
   assert.equal(sent?.targetId, 'S1');
   assert.equal(sent?.text, 'Done yet?');
   assert.equal(threadCall(tool('mcp__otto__otto_thread_read', {})), null);
-  assert.equal(elapsedBetween(T0, Date.parse(at(125))), '2m 5s');
+  assert.equal(elapsedBetween(T0, Date.parse(at(125))), '2 min 5 s');
   assert.equal(elapsedBetween(null, 0), null);
 });
 
@@ -112,7 +113,7 @@ test('a folded stretch says how long and what was done', () => {
   const edit = (id: string, s: number, e: number): TurnItem => ({ ...cmd(id, s, e), type: 'file_change', changes: [] }) as unknown as TurnItem;
   const think = (id: string): TurnItem => ({ ...cmd(id, 0, 1), type: 'reasoning', text: 'hm' }) as unknown as TurnItem;
   const e = (item: TurnItem) => ({ item });
-  assert.equal(wl.foldLine([e(cmd('a', 0, 60)), e(cmd('b', 60, 134)), e(edit('c', 70, 80)), e(think('r'))]), 'Worked for 2m 14s · ran 2 commands and edited 1 file');
+  assert.equal(wl.foldLine([e(cmd('a', 0, 60)), e(cmd('b', 60, 134)), e(edit('c', 70, 80)), e(think('r'))]), 'Worked for 2 min 14 s · ran 2 commands and edited 1 file');
   assert.equal(wl.foldLine([e(think('r')), e(think('s'))]), wl.workedFor([e(think('r')), e(think('s'))]), 'thinking alone: just the time');
 });
 

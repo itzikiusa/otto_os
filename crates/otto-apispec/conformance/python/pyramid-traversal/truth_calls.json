@@ -1,0 +1,36 @@
+{
+ "POST /boxes": {
+  "json": {
+   "label": "Maps"
+  },
+  "untyped": [
+   "label"
+  ]
+ },
+ "GET /boxes/search": {
+  "query": {
+   "q": "m"
+  }
+ },
+ "POST /boxes/{box_id}/move": {
+  "json": {
+   "shelf": 3
+  },
+  "untyped": [
+   "shelf"
+  ]
+ },
+ "PUT /boxes/{box_id}/move": {
+  "json": {
+   "shelf": 3
+  },
+  "untyped": [
+   "shelf"
+  ]
+ },
+ "GET /people": {
+  "query": {
+   "name": "Ida"
+  }
+ }
+}

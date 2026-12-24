@@ -208,7 +208,7 @@ test.describe('Desktop IDE Workflows — Polyglot Debug, Settings, Git, History 
 
     // Drag horizontal column resizer (+60px)
     const framesPane = page.getByTestId('ide-debug-frames-pane');
-    const colResizer = dbgPanel.getByRole('separator', { name: 'Resize Frames column' }).first();
+    const colResizer = dbgPanel.getByRole('separator', { name: 'Resize Frames' }).first();
     const framesWBefore = (await framesPane.boundingBox())!.width;
     const colBox = (await colResizer.boundingBox())!;
     await page.mouse.move(colBox.x + colBox.width / 2, colBox.y + colBox.height / 2);
@@ -255,7 +255,7 @@ test.describe('Desktop IDE Workflows — Polyglot Debug, Settings, Git, History 
     const goColors = await page.evaluate(() => {
       const lines = Array.from(document.querySelectorAll('.ide-editor-area .cm-line'));
       const decLine = lines.find((el) => (el.textContent ?? '').includes('decimal.MarshalJSONWithoutQuotes = true'));
-      const callLine = lines.find((el) => (el.textContent ?? '').includes('banner := app.InitApp('));
+      const callLine = lines.find((el) => (el.textContent ?? '').includes('app.InitApp('));
       const colorForToken = (root: Element | undefined, token: string): string => {
         if (!root) return '';
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -309,10 +309,13 @@ test.describe('Desktop IDE Workflows — Polyglot Debug, Settings, Git, History 
       .first();
     await expect(computeTok).toBeVisible();
     const tokBox = (await computeTok.boundingBox())!;
-    await page.mouse.move(tokBox.x + tokBox.width / 2, tokBox.y + tokBox.height / 2);
-
     const hoverCard = page.getByTestId('ide-quick-doc-hover');
-    await expect(hoverCard).toBeVisible({ timeout: 10_000 });
+    // The language server's first answer redraws the line under a resting pointer: point again.
+    await expect(async () => {
+      await page.mouse.move(tokBox.x + tokBox.width / 2, tokBox.y - 60);
+      await page.mouse.move(tokBox.x + tokBox.width / 2, tokBox.y + tokBox.height / 2);
+      await expect(hoverCard).toBeVisible({ timeout: 3_000 });
+    }).toPass({ timeout: 15_000 });
     const hoverBox = (await hoverCard.boundingBox())!;
     expect(hoverBox.height).toBeLessThan(260);
     const hoverText = (await hoverCard.textContent()) ?? '';
@@ -631,6 +634,10 @@ test.describe('Desktop IDE Workflows — Polyglot Debug, Settings, Git, History 
     await editorContent(page).dispatchEvent('copy');
 
     await page.goto('/#/threads');
+    // IDE projects are a part of the "Group by project" view.
+    await page.getByTestId('threads-sidebar').getByTestId('threads-project-filter').click();
+    await page.getByTestId('threads-group-by-project').click();
+    await page.keyboard.press('Escape');
     const ideFolder = page.getByTestId('threads-ide-folder');
     await expect(ideFolder).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId('threads-ide-project-row').first()).toBeVisible();
@@ -683,8 +690,8 @@ test.describe('Desktop IDE Workflows — Polyglot Debug, Settings, Git, History 
     // 8b) `#/settings/providers`: verify `opencode` & `pi` under Built-in + `Enabled` toggle!
     await page.goto('/#/settings/providers');
     await expect(page.locator('.section-title').filter({ hasText: 'Built-in' })).toBeVisible({ timeout: 15_000 });
-    const opencodeToggle = page.getByLabel('Show opencode in pickers');
-    const piToggle = page.getByLabel('Show pi in pickers');
+    const opencodeToggle = page.getByLabel('Show in pickers: opencode');
+    const piToggle = page.getByLabel('Show in pickers: pi');
     await expect(opencodeToggle).toBeVisible();
     await expect(piToggle).toBeVisible();
     await expect(opencodeToggle).toBeChecked();

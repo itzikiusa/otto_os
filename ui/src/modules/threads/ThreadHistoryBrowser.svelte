@@ -106,7 +106,7 @@
 
 <Modal title="Search all threads" width={620} height={590} {onclose}>
   <div class="browse">
-    <input type="search" dir="auto" aria-label="Search all thread titles, folders and providers"
+    <input class="input" type="search" dir="auto" aria-label="Search all thread titles, folders and providers"
       placeholder="Title, folder or provider…" maxlength="256" value={browseState.search}
       oninput={(e) => filter(e.currentTarget.value)} onkeydown={onKey} />
     <div class="results" bind:this={body} use:listNav aria-busy={busy}
@@ -138,7 +138,7 @@
   .results { overflow-y: auto; scrollbar-gutter: stable; overflow-anchor: none; }
   .result { display: flex; flex-direction: column; gap: var(--sp-1); text-align: start; inline-size: 100%; padding: var(--sp-3); color: var(--text); font-size: var(--fs-m); }
   .result > span { max-inline-size: 100%; }
-  .result[aria-current] { background: var(--accent-soft); }
+  .result[aria-current] { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .result:hover { background: var(--hover); }
   .details { font-size: var(--fs-s); color: var(--text-dim); }
 </style>

@@ -2,18 +2,11 @@
 // the Rail, the Navigator and the phone BottomNav so the three never disagree on
 // the count, the tone or the words a screen reader hears. A session waiting on
 // you outranks "working" for the same entry.
-import type { ActiveWorkflowRun, RunState } from './api/types';
 import { factoryNeeds } from './stores/factoryNeeds.svelte';
 import { ws } from './stores/workspace.svelte';
+import { runWaits as workflowWaits } from './workflowRunWords';
 
-/** Run states that wait on a person (a held run blocked or out of budget too). */
-const RUN_NEEDS: ReadonlySet<RunState> = new Set(['needs_you', 'blocked', 'exhausted']);
-
-/** Does a workflow run wait on a person? (An older daemon sends no overview:
- *  its approval flag.) */
-export function workflowWaits(r: Pick<ActiveWorkflowRun, 'overview' | 'waiting_approval'>): boolean {
-  return r.overview ? RUN_NEEDS.has(r.overview.state) : !!r.waiting_approval;
-}
+export { workflowWaits };
 
 export interface NavBadge {
   count: number;

@@ -1,0 +1,47 @@
+{
+ "GET /rest/wagons": {
+  "query": {
+   "page": 2,
+   "kind": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /rest/wagons": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "shed_no": 2,
+   "parts": [
+    {
+     "kind": "x",
+     "kilos": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /rest/wagons/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "shed_no": 2,
+   "parts": [
+    {
+     "kind": "x",
+     "kilos": 2.5
+    }
+   ]
+  }
+ },
+ "PATCH /rest/wagons/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /rest/wagons/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

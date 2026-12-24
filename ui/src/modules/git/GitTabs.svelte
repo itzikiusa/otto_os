@@ -481,9 +481,11 @@
     /* Shrinks only when it alone is wider than the row's room (fitTabs). */
     flex-shrink: 1;
     min-width: var(--git-active-min, 64px);
-    background: var(--accent-soft);
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
     color: var(--text);
   }
+  .git-tab.active .git-tab-name { font-weight: 600; }
   /* Hidden tabs stay accessible under +N. */
   .git-tab.off {
     display: none;
@@ -568,9 +570,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .git-tab.active .git-tab-branch {
-    color: var(--accent-text);
-  }
   /* fitTabs(): the row would overflow — name-only tabs (the active one
      keeps its branch when that alone fits). */
   .git-tablist:global([data-branches='none']) .git-tab-branch,
@@ -598,7 +597,7 @@
   }
   .git-focus.on {
     background: var(--sel-fill);
-    border-color: var(--sel-edge);
+    box-shadow: var(--sel-edge);
     color: var(--text);
   }
   .git-focus:focus-visible {

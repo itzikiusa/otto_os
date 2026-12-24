@@ -20,12 +20,12 @@ test('the usage page names the summary and daily exports by the period shown', a
 
 test('Where it went names its exports — the attribution CSV too — by the period shown', () => {
   const written: string[] = [];
-  const usage = { exportName: (group: string, ext = 'csv') => `otto-${group}-${shown.days}d-otto-2026-12-12.${ext}`, days: 180, exportProvidersCsv() {} };
+  const usage = { exportName: (group: string, ext = 'csv') => `otto-${group}-${shown.days}d-otto-2026-12-12.${ext}`, days: 180, exportProvidersCsv() {}, exportRows: (_rows: unknown, file: string) => written.push(file) };
   const state = {
-    summary: shown, usage, usageUi: { where: 'provider' }, attrRows: [{ key: 'x', cost_usd: 1, tokens: 2, sessions: 1 }], attrDim: 'origin',
-    DIM_LABELS: { origin: 'Origin' }, exportCsv: (_rows: unknown, file: string) => written.push(file),
+    summary: shown, usage, day: '', usageUi: { where: 'provider' }, attrRows: [{ key: 'x', cost_usd: 1, tokens: 2, sessions: 1 }], attrDim: 'origin',
+    DIM_LABELS: { origin: 'Origin' },
   };
-  const f = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown'], state);
+  const f = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown', 'exportName'], state);
   assert.equal(f.exportShown().file, 'otto-usage-providers-7d-otto-2026-12-12.csv');
   state.usageUi.where = 'work';
   assert.equal(f.exportShown().file, 'otto-attribution-origin-7d-otto-2026-12-12.csv');

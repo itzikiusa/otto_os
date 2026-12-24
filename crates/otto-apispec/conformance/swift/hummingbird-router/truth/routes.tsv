@@ -1,0 +1,16 @@
+GET	/
+GET	/api/v1/toys
+POST	/api/v1/toys
+GET	/api/v1/toys/{id}
+PUT	/api/v1/toys/{id}
+DELETE	/api/v1/toys/{id}
+PATCH	/api/v1/toys/{id}/name
+GET	/api/v1/orders/{order}/lines/{line}
+OPTIONS	/api/v1/orders/{order}/lines
+GET	/staff/rota
+DELETE	/staff/people/{name}
+GET	/safe
+HEAD	/probe
+PURGE	/cache
+GET	/files/**
+POST	/from-env/hook

@@ -168,6 +168,7 @@ pub const UPSERT_PRESERVED: &[&str] = &[
     "body_mode",
     "body",
     "ssh_connection_id",
+    "k8s_route",
 ];
 
 /// Fill the fields an update omitted from the STORED request (read raw, as
@@ -1330,6 +1331,9 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
     if let Some(call) = super::flows::route_for(tool, args) {
         return call;
     }
+    if let Some(call) = super::api_presets::route_for(tool, args) {
+        return call;
+    }
     if let Some(call) = thread_route(tool, args).or_else(|| slack_route(tool, args)) {
         return call;
     }
@@ -1448,46 +1452,6 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 ),
                 body,
             )
-        }
-        "api_upsert_request" => {
-            let ws = arg_str(args, "workspace_id")?;
-            let name = arg_str(args, "name")?;
-            let method = arg_str(args, "method")?;
-            let url = arg_str(args, "url")?;
-            let mut body = json!({"name": name, "method": method, "url": url});
-            for key in [
-                "collection_id",
-                "headers",
-                "query",
-                "body_mode",
-                "body",
-                "auth",
-                "extras",
-                "ssh_connection_id",
-            ] {
-                if let Some(value) = args.get(key) {
-                    body[key] = value.clone();
-                }
-            }
-            if let Some(request) = args
-                .get("request_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                SelfCall::patch(
-                    format!(
-                        "/api/v1/workspaces/{}/api-client/requests/{}",
-                        seg(&ws),
-                        seg(request)
-                    ),
-                    body,
-                )
-            } else {
-                SelfCall::post(
-                    format!("/api/v1/workspaces/{}/api-client/requests", seg(&ws)),
-                    body,
-                )
-            }
         }
         "api_run_automation" => {
             let ws = arg_str(args, "workspace_id")?;

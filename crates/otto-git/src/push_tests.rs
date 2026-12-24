@@ -613,3 +613,51 @@ async fn new_branch_only_uses_selected_remotes_history_for_preview_and_preflight
         assert!(check.ok && !check.incomplete);
     }
 }
+
+/// A checkout or a fetch that lands while the destination is being computed
+/// must not leave the old answer cached as the current one. The shim makes the
+/// change right after the read that the answer already used.
+#[tokio::test]
+async fn a_change_during_the_read_is_never_served_from_the_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    for (after, change) in [
+        (" get-url ", "checkout -q other"),
+        (
+            " --verify refs/remotes/upstream/main ",
+            "update-ref refs/remotes/upstream/main other",
+        ),
+    ] {
+        let (dir, _) = fixture();
+        let work = dir.path();
+        git(work, &["config", "push.default", "current"]);
+        git(work, &["config", "remote.pushDefault", "upstream"]);
+        git(work, &["checkout", "-qb", "other"]);
+        git(work, &["commit", "--allow-empty", "-qm", "other work"]);
+        git(work, &["checkout", "-q", "main"]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shim = tmp.path().join("git-shim");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\ngit \"$@\"\ncode=$?\ncase \" $* \" in *'{after}'*) git -C '{}' {change} >/dev/null 2>&1;; esac\nexit $code\n",
+                work.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let local = LocalGit::new(work).with_git_bin(&shim);
+
+        let during = local.push_target().await.unwrap();
+        assert_eq!(during.branch, "main", "{change}");
+        assert_eq!(during.remote_sha, None, "{change}");
+
+        let now = local.push_target().await.unwrap();
+        if change.starts_with("checkout") {
+            assert_eq!(now.branch, "other");
+            assert_eq!(now.destination_ref, "refs/heads/other");
+        } else {
+            assert_eq!(now.remote_sha, Some(git(work, &["rev-parse", "other"])));
+        }
+    }
+}

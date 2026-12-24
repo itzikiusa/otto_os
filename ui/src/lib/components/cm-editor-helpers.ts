@@ -105,6 +105,7 @@ export interface CursorChangeInfo {
   selections: { anchor: number; head: number }[];
 }
 
+export { tokenTheme } from './cm-token-theme.ts';
 export const lightEditorTheme = EditorView.theme(
   {
     '&': { color: 'var(--text)', backgroundColor: 'transparent' },
@@ -143,7 +144,7 @@ export const placeholderEditorTheme = EditorView.theme({
 export function createIdeColdGutterPlaceholders(): { bp: Extension; diff: Extension; deps: Extension } {
   return {
     bp: [
-      gutter({ class: 'cm-ide-bp-gutter' }),
+      Prec.high(gutter({ class: 'cm-ide-bp-gutter' })),
       EditorView.baseTheme({
         '.cm-ide-bp-gutter, .cm-ide-bp-gutter .cm-gutterElement': {
           inlineSize: '34px',
@@ -771,7 +772,7 @@ export function createEditorStateCache() {
 }
 
 // Re-exported so the shared editor needs no extra import line (see cm-outside-text.ts).
-export { outsideText } from './cm-outside-text.ts';
+export { outsideText, restoresText } from './cm-outside-text.ts';
 
 /** Marks the lines of a range (`setRunMark.of({ from, to })`, null clears):
  *  the query editor's statement that ⌘↵ will run. Mapped through edits until

@@ -26,6 +26,10 @@ test('phone: a .properties file is coloured and starts next to the line numbers'
   await expect(page.getByTestId('ide-page')).toHaveClass(/\bstack\b/);
   await idePane(page, 'files');
   const file = page.getByTestId('ide-project-tree').locator('button.tree-item[title="application.properties"], button.tree-item[title$="/application.properties"]').first();
+  // A project root starts folded.
+  const root = page.getByTestId('ide-project-tree').getByRole('treeitem').first();
+  await expect(root).toBeVisible({ timeout: 15_000 });
+  if ((await root.getAttribute('aria-expanded')) !== 'true') await root.tap();
   await expect(file).toBeVisible({ timeout: 15_000 });
   await file.tap();
   const line = page.locator('.ide-editor-area .cm-line', { hasText: 'spring.datasource.url=' }).first();

@@ -42,7 +42,7 @@ test('buildRepoTabMenu includes Close tab, Close others, Close to the right, and
   assert.deepEqual(lastLabels, ['Move left', 'Close tab', 'Close others', 'Close all']);
 });
 
-test('graphCache persists scrollTop, selectedSha, wipSelected, and sidebarState across data updates', () => {
+test('graphCache persists scrollTop, selectedSha and sidebarState across data updates', () => {
   const base: GraphSnapshot = {
     refs: { local: [], remote: [], tags: [] } as unknown as RefsResp,
     commits: [{ sha: 'abc1234', short_sha: 'abc1234', subject: 'init', author: 'a', date: '2026-11-24T00:00:00Z', parents: [], refs: [] } as unknown as CommitInfo],
@@ -58,7 +58,6 @@ test('graphCache persists scrollTop, selectedSha, wipSelected, and sidebarState 
   graphCache.patchUi('repo-ui', {
     scrollTop: 640,
     selectedSha: 'abc1234',
-    wipSelected: false,
     sidebarState: {
       localOpen: true,
       remoteOpen: false,
@@ -73,7 +72,6 @@ test('graphCache persists scrollTop, selectedSha, wipSelected, and sidebarState 
   const restored = graphCache.peek('repo-ui');
   assert.equal(restored?.scrollTop, 640);
   assert.equal(restored?.selectedSha, 'abc1234');
-  assert.equal(restored?.wipSelected, false);
   assert.deepEqual(restored?.sidebarState, {
     localOpen: true,
     remoteOpen: false,

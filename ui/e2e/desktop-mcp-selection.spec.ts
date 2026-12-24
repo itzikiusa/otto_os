@@ -11,7 +11,7 @@ test.beforeEach(async ({ page }) => {
   } finally { await ctx.dispose(); }
 });
 
-test('All and None change only matching tools in one confirmed request', async ({ page }) => {
+test('Turning tools on or off together changes only the matching ones, in one confirmed request', async ({ page }) => {
   // Keep writes local to this page. Parallel suites share a real daemon and
   // depend on tools being enabled during the entire test.
   const edits: { tools: string[] }[] = [];
@@ -30,20 +30,23 @@ test('All and None change only matching tools in one confirmed request', async (
   await taskEvidence(page, 'mcp-home', true);
   await page.getByTestId('mcp-sum-tools').getByRole('button').click();
   const catalog = page.getByTestId('mcp-tool-catalog');
-  const bar = catalog.getByRole('group', { name: 'Entire catalog' });
-  await expect(bar).toBeVisible();
+  const all = catalog.getByTestId('mcp-turn-all');
+  await expect(all).toBeVisible();
+  const bulk = async (name: string) => {
+    await catalog.getByTestId('mcp-catalog-more').click();
+    await page.getByRole('menuitem', { name, exact: true }).click();
+  };
   await taskEvidence(page, 'mcp-tools', true);
-  await bar.getByRole('button', { name: 'None' }).click();
+  await bulk('Turn all off');
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   expect(edits).toHaveLength(0);
   await catalog.getByRole('searchbox').fill('otto.list_repos');
-  const filtered = catalog.getByRole('group', { name: /Tools matching/ });
   const item = catalog.getByLabel('Agents may use otto.list_repos', { exact: true });
   await expect(item).toBeVisible();
   const enabled = await item.isChecked();
   const toggle = async (on: boolean) => {
-    await filtered.getByRole('button', { name: on ? 'All' : 'None' }).click();
+    await bulk(on ? 'Turn matching tools on' : 'Turn matching tools off');
     await dialog.getByRole('button', { name: on ? 'Enable' : 'Disable', exact: true }).click();
     await expect(item).toBeChecked({ checked: on });
   };
@@ -56,14 +59,15 @@ test('All and None change only matching tools in one confirmed request', async (
   await page.setViewportSize({ width: 375, height: 800 });
   await taskEvidence(page, 'mcp-match-phone');
   await catalog.getByRole('searchbox').fill('');
-  await bar.getByRole('button', { name: 'None' }).click();
+  await bulk('Turn all off');
   await dialog.getByRole('button', { name: 'Disable', exact: true }).click();
-  await expect(bar.getByRole('button', { name: 'None' })).toBeDisabled();
+  await expect(page.getByTestId('mcp-tool-counts')).toContainText(/^0 of /);
   await expect.poll(() => edits.length).toBe(3);
   expect(edits[2]).toEqual({ tools: [] });
-  await bar.getByRole('button', { name: 'All' }).click();
+  await expect(all).toHaveText('Turn on all');
+  await all.click();
   await dialog.getByRole('button', { name: 'Enable', exact: true }).click();
-  await expect(bar.getByRole('button', { name: 'All' })).toBeDisabled();
+  await expect(all).toHaveText('Turn off all');
   await expect.poll(() => edits.length).toBe(4);
   expect(edits[3].tools.length).toBeGreaterThan(100);
 });
@@ -78,8 +82,7 @@ test('profile and restricted token selection keep wildcards and writes explicit'
   await profile.getByRole('button', { name: 'None' }).click();
   await expect(profile.getByRole('button', { name: 'None' })).toBeDisabled();
   await page.keyboard.press('Escape');
-  await page.goto('/#/mcp/otto');
-  await page.getByTestId('mcp-expose-toggle').click();
+  await page.goto('/#/mcp/connections/clients');
   await page.getByTestId('mcp-new-token').click();
   await page.getByLabel(/Restrict to specific tools/).check();
   const token = page.getByRole('group', { name: 'Token tools' });

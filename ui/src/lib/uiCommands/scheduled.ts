@@ -68,7 +68,7 @@ function summary(t: ScheduledTask) {
 registerUiCommands('scheduled-tasks', {
   async sched_list(_args, ctx) {
     await showList(ctx);
-    void highlightWhenReady(ctx, 'ul.tasks');
+    void highlightWhenReady(ctx, 'ul.tasks, [data-testid="schedule-week"]');
     return { tasks: scheduledTasks.list.map(summary) };
   },
 
@@ -79,7 +79,7 @@ registerUiCommands('scheduled-tasks', {
     await scheduledTasks.loadRuns(t.id);
     const err = scheduledTasks.runsError[t.id];
     if (err) throw new UiCommandError('failed', err);
-    void highlightWhenReady(ctx, `li[data-task-id="${CSS.escape(t.id)}"]`);
+    void highlightWhenReady(ctx, `[data-task-id="${CSS.escape(t.id)}"]`);
     return {
       task: summary(t),
       runs: (scheduledTasks.runsByTask[t.id] ?? []).slice(0, 50).map((r) => ({
@@ -98,7 +98,7 @@ registerUiCommands('scheduled-tasks', {
 
   async sched_run_now(args: { task: string }, ctx) {
     const t = await taskFor(args.task, ctx);
-    void highlightWhenReady(ctx, `li[data-task-id="${CSS.escape(t.id)}"]`);
+    void highlightWhenReady(ctx, `[data-task-id="${CSS.escape(t.id)}"]`);
     const who = agentLabel(ctx.agent);
     const dest = delivery(t);
     if (dest) ctx.progress(`Waiting for you to confirm running “${t.name}”`, true);
@@ -126,7 +126,7 @@ registerUiCommands('scheduled-tasks', {
   async sched_set_enabled(args: { task: string; enabled: boolean }, ctx) {
     const t = await taskFor(args.task, ctx);
     if (t.enabled === args.enabled) return { task: t.name, enabled: t.enabled, changed: false };
-    void highlightWhenReady(ctx, `li[data-task-id="${CSS.escape(t.id)}"]`);
+    void highlightWhenReady(ctx, `[data-task-id="${CSS.escape(t.id)}"]`);
     const ok = await ctx.confirmWrite({
       what: `${args.enabled ? 'Resume' : 'Pause'} the scheduled task “${t.name}”`,
       where: 'Scheduled Tasks',

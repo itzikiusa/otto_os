@@ -65,7 +65,7 @@
   {#if certificate}
     <details>
       <summary>Use Claude Code directly on the LAN</summary>
-      <p>On this Mac, enable external clients in MCP → Tools. Give each developer a scoped token through a secure channel.</p>
+      <p>On this Mac, enable external clients in MCP → Access, under For every tool. Give each developer a scoped token through a secure channel.</p>
       {#if origins.length > 1}
         <label>Address developers can reach
           <select class="input" value={origin} onchange={(e) => chosen = e.currentTarget.value}>

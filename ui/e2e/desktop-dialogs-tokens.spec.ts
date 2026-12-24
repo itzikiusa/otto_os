@@ -81,6 +81,7 @@ test('delete scheduled task: in-app confirm, Cancel keeps it, Delete removes it'
   expect(r.ok(), await r.text()).toBeTruthy();
   const task = await r.json();
 
+  await page.addInitScript(() => localStorage.setItem('otto.schedule.view', 'list'));
   await openPage(page, 'scheduled-tasks');
   const row = page.locator('li.task', { hasText: 'E2E confirm target' });
   await expect(row).toBeVisible({ timeout: 15_000 });

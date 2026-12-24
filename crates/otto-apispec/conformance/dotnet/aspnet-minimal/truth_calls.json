@@ -1,0 +1,61 @@
+{
+ "GET /api/v1/plants": {
+  "query": {
+   "Page": 2,
+   "per-page": 3,
+   "Light": 1
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/plants": {
+  "json": {
+   "name": "Bo",
+   "light": 1,
+   "pot": {
+    "litres": 2.5,
+    "colour": "red"
+   }
+  }
+ },
+ "PUT /api/v1/plants/{id}": {
+  "json": {
+   "name": "Bo",
+   "light": 1,
+   "pot": {
+    "litres": 2.5,
+    "colour": "red"
+   }
+  }
+ },
+ "PATCH /api/v1/plants/{id}/pot": {
+  "json": {
+   "litres": 2.5,
+   "colour": "red"
+  }
+ },
+ "POST /api/v1/plants/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "c"
+  }
+ },
+ "GET /admin/jobs/{jobId}": {
+  "path": {
+   "jobId": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "DELETE /admin/jobs/{jobId}": {
+  "path": {
+   "jobId": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "POST /api/v1/seeds/{code}/sow": {
+  "query": {
+   "count": 2
+  }
+ }
+}

@@ -2,7 +2,7 @@
 name = "ottod"
 # Release version of the shipping daemon binary (verified by packaging/release-manifest.py).
 # Decoupled from [workspace.package].version so RC bumps don't recompile all 45 library crates.
-version = "0.8.6-rc.15"
+version = "0.8.6-rc.16"
 edition.workspace = true
 license.workspace = true
 
@@ -15,6 +15,10 @@ otto-core.workspace = true
 otto-state.workspace = true
 otto-keychain.workspace = true
 otto-server.workspace = true
+# `ottod repo-reader`: reads a repository in a process of its own.
+otto-apirepo.workspace = true
+# Handed the reader for the Go files a security scan looks through.
+otto-security.workspace = true
 # `ottod lsp jenkinsfile`: the Jenkinsfile language server.
 otto-jenkins.workspace = true
 # The control-plane catalog (`otto_mcp::outward`) the native tool listing is

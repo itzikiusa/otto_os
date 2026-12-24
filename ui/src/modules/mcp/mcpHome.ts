@@ -1,7 +1,7 @@
 import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import { getNumberFormat } from '../../lib/intlCache.ts';
-// The MCP Control Plane's landing in words (pure; unit/mcpHome.test.ts): what
-// waits on a person (approval rows) and, when nothing does, four sentences —
+// The Requests tab in words (pure; unit/mcpHome.test.ts): what a waiting
+// request will do and, when nothing waits, four sentences —
 // servers connected · tools agents may use · what asks first · recent denials —
 // each with one link. No new request: it reads the approvals list, the server
 // list, the Otto tool catalog and the auto-approve rules the page loads.
@@ -105,12 +105,12 @@ export function summarySentences(input: {
     out.push({
       text: `Agents may use ${on.length} of Otto’s ${n(tools.length, 'tool')}; ${changing} of them can change things.`,
       link: 'Review tools',
-      to: 'mcp/otto',
+      to: 'mcp/access',
       testid: 'mcp-sum-tools',
     });
   }
   if (rules !== null && input.approvalsOn === null) {
-    out.push({ text: 'Approval policy unavailable.', link: 'Review tools', to: 'mcp/otto', testid: 'mcp-sum-rules' });
+    out.push({ text: 'Approval policy unavailable.', link: 'Review tools', to: 'mcp/access', testid: 'mcp-sum-rules' });
   } else if (rules !== null) {
     out.push({
       text: !input.approvalsOn
@@ -119,7 +119,7 @@ export function summarySentences(input: {
           ? 'Every call that can change things asks a person first.'
           : `Calls that can change things ask a person first; ${n(rules, 'auto-approve rule')} let some run without asking.`,
       link: rules === 0 ? 'Add a rule' : 'Review rules',
-      to: 'mcp/otto',
+      to: 'mcp/access',
       testid: 'mcp-sum-rules',
     });
   }
@@ -127,8 +127,8 @@ export function summarySentences(input: {
     const denied = recentDenials(input.approvals, input.now);
     out.push({
       text: denied === 0 ? 'No calls were denied in the last 7 days.' : `${n(denied, 'call')} denied in the last 7 days.`,
-      link: 'Open activity',
-      to: 'mcp/activity',
+      link: 'Open the history',
+      to: 'mcp/audit',
       testid: 'mcp-sum-denials',
     });
   }

@@ -25,3 +25,5 @@ chrono-tz = "0.10.4"
 # way the request will (the WHATWG parser reqwest uses).
 url = "2.5.9"
 
+[dev-dependencies]
+tempfile.workspace = true

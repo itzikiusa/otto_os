@@ -462,9 +462,6 @@
   .view-tabs {
     margin-inline-start: auto;
   }
-  .view-tabs :global(.otabs) {
-    border-block-end: 0;
-  }
   .payload {
     flex: 1;
     overflow: auto;

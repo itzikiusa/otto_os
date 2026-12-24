@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,6 +43,13 @@ async function open(page: Page, wsId: string, route = 'mcp/servers'): Promise<vo
 }
 
 const row = (page: Page, name: string) => page.getByTestId('mcp-server-row').filter({ hasText: name });
+/** The server's own page, opened from its row. */
+async function serverPage(page: Page, name: string): Promise<Locator> {
+  await row(page, name).locator('button').first().click({ timeout: 30_000 });
+  const opened = page.getByTestId('mcp-server-page').filter({ hasText: name });
+  await expect(opened).toBeVisible();
+  return opened;
+}
 
 async function shot(page: Page, name: string): Promise<void> {
   if (!SHOTS) return;
@@ -87,22 +94,22 @@ test('an all-workspaces server reaches a workspace added later until it is narro
   await expect(confirm).toContainText('can’t read or change them');
   await shot(page, 'share-confirm');
   await confirm.getByRole('button', { name: 'Share', exact: true }).click();
-  const own = row(page, name);
+  const own = await serverPage(page, name);
   await expect(own.getByTestId('mcp-server-scope')).toHaveText('All workspaces', { timeout: 30_000 });
   await own.getByRole('button', { name: 'Discover', exact: true }).click();
-  await expect(own.locator('[data-label="Tools"]')).not.toHaveText('0', { timeout: 30_000 });
+  await expect(own.getByTestId('mcp-server-tools').locator('> h3')).not.toHaveText(/^Tools\s*0$/, { timeout: 30_000 });
 
   // C is created AFTER the server: it has it, from A — and so do its sessions.
   const c = await workspace(`Scope C ${info.project.name}`);
   await open(page, c.id);
-  await expect(row(page, name).getByTestId('mcp-server-scope')).toHaveText(`Shared from Scope A ${info.project.name}`, { timeout: 30_000 });
+  await expect((await serverPage(page, name)).getByTestId('mcp-server-scope')).toHaveText(`Shared from Scope A ${info.project.name}`, { timeout: 30_000 });
   await expectNoHorizontalOverflow(page);
   await shot(page, 'list-shared-from');
   expect(await sessionTools(page, c.id)).toContain(`mcp__${name}__probe_link`);
 
   // Narrow to "Selected: A, B" (from C — the owner may): gone from C.
   await open(page, c.id);
-  await row(page, name).getByRole('button', { name: `More actions for ${name}` }).click();
+  await (await serverPage(page, name)).getByRole('button', { name: `More actions for ${name}` }).click();
   await page.getByRole('menuitem', { name: 'Available in…' }).click();
   const scope = page.getByRole('dialog').filter({ hasText: 'is available' });
   await scope.getByLabel('Available in').selectOption('selected');
@@ -114,7 +121,7 @@ test('an all-workspaces server reaches a workspace added later until it is narro
   expect(await sessionTools(page, c.id)).not.toContain(`mcp__${name}__`);
   // …and still in B, shared from A.
   await open(page, b.id);
-  await expect(row(page, name).getByTestId('mcp-server-scope')).toHaveText(`Shared from Scope A ${info.project.name}`, { timeout: 30_000 });
+  await expect((await serverPage(page, name)).getByTestId('mcp-server-scope')).toHaveText(`Shared from Scope A ${info.project.name}`, { timeout: 30_000 });
 });
 
 test('a direct server stays in its home: the control says why, the API refuses', async ({ page }, info) => {

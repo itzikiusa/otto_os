@@ -23,7 +23,7 @@ use otto_state::SettingsRepo;
 use otto_usage::{
     AttributionDimension, AttributionRow, CcusageCheck, CcusageCheckReq, FeatureUsage, ForecastReq,
     ForecastResp, MetricPoint, SessionTotals, UsageConfig, UsageEvent, UsageReport, UsageScope,
-    UsageStatus, UsageSummary,
+    UsageStatus, UsageSummary, UsageWindow,
 };
 use serde::Deserialize;
 
@@ -56,14 +56,6 @@ async fn save_config(ctx: &ServerCtx, cfg: &UsageConfig) -> Result<(), ApiError>
         .put(SETTINGS_KEY, &value)
         .await
         .map_err(ApiError)
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WindowDays {
-    /// Days of history to roll up (default 30).
-    pub days: Option<u32>,
-    /// When true (default), exclude externally-recorded (non-Otto) sessions.
-    pub otto_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,14 +147,14 @@ fn own_ids<'a>(
     )
 }
 
-/// `GET /usage/summary?days=N` — provider/day/session/model/feature rollups.
+/// `GET /usage/summary?days=N&day=D` — provider/day/session/model/feature rollups.
 /// Root: every session; others: their own sessions (`scope: "own"`).
 pub async fn summary(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-    Query(q): Query<WindowDays>,
+    Query(q): Query<UsageWindow>,
 ) -> ApiResult<Json<UsageSummary>> {
-    let days = q.days.unwrap_or(30).clamp(1, 3650);
+    let days = q.days();
     // ONE unfiltered sessions scan feeds the enrichment, the per-kind rollup
     // and the scope (it used to run twice per summary — perf O6). Root needs
     // no scope from it, so the label read and both ClickHouse scans (the
@@ -172,7 +164,7 @@ pub async fn summary(
         let (all, snapshot, active) = tokio::join!(
             all_sessions(&ctx),
             ctx.usage
-                .summary_with_totals(days, q.otto_only.unwrap_or(true), UsageScope::All),
+                .summary_in(days, q.day, q.otto_only.unwrap_or(true), UsageScope::All),
             active_limit_providers_cached(&ctx.manager),
         );
         (all?, snapshot?, active)
@@ -186,12 +178,13 @@ pub async fn summary(
         // A non-root view never includes external (machine-wide) sessions.
         let snapshot = ctx
             .usage
-            .summary_with_totals(days, true, UsageScope::Sessions(&own))
+            .summary_in(days, q.day, true, UsageScope::Sessions(&own))
             .await?;
         (all, snapshot, active)
     };
     let (mut summary, totals) = snapshot;
-    if ctx.usage.recording_enabled() {
+    // Sessions without token data are found by last activity: a window's count.
+    if ctx.usage.recording_enabled() && q.day.is_none() {
         summary.unmetered_session_count = otto_usage::history::unmetered_history(
             &all_sessions,
             &totals,
@@ -217,6 +210,7 @@ pub struct ReportQuery {
     pub sessions_offset: Option<u32>,
     /// Comma list of opt-in tables: daily_models, unmetered_sessions.
     pub include: Option<String>,
+    pub day: Option<chrono::NaiveDate>,
 }
 
 /// Default report session cap: the page renders 100 at a time.
@@ -240,6 +234,7 @@ pub async fn report(
             .include
             .as_deref()
             .is_some_and(|i| i.split(',').any(|t| t.trim() == "daily_models")),
+        day: q.day,
     };
     let all_sessions = all_sessions(&ctx).await?;
     let own = own_session_ids(&user, &all_sessions);
@@ -299,9 +294,9 @@ pub async fn ccusage_check(
 pub async fn by_kind(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-    Query(q): Query<WindowDays>,
+    Query(q): Query<UsageWindow>,
 ) -> ApiResult<Json<Vec<FeatureUsage>>> {
-    let days = q.days.unwrap_or(30).clamp(1, 3650);
+    let days = q.days();
     let all_sessions = all_sessions(&ctx).await?;
     let own = own_session_ids(&user, &all_sessions);
     let totals = if let Some(ids) = own {
@@ -849,9 +844,11 @@ pub struct AttributionQuery {
     pub by: Option<String>,
     /// Look-back window in days (default 30).
     pub days: Option<u32>,
+    /// One local calendar day instead of the window.
+    pub day: Option<chrono::NaiveDate>,
 }
 
-/// `GET /usage/attribution?by=<dim>&days=N` — grouped cost/tokens by one
+/// `GET /usage/attribution?by=<dim>&days=N&day=D` — grouped cost/tokens by one
 /// work-graph dimension (root). Filters empty-string keys (un-attributed rows).
 pub async fn attribution(
     State(ctx): State<ServerCtx>,
@@ -864,7 +861,7 @@ pub async fn attribution(
     let days = q.days.unwrap_or(30).clamp(1, 3650);
     let rows = ctx
         .usage
-        .attribution_scoped(&dim, days, q.otto_only.unwrap_or(false))
+        .attribution_scoped(&dim, days, q.day, q.otto_only.unwrap_or(false))
         .await
         .map_err(ApiError)?;
     Ok(Json(rows))

@@ -752,13 +752,22 @@ pub(crate) async fn start_local_review(
         .await
         .map_err(|e| crate::error::ApiError(Error::Invalid(format!("git diff failed: {e}"))))?;
 
-    // Create the review row.
-    let review = ctx
+    // Create the review row, with the branch the diff was really taken against.
+    let mut review = ctx
         .reviews_store
         .create_review(&repo_id, LOCAL_REVIEW_PR_NUMBER)
         .await
         .map_err(crate::error::ApiError)?;
     let review_id = review.id.clone();
+    match ctx
+        .reviews_store
+        .set_base(&review_id, &resolved.branch)
+        .await
+    {
+        Ok(()) => review.base = Some(resolved.branch.clone()),
+        // Only a label: never a reason to lose the run.
+        Err(error) => tracing::warn!(review = %review_id, %error, "review base not recorded"),
+    }
 
     if diff_text.trim().is_empty() {
         // No changes vs base — complete immediately with a note.

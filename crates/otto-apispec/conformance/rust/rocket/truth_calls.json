@@ -1,0 +1,63 @@
+{
+ "GET /api/lanterns": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/lanterns": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "shelf_no": 2,
+   "parts": [
+    {
+     "kind": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/lanterns/{_id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "shelf_no": 2,
+   "parts": [
+    {
+     "kind": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/lanterns/{_id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/lanterns/{_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /hour": {
+  "query": {
+   "tower": "a",
+   "fixed": "yes"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

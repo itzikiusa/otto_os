@@ -54,7 +54,7 @@ test('built-ins list with Full as the locked default and a profile config', asyn
     await expect(root.locator(`[data-testid="mcp-profile-${id}"]`)).toBeVisible();
   }
   // Opens on the default (Full): the plain all-tools connection.
-  await expect(root.getByText('Tools → Connect an external client', { exact: true })).toBeVisible();
+  await expect(root.getByText('Connections → Connect a client', { exact: true })).toBeVisible();
   await expect(root.locator('[data-testid="mcp-profile-config"]')).toContainText('"mcp-server"');
   await root.locator('[data-testid="mcp-profile-database"]').click();
   await expect(root.locator('[data-testid="mcp-profile-config"]')).toContainText('--profile');

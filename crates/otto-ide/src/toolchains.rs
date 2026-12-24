@@ -122,6 +122,11 @@ impl ToolchainManager {
         self.shell_env.vars_snapshot().get("PATH").cloned()
     }
 
+    /// The `PATH` of the login shell, waiting for the first look at it.
+    pub(crate) async fn loaded_shell_path(&self) -> Option<String> {
+        self.shell_env.vars_or_load().await.remove("PATH")
+    }
+
     pub(crate) fn local_sdks_generation(&self) -> u64 {
         self.local_sdks_gen.load(Ordering::Acquire)
     }

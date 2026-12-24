@@ -1,0 +1,46 @@
+{
+ "GET /patients": {
+  "query": {
+   "page": 3
+  }
+ },
+ "POST /patients": {
+  "json": {
+   "id": 1,
+   "name": "Ann",
+   "notes": [
+    {
+     "text": "well"
+    }
+   ]
+  }
+ },
+ "PUT /patients/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Ann",
+   "notes": [
+    {
+     "text": "well"
+    }
+   ]
+  }
+ },
+ "PATCH /patients/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Ann",
+   "notes": [
+    {
+     "text": "well"
+    }
+   ]
+  }
+ },
+ "GET /visits/{id}/notes/{name}": {
+  "path": {
+   "id": 4,
+   "name": "ear"
+  }
+ }
+}

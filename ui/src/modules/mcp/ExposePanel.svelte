@@ -300,8 +300,7 @@
     flex-direction: column;
     gap: 10px;
     border: 1px solid var(--border);
-    border-top: none;
-    border-radius: 0 0 var(--radius-m) var(--radius-m);
+    border-radius: var(--radius-m);
     background: var(--surface);
     padding: 14px;
   }

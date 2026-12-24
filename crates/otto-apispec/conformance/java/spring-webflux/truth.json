@@ -1,0 +1,1384 @@
+{
+ "framework": "Spring WebFlux",
+ "version": "Spring Boot 4.2.1",
+ "how_obtained": "RequestMappingHandlerMapping and RouterFunctionMapping of the running application, plus its springdoc OpenAPI document; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/api/jumps",
+   "parameters": [
+    {
+     "name": "jumper",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "format": "int32",
+      "default": 0
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "theme",
+     "in": "cookie",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Jump"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "all",
+   "tags": [
+    "jump-controller"
+   ],
+   "raw_path": "/api/jumps",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "jumper",
+      "in": "query"
+     },
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     },
+     {
+      "name": "theme",
+      "in": "cookie"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "jumper": {
+          "type": "string"
+         },
+         "altitude": {
+          "type": "integer"
+         },
+         "exit_order": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "kind": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/jumps",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Jump"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Jump"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "create",
+   "tags": [
+    "jump-controller"
+   ],
+   "raw_path": "/api/jumps",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "jumper": {
+         "type": "string"
+        },
+        "altitude": {
+         "type": "integer"
+        },
+        "exit_order": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "kind": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "requestId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/jumps/live",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/event-stream": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Jump"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "live_1",
+   "tags": [
+    "jump-controller"
+   ],
+   "raw_path": "/api/jumps/live",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/event-stream",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/event-stream": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/jumps/stream",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/event-stream": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Jump"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "live",
+   "tags": [
+    "jump-controller"
+   ],
+   "raw_path": "/api/jumps/stream",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/event-stream",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/event-stream": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/jumps/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "remove",
+   "tags": [
+    "jump-controller"
+   ],
+   "raw_path": "/api/jumps/{id}",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/jumps/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Jump"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "one",
+   "tags": [
+    "jump-controller"
+   ],
+   "raw_path": "/api/jumps/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "jumper": {
+         "type": "string"
+        },
+        "altitude": {
+         "type": "integer"
+        },
+        "exit_order": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "kind": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/jumps/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Jump"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Jump"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "replace",
+   "tags": [
+    "jump-controller"
+   ],
+   "raw_path": "/api/jumps/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "jumper": {
+         "type": "string"
+        },
+        "altitude": {
+         "type": "integer"
+        },
+        "exit_order": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "kind": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "requestId": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "requestId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/jumps/{id}/video",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "type": "object",
+      "properties": {
+       "video": {
+        "type": "string",
+        "format": "binary"
+       },
+       "note": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "video"
+      ]
+     }
+    }
+   },
+   "responses": {
+    "202": {
+     "application/json": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "video",
+   "tags": [
+    "jump-controller"
+   ],
+   "raw_path": "/api/jumps/{id}/video",
+   "status_without_login": 202,
+   "status_with_login": 202,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "202": {
+      "application/json": {
+       "type": "string"
+      }
+     },
+     "415": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "requestId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/planes/{tail}",
+   "parameters": [
+    {
+     "name": "tail",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "integer",
+       "format": "int32"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "seats",
+   "tags": [
+    "plane-controller"
+   ],
+   "raw_path": "/api/planes/{tail}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "7": {
+         "type": "integer"
+        },
+        "0": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/planes/{tail}/refuel",
+   "parameters": [
+    {
+     "name": "tail",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "refuel",
+   "tags": [
+    "plane-controller"
+   ],
+   "raw_path": "/api/planes/{tail}/refuel",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/assets/{path}",
+   "raw_path": "/assets/**",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "static",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/echo",
+   "raw_path": "/echo",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/feeds/news",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "news",
+   "tags": [
+    "page-controller"
+   ],
+   "raw_path": "/feeds/news",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/files/{rest}",
+   "parameters": [
+    {
+     "name": "rest",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "files",
+   "tags": [
+    "page-controller"
+   ],
+   "raw_path": "/files/{*rest}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/gear",
+   "raw_path": "/gear",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "kilos",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "serial": {
+          "type": "string"
+         },
+         "kilos": {
+          "type": "number"
+         },
+         "reserve": {
+          "type": "boolean"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/gear",
+   "raw_path": "/gear",
+   "parameters": [],
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "serial": {
+        "type": "string"
+       },
+       "kilos": {
+        "type": "number"
+       },
+       "reserve": {
+        "type": "boolean"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "serial": {
+         "type": "string"
+        },
+        "kilos": {
+         "type": "number"
+        },
+        "reserve": {
+         "type": "boolean"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "requestId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/gear/packed/today",
+   "raw_path": "/gear/packed/today",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "serial": {
+          "type": "string"
+         },
+         "kilos": {
+          "type": "number"
+         },
+         "reserve": {
+          "type": "boolean"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/gear/{serial}",
+   "raw_path": "/gear/{serial}",
+   "parameters": [
+    {
+     "name": "serial",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "serial": {
+         "type": "string"
+        },
+        "kilos": {
+         "type": "number"
+        },
+        "reserve": {
+         "type": "boolean"
+        }
+       }
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/lockers/{no}",
+   "raw_path": "/lockers/{no}",
+   "parameters": [
+    {
+     "name": "no",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/lockers/{no}",
+   "raw_path": "/lockers/{no}",
+   "parameters": [
+    {
+     "name": "no",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "serial": {
+         "type": "string"
+        },
+        "kilos": {
+         "type": "number"
+        },
+        "reserve": {
+         "type": "boolean"
+        }
+       }
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PUT",
+   "path": "/lockers/{no}/key",
+   "raw_path": "/lockers/{no}/key",
+   "parameters": [
+    {
+     "name": "no",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 202,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/x-www-form-urlencoded": {
+      "type": "object",
+      "properties": {
+       "key": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "202": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "key": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "requestId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": true
+   },
+   "responses": {
+    "202": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/probe",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "probe",
+   "tags": [
+    "page-controller"
+   ],
+   "raw_path": "/probe",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/probe",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "probe_1",
+   "tags": [
+    "page-controller"
+   ],
+   "raw_path": "/probe",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/seasons/{year}",
+   "parameters": [
+    {
+     "name": "year",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "*/*": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "season",
+   "tags": [
+    "page-controller"
+   ],
+   "raw_path": "/seasons/{year:[0-9]{4}}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "timestamp": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "error": {
+         "type": "string"
+        },
+        "requestId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "parameters": [],
+   "request_schema": null,
+   "responses": "unknown",
+   "auth": {
+    "required": false
+   },
+   "operationId": "hook",
+   "tags": [
+    "page-controller"
+   ],
+   "other_parameters": "declared",
+   "success_body": {
+    "*/*": {
+     "type": "string"
+    }
+   },
+   "file": "src/main/java/test/skydive/PageController.java",
+   "line": 43
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/v3/api-docs",
+   "raw_path": "/v3/api-docs",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/v3/api-docs.yaml",
+   "raw_path": "/v3/api-docs.yaml",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/vnd.oai.openapi",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/vnd.oai.openapi": "unknown"
+    }
+   }
+  }
+ ],
+ "components": {
+  "Jump": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "format": "int64"
+    },
+    "jumper": {
+     "type": "string",
+     "minLength": 1
+    },
+    "altitude": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1000
+    },
+    "exit_order": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "SOLO",
+      "TANDEM"
+     ]
+    }
+   },
+   "required": [
+    "jumper"
+   ]
+  }
+ }
+}

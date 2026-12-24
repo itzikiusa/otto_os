@@ -52,9 +52,9 @@ test('returning to the IDE and reopening a file avoid redundant reconfiguration'
 
   expect(await page.evaluate(() => (window as unknown as { __cmReconf: number }).__cmReconf)).toBe(0);
   // Exercise a real teardown too. The shell deliberately parks the IDE on Home.
-  const readme = page.getByRole('button', { name: 'Close README.md', exact: true });
+  const readme = page.getByRole('button', { name: 'Close README.md', exact: true, includeHidden: true });
   if (await readme.isVisible()) await readme.click();
-  await page.getByRole('button', { name: 'Close main.go', exact: true }).click();
+  await page.getByRole('button', { name: 'Close main.go', exact: true, includeHidden: true }).click();
   await expect(area.locator('.cm-content')).toHaveCount(0);
   await page.evaluate(() => { (window as unknown as { __cmReconf: number }).__cmReconf = 0; });
   await openTreeFile(page, 'cmd/main.go');

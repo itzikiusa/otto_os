@@ -1,6 +1,6 @@
 <script lang="ts">
   // A finished stretch of the work log under one quiet line that says how
-  // long and what was done — "Worked for 2m 14s · ran 2 commands and edited
+  // long and what was done — "Worked for 2 min 14 s · ran 2 commands and edited
   // 3 files" — and opens to every call (T3 Code's collapsed work log). A stretch that is still running, or holds a failure or an approval
   // waiting on you, is never folded: it renders as is (workLog.ts shouldFold).
   import { getContext, tick, untrack, type Snippet } from 'svelte';

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import PaneIdentity from './PaneIdentity.svelte';
+  import PaneIdentity from './PaneIdentity.svelte'; import PaneStatus from './PaneStatus.svelte';
+  import PaneZoom from './PaneZoom.svelte'; import PaneEnd from './PaneEnd.svelte';
   import { rowMenu } from '../../lib/rowMenu'; import PanePhoneRow from './PanePhoneRow.svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
   import { canAutoFocus } from '../../lib/dialogFocus';
@@ -64,7 +65,9 @@
     showClose: boolean;
     onfocus: () => void;
     onclosepane: () => void;
-    /** Tooltip for the header ×; the split view ends the session, embedded viewers only hide it. */
+    /** Ends the session (the End button and its ⋯ row). An embedded viewer passes none. */
+    onend?: () => void;
+    /** Tooltip for the header ×, which only ever closes the view. */
     closeTitle?: string;
     /** Show a maximize/restore (zoom) control (tiled view). */
     showZoom?: boolean;
@@ -80,12 +83,16 @@
     resumeOnOpen?: boolean;
     /** Tiled view: release a pinned live tile back to the auto budget. */
     onunpin?: () => void;
+    /** Tiled view: its text size, shared by all tiles. */
+    fontFit?: { maxFont: number; onfontfit: (px: number) => void };
   }
-  let { sessionId, focused, showClose, onfocus, onclosepane, showZoom = false, showGrip = false, dragKey, ondragpane, onunpin, closeTitle = 'Close pane (keeps running)', scrollback = PRIMARY_SCROLLBACK, resumeOnOpen = true }: Props = $props();
+  let { sessionId, focused, showClose, onfocus, onclosepane, onend, showZoom = false, showGrip = false, dragKey, ondragpane, onunpin, fontFit, closeTitle = 'Close pane (keeps running)', scrollback = PRIMARY_SCROLLBACK, resumeOnOpen = true }: Props = $props();
 
   const maximized = $derived(ws.maximizedId === sessionId);
+  /** One of several panes: its header keeps to the essentials (PaneZoom.svelte). */
+  const quiet = $derived(showZoom && !maximized && viewport.isDesktop);
 
-  const session = $derived(ws.getSession(sessionId) ?? null);
+  const session = $derived(ws.getAnySession(sessionId) ?? null);
   const status = $derived(ws.statusMap[sessionId] ?? session?.status ?? 'idle');
 
   // "X min idle / suspends in N" countdown hint for idle agent sessions.
@@ -116,7 +123,8 @@
     if (leftMs > 0 && leftMs < 90_000) now(); else nowMinute();
     return suspendHint(Date.now() - lastActiveMs, userStarted, policy, idleWord(session.status_source));
   });
-  const readOnly = $derived(ws.myRole === 'viewer');
+  const readOnly = $derived(session ? !ws.canEditSession(session) : ws.myRole === 'viewer');
+  const canEnd = $derived(!!onend && !readOnly && !!session && !session.archived);
 
   // Live per-session activity roll-up (current in-progress task + done/total),
   // surfaced in the pane header so tiled/split panes show what each agent is on.
@@ -142,7 +150,7 @@
     if (paneState.key === 'suspended' || paneState.key === 'stale') return { word: paneState.label, tone: '' };
     const w = sessionWord(paneState);
     const ms = paneState.key === 'working' && workingSince ? nowMinute() - workingSince : 0;
-    return ms >= 60_000 ? { word: `Working ${elapsed(ms)}`, tone: '' } : w;
+    return ms >= 60_000 ? { word: `Working ${elapsed(ms, { long: true })}`, tone: '' } : w;
   });
   /** Where it works, dim after the title: its branch, else its folder. */
   const where = $derived.by(() => {
@@ -436,7 +444,7 @@
    *  idle too long"; only while it IS suspended (a resume clears the stamp,
    *  but a stale meta copy must never relabel a live pane). Minute clock. */
   const suspendNote = $derived(
-    paneState.key === 'suspended' ? suspendedNote(session?.meta, nowMinute(), (ms) => rel(ms)) : null,
+    paneState.key === 'suspended' ? suspendedNote(session?.meta, nowMinute(), (ms) => rel(ms, { long: true })) : null,
   );
 
   /** What the header no longer shows inline — the details chip's tooltip and
@@ -500,13 +508,14 @@
   /** Keep frequent actions and the controls folded out of a narrow header
    *  within one click. The shared menu supports exactly one submenu level. */
   function sessionMenuItems(): MenuItem[] {
-    const foldedMinimal = tierAtMost(paneTier(headEl?.clientWidth ?? 0), 'minimal');
+    const foldedMinimal = quiet || tierAtMost(paneTier(headEl?.clientWidth ?? 0), 'minimal');
     const items: MenuItem[] = [];
     const settings: MenuItem[] = [];
     const share: MenuItem[] = [];
     const manage: MenuItem[] = [];
     if (viewport.isPhone) items.push({ label: 'New session…', icon: 'plus', action: () => (ui.newSessionOpen = true) });
     if (view === 'terminal') items.push({ label: findLabel, icon: 'search', hint: '⌘F', action: openSessionFind });
+    if (foldedMinimal && summary && summary.total > 0) items.push({ label: `${summary.done} of ${summary.total} tasks done`, icon: 'check', disabled: true, title: summary.in_progress ? `Now: ${summary.in_progress}` : undefined });
     if (foldedMinimal && chatOk) {
       items.push({ label: view === 'chat' ? 'Show the terminal' : 'Show the chat', icon: view === 'chat' ? 'terminal' : 'threads', action: () => setView(view === 'chat' ? 'terminal' : 'chat') });
     }
@@ -564,8 +573,9 @@
     if (settings.length) items.push({ label: 'Session settings', icon: 'gear', children: settings });
     items.push({ label: 'Details', icon: 'info', children: detailItems() });
     if (manage.length) items.push({ label: 'Manage session', icon: 'archive', children: manage });
-    // A split closes the session (per Settings). An embedded viewer only hides the pane.
-    if (showClose && foldedMinimal) items.push({ separator: true }, { label: closeTitle.split(' (')[0], icon: 'x', action: onclosepane });
+    items.push({ separator: true });
+    if (showClose && foldedMinimal) items.push({ label: closeTitle.split(' (')[0], icon: 'x', action: onclosepane });
+    if (canEnd) items.push({ label: 'End session…', icon: 'stop', action: () => onend?.() });
     return items;
   }
   function openPaneMenu(e: MouseEvent | KeyboardEvent): void {
@@ -590,10 +600,11 @@
   class="pane"
   class:focused
   class:current={kbFocused}
+  class:needs={paneState.key === 'needs-you'}
   use:attendPane
 >
   <!-- Container queries move secondary controls into the pane menu as width shrinks. -->
-  <header style:height={!viewport.isDesktop ? 'var(--mobile-topbar-h)' : undefined} class="pane-head" class:touch={!viewport.isDesktop} class:grip-on={gripOn} use:observePaneTier bind:this={headEl}>
+  <header style:height={!viewport.isDesktop ? 'var(--mobile-topbar-h)' : undefined} class="pane-head" class:touch={!viewport.isDesktop} class:grip-on={gripOn} class:quiet-head={quiet} use:observePaneTier bind:this={headEl}>
     {#if gripOn}
       <!-- C3a: drag this pane onto another to swap (centre) or move (edge). It
            sits in the header's leading padding and only shows on hover/focus;
@@ -612,7 +623,7 @@
         <Icon name="grip" size={12} />
       </button>
     {/if}
-    <PanePhoneRow part="lead" /><!-- phone: ‹ Sessions (the session is pushed over #/agents) -->
+    <PanePhoneRow part="lead" /><!-- phone: ‹ Agents (the session is pushed over #/agents) -->
     <PaneIdentity state={paneState} {word} hint={suspendNote} workspaceId={session?.workspace_id}>
       {#if renaming}
         <input dir="auto" class="rename-input"
@@ -671,6 +682,7 @@
     {/if}
     {#if where}<button type="button" class="pane-where mono" dir="ltr" title="Copy {session?.cwd ?? where}" onmousedown={(e) => e.stopPropagation()} onclick={() => void copyWithToast(session?.cwd ?? where, 'folder path')}>{where}</button>{/if}
     <span class="grow"></span>
+    {#if !viewport.navDrawer}<PaneStatus state={paneState} {word} hint={suspendNote} />{/if}
     {#if chatOk}
       <!-- Terminal ⇄ Chat (A2): the transcript view of this session. -->
       <div class="segmented" role="group" aria-label="View" data-testid="pane-view">
@@ -692,17 +704,7 @@
         data-testid="ui-control-toggle"
       ><Icon name="cursor" size={13} /></button>
     {/if}
-    {#if showZoom}
-      <button
-        class="icon-btn pane-zoom"
-        onmousedown={(e) => e.stopPropagation()}
-        onclick={() => ws.toggleMaximize(sessionId)}
-        title={maximized ? (ws.viewMode === 'tiled' ? 'Restore tiled view' : 'Restore split view') : 'Zoom in on this session'}
-        aria-label={maximized ? (ws.viewMode === 'tiled' ? 'Restore tiled view' : 'Restore split view') : 'Zoom in on this session'}
-      >
-        <Icon name={maximized ? 'minimize' : 'maximize'} size={13} />
-      </button>
-    {/if}
+    {#if showZoom}<PaneZoom id={sessionId} />{/if}
     <!-- The overflow menu — always present: it holds the pane controls (font,
          copy-on-select, restart) and whatever a narrow tier hid. `title="More…"`
          is a pinned selector. -->
@@ -714,6 +716,7 @@
       aria-label="More… — {session?.title ?? sessionId}"
       aria-haspopup="menu"
     ><Icon name="more" size={13} /></button>
+    {#if canEnd}<PaneEnd label={ws.endTitle(sessionId)} onend={() => onend?.()} />{/if}
     {#if showClose}<button class="icon-btn pane-close" onclick={onclosepane} title={closeTitle} aria-label={closeTitle}><Icon name="x" size={12} /></button>{/if}
     <PanePhoneRow part="trail" head={headEl} />
   </header>
@@ -755,7 +758,7 @@
       </div>
     {:else}
     <div class="pane-term">
-      <LazyTerminal bind:this={termRef} {sessionId} {readOnly} {resumable} restartable={isAgent} onrestart={restart} restartNonce={ws.restartNonces[sessionId] ?? 0} showToolbar={false} autoFocus={kbFocused} {findRank} preferDom={isAgent} claimOnAttach={!readOnly} keepAlive={true} {scrollback} {resumeOnOpen} />
+      <LazyTerminal bind:this={termRef} {sessionId} {readOnly} {resumable} restartable={isAgent} onrestart={restart} restartNonce={ws.restartNonces[sessionId] ?? 0} showToolbar={false} autoFocus={kbFocused} {findRank} preferDom={isAgent} claimOnAttach={!readOnly} keepAlive={true} {scrollback} {resumeOnOpen} {...fontFit} />
     </div>
     {/if}
   </div>
@@ -840,6 +843,7 @@
     contain: layout style;
   }
   .pane.focused { border-color: var(--border-strong); }
+  .pane.needs { border-color: var(--warning); }
   .pane-head {
     position: relative;
     display: flex;
@@ -865,7 +869,7 @@
      beside it shrink (and fold away by tier) before it does. */
   .pane-title {
     flex: 0 1 auto; min-width: 0; border: 0; background: none; font: inherit;
-    font-size: var(--fs-s); font-weight: 600; color: var(--text); text-align: start;
+    font-size: var(--fs-m); font-weight: 600; color: var(--text); text-align: start;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     border-radius: var(--radius-s); padding-block: 0; padding-inline: 2px;
     cursor: default; transition: color var(--dur-fast) ease-out;
@@ -880,11 +884,11 @@
   .pane:not(.current) .pane-title {
     color: color-mix(in srgb, var(--text) 82%, transparent);
   }
-  .pane:not(.current) .pane-head > :is(.ui-ctl, .segmented, .pane-zoom, .pane-more, .pane-close) {
+  .pane:not(.current) .pane-head > :is(.ui-ctl, .segmented, .pane-more, .pane-close) {
     opacity: 0.7;
     transition: opacity var(--dur-fast) ease-out;
   }
-  .pane:not(.current) .pane-head:is(:hover, :focus-within) > :is(.ui-ctl, .segmented, .pane-zoom, .pane-more, .pane-close) {
+  .pane:not(.current) .pane-head:is(:hover, :focus-within) > :is(.ui-ctl, .segmented, .pane-more, .pane-close) {
     opacity: 1;
   }
   /* C3a drag handle: in the leading padding, visible on hover/focus only. The
@@ -909,7 +913,7 @@
   .rename-input {
     flex: 0 1 220px;
     min-width: 60px;
-    font-size: var(--fs-s);
+    font-size: var(--fs-m);
     font-weight: 600;
     background: var(--surface-2);
     border: 1px solid var(--accent);
@@ -940,8 +944,6 @@
     block-size: 44px;
   }
   .pane-head > :is(.segmented, .pane-tasks) { flex-shrink: 0; }
-  .pane-head > .segmented { border-color: var(--separator); }
-  .pane-head .segmented button[aria-pressed='true'] { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
   .pane-head.touch .segmented button { min-block-size: var(--hit-min); }
   .handover-crumb {
     flex: 0 100 auto;
@@ -983,9 +985,7 @@
     border-radius: 999px;
     white-space: nowrap;
   }
-  .pane-head > :is(.ui-ctl, .pane-zoom, .pane-more, .pane-close) {
-    flex-shrink: 0;
-  }
+  .pane-head > :is(.ui-ctl, .pane-more, .pane-close) { flex-shrink: 0; }
   .pane-body {
     flex: 1;
     min-height: 0;
@@ -1016,10 +1016,10 @@
      Container queries on the PANE (`container: pane`). Tiers, widest first —
      keep in step with PANE_TIER_MIN in lib/paneHeader.ts, whose script twin
      adds the hidden controls back into ⋯:
-       full    ≥720  word · title · folder · Terminal|Chat · ⋯
+       full    ≥720  title · workspace · folder · word · Terminal|Chat · ⋯ · End
        compact 420–719  the same, chip labels shortened
-       minimal 200–419  word · title · ⋯   (folder, view, zoom, ✕ → ⋯)
-       micro   <200     word · title · ⋯   (tighter padding; the workspace in the title's tooltip)
+       minimal 200–419  title · workspace · word · ⋯ · End from 320 (the rest → ⋯)
+       micro   <200     title · word · ⋯   (tighter padding; the workspace in the title's tooltip)
      The word, the title and ⋯ never go. */
   @container pane (width < 720px) {
     .pane-head .head-lbl {
@@ -1037,7 +1037,6 @@
     .pane-head .handover-crumb,
     .pane-head .handover-pending,
     .pane-head .ui-ctl,
-    .pane-head .pane-zoom,
     .pane-head .pane-close {
       display: none;
     }

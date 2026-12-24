@@ -45,6 +45,20 @@ test('a project draft remembers its own Plan choice through project and mode cha
   assert.equal(getTransientComposerMode('a'), undefined);
 });
 
+test('text typed before the default folder settled stays; a picked folder or another workspace shows its own draft', () => {
+  const { state } = stage();
+  state.hydrateDraft('a', 'w1');
+  state.hydrateDraft('b', 'w1');
+  assert.equal(state.prompt, 'review this');
+  assert.equal(getTransientComposerDraft('a') ?? '', '');
+  state.hydrateDraft('c', null);
+  assert.equal(state.prompt, '');
+  state.hydrateDraft('b', 'w1');
+  assert.equal(state.prompt, 'review this');
+  state.hydrateDraft('d', 'w2');
+  assert.equal(state.prompt, '');
+});
+
 test('a slow file read follows its original draft across project switches', async () => {
   const { state } = stage();
   const gate = deferred<ArrayBuffer>();

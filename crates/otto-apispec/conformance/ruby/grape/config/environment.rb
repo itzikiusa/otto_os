@@ -1,0 +1,13 @@
+require 'grape'
+require 'grape-entity'
+
+require_relative '../app/auth'
+require_relative '../app/entities'
+require_relative '../app/api/fish'
+require_relative '../app/api/notes'
+require_relative '../app/api/clubs'
+require_relative '../app/api/staff'
+require_relative '../app/api/patterns'
+require_relative '../app/api/versions'
+require_relative '../app/api/gates'
+require_relative '../app/api/root'

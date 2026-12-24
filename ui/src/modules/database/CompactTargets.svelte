@@ -84,7 +84,8 @@
     font: inherit; color: inherit; background: none; border: 0; text-align: start;
     min-height: 44px; min-width: 44px; cursor: pointer;
   }
-  button:hover, button.active { background: var(--accent-soft); }
+  button:hover { background: var(--hover); }
+  button.active { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .library { padding-inline: var(--sp-2); color: var(--accent-text); font-size: var(--fs-s); }
   .more { display: grid; place-items: center; }
   .picker { flex: 1; min-width: 0; }

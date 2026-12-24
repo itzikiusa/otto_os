@@ -509,7 +509,7 @@
     color: var(--text-dim); font: inherit; font-size: var(--fs-xs); font-weight: 500; cursor: pointer;
   }
   .rmm-pill:hover { color: var(--text); background: var(--hover); }
-  .rmm-pill.on { background: var(--accent-soft); color: var(--accent-text); }
+  .rmm-pill.on { background: var(--sel-fill); color: var(--text); box-shadow: var(--sel-edge); }
   .rmm-hint {
     font-size: var(--fs-xs); color: var(--text-dim);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -528,7 +528,7 @@
     display: flex; align-items: center; gap: 4px; min-inline-size: 0;
     padding-inline-end: 4px; border-radius: var(--radius-s);
   }
-  .rmm-item.active { background: var(--accent-soft); }
+  .rmm-item.active { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .rmm-row {
     flex: 1; display: flex; align-items: center; gap: 6px; min-inline-size: 0;
     padding: 4px 8px; border: 0; border-radius: var(--radius-s); background: transparent;

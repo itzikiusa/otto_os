@@ -1,0 +1,2839 @@
+{
+ "framework": "Django Ninja",
+ "version": "1.8.0",
+ "how_obtained": "the OpenAPI documents of the running APIs (get_openapi_schema()) plus the URL patterns of the project; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/api/agent",
+   "parameters": [
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": true,
+     "schema": {
+      "title": "X-Trace-Id",
+      "type": "string"
+     }
+    },
+    {
+     "name": "theme",
+     "in": "cookie",
+     "required": false,
+     "schema": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Theme"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "agent",
+   "summary": "Agent",
+   "raw_path": "/api/agent",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     },
+     {
+      "name": "theme",
+      "in": "cookie"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "trace": {
+         "type": "string"
+        },
+        "theme": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/bands/",
+   "parameters": [
+    {
+     "name": "genre",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Genre"
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "default": 1,
+      "minimum": 1,
+      "title": "Page",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "page_size",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "anyOf": [
+       {
+        "minimum": 1,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Page Size"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/PagedBandOut"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "bands_api_list_bands",
+   "tags": [
+    "bands"
+   ],
+   "summary": "List Bands",
+   "raw_path": "/api/bands/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "items": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "id": {
+            "type": "integer"
+           },
+           "name": {
+            "type": "string"
+           },
+           "genre": {
+            "type": "string"
+           },
+           "members": {
+            "type": "integer"
+           },
+           "active": {
+            "type": "boolean"
+           }
+          }
+         }
+        },
+        "count": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/bands/",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/BandIn"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/BandOut"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "AuthBearer": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "bands_api_create_band",
+   "tags": [
+    "bands"
+   ],
+   "summary": "Create Band",
+   "raw_path": "/api/bands/",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "genre": {
+         "type": "string"
+        },
+        "members": {
+         "type": "integer"
+        },
+        "active": {
+         "type": "boolean"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/bands/{band_id}",
+   "parameters": [
+    {
+     "name": "band_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Band Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "AuthBearer": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "bands_api_delete_band",
+   "tags": [
+    "bands"
+   ],
+   "summary": "Delete Band",
+   "raw_path": "/api/bands/<band_id>",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/bands/{band_id}",
+   "parameters": [
+    {
+     "name": "band_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Band Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/BandOut"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "bands_api_get_band",
+   "tags": [
+    "bands"
+   ],
+   "summary": "Get Band",
+   "raw_path": "/api/bands/<band_id>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "genre": {
+         "type": "string"
+        },
+        "members": {
+         "type": "integer"
+        },
+        "active": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/bands/{band_id}",
+   "parameters": [
+    {
+     "name": "band_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Band Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/BandPatch"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/BandOut"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "AuthBearer": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "bands_api_change_band",
+   "tags": [
+    "bands"
+   ],
+   "summary": "Change Band",
+   "raw_path": "/api/bands/<band_id>",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "genre": {
+         "type": "string"
+        },
+        "members": {
+         "type": "integer"
+        },
+        "active": {
+         "type": "boolean"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/bands/{band_id}/contact",
+   "parameters": [
+    {
+     "name": "band_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Band Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "title": "FormParams",
+      "type": "object",
+      "properties": {
+       "title": {
+        "title": "Title",
+        "type": "string"
+       },
+       "seconds": {
+        "anyOf": [
+         {
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Seconds"
+       },
+       "count": {
+        "default": 1,
+        "title": "Count",
+        "type": "integer"
+       }
+      },
+      "required": [
+       "title"
+      ]
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "bands_api_contact",
+   "tags": [
+    "bands"
+   ],
+   "summary": "Contact",
+   "raw_path": "/api/bands/<band_id>/contact",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "count": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "422": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "type": {
+            "type": "string"
+           },
+           "loc": {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           "msg": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/bands/{band_id}/photo",
+   "parameters": [
+    {
+     "name": "band_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Band Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "properties": {
+       "photo": {
+        "format": "binary",
+        "title": "Photo",
+        "type": "string"
+       },
+       "more": {
+        "items": {
+         "format": "binary",
+         "type": "string"
+        },
+        "title": "More",
+        "type": "array"
+       },
+       "caption": {
+        "title": "Caption",
+        "type": "string"
+       }
+      },
+      "required": [
+       "photo",
+       "caption"
+      ],
+      "title": "MultiPartBodyParams",
+      "type": "object"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "bands_api_add_photo",
+   "tags": [
+    "bands"
+   ],
+   "summary": "Add Photo",
+   "raw_path": "/api/bands/<band_id>/photo",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "caption": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "422": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "type": {
+            "type": "string"
+           },
+           "loc": {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           "msg": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/bands/{band_id}/setlist",
+   "parameters": [
+    {
+     "name": "band_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Band Id",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "limit",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "default": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "offset",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/PagedTrack"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "bands_api_list_tracks",
+   "tags": [
+    "bands"
+   ],
+   "summary": "List Tracks",
+   "raw_path": "/api/bands/<band_id>/setlist",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "items": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "title": {
+            "type": "string"
+           },
+           "seconds": {
+            "nullable": true
+           }
+          }
+         }
+        },
+        "count": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/bands/{band_id}/setlist/top",
+   "parameters": [
+    {
+     "name": "band_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Band Id",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "limit",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "default": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "offset",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/PagedTrack"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "bands_api_top_tracks",
+   "tags": [
+    "bands"
+   ],
+   "summary": "Top Tracks",
+   "raw_path": "/api/bands/<band_id>/setlist/top",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "items": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "title": {
+            "type": "string"
+           },
+           "seconds": {
+            "nullable": true
+           }
+          }
+         }
+        },
+        "count": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/bands/{band_id}/tracks",
+   "parameters": [
+    {
+     "name": "band_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Band Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "items": {
+       "$ref": "#/components/schemas/Track"
+      },
+      "title": "Tracks",
+      "type": "array"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "bands_api_set_tracks",
+   "tags": [
+    "bands"
+   ],
+   "summary": "Set Tracks",
+   "raw_path": "/api/bands/<band_id>/tracks",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "count": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/documents/{value}",
+   "parameters": [
+    {
+     "name": "value",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Value",
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_api_document",
+   "summary": "Document",
+   "raw_path": "/api/documents/<path:value>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "value": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/export",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/jsonl": {
+      "$ref": "#/components/schemas/Progress"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_api_export",
+   "summary": "Export",
+   "raw_path": "/api/export",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/jsonl",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/jsonl": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/fees",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/FeeIn"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/FeeOut"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "bands_fees_set_fee",
+   "tags": [
+    "fees"
+   ],
+   "summary": "Set Fee",
+   "raw_path": "/api/fees",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "fee": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/fees/{band_id}",
+   "parameters": [
+    {
+     "name": "band_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Band Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/FeeOut"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "bands_fees_get_fee",
+   "tags": [
+    "fees"
+   ],
+   "summary": "Get Fee",
+   "raw_path": "/api/fees/<band_id>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "fee": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/login",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Login"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Token"
+     }
+    },
+    "401": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "416": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "418": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "451": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "425": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "429": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "400": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "402": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "403": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "405": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "406": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "407": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "408": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "409": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "410": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "411": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    },
+    "412": {
+     "application/json": {
+      "$ref": "#/components/schemas/Message"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_api_login",
+   "tags": [
+    "login"
+   ],
+   "summary": "Login",
+   "raw_path": "/api/login",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "token": {
+         "type": "string"
+        },
+        "minutes": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/old-path",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "302": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_api_moved",
+   "summary": "Moved",
+   "deprecated": true,
+   "raw_path": "/api/old-path",
+   "status_without_login": 302,
+   "status_with_login": 302,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "302": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/ping",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_api_ping",
+   "summary": "Ping",
+   "raw_path": "/api/ping",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/plain",
+   "raw_path": "/api/plain",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/progress",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/event-stream": {
+      "type": "object",
+      "properties": {
+       "data": {
+        "$ref": "#/components/schemas/Progress"
+       }
+      },
+      "description": "SSE event with JSON data payload"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_api_progress",
+   "summary": "Progress",
+   "raw_path": "/api/progress",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/event-stream",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/event-stream": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/search",
+   "parameters": [
+    {
+     "name": "limit",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "default": 100,
+      "title": "Limit",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "genre",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Genre"
+     }
+    },
+    {
+     "name": "tags",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "default": [],
+      "items": {
+       "type": "string"
+      },
+      "title": "Tags",
+      "type": "array"
+     }
+    },
+    {
+     "name": "q",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "title": "Q",
+      "type": "string"
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "default": 1,
+      "title": "Page",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_api_search",
+   "summary": "Search",
+   "raw_path": "/api/search",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "q",
+      "in": "query"
+     },
+     {
+      "name": "limit",
+      "in": "query"
+     },
+     {
+      "name": "genre",
+      "in": "query"
+     },
+     {
+      "name": "page",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "page": {
+         "type": "integer"
+        },
+        "limit": {
+         "type": "integer"
+        },
+        "genre": {
+         "type": "string"
+        },
+        "tags": {
+         "type": "array",
+         "items": {}
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/slots/{slot}/{guest}",
+   "parameters": [
+    {
+     "name": "slot",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Slot",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "guest",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Guest",
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_api_slot",
+   "summary": "Slot",
+   "raw_path": "/api/slots/<int:slot>/<uuidstr:guest>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "slot": {
+         "type": "integer"
+        },
+        "guest": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/stages/{stage_id}",
+   "parameters": [
+    {
+     "name": "stage_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Stage Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "AuthBearer": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "summary": "Stage",
+   "raw_path": "/api/stages/<stage_id>",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "stage": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/stages/{stage_id}/rows/{row}",
+   "parameters": [
+    {
+     "name": "stage_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Stage Id",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "row",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Row",
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "AuthBearer": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "summary": "Row",
+   "raw_path": "/api/stages/<stage_id>/rows/<row>",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "stage": {
+         "type": "integer"
+        },
+        "row": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/tasks",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_api_tasks_meta",
+   "summary": "Tasks Meta",
+   "raw_path": "/api/tasks",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/tasks/{task_id}",
+   "parameters": [
+    {
+     "name": "task_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Task Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "summary": "Upsert Task",
+   "raw_path": "/api/tasks/<task_id>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "task_id": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/tasks/{task_id}",
+   "parameters": [
+    {
+     "name": "task_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Task Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "summary": "Upsert Task",
+   "raw_path": "/api/tasks/<task_id>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "task_id": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/two-keys",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "QueryKey": {
+       "type": "apiKey",
+       "in": "query",
+       "name": "api_key"
+      }
+     },
+     {
+      "HeaderKey": {
+       "type": "apiKey",
+       "in": "header",
+       "name": "X-Api-Key"
+      }
+     }
+    ]
+   },
+   "operationId": "festival_api_two_keys",
+   "summary": "Two Keys",
+   "raw_path": "/api/two-keys",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "auth": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/stages/{stage_id}",
+   "parameters": [
+    {
+     "name": "stage_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Stage Id",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "v2"
+   ],
+   "summary": "Stage",
+   "raw_path": "/api/v2/stages/<stage_id>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "stage": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/stages/{stage_id}/rows/{row}",
+   "parameters": [
+    {
+     "name": "stage_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Stage Id",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "row",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Row",
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "v2"
+   ],
+   "summary": "Row",
+   "raw_path": "/api/v2/stages/<stage_id>/rows/<row>",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "stage": {
+         "type": "integer"
+        },
+        "row": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/internal/cache/{region}",
+   "parameters": [
+    {
+     "name": "region",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "title": "Region",
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "HeaderKey": {
+       "type": "apiKey",
+       "in": "header",
+       "name": "X-Api-Key"
+      }
+     }
+    ]
+   },
+   "operationId": "festival_internal_drop_cache",
+   "summary": "Drop Cache",
+   "raw_path": "/internal/cache/<region>",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/internal/l1/add",
+   "parameters": [
+    {
+     "name": "a",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "title": "A",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "b",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "title": "B",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "HeaderKey": {
+       "type": "apiKey",
+       "in": "header",
+       "name": "X-Api-Key"
+      }
+     }
+    ]
+   },
+   "operationId": "festival_internal_add_first",
+   "summary": "Add First",
+   "raw_path": "/internal/l1/add",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "a",
+      "in": "query"
+     },
+     {
+      "name": "b",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "result": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/internal/l1/l2/add",
+   "parameters": [
+    {
+     "name": "a",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "title": "A",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "b",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "title": "B",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "HeaderKey": {
+       "type": "apiKey",
+       "in": "header",
+       "name": "X-Api-Key"
+      }
+     }
+    ]
+   },
+   "operationId": "festival_internal_add_second",
+   "tags": [
+    "second"
+   ],
+   "summary": "Add Second",
+   "raw_path": "/internal/l1/l2/add",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "a",
+      "in": "query"
+     },
+     {
+      "name": "b",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "result": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/internal/l1/l2/l3/add",
+   "parameters": [
+    {
+     "name": "a",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "title": "A",
+      "type": "integer"
+     }
+    },
+    {
+     "name": "b",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "title": "B",
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "HeaderKey": {
+       "type": "apiKey",
+       "in": "header",
+       "name": "X-Api-Key"
+      }
+     }
+    ]
+   },
+   "operationId": "festival_internal_add_third",
+   "tags": [
+    "second"
+   ],
+   "summary": "Add Third",
+   "raw_path": "/internal/l1/l2/l3/add",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "a",
+      "in": "query"
+     },
+     {
+      "name": "b",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "result": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/internal/open",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "festival_internal_open_to_all",
+   "summary": "Open To All",
+   "raw_path": "/internal/open",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "ok": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "file": "festival/urls.py",
+   "line": 11
+  }
+ ],
+ "implicit": [
+  {
+   "method": "ANY",
+   "path": "/api/",
+   "raw_path": "/api/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/docs",
+   "raw_path": "/api/docs",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 500,
+   "status_with_login": 500,
+   "content_type": "text/html",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/openapi.json",
+   "raw_path": "/api/openapi.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/tasks",
+   "raw_path": "/api/tasks",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/internal/",
+   "raw_path": "/internal/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/internal/openapi.json",
+   "raw_path": "/internal/openapi.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "components": {
+  "Token": {
+   "properties": {
+    "token": {
+     "title": "Token",
+     "type": "string"
+    },
+    "minutes": {
+     "default": 30,
+     "title": "Minutes",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "token"
+   ],
+   "title": "Token",
+   "type": "object"
+  },
+  "Message": {
+   "properties": {
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "message"
+   ],
+   "title": "Message",
+   "type": "object"
+  },
+  "Login": {
+   "properties": {
+    "username": {
+     "title": "Username",
+     "type": "string"
+    },
+    "password": {
+     "title": "Password",
+     "type": "string"
+    }
+   },
+   "required": [
+    "username",
+    "password"
+   ],
+   "title": "Login",
+   "type": "object"
+  },
+  "Filters": {
+   "properties": {
+    "limit": {
+     "default": 100,
+     "title": "Limit",
+     "type": "integer"
+    },
+    "genre": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Genre"
+    },
+    "tags": {
+     "default": [],
+     "items": {
+      "type": "string"
+     },
+     "title": "Tags",
+     "type": "array"
+    }
+   },
+   "title": "Filters",
+   "type": "object"
+  },
+  "Progress": {
+   "properties": {
+    "step": {
+     "title": "Step",
+     "type": "integer"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "step",
+    "message"
+   ],
+   "title": "Progress",
+   "type": "object"
+  },
+  "Input": {
+   "properties": {
+    "limit": {
+     "default": 100,
+     "minimum": 1,
+     "title": "Limit",
+     "type": "integer"
+    },
+    "offset": {
+     "default": 0,
+     "minimum": 0,
+     "title": "Offset",
+     "type": "integer"
+    }
+   },
+   "title": "Input",
+   "type": "object"
+  },
+  "BandOut": {
+   "properties": {
+    "id": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "ID"
+    },
+    "name": {
+     "maxLength": 80,
+     "title": "Name",
+     "type": "string"
+    },
+    "genre": {
+     "anyOf": [
+      {
+       "maxLength": 20,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Genre"
+    },
+    "members": {
+     "default": 1,
+     "title": "Members",
+     "type": "integer"
+    },
+    "active": {
+     "default": true,
+     "title": "Active",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "title": "BandOut",
+   "type": "object"
+  },
+  "PagedBandOut": {
+   "properties": {
+    "items": {
+     "items": {
+      "$ref": "#/components/schemas/BandOut"
+     },
+     "title": "Items",
+     "type": "array"
+    },
+    "count": {
+     "title": "Count",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "items",
+    "count"
+   ],
+   "title": "PagedBandOut",
+   "type": "object"
+  },
+  "BandIn": {
+   "properties": {
+    "name": {
+     "minLength": 1,
+     "title": "Name",
+     "type": "string"
+    },
+    "mood": {
+     "allOf": [
+      {
+       "$ref": "#/components/schemas/Mood"
+      }
+     ],
+     "default": "loud"
+    },
+    "founded": {
+     "anyOf": [
+      {
+       "format": "date",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Founded"
+    },
+    "label": {
+     "anyOf": [
+      {
+       "format": "uuid",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Label"
+    },
+    "tracks": {
+     "default": [],
+     "items": {
+      "$ref": "#/components/schemas/Track"
+     },
+     "title": "Tracks",
+     "type": "array"
+    },
+    "starRating": {
+     "default": 0,
+     "title": "Starrating",
+     "type": "number"
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "title": "BandIn",
+   "type": "object"
+  },
+  "Mood": {
+   "enum": [
+    "loud",
+    "calm"
+   ],
+   "title": "Mood",
+   "type": "string"
+  },
+  "Track": {
+   "properties": {
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "seconds": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Seconds"
+    }
+   },
+   "required": [
+    "title"
+   ],
+   "title": "Track",
+   "type": "object"
+  },
+  "BandPatch": {
+   "properties": {
+    "name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Name"
+    },
+    "members": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Members"
+    }
+   },
+   "title": "BandPatch",
+   "type": "object"
+  },
+  "PagedTrack": {
+   "properties": {
+    "items": {
+     "items": {
+      "$ref": "#/components/schemas/Track"
+     },
+     "title": "Items",
+     "type": "array"
+    },
+    "count": {
+     "title": "Count",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "items",
+    "count"
+   ],
+   "title": "PagedTrack",
+   "type": "object"
+  },
+  "FeeOut": {
+   "properties": {
+    "id": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "ID"
+    },
+    "name": {
+     "maxLength": 80,
+     "title": "Name",
+     "type": "string"
+    },
+    "fee": {
+     "title": "Fee",
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "fee"
+   ],
+   "title": "FeeOut",
+   "type": "object"
+  },
+  "FeeIn": {
+   "properties": {
+    "name": {
+     "maxLength": 80,
+     "title": "Name",
+     "type": "string"
+    },
+    "genre": {
+     "anyOf": [
+      {
+       "maxLength": 20,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Genre"
+    },
+    "members": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": 1,
+     "title": "Members"
+    },
+    "fee": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "string"
+      }
+     ],
+     "title": "Fee"
+    },
+    "founded": {
+     "anyOf": [
+      {
+       "format": "date",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Founded"
+    },
+    "currency": {
+     "default": "EUR",
+     "title": "Currency",
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "fee"
+   ],
+   "title": "FeeIn",
+   "type": "object"
+  },
+  "Place": {
+   "properties": {
+    "stage_id": {
+     "title": "Stage Id",
+     "type": "integer"
+    },
+    "row": {
+     "title": "Row",
+     "type": "string"
+    }
+   },
+   "required": [
+    "stage_id",
+    "row"
+   ],
+   "title": "Place",
+   "type": "object"
+  },
+  "TicketSold": {
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "integer"
+    },
+    "price": {
+     "title": "Price",
+     "type": "number"
+    }
+   },
+   "required": [
+    "id",
+    "price"
+   ],
+   "title": "TicketSold",
+   "type": "object"
+  }
+ }
+}

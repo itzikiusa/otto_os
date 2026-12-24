@@ -71,6 +71,22 @@ test('a re-fetch while the discard confirm is open discards nothing', async () =
   assert.equal(f.posts.length, 0, 'nothing may be sent — least of all a whole-hunk discard');
 });
 
+test('a file shown without a fingerprint is never written to: no question, nothing sent', async () => {
+  for (const op of ['discard', 'stage', 'unstage']) {
+    const f = hunkFixture();
+    const told: string[] = [];
+    let asked = 0;
+    f.state.toasts = { info: (t: string) => told.push(t), error() {} };
+    f.state.confirmer = { ask: async () => (asked++, true) };
+    const s = componentFunctions(git('DiffViewer.svelte'), ['applyHunk'], f.state);
+    await s.applyHunk({ path: 'a.ts' }, 0, { header: '@@' }, op);
+    assert.equal(f.posts.length, 0, op);
+    assert.equal(asked, 0, op);
+    assert.deepEqual(told, ['Refresh this diff first'], op);
+    assert.equal(s.applying, false, op);
+  }
+});
+
 test('a shift-click range picks changed lines only (S15-20)', () => {
   const lines = [{ origin: 'del' }, { origin: 'context' }, { origin: 'context' }, { origin: 'add' }];
   const s = componentFunctions(git('DiffViewer.svelte'), ['selectLine'], {

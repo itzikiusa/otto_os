@@ -1,0 +1,52 @@
+{
+ "GET /api/shows": {
+  "query": {
+   "limit": 1,
+   "tag": "news"
+  }
+ },
+ "POST /api/shows": {
+  "json": {
+   "title": "Night",
+   "minutes": 3.5,
+   "kind": "music"
+  }
+ },
+ "PATCH /api/shows/{id}": {
+  "json": {
+   "title": "Night"
+  }
+ },
+ "PUT /api/shows/{id}/cover": {
+  "files": {
+   "cover": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "GET /api/admin/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "POST /orders": {
+  "form": {
+   "guest": "Kim"
+  },
+  "untyped": [
+   "guest"
+  ]
+ },
+ "POST /api/requests": {
+  "query": {
+   "show": 1
+  },
+  "json": {
+   "song": "Blue"
+  }
+ }
+}

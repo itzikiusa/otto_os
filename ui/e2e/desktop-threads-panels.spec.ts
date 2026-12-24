@@ -49,7 +49,8 @@ test('Changes follows split focus and never asks the second checkout for the fir
     });
   }
   await page.goto('/#/threads/notes-alpha');
-  const summary = page.getByTestId('threads-inspector').getByTestId('details-summary');
+  // The header says the focused pane's branch; on a phone the panel's foot does.
+  const summary = page.getByTestId('threads-header-branch').or(page.getByTestId('threads-inspector').getByTestId('details-branch'));
   const tab = page.getByTestId('inspector-changes-tab');
   await expect(summary).toContainText('feature/alpha', { timeout: 20_000 });
   await tab.getByTestId('changes-scope-commits').click();
@@ -249,7 +250,7 @@ test('Changes follows edits in a nested checkout and preserves the lines being r
     await page.goto('/#/threads/' + session);
     const changes = page.getByTestId('inspector-changes-tab');
     await expect(changes).toContainText('First revision', { timeout: 10_000 });
-    await expect(page.getByTestId('details-summary')).toContainText('nested-branch');
+    await expect(page.getByTestId('threads-header-branch')).toContainText('nested-branch');
     edit('Second revision');
     await expect(changes).toContainText('Second revision', { timeout: 7000 });
     await changes.getByRole('button', { name: 'Note on feature.txt new line 1' }).click();

@@ -261,7 +261,9 @@ test('API tab (narrow): full URL preview, params rows keep × on the row, light 
   }
   // Untick the last one: it drops out of the URL.
   await panel.getByRole('checkbox', { name: 'Send q' }).uncheck();
+  await panel.locator('summary', { hasText: 'Full URL' }).click();
   const full = panel.getByTestId('api-full-url');
+  await expect(full).toBeVisible();
   await expect(full).toHaveText('https://api.example.invalid/games/attribute/get/1.0/list?type=FEATURE&page=0&size=100&sort=name&order=asc');
   await panel.getByRole('checkbox', { name: 'Send q' }).check();
   await expect(full).toHaveText(/&order=asc&q=a\+b%26c$/);

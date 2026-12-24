@@ -8,13 +8,13 @@ summary: Run Claude Code, Codex, Antigravity and other agents as conversations i
 
 ## What it's for
 
-Threads (Experimental) is a conversation-first workspace for coding agents. It sits beside the terminal-first **Agents** page: the same agents, read as chats, sorted like an inbox, with the thread's folder, branch, changes and subagents one glance away.
+Threads (Experimental) is a conversation-first workspace for coding agents. It sits beside the terminal-first **Agents** page: the same agents, read as chats, in one list by workspace, with the thread's folder, branch, changes and subagents one glance away.
 
 ## What changed in this release
 
-- The sidebar is an **inbox**: each row says what it waits on in a word, and a thread waiting for your approval never hides under **Working**.
+- The list is the same as in Agents: threads sit under their workspace and **keep their place**. Only the icon and the line under the title change when an agent starts, stops or asks.
 - One set of words everywhere: subagents are **Working · Needs you · Done · Failed · Stopped**, compared models are "**2 compared**", approvals are **Allow once · Always allow · Deny · Always deny**.
-- A **Thread details** card with the one git step that comes next (hidden when there is nothing to do).
+- **One side panel** with Changes, Files, Browser and More, and the folder, context and subagents at its foot. The next git step is in the header.
 - A calmer composer, a **context meter**, **Resume at reset**, ready-to-work worktrees, **review notes** and a **minimap**.
 - An MCP tool that needs your approval waits for your answer instead of failing.
 
@@ -29,10 +29,11 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 ## Everything it can do
 
 **Inbox**
-- **An inbox**: one list across projects. Threads that need you come first, then failed ones, then finished ones you have not opened (**Done**), then the most recent.
-- **Each row says it in a word**: **Approval**, **Question**, **Failed**, **Done** or **Working 18s**, beside the project. Under the title: the branch (or the folder) and the agent.
-- A thread with anything waiting on you — its agent's approval, an MCP server's question or a subagent's approval — reads **Approval** or **Question** and moves out of **Working** straight away.
-- **Pinned** keeps key threads on top. **Working** holds threads that are busy and not waiting on you, also when only the background agents they started are still running. **History** keeps threads you moved there and closed ones.
+- **One list**, by workspace, newest first. Rows never move by themselves. Press **needs you** or **working** above the list to see only those threads, and again to see all.
+- **Each row says it in a word**: **Needs you**, **Working**, **Failed**, **Done** or **Idle**, under the title, and then what it is about: "Needs you: wants to run make", "Working: editing files, 4 min", "Idle: finished 2 min ago". A bell marks a thread that waits for you.
+- A thread with anything waiting on you — its agent's approval, an MCP server's question or a subagent's approval — reads **Needs you** and counts under **needs you** straight away.
+- **Pinned** keeps key threads on top. A thread stays **Working** while the background agents it started are still running. **History** keeps threads you moved there, also while they work, and closed ones.
+- The **filter menu** beside the search also has **Select threads**, **Add project…**, **Pull requests**, **Threads settings…**, **Usage…**, refresh and **Hide Threads**. On a phone they are in ⋯.
 - **Group by project** (the filter menu) shows a folder per project instead. Otto remembers it on this device.
 - **Undo**: pinning, moving to History and dismissing a side chat happen at once. The notice offers **Undo** for 5 seconds, or press **⌘Z** outside a text field.
 - **Usage meter**: the footer shows how much of the focused agent's tightest plan limit is used (for example **5h 62%**). It turns amber at 80 % and red at 95 %. Hover it to see every limit and when it resets; click it to open Usage.
@@ -40,15 +41,15 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 - Subagents fold under their thread ("2 subagents", or "2 compared" for compared models); when one needs you, the thread's word becomes **Needs you**.
 
 **Thread**
-- The top bar: the thread list, the project and title (double-click or `F2` renames), the right panel and ⋯ (rename, pin, search, **Send to another thread…**, Continue on phone, Move to History, close, **View**).
+- The top bar: the thread list, the title (double-click or `F2` renames) with its folder and branch, the next git step, the side panel and ⋯ (rename, pin, search, **Send to another thread…**, Continue on phone, Move to History, end, **View**).
 - Full GitHub-flavored Markdown, syntax-highlighted code blocks, inline workspace/local image thumbnails with zoomable lightbox, and expandable **Thinking** blocks (including full reasoning prose on Antigravity sessions).
-- One centred reading column: your message on the right, the agent's answer as prose. A finished turn's steps fold into one line ("Worked for 2m 13s · ran 4 commands"); failures, approvals and questions never fold.
+- One centred reading column: your message on the right, the agent's answer as prose. A finished turn's steps fold into one line ("Worked for 2 min 13 s · ran 4 commands"); failures, approvals and questions never fold.
 - A turn that changed files ends with a card: "3 changed files +6 −2". Open it for the file list with each file's +/−; **Open diff** (or a file) opens the **Changes** panel on that file.
 - Select text in an answer and **Quote** adds it to your message. `⌘F` finds in the whole thread.
 - **Minimap**: a long thread (6+ of your messages) has a rail of ticks at the column's edge, one per message you sent. Click to jump, `⌥↑` / `⌥↓` to step; on a phone, ⋯ › **Jump to…**.
 - The toolbar ⋯ › **View** › **Tool calls**: *show all* (default), *hide successful* or *hide all*. Failures, approvals, questions and replies always show.
 - **Split** and **Grid** show 2–4 threads with a strip of their states and **Message every pane…**.
-- The optional **Terminal** drawer gives raw PTY access; select text in it and **Add to chat** attaches it to your message (nothing is sent).
+- **⋯ › Terminal** opens a shell under the conversation: **This thread** has its own, **Folder** is shared by the folder's threads. Select text in it and **Add to chat** attaches it to your message (nothing is sent).
 
 **Composer**
 - **The composer**: **+** attaches a file, mentions a file or agent, turns on **Plan mode** or changes the thread's access; the one button says what it will do: **Send**, **Stop** while the agent works, or **Queue** / **Steer** when you type while it works (**↵** the default, **⌘↵** the other; set in ⋯ › **View**).
@@ -74,11 +75,12 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 - A question form has its options, **Other** for your own words, **Send answer** and **Skip question**.
 - An agent that needs a token asks for it privately: the value goes only to that tool call and is masked everywhere after.
 
-**Details card and git**
-- One card holds the thread's facts: its folder (**Open in ▾**: Files, Git, a terminal, copy path, project scripts), its branch, the one git step that comes next (**Commit**, **Push**, **Create PR** or **PR #N**; hidden when there is nothing to do), **Changes +N −M**, and its **Subagents** — running ones with their status, time and **Stop**, earlier ones under **Previous**, and the thread it works under when it is a subagent itself.
-- On a wide window it floats at the top right beside the conversation (which moves over, so nothing is covered). Otherwise it is at the top of the right panel; on a phone, tap the right-panel button. Hide the floating card with its **×**; ⋯ › **View** › **Thread details** brings it back.
-- **Ready-to-work worktrees**: a `.worktreeinclude` in the repo root lists files to copy into each new worktree (`.env`) and, after a `[clone]` line, folders to clone instantly (`node_modules/`). **Worktree setup** (details card › Open in) runs a command such as `npm ci` first; **Retry** or **Start without setup** if it fails.
-- The right panel also has **Files**, **Changes** (working tree, or the commits a push would send), **Pull request** (review conversations, **Add to chat**), **Side chat** (ask about the thread without interrupting it), **Background tasks** and, once the thread queries a database, **Connections**.
+**Side panel and git**
+- The header has the one git step that comes next (**Commit…**, **Push**, **Create PR** or **PR #N**; hidden when there is nothing to do).
+- The foot of the side panel holds the thread's facts: its folder (**Open in ▾**: Files, Git, a terminal, copy path, project scripts), its context and its **Subagents** — running ones with their status, time and **Stop**, earlier ones under **Previous**, and the thread it works under when it is a subagent itself.
+- ⋯ › **View** › **Thread details** folds those rows away and brings them back. On a phone, tap the side panel button.
+- **Ready-to-work worktrees**: a `.worktreeinclude` in the repo root lists files to copy into each new worktree (`.env`) and, after a `[clone]` line, folders to clone instantly (`node_modules/`). **Worktree setup** (side panel › Folder › Open in) runs a command such as `npm ci` first; **Retry** or **Start without setup** if it fails.
+- The side panel's tabs are **Changes** (not committed yet, or the commits a push would send), **Files**, **Browser** and **More**: **Side chat** (ask about the thread without interrupting it), **Pull request** (review conversations, **Add to chat**), **Background tasks**, **Flow Monitor**, **Connections** once the thread queries a database, and **MCP servers**.
 
 **Review notes**
 - In **Changes**, click a line number (⇧-click for a range) to write a note. **Send to agent** puts every note into your message as one item; a note whose lines the agent changed reads **Outdated**.
@@ -92,10 +94,10 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 
 **Phone**
 - One header row: the thread list, the title, the right panel and ⋯. The composer stays above the on-screen keyboard and folds what you don't need while you type.
-- Code blocks wrap; the details card and the right panel open from the right-panel button; long-press a row for its actions.
+- Code blocks wrap; the thread's details are in the side panel, behind its button; long-press a row for its actions.
 
 **Settings**
-- **Settings › Threads** holds this device's Threads choices (Queue / Steer, tool calls, where a subagent opens, sidebar grouping, the details card). The toolbar ⋯ › **View** switches the same choices.
+- **Settings › Threads** holds this device's Threads choices (Queue / Steer, tool calls, where a subagent opens, list grouping, the thread's details). The toolbar ⋯ › **View** switches the same choices.
 
 ## Keyboard shortcuts
 

@@ -631,6 +631,7 @@ async fn summary_and_report_query_budget() {
             ReportOptions {
                 sessions_limit: 100,
                 daily_models: false,
+                ..Default::default()
             },
         )
         .await
@@ -820,6 +821,7 @@ async fn summary_counts_every_session_and_all_contains_otto() {
                 ReportOptions {
                     sessions_limit: 10,
                     daily_models: false,
+                    ..Default::default()
                 },
                 history,
                 30,
@@ -1579,5 +1581,36 @@ async fn feature_rollup_reuses_only_owned_totals_among_50k_active_sessions() {
             "grouped and scoped scans only"
         );
     }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_picked_day_reads_only_that_day() {
+    if ClickHouse::locate(None).is_none() {
+        eprintln!("SKIP: no clickhouse binary found");
+        return;
+    }
+    let _serial = serial().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = UsageEngine::start(test_config(), tmp.path().to_path_buf()).await;
+    assert!(engine.wait_ready(Duration::from_secs(30)).await);
+    engine.exec_sql("INSERT INTO usage_events (ts,workspace_id,session_id,provider,model,kind,input_tokens,output_tokens,cost_usd,duration_ms)
+        SELECT toDateTime64(today() - 3, 3) + INTERVAL 12 HOUR, 'w', 'old', 'codex','m','completion', 40, 2, 0, 0
+        UNION ALL SELECT now64(3), 'w', 'new', 'claude','m','completion', 10, 1, 0, 0").await.unwrap();
+    engine.refresh_rollup().await.unwrap();
+    let (window, _) = engine
+        .summary_in(30, None, true, UsageScope::All)
+        .await
+        .unwrap();
+    assert_eq!((window.total_tokens, window.daily.len()), (53, 2));
+    // The day's name comes from the window's own rows, as in the chart.
+    let day = window.daily[0].day.parse().unwrap();
+    let (one, totals) = engine
+        .summary_in(30, Some(day), true, UsageScope::All)
+        .await
+        .unwrap();
+    assert_eq!((one.days, one.total_tokens, one.session_count), (1, 42, 1));
+    assert_eq!(one.providers[0].provider, "codex");
+    assert_eq!(totals[0].session_id, "old");
     engine.shutdown().await;
 }

@@ -20,11 +20,21 @@ async function terminalOutput(page: Page, text: string) {
   });
 }
 
-async function fixture(page: Page, text: string) {
+type Answers = Record<string, { path: string; is_dir?: boolean; matches?: string[] }>;
+
+/** `answers`: what `/fs/resolve` finds; without it the page falls back to
+ *  `/fs/stat` as with an older daemon. `held` delays the first answer. */
+async function fixture(page: Page, text: string, answers?: Answers, held?: Promise<void>) {
   const statted: string[] = [];
+  let first = true;
   await page.addInitScript(() => { localStorage.setItem('otto_base', location.origin); localStorage.setItem('otto_token', 'fixture'); });
   await page.route('**/api/v1/**', async route => {
     const url = new URL(route.request().url()), path = url.searchParams.get('path') ?? '';
+    if (answers && url.pathname.endsWith('/fs/resolve')) {
+      const { candidates } = route.request().postDataJSON() as { candidates: string[] };
+      if (first) { first = false; await held; }
+      return route.fulfill({ json: { results: candidates.map((candidate) => ({ candidate, exists: !!answers[candidate], is_dir: false, ...answers[candidate] })) } });
+    }
     if (url.pathname.endsWith('/fs/stat')) {
       statted.push(path);
       if (FILES.has(path)) return route.fulfill({ json: { path, is_dir: false, is_git_repo: false } });
@@ -50,8 +60,16 @@ async function fixture(page: Page, text: string) {
   return statted;
 }
 
-/** Point at the first character of `text` in the terminal. */
+/** Point at the first character of `text` in the terminal, which is a link. */
 async function hoverText(page: Page, text: string) {
+  const point = await pointAt(page, text);
+  // xterm resolves the link under the pointer on mouse move; wait until it is
+  // underlined as a link before clicking (no fixed sleep).
+  await expect(page.locator('.xterm-screen')).toHaveClass(/xterm-cursor-pointer/);
+  return point;
+}
+
+async function pointAt(page: Page, text: string) {
   const span = page.locator('.xterm-rows span').filter({ hasText: text }).first();
   let point = { x: NaN, y: NaN };
   // xterm replaces row spans during repaint: measure until the range is live.
@@ -77,9 +95,6 @@ async function hoverText(page: Page, text: string) {
     return measured !== null;
   }, { message: `visible terminal text range for ${text}` }).toBe(true);
   await page.mouse.move(point.x, point.y);
-  // xterm resolves the link under the pointer on mouse move; wait until it is
-  // underlined as a link before clicking (no fixed sleep).
-  await expect(page.locator('.xterm-screen')).toHaveClass(/xterm-cursor-pointer/);
   return point;
 }
 
@@ -156,9 +171,47 @@ test('right-click on a folder link offers the side panel; Finder is hidden outsi
   await expect(page.locator('.ft-root-path')).toHaveAttribute('title', '/work/b/marketing/videos/tour');
 });
 
-test('a path that exists nowhere shows a "not found" toast and opens no viewer', async ({ page }) => {
-  await fixture(page, 'Read gone/nowhere.ts please\r\n');
+test('a path that exists nowhere is plain text, and one beside it is a link', async ({ page }) => {
+  await fixture(page, 'Read gone/nowhere.ts and src/only-in-b.ts\r\n');
+  await hoverText(page, 'src/only-in-b.ts');
+  const gone = await pointAt(page, 'gone/nowhere.ts');
+  await expect(page.locator('.xterm-screen')).not.toHaveClass(/xterm-cursor-pointer/);
+  await page.mouse.click(gone.x, gone.y);
+  await expect(page.locator('.toast')).toHaveCount(0);
+  await expect(page.getByLabel('Opened file')).toHaveText('null');
+});
+
+test('a name that fits several files asks which one, at the click', async ({ page }) => {
+  await fixture(page, 'Read only-in-b.ts:4 now\r\n', {
+    'only-in-b.ts': { path: '/work/b/src/only-in-b.ts', matches: ['/work/b/src/only-in-b.ts', '/work/b/old/only-in-b.ts'] },
+  });
+  const point = await hoverText(page, 'only-in-b.ts');
+  await expect(page.locator('.xterm')).toHaveAttribute('title', '2 files have this name — click to choose');
+  await page.mouse.click(point.x, point.y);
+  const menu = page.getByRole('menu');
+  await expect(menu.getByRole('menuitem')).toHaveText(['src/only-in-b.ts', 'old/only-in-b.ts']);
+  const box = (await menu.boundingBox())!;
+  expect(Math.abs(box.x - point.x)).toBeLessThan(40);
+  await menu.getByRole('menuitem', { name: 'src/only-in-b.ts' }).click();
+  await expect(page.getByLabel('Opened file')).toContainText('"path":"/work/b/src/only-in-b.ts","line":4');
+});
+
+test('a folder without its slash and a braces list are links', async ({ page }) => {
+  await fixture(page, 'Read marketing/videos/tour and src/{only-in-b,gone}.ts\r\n', {
+    'marketing/videos/tour': { path: '/work/b/marketing/videos/tour', is_dir: true },
+    'src/only-in-b.ts': { path: '/work/b/src/only-in-b.ts' },
+  });
+  await clickText(page, 'marketing/videos/tour');
+  await expect(page.getByLabel('Opened file')).toContainText('"path":"/work/b/marketing/videos/tour","dir":true');
+  await clickText(page, 'only-in-b,gone');
+  await expect(page.getByLabel('Opened file')).toContainText('"path":"/work/b/src/only-in-b.ts"');
+});
+
+test('a link clicked before the answer came says when it was not found', async ({ page }) => {
+  let answer!: () => void;
+  await fixture(page, 'Read gone/nowhere.ts please\r\n', {}, new Promise<void>((done) => { answer = done; }));
   await clickText(page, 'gone/nowhere.ts');
+  answer();
   const toast = page.locator('.toast').filter({ hasText: 'Not found: gone/nowhere.ts' });
   await expect(toast).toBeVisible();
   await expect(toast).toContainText('Looked in 3 places');

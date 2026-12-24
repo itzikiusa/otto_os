@@ -1106,6 +1106,61 @@ impl otto_design::DesignCtx for ServerCtx {
     }
 }
 
+impl otto_apirepo::ApiRepoCtx for ServerCtx {
+    fn stopping(&self) -> BoxFuture<'static, ()> {
+        Box::pin(crate::shutdown::cancelled())
+    }
+    fn engine(&self) -> Arc<dyn otto_apiclient::engine::ApiClientCtx> {
+        otto_apiclient::engine::ApiClientCtx::clone_arc(self)
+    }
+    fn pool(&self) -> otto_state::DbPool {
+        self.pool.clone()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        &self.roles
+    }
+    fn git(&self) -> &GitStore {
+        &self.git_store
+    }
+    fn vault(&self) -> &Arc<otto_vault::VaultEngine> {
+        &self.vault
+    }
+    fn sessions(&self) -> &Arc<SessionManager> {
+        &self.manager
+    }
+    fn workspaces(&self) -> &WorkspacesRepo {
+        &self.workspaces
+    }
+    fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+    fn resolve_provider<'a>(
+        &'a self,
+        ws: &'a otto_core::domain::Workspace,
+        requested: Option<&'a str>,
+    ) -> BoxFuture<'a, otto_core::Result<String>> {
+        Box::pin(ServerCtx::resolve_provider(self, Some(ws), requested))
+    }
+}
+
+impl otto_messaging::MessagingCtx for ServerCtx {
+    fn engine(&self) -> Arc<dyn otto_apiclient::engine::ApiClientCtx> {
+        otto_apiclient::engine::ApiClientCtx::clone_arc(self)
+    }
+    fn pool(&self) -> otto_state::DbPool {
+        self.pool.clone()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        &self.roles
+    }
+    fn kafka(&self) -> &dyn otto_brokers::BrokersCtx {
+        self
+    }
+    fn aws(&self) -> Arc<dyn otto_aws::AwsCtx> {
+        Arc::new(self.clone())
+    }
+}
+
 impl otto_media::MediaCtx for ServerCtx {
     fn media(&self) -> &Arc<otto_media::MediaService> {
         &self.media

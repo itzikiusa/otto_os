@@ -1,34 +1,48 @@
 <script lang="ts">
-  // The Tools view (#/mcp/otto): Otto's own MCP server — session attachment,
-  // exposing it to external clients, the auto-approve rules, the tool catalog
-  // (ToolCatalog: collapsed, searchable, windowed), what sessions see, and
-  // external-client setup. An outage is ONE notice line with one Retry.
+  // The Access tab (#/mcp/access): what agents can do with Otto's own tools.
+  // Categories of the chosen profile | one line per tool | the picked tool and
+  // the settings that hold for every tool. This component owns the state they
+  // share (the catalog, the rules, the workspace's session attachment); the
+  // parts draw it. An outage is ONE notice line with one Retry.
   import Icon from '../../lib/components/Icon.svelte';
+  import Modal from '../../lib/components/Modal.svelte';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import ListDetail from '../../lib/components/side/ListDetail.svelte';
+  import ListPane from '../../lib/components/side/ListPane.svelte';
+  import SideRow from '../../lib/components/side/SideRow.svelte';
+  import DetailPane from '../../lib/components/side/DetailPane.svelte';
+  import { DetailOpen } from '../../lib/components/side/detailOpen.svelte';
+  import { router } from '../../lib/router.svelte';
+  import { tick, untrack } from 'svelte';
+  import { profileAllows } from '../../lib/mcpProfiles';
+  import { mcpProfiles } from '../../lib/stores/mcp-profiles.svelte';
   import { toastError } from '../../lib/toastError';
   import { mcpCpApi } from '../../lib/api/mcp';
   import { auth } from '../../lib/stores/auth.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
-  import { viewport } from '../../lib/stores/viewport.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { copyWithToast } from '../../lib/clipboard';
   import { mcpCpExtraApi, type McpGatewayToolRow } from './cp-api';
-  import McpConnectionHelp from './McpConnectionHelp.svelte';
-  import type { CatalogRead, ClientObservation, Symptom, Transport } from './connectionSummary';
-  import ExposePanel from './ExposePanel.svelte';
-  import FindTool from './FindTool.svelte';
   import CodeApiAccess from './CodeApiAccess.svelte';
   import ToolCatalog from './ToolCatalog.svelte';
   import { byCategory } from './toolCatalog';
   import AutoApprovePanel from './AutoApprovePanel.svelte';
+  import AutoApproveForm from './AutoApproveForm.svelte';
+  import RuleEditor from './RuleEditor.svelte';
+  import ToolDetail from './ToolDetail.svelte';
+  import EveryTool from './EveryTool.svelte';
+  import { slackAccounts } from './slackAsMe';
+  import { slackBotTool } from '../../lib/mcpApprovals';
+  import { bareName, toolEffect, toolTitle } from './toolEffect';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import { attachView, builtInToolsLine, gatewayView } from './sessionAttach';
+  import { attachView } from './sessionAttach';
   import { loadErrorText } from '../../lib/loadError';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   import type {
+    McpAutoApproveList,
     McpAutoApproveRule,
     McpOttoServerStatus,
     McpOttoToolInfo,
     McpSessionAttach,
+    SlackMeTeam,
     UpdateMcpSessionAttachReq,
   } from '../../lib/api/types';
 
@@ -42,14 +56,26 @@
   let catalog = $state<ToolCatalog>();
   let nativeTools = $state<CodeApiAccess>();
   let restTools = $state<CodeApiAccess>();
+  /** The Code Mode operations dialog. */
+  let operations = $state<'native' | 'rest' | null>(null);
+  /** The pane says what the tool does (its ⋯). */
+  let about = $state(false);
 
-  function revealTool(name: string) {
-    if (status?.code_native?.some(t => t.name === name)) void nativeTools?.reveal(name);
-    else if (status?.code_apis?.some(t => t.name === name)) void restTools?.reveal(name);
-    else void catalog?.reveal(name);
+  /** Show the one control of a tool found by its task. */
+  async function revealTool(name: string): Promise<void> {
+    const native = status?.code_native?.some(t => t.name === name);
+    if (native || status?.code_apis?.some(t => t.name === name)) {
+      operations = native ? 'native' : 'rest';
+      await tick();
+      await (native ? nativeTools : restTools)?.reveal(name);
+      return;
+    }
+    // A tool the profile leaves out still has its switch.
+    if (!tools.some(t => t.name === name)) profileId = EVERY;
+    select(name);
+    await catalog?.search(name);
   }
 
-  let rulePanel = $state<AutoApprovePanel>();
   let rules = $state.raw<McpAutoApproveRule[]>([]);
 
   let status = $state.raw<McpOttoServerStatus | null>(null);
@@ -70,52 +96,115 @@
   let gatewayTools = $state.raw<McpGatewayToolRow[]>([]);
   let gatewayLoading = $state(false);
   let gatewayError = $state<string | null>(null);
-  let exposeOpen = $state(false);
   /** Bumped when the catalog switches change rules — the rules panel reloads. */
   let rulesRevision = $state(0);
 
   const isMcpAdmin = $derived(auth.can('mcp', 'admin'));
-  const tools = $derived(status?.tools ?? []);
+
+  // ── What the list shows ────────────────────────────────────────────────────
+  /** "Every tool", whatever the profiles hold. */
+  const EVERY = '*';
+  $effect(() => {
+    void refreshKey;
+    untrack(() => void mcpProfiles.load(refreshKey > 0));
+  });
+  /** null = the default profile, which new sessions start with. */
+  let profileId = $state<string | null>(null);
+  const profile = $derived(
+    profileId === EVERY ? null
+      : (mcpProfiles.profiles.find((p) => p.id === profileId) ?? mcpProfiles.profiles.find((p) => p.is_default) ?? null),
+  );
+  const profileLabel = $derived(profile ? (profile.is_default ? `${profile.name} (default)` : profile.name) : 'Every tool');
+  const tools = $derived.by(() => {
+    const all = status?.tools ?? [];
+    return profile ? all.filter((t) => profileAllows(mcpProfiles.groups, profile, t.name)) : all;
+  });
+  const categories = $derived(byCategory(tools));
+  let category = $state('');
+  let searching = $state(false);
+  const shownCategory = $derived(!searching && categories.some((g) => g.cat === category) ? category : '');
+  const countOn = (list: readonly McpOttoToolInfo[]): number => list.filter((t) => t.enabled).length;
+  /** Phone: the list is the page once the person goes back to it. */
+  let phoneOpen = $state(true);
+
+  function pickCategory(cat: string): void {
+    category = cat;
+    catalog?.clear();
+    phoneOpen = true;
+  }
+  function profileMenu(e: MouseEvent): void {
+    const pick = (id: string | null) => () => { profileId = id; };
+    const items: MenuItem[] = [
+      ...mcpProfiles.profiles.map((p) => ({ label: p.is_default ? `${p.name} (default)` : p.name, checked: profile?.id === p.id, action: pick(p.id) })),
+      { label: 'Every tool', checked: !profile, action: pick(EVERY) },
+      { separator: true },
+      { label: 'Manage profiles…', icon: 'edit', action: () => router.go('mcp/profiles') },
+    ];
+    ctxMenu.showAt(e.currentTarget as Element, items, { align: 'start' });
+  }
+
+  // ── The pane beside it ─────────────────────────────────────────────────────
+  const pane = new DetailOpen('otto.pane.mcp.tool.open');
+  let selectedName = $state<string | null>(null);
+  // Opens on a tool, never on an empty pane.
+  const selected = $derived(
+    status?.tools.find((t) => t.name === selectedName)
+      ?? (shownCategory ? categories.find((g) => g.cat === shownCategory)?.tools[0] : tools[0]) ?? null,
+  );
+  function select(name: string): void {
+    selectedName = name;
+    pane.set(true);
+  }
+
+  // The person's connected Slack accounts: what "as you" means for a Slack
+  // tool, and whether a rule covers all of them. Read only when that matters.
+  let accounts = $state.raw<SlackMeTeam[] | null>(null);
+  let accountsError = $state<string | null>(null);
+  const needAccounts = $derived(
+    (!!selected && slackBotTool(selected.name)) || !!status?.tools.some((t) => t.auto_approved_by?.some((r) => r.slack_as_me?.mine)),
+  );
+  async function loadAccounts(): Promise<void> {
+    accountsError = null;
+    try {
+      accounts = await slackAccounts();
+    } catch (e) {
+      accountsError = loadErrorText(e);
+    }
+  }
+  $effect(() => {
+    if (needAccounts) void loadAccounts();
+  });
+  const effectOf = (t: McpOttoToolInfo) => toolEffect(t, { approvalsOn, outside: !!status?.enabled, accounts });
+
+  // ── Rules ──────────────────────────────────────────────────────────────────
+  let rulesOpen = $state(false);
+  let editingId = $state<string | null>(null);
+  const editing = $derived(rules.find((r) => r.id === editingId) ?? null);
+  let addFor = $state.raw<{ tool: string; catalog: McpAutoApproveList['categories'] } | null>(null);
+  async function addRule(tool: string): Promise<void> {
+    try {
+      addFor = { tool, catalog: (await mcpCpExtraApi.autoApproveRules()).categories };
+    } catch (e) {
+      toastError('Couldn’t load the auto-approve catalog', e);
+    }
+  }
   // Global `mcp_require_approval_dangerous` — when off, nothing asks at all.
   const approvalsOn = $derived(status?.require_approval_dangerous ?? true);
-  /** Every tool by category — the token picker in ExposePanel. */
-  const allGroups = $derived(byCategory([...tools, ...(status?.code_apis ?? []).filter(op => op.enabled)]));
-  const gatewayNames = $derived([...new Set(gatewayTools.map((tool) => tool.name))]);
-  const shownGatewayNames = $derived(gatewayNames.slice(0, 60));
-  const gatewayState = $derived(gatewayView(wsId, gatewayLoading, gatewayError, gatewayNames.length));
-
-  let helpOpen = $state(false);
   const outage = $derived(loadError && !status);
-  // An initial outage offers help before the setup drawer is open. Keep that
-  // report (including its focused disclosure) in place across a catalog retry.
-  let standaloneHelp = $state(false);
-  function toggleReport(open: boolean): void {
-    helpOpen = open;
-    if (open && !exposeOpen) standaloneHelp = true;
-  }
-  let transport = $state<Transport>('unknown');
-  let symptom = $state<Symptom>('unknown');
-  let observation = $state<ClientObservation>({});
-  let catalogRead = $state.raw<CatalogRead | null>(null);
-  let lastSuccess: number | null = null;
   let catalogRequest = 0;
 
   async function load(): Promise<void> {
     const request = ++catalogRequest;
-    const start = performance.now();
     loading = true;
     loadError = null;
     try {
       const next = await mcpCpApi.cpOttoServer();
       if (request !== catalogRequest) return;
       status = next;
-      lastSuccess = Date.now();
-      catalogRead = { elapsedMs: performance.now() - start, enabled: next.enabled, lastSuccess };
     } catch (e) {
       if (request !== catalogRequest) return;
       status = null;
       loadError = loadErrorText(e);
-      catalogRead = { elapsedMs: performance.now() - start, enabled: null, lastSuccess };
     } finally {
       if (request === catalogRequest) loading = false;
     }
@@ -249,10 +338,6 @@
   }
   useResourceSync({ kinds: ['mcp_otto_server', 'mcp_auto_approve', 'mcp_server'], workspaceId: () => wsId, refetch: refreshQuietly, ignoreOwn: true });
 
-  function copyGatewayTools(): void {
-    void copyWithToast(gatewayNames.join('\n'), 'tool names');
-  }
-
   $effect(() => {
     void refreshKey;
     void load();
@@ -279,287 +364,137 @@
 {#if outage}
   <!-- One outage, one line: the catalog, the attach switch, the gateway tools
        and the rules all come from the same daemon. -->
-  <div data-testid="mcp-outage"><LoadState what="the MCP control plane" variant="compact" error={loadError} empty onretry={retryAll} /></div>
-{/if}
-{#if catalogRead && (outage || standaloneHelp)}
-  <McpConnectionHelp read={catalogRead} bind:open={() => helpOpen, toggleReport} bind:transport bind:symptom bind:client={observation} />
-{/if}
-{#if !outage}
-<div class="otto">
-  {#snippet settings()}
-  <details class="access" open={!viewport.isPhone || attachState === 'error'}>
-    <summary data-testid="mcp-access-summary">
-      Tool access
-      {#if attachState === 'ready' && status}
-        <span class="muted small">{attach?.attached ? (sessionMode ? 'Code Mode' : 'Classic') : 'Sessions off'} · External {status.enabled ? 'on' : 'off'}</span>
-      {/if}
-    </summary>
-  <section class="hero">
-    {#if status?.code_mode_default !== undefined}
-      <label class="switchrow">
-        <input type="checkbox" data-testid="mcp-code-mode" checked={status.code_mode_default}
-          disabled={saving || !isMcpAdmin} onchange={e => void toggleDefault(e.currentTarget)} />
-        <span class="switchcopy">
-          <strong>Use Code Mode (v2) by default in all workspaces</strong>
-          <span class="muted small">New sessions get search and execute. Workspace overrides, permissions and approvals still apply.</span>
-        </span>
-      </label>
-    {/if}
-    {#if attachState === 'error'}
-      <LoadState what="the session-attach setting" variant="compact" error={attachError} empty onretry={() => wsId && void loadAttach(wsId)} />
-    {:else if attachState === 'loading'}
-      <LoadState what="the session-attach setting" variant="compact" loading empty rows={1} />
-    {:else if attachState === 'ready' && attach}
-      {#key wsId}
-      <label class="switchrow">
-        <input
-          type="checkbox"
-          data-testid="mcp-session-attach"
-          checked={attach.attached}
-          disabled={attachBusy || !isMcpAdmin}
-          onchange={(event) => void updateAttach({ enabled: event.currentTarget.checked }, event.currentTarget)}
-        />
-        <span class="switchcopy">
-          <strong>Give sessions in {ws.current?.name ?? 'this workspace'} Otto’s {sessionMode ? 'Code Mode tools' : 'read-only tools'}</strong>
-          <span class="muted small">Changes apply when a session starts or restarts.</span>
-        </span>
-      </label>
-      {#if status?.code_mode_default !== undefined && attach.code_mode_override !== undefined}
-        <label class="workspace-mode">
-          Tool mode for this workspace
-          <select class="input" value={workspaceMode}
-            disabled={attachBusy || !isMcpAdmin || !attach.attached}
-            onchange={e => void updateAttach(e.currentTarget.value === 'inherit'
-              ? { inherit_code_mode: true } : { code_mode: e.currentTarget.value === 'code' }, e.currentTarget)}>
-            <option value="inherit">Use default ({status.code_mode_default ? 'Code Mode' : 'Classic'})</option>
-            <option value="code">Code Mode (v2)</option>
-            <option value="classic">Classic (v1)</option>
-          </select>
-        </label>
-      {:else if status?.code_mode_default === undefined && attach.code_mode !== undefined}
-        <label class="switchrow">
-          <input type="checkbox" data-testid="mcp-code-mode" checked={attach.code_mode}
-            disabled={attachBusy || !isMcpAdmin || !attach.attached}
-            onchange={e => void updateAttach({ enabled: attach!.attached, code_mode: e.currentTarget.checked }, e.currentTarget)} />
-          <span class="switchcopy">
-            <strong>Use Code Mode (v2) in new sessions</strong>
-            <span class="muted small">Agents get search and execute. Tool permissions and approvals still apply to each call. Turn off for the classic v1 list.</span>
-          </span>
-        </label>
-      {/if}
-      {/key}
-    {:else}
-      <p class="muted small">Select a workspace to manage session attachment.</p>
-    {/if}
-
-    <label class="switchrow">
-      <input
-        type="checkbox"
-        data-testid="mcp-outward-enabled"
-        checked={Boolean(status?.enabled)}
-        disabled={saving || !status || !isMcpAdmin}
-        onchange={(event) => void toggleEnabled(event.currentTarget)}
-      />
-      <span class="switchcopy">
-        <strong>Let external clients use these tools</strong>
-        <span class="muted small">Over stdio or HTTP with an access token. Tools that can change things start off and ask a person first; every call is audited.</span>
-      </span>
-    </label>
-  </section>
-
-  </details>
-  {#if status?.code_native}
-    <FindTool {status} reveal={revealTool} />
-  {/if}
-  {#if status?.code_native?.length}
-    <CodeApiAccess bind:this={nativeTools} native operations={status.code_native} disabled={saving || !isMcpAdmin}
-      save={code_native => patch({ code_native })} />
-  {/if}
-  {#if status?.code_apis?.length}
-    <CodeApiAccess bind:this={restTools} operations={status.code_apis} disabled={saving || !isMcpAdmin}
-      save={code_apis => patch({ code_apis })} />
-  {/if}
-  <AutoApprovePanel bind:this={rulePanel} {isMcpAdmin} {onaudit} onrules={(list) => (rules = list)}
-    revision={rulesRevision + refreshKey} onchange={() => void load()} />
-  {/snippet}
-
-  {#if loading && !status}
-    <LoadState what="Otto’s tools" loading empty rows={3} />
-  {:else if status}
-    <ToolCatalog bind:this={catalog} {tools} {patch} {settings} {rules} onrule={(id) => void rulePanel?.reveal(id)}
-      reload={afterRuleChange} disabled={saving || !isMcpAdmin} {approvalsOn} />
-  {/if}
-
-  <section class="panel" data-testid="mcp-sessions-panel">
-    <div class="tools-head">
-      <h4 class="sec">What my sessions see</h4>
-      {#if wsId}
-        <div class="panel-actions">
-          <button
-            class="btn small"
-            disabled={gatewayLoading || !gatewayNames.length}
-            onclick={() => void copyGatewayTools()}
-          >Copy</button>
-          <button
-            class="btn small"
-            disabled={gatewayLoading}
-            onclick={() => void loadGatewayTools(wsId!)}
-          >{gatewayLoading ? 'Refreshing…' : 'Refresh'}</button>
+  <div class="outage" data-testid="mcp-outage">
+    <LoadState what="the MCP control plane" variant="compact" error={loadError} empty onretry={retryAll} />
+    <a href="#/mcp/connections/clients">Troubleshoot a client’s connection</a>
+  </div>
+{:else}
+  <ListDetail module="mcp" pane="categories" name="Categories" title={shownCategory || 'All tools'} defaultWidth={220}
+    open={phoneOpen} onback={() => (phoneOpen = false)} testid="mcp-access">
+    {#snippet list()}
+      <ListPane>
+        {#snippet views()}
+          <button type="button" class="btn profile" data-testid="mcp-profile-menu" aria-haspopup="menu" title="Profile: {profileLabel}" onclick={profileMenu}>
+            <span>{profileLabel}</span><Icon name="chevronDown" size={12} />
+          </button>
+        {/snippet}
+        <div class="cats">
+        <SideRow title="All tools" selected={!shownCategory} testid="mcp-cat-all" menu={() => catalog?.categoryMenu('') ?? []} onclick={() => pickCategory('')}>
+          {#snippet trailing()}{countOn(tools)} of {tools.length}{/snippet}
+        </SideRow>
+        {#each categories as g (g.cat)}
+          <SideRow title={g.cat} selected={shownCategory === g.cat} testid="mcp-cat-{g.cat}" menu={() => catalog?.categoryMenu(g.cat) ?? []} onclick={() => pickCategory(g.cat)}>
+            {#snippet trailing()}{countOn(g.tools)} of {g.tools.length}{/snippet}
+          </SideRow>
+        {/each}
         </div>
+      </ListPane>
+    {/snippet}
+
+    <div class="otto" data-mcp-scroll>
+      {#if loading && !status}
+        <LoadState what="Otto’s tools" loading empty rows={3} />
+      {:else if status}
+        <ToolCatalog bind:this={catalog} {status} {tools} category={shownCategory} bind:searching selected={pane.open ? (selected?.name ?? null) : null}
+          {effectOf} onselect={select} reveal={(name) => void revealTool(name)} {patch} reload={afterRuleChange} disabled={saving || !isMcpAdmin} {approvalsOn}>
+          {#snippet toolbar()}
+            <button type="button" class="btn small" data-testid="mcp-access-rules" aria-expanded={rulesOpen} onclick={() => (rulesOpen = !rulesOpen)}>Rules</button>
+            {#if !pane.open}
+              <button type="button" class="icon-btn" aria-label="Show tool details and settings for every tool" title="Show tool details and settings for every tool" data-testid="mcp-tool-pane" onclick={() => pane.set(true)}><Icon name="sliders" size={14} /></button>
+            {/if}
+          {/snippet}
+          {#snippet panel()}
+            <!-- Mounted while closed: it reads the rules the cards name. -->
+            <div hidden={!rulesOpen}>
+              <AutoApprovePanel {isMcpAdmin} {onaudit} onrules={(list) => (rules = list)}
+                revision={rulesRevision + refreshKey} onchange={() => void load()} />
+            </div>
+          {/snippet}
+        </ToolCatalog>
       {/if}
     </div>
-    <p class="small" data-testid="mcp-builtin-tools">{builtInToolsLine(attachState, attach)}{#if attachState === 'ready' && attach?.attached && sessionMode} · New sessions receive <code>otto_search</code> and <code>otto_execute</code>.{:else} — Otto’s read-only tool server (<code>ottod mcp-tools</code>).{/if}</p>
-    {#if gatewayState === 'no-workspace'}
-      <p class="muted small">Select a workspace to inspect its gateway tools.</p>
-    {:else if gatewayState === 'error'}
-      <LoadState what="the gateway tools" variant="compact" error={gatewayError} empty onretry={() => wsId && void loadGatewayTools(wsId)} />
-    {:else if gatewayState === 'loading'}<LoadState what="the gateway tools" variant="compact" loading empty rows={1} />
-    {:else}
-      <p class="small">Gateway tools from governed external servers: {gatewayNames.length}</p>
-      {#if shownGatewayNames.length}
-        <div class="gateway-list">
-          {#each shownGatewayNames as name (name)}<code>{name}</code>{/each}
-          {#if gatewayNames.length > shownGatewayNames.length}
-            <span class="muted small">+{gatewayNames.length - shownGatewayNames.length} more</span>
-          {/if}
-        </div>
-      {/if}
-    {/if}
-  </section>
 
-  <div class="expose-wrap">
-    <button
-      class="disclose"
-      data-testid="mcp-expose-toggle"
-      aria-expanded={exposeOpen}
-      onclick={() => { standaloneHelp = false; exposeOpen = !exposeOpen; }}
-    >
-      <span class:open={exposeOpen}><Icon name="chevronRight" noflip size={13} /></span>
-      Connect an external client
-    </button>
-    {#if exposeOpen}
-      {#if catalogRead}<McpConnectionHelp read={catalogRead} bind:open={helpOpen} bind:transport bind:symptom bind:client={observation} />{/if}
-      <ExposePanel groups={allGroups} {isMcpAdmin} defaultCodeMode={status?.code_mode_default} />
+    {#snippet detail()}
+      <DetailPane control={pane} module="mcp" pane="tool" range={{ default: 280, min: 260, max: 480 }} title={selected ? toolTitle(selected.name) : 'Every tool'} testid="mcp-tool-pane-body"
+        menu={selected ? () => [
+          { label: 'What it does', checked: about, action: () => (about = !about) },
+          ...(onaudit ? [{ label: 'Show its calls', icon: 'clock' as const, action: () => onaudit!(selected!.name, '', '') }] : []),
+        ] : undefined}>
+        <div class="pane">
+          {#if selected}
+            <ToolDetail tool={selected} effect={effectOf(selected)} {rules} {approvalsOn} disabled={saving || !isMcpAdmin} {accounts} {accountsError}
+              onaccounts={() => void loadAccounts()} reload={afterRuleChange} onedit={(id) => (editingId = id)} onadd={() => void addRule(selected!.name)} {about} />
+          {/if}
+          <EveryTool {wsId} {status} {isMcpAdmin} {saving} {attach} {attachState} {attachError} {attachBusy} {sessionMode} {workspaceMode}
+            {gatewayTools} {gatewayLoading} {gatewayError} {toggleEnabled} {toggleDefault} {updateAttach} {loadAttach} {loadGatewayTools}
+            onoperations={(which) => (operations = which)} />
+        </div>
+      </DetailPane>
+    {/snippet}
+  </ListDetail>
+{/if}
+
+{#if operations && status}
+  <Modal title={operations === 'native' ? 'Session tools in Code Mode' : 'REST API in Code Mode'} width={720} onclose={() => (operations = null)}>
+    {#if operations === 'native'}
+      <CodeApiAccess bind:this={nativeTools} native operations={status.code_native ?? []} disabled={saving || !isMcpAdmin} save={code_native => patch({ code_native })} />
+    {:else}
+      <CodeApiAccess bind:this={restTools} operations={status.code_apis ?? []} disabled={saving || !isMcpAdmin} save={code_apis => patch({ code_apis })} />
     {/if}
-  </div>
-</div>
+  </Modal>
+{/if}
+{#if editing}
+  {@const rule = editing}
+  {#key rule.id}
+    <RuleEditor {rule} {isMcpAdmin} onclose={() => (editingId = null)} onsaved={afterRuleChange}
+      onaudit={onaudit ? () => { editingId = null; onaudit!(rule.target_kind === 'tool' ? `otto.${rule.target}` : '', rule.id, rule.name); } : undefined} />
+  {/key}
+{/if}
+{#if addFor}
+  <AutoApproveForm catalog={addFor.catalog} preset={{ kind: 'tool', target: bareName(addFor.tool) }} onclose={() => (addFor = null)} onsaved={afterRuleChange} />
 {/if}
 
 <style>
-  /* The gutter comes from the padded PageBody around it (McpPage). */
-  .otto {
+  .outage {
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    max-width: var(--page-readable);
-    box-sizing: border-box;
-  }
-  .access,
-  .panel {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    padding: 14px;
-  }
-  .access { display: block; padding: var(--sp-4) var(--sp-5); }
-  .access summary { cursor: pointer; font-weight: 600; }
-  .access summary span { margin-inline-start: var(--sp-4); font-weight: 400; }
-  .hero { display: grid; gap: var(--sp-4); margin-block-start: var(--sp-4); }
-  @media (pointer: coarse) { .access summary { line-height: 2; } }
-  .switchrow {
-    display: flex;
     align-items: flex-start;
-    gap: 10px;
+    gap: var(--sp-4);
+    padding: var(--sp-6) var(--sp-7);
   }
-  .workspace-mode {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--sp-3);
-    padding-inline-start: var(--sp-8);
-    font-size: var(--fs-s);
+  .otto {
+    flex: 1;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
   }
-  .workspace-mode select { width: auto; max-width: 100%; }
-  .switchrow > input {
-    margin-top: 2px;
-  }
-  .switchcopy {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .switchcopy strong {
-    font-size: var(--fs-m);
-    color: var(--text);
-  }
-  .panel p {
-    margin: 0;
-  }
-  .tools-head {
-    display: flex;
-    align-items: center;
-    gap: 12px;
+  .profile {
+    inline-size: 100%;
     justify-content: space-between;
+    min-inline-size: 0;
   }
-  .panel-actions,
-  .gateway-list {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
+  .profile span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .gateway-list code {
-    font-size: var(--fs-xs);
-    padding: 2px 4px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
+  /* The count is what a category is read for: it stays, and the ⋯ joins it
+     under the pointer or the keyboard (touch: on the open category). */
+  .cats :global(.side-row.has-acts .side-row-trailing) {
+    display: inline-flex;
   }
-  .expose-wrap {
+  @media (hover: hover) {
+    .cats :global(.side-row.selected:not(:hover, :has(:focus-visible)) > .side-row-acts) {
+      max-inline-size: 0;
+      overflow: hidden;
+      opacity: 0;
+      margin-inline-end: 0;
+    }
+  }
+  .pane {
     display: flex;
     flex-direction: column;
-  }
-  .disclose {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    color: var(--text);
-    cursor: pointer;
-    font-weight: 600;
-    text-align: start;
-  }
-  .disclose[aria-expanded='true'] {
-    border-radius: var(--radius-m) var(--radius-m) 0 0;
-  }
-  .disclose span {
-    display: inline-flex;
-    transition: transform var(--dur-fast) ease;
-  }
-  .disclose span.open {
-    transform: rotate(90deg);
-  }
-  .muted {
-    color: var(--text-dim);
-  }
-  .small {
-    font-size: var(--fs-s);
-  }
-
-  @media (max-width: 640px) {
-    .tools-head {
-      align-items: stretch;
-      flex-direction: column;
-    }
-    .panel-actions {
-      align-self: flex-start;
-    }
+    gap: var(--sp-7);
+    padding: var(--sp-4) var(--sp-6) var(--sp-6);
   }
 </style>

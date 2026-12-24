@@ -62,7 +62,8 @@ test('agent runs and helpers fold into their own groups; the page opens on the n
     { id: 'rt_old', title: 'Older idea', last_active_at: at(7) },
     { id: 'rt_new', title: 'Newest own thread', last_active_at: at(9) },
     { id: 'rt_chat', title: 'Chat: Scout', last_active_at: at(8), meta: { source: 'personal_agent', personal_agent: 'pa_scout', personal_agent_chat: true } },
-    run('rt_run1', 10),
+    // Started first, active last: the later run still leads.
+    run('rt_run1', 10, { created_at: at(10), last_active_at: at(13) }),
     run('rt_run2', 11),
     run('rt_run0', 6, { status: 'closed' }),
     { id: 'rt_pr', title: 'PR #51 agent', last_active_at: at(12), meta: { source: 'pr-agent' } },
@@ -81,7 +82,7 @@ test('agent runs and helpers fold into their own groups; the page opens on the n
   await runs.getByRole('button', { name: /Agent runs/ }).click();
   const runRows = runs.locator('[data-testid^="thread-row-"], [data-testid^="thread-history-"]');
   await expect(runRows).toHaveCount(3);
-  // Newest first; the closed run sits here too, not in History.
+  // Newest started first; the closed run sits here too, not in History.
   await expect(runRows.nth(0)).toHaveAttribute('data-testid', 'thread-row-rt_run2');
   await expect(runRows.nth(2)).toHaveAttribute('data-testid', 'thread-history-rt_run0');
 

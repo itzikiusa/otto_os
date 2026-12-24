@@ -94,7 +94,12 @@ async function markerLines(ed: Locator): Promise<(string | null)[]> {
 
 /** Opens a scratch and returns its (visible) editor. */
 async function openScratch(page: Page, name: string, marker: string): Promise<Locator> {
-  await page.getByTestId('ide-project-tree').getByText(name).dblclick();
+  const tree = page.getByTestId('ide-project-tree');
+  // A project root starts folded.
+  const root = tree.getByRole('treeitem', { name: 'Scratches' });
+  await expect(root).toBeVisible();
+  if ((await root.getAttribute('aria-expanded')) !== 'true') await root.click();
+  await tree.getByText(name).dblclick();
   const ed = page.locator('.cm-editor').filter({ hasText: marker });
   await expect(ed.locator('.cm-foldGutter .cm-fold-marker').filter({ visible: true }).first()).toBeVisible();
   return ed;
@@ -111,6 +116,8 @@ test.beforeEach(async ({ page }) => {
 
 test('Go: chevrons sit on the opening lines, also after folding the import', async ({ page }) => {
   const ed = await openScratch(page, 'fold-e2e.go', 'package main');
+  const placeholder = ed.locator('.cm-foldPlaceholder');
+  await expect(placeholder, 'the import folds by itself on open').toHaveCount(1);
   const before = await markerLines(ed);
   if (SHOT_DIR) await page.screenshot({ path: join(SHOT_DIR, 'go.png') });
   // Line text includes inline widgets ("…" placeholder, "1 in file" lens): match prefixes.
@@ -119,16 +126,17 @@ test('Go: chevrons sit on the opening lines, also after folding the import', asy
   expect(before.some((t) => t?.startsWith('func main() {'))).toBe(true);
   for (const t of before) expect(t, `marker against ${t}`).toMatch(opener);
 
-  // Fold the import from its chevron: the others keep their lines, none passes EOF.
+  // Unfold and fold the import from its chevron: the others keep their lines, none passes EOF.
   const importMarker = ed.locator('.cm-foldGutter .cm-gutterElement').filter({ has: page.locator('.cm-fold-marker'), visible: true }).first();
-  const foldedBefore = await ed.locator('.cm-foldPlaceholder').count(); // auto-fold may have run
-  await importMarker.click();
-  await expect(ed.locator('.cm-foldPlaceholder')).toHaveCount(foldedBefore ? 0 : 1);
-  const folded = await markerLines(ed);
-  if (SHOT_DIR) await page.screenshot({ path: join(SHOT_DIR, 'go-import-toggled.png') });
-  expect(folded).not.toContain(null);
   const key = (ts: (string | null)[]) => ts.map((t) => t?.match(opener)?.[0] ?? t);
-  expect(key(folded)).toEqual(key(before));
+  for (const folds of [0, 1]) {
+    await importMarker.click();
+    await expect(placeholder).toHaveCount(folds);
+    const now = await markerLines(ed);
+    if (SHOT_DIR) await page.screenshot({ path: join(SHOT_DIR, `go-import-${folds ? 'folded' : 'open'}.png`) });
+    expect(now).not.toContain(null);
+    expect(key(now)).toEqual(key(before));
+  }
 });
 
 test('Java: chevrons sit on the method lines, not the closing braces', async ({ page }) => {

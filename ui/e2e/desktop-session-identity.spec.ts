@@ -105,10 +105,10 @@ test('the session tab strip measures overflow after an empty tiled layout and a 
   const more = page.getByRole('button', { name: 'All open tabs (6)' });
   await expect(strip.locator('[data-tab-id]')).toHaveCount(ids.length, { timeout: 30_000 });
   await expect(more).toBeVisible();
-  await page.getByRole('button', { name: 'Tiled view', exact: true }).click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(strip.locator('[data-tab-id]')).toHaveCount(0);
   await expect(more).toBeHidden();
-  await page.getByRole('button', { name: 'Tabbed view', exact: true }).click();
+  await page.getByTestId('agents-view-one').click();
   await expect(more).toBeVisible();
   await page.setViewportSize({ width: 2300, height: 900 });
   await expect(more).toBeHidden();
@@ -142,6 +142,8 @@ test('worker identity survives chat, terminal, layouts and reconnect and moves o
   await expect(row(page, id)).toHaveClass(/selected/);
   await expect(pane(page, parent).getByTestId('pane-view')).toHaveCount(0);
   const view = worker.getByTestId('pane-view');
+  // In a split the view switch comes with the pointer (it is in ⋯ too).
+  await worker.locator('.pane-head').hover();
   await view.getByText('Chat').click();
   const list = worker.locator('.conv-list');
   await expect.poll(() => list.locator('article.turn').count(), { timeout: 20_000 }).toBeGreaterThan(15);
@@ -157,19 +159,20 @@ test('worker identity survives chat, terminal, layouts and reconnect and moves o
     return [...el.querySelectorAll('article.turn')].find(n => n.getBoundingClientRect().top >= y)?.getAttribute('data-turn-id');
   });
   expect(anchor).toBeTruthy();
+  await worker.locator('.pane-head').hover();
   await view.getByText('Terminal').click();
   await expect(worker.locator('.term-host')).toBeVisible();
   await view.getByText('Chat').click();
   await expect(composer).toHaveValue('Unsent worker note');
   await expect(worker.locator(`[data-turn-id="${anchor}"]`)).toBeInViewport();
-  await page.getByRole('button', { name: 'Tiled view', exact: true }).click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(tile(page, id)).toBeVisible();
   await expect(tile(page, parent)).toBeVisible();
   await expect(tile(page, id).getByRole('textbox', { name: /^Message/ })).toHaveValue('Unsent worker note');
   await expect(tile(page, id).locator(`[data-turn-id="${anchor}"]`)).toBeInViewport();
   await expect(page.locator('.tile-slot')).toHaveCount(2);
   await shots(page, 'tiled');
-  await page.getByRole('button', { name: 'Tabbed view', exact: true }).click();
+  await page.getByTestId('agents-view-one').click();
   await expect(worker).toBeVisible();
   await expect(pane(page, parent)).toBeVisible();
   await composer.focus();
@@ -270,11 +273,11 @@ test('structured identity keeps one approval, queue and draft across Agents, Hom
   await expect(pane(page, parent)).toBeVisible();
   await expect(composer).toHaveValue('Unsent review');
   await expect(queued).toContainText('after the stop');
-  await page.getByRole('button', { name: 'Tiled view', exact: true }).click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(page.locator('.tile-slot')).toHaveCount(2);
   await expect(tile(page, id)).toBeVisible();
   await expect(composer).toHaveValue('Unsent review');
-  await page.getByRole('button', { name: 'Tabbed view', exact: true }).click();
+  await page.getByTestId('agents-view-one').click();
   await expect(embedded).toBeVisible();
   await composer.focus();
   await reconnect(page);

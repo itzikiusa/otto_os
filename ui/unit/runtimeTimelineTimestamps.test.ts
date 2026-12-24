@@ -49,7 +49,7 @@ test('formatMessageTooltip formats sent user messages, streaming replies, and se
   );
   assert.match(
     settledWithSpan,
-    /^Started \d{2}:\d{2}:\d{2} · Completed \d{2}:\d{2}:\d{2} \(14s\) · \d{4}-\d{2}-\d{2}$/,
+    /^Started \d{2}:\d{2}:\d{2} · Completed \d{2}:\d{2}:\d{2} \(14 s\) · \d{4}-\d{2}-\d{2}$/,
   );
 
   // Sub-second assistant replies omit `(0s)` while keeping exact seconds in the tooltip.
@@ -100,11 +100,11 @@ test('itemDuration suppresses misleading 0ms on legacy persisted reasoning rows 
   // Measurable reasoning durations (>=50ms) render cleanly.
   assert.equal(
     itemDuration(makeReasoning('completed', '2026-11-14T10:00:00.000Z', '2026-11-14T10:00:04.250Z')),
-    '4s',
+    '4 s',
   );
   assert.equal(
     itemDuration(makeReasoning('completed', '2026-11-14T10:00:00.000Z', '2026-11-14T10:00:00.320Z')),
-    '320ms',
+    '320 ms',
   );
 
   // Live reasoning rows return null from itemDuration (RuntimeWorkRow ticks live elapsed separately).
@@ -128,14 +128,14 @@ test('itemDuration suppresses misleading 0ms on legacy persisted reasoning rows 
     completed_at: '2026-11-14T10:00:00.012Z',
     updated_at: '2026-11-14T10:00:00.012Z',
   };
-  assert.equal(itemDuration(fastCmd), '12ms');
+  assert.equal(itemDuration(fastCmd), '12 ms');
 });
 
 test('formatDuration is shared between timeline and workLog and parseUserMessageItemWithBadges memoizes settled TurnItems', () => {
   assert.equal(formatDuration, workLogFormatDuration);
-  assert.equal(formatDuration(320), '320ms');
-  assert.equal(formatDuration(14_200), '14s');
-  assert.equal(formatDuration(3_600_000), '1h 0m');
+  assert.equal(formatDuration(320), '320 ms');
+  assert.equal(formatDuration(14_200), '14 s');
+  assert.equal(formatDuration(3_600_000), '1 h');
 
   const settledUserItem = {
     id: 'u-1',

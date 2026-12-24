@@ -86,7 +86,7 @@ test('R1-015: Keep mine does not silence the next draft', async ({ page }) => {
     if (n === 1) { await held; return nd([{ done: { message: 'feat: agent text', from_staged: true } }]); }
     return nd([{ delta: 'feat: second' }, { done: { message: 'feat: second', from_staged: true } }]);
   });
-  await page.goto('/#/git/' + a.id);
+  await page.goto('/#/git/' + a.id + '/changes');
   const card = page.getByTestId('commit-card');
   const subject = card.locator('.subject-input');
   // A requested draft is running; the person types; "Keep mine".
@@ -118,7 +118,7 @@ test('R1-015: a failed stream\'s own fragment is replaced on Retry, without aski
     if (++call === 1) return nd([{ delta: 'feat: add' }, { error: 'boom' }]);
     return nd([{ delta: 'feat: ship it' }, { done: { message: 'feat: ship it\n\n- the body', from_staged: true } }]);
   });
-  await page.goto('/#/git/' + a.id);
+  await page.goto('/#/git/' + a.id + '/changes');
   const card = page.getByTestId('commit-card');
   const subject = card.locator('.subject-input');
   // The requested draft wrote "feat: add" into the empty fields, then failed.
@@ -133,7 +133,7 @@ test('R1-015: a failed stream\'s own fragment is replaced on Retry, without aski
 async function slowDraftCard(page: Page, tag: string) {
   const a = await seedCardRepo(tag, 'hello world\nfake-draft: slow\n');
   await stubForge(page, () => [], false);
-  await openPage(page, 'git/' + a.id);
+  await openPage(page, 'git/' + a.id + '/changes');
   const card = page.getByTestId('commit-card');
   await expect(card).toBeVisible({ timeout: 20_000 });
   return { card, subject: card.locator('.subject-input'), body: card.locator('.body-input') };
@@ -157,7 +157,7 @@ test('R1-045: Pull requests and back mid-stream: the draft keeps streaming into 
   await card.getByRole('button', { name: 'Draft with agent' }).click();
   await expect(subject).toHaveValue('feat(app): greet the world', { timeout: 10_000 });
   await page.locator('.git-views [role="tab"]', { hasText: 'Pull requests' }).click();
-  await page.locator('.git-views [role="tab"]', { hasText: 'History' }).click();
+  await page.locator('.git-views [role="tab"]', { hasText: 'Changes' }).click();
   await expect(page.getByTestId('commit-card').locator('.body-input')).toHaveValue('- say hello world', { timeout: 15_000 });
   await expect(replaceAsk(page)).toHaveCount(0);
 });
@@ -168,7 +168,7 @@ test('R1-045: a piece that streams while on Pull requests is caught up on return
   await expect(subject).toHaveValue('feat(app): greet the world', { timeout: 10_000 });
   await page.locator('.git-views [role="tab"]', { hasText: 'Pull requests' }).click();
   await page.waitForTimeout(2000); // ui-guards: allow — the body's first piece lands while away (1.5 s apart)
-  await page.locator('.git-views [role="tab"]', { hasText: 'History' }).click();
+  await page.locator('.git-views [role="tab"]', { hasText: 'Changes' }).click();
   const back = page.getByTestId('commit-card');
   await expect(back.locator('.body-input')).toHaveValue(/^- say hello/, { timeout: 3000 });
   await expect(back.locator('.body-input')).toHaveValue('- say hello world', { timeout: 15_000 });
@@ -182,7 +182,7 @@ test('R1-045: a draft that finishes while on Pull requests lands on return witho
   await expect(subject).toHaveValue('feat(app): greet the world', { timeout: 10_000 });
   await page.locator('.git-views [role="tab"]', { hasText: 'Pull requests' }).click();
   await page.waitForTimeout(6000); // ui-guards: allow — the rest streams and the draft ends while away
-  await page.locator('.git-views [role="tab"]', { hasText: 'History' }).click();
+  await page.locator('.git-views [role="tab"]', { hasText: 'Changes' }).click();
   await expect(page.getByTestId('commit-card').locator('.body-input')).toHaveValue('- say hello world', { timeout: 10_000 });
   await page.waitForTimeout(500); // ui-guards: allow — a confirm would open now
   await expect(replaceAsk(page)).toHaveCount(0);
@@ -259,23 +259,29 @@ test('R1-016: local feat/x AND origin/feat/x — the force retry force-deletes t
   expect(heads.split('\n').filter(Boolean)).toEqual(['main']);
 });
 
-test('R1-031: dropping the last stash in the browser disables the header Pop', async ({ page }) => {
+test('R1-031: dropping the last stash in the browser disables Pop', async ({ page }) => {
   const a = await seedCardRepo('r1-stash');
   execFileSync('git', ['-C', a.dir, 'stash', 'push', '-q', '--include-untracked', '-m', 'e2e stash']);
   writeFileSync(join(a.dir, 'app.txt'), 'still dirty\n');
   await stubForge(page);
-  // The legacy Changes link opens History (on the WIP row).
   await openPage(page, 'git/' + a.id + '/changes');
-  await expect(page.locator('.wip-row')).toHaveAttribute('aria-pressed', 'true', { timeout: 30_000 });
-  const pop = page.locator('.git-header .ph-actions').getByRole('button', { name: /^Pop\b/ });
-  await expect(pop).toBeEnabled({ timeout: 30_000 });
-  await page.locator('.git-header .ph-actions').getByRole('button', { name: 'Stashes' }).click();
+  await expect(page.locator('.wip-panel')).toBeVisible({ timeout: 30_000 });
+  // Pop is in ⋯ unless Customize view keeps it on the row.
+  const pop = page.getByRole('menuitem', { name: /^Pop\b/ });
+  const stashes = page.locator('.git-bar').getByRole('button', { name: 'Stashes' });
+  await expect(stashes).toBeEnabled({ timeout: 30_000 });
+  await page.locator('.git-header .ph-more').click();
+  await expect(pop).toBeEnabled();
+  await page.keyboard.press('Escape');
+  await stashes.click();
   await page.getByRole('menuitem', { name: /Browse stashes/ }).click();
   const browser = page.getByRole('dialog', { name: 'Stashes' });
   await browser.getByRole('button', { name: 'Drop…' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Drop', exact: true }).click();
   await expect(page.getByText('Stash dropped')).toBeVisible({ timeout: 15_000 });
   await page.keyboard.press('Escape');
+  await expect(stashes).toHaveCount(0);
+  await page.locator('.git-header .ph-more').click();
   await expect(pop).toBeDisabled();
 });
 
@@ -292,6 +298,8 @@ test('R1-067: a forge rate limit says so, not "unreachable"; R1-030: Focus names
   await page.route(/\/api\/v1\/repos\/[^/]+\/prs\?/, (r) => limited
     ? r.fulfill({ status: 502, json: { code: 'upstream', message: 'github rate limited — retry in 90s' } })
     : r.fallback());
+  // Focus asks once for every linked repository; the daemon's own list has none linked.
+  await page.route(/\/api\/v1\/git\/focus\/prs/, (r) => r.fulfill({ json: { rows: [], errors: limited ? 1 : 0, checked_repos: 1, stale: false } }));
   await openPage(page, 'git/' + a.id + '/prs');
   await expect(page.getByText(/rate-limited this request/)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText(/unreachable/i)).toHaveCount(0);
@@ -320,7 +328,7 @@ test('UX-G1: open repo tabs shrink instead of sitting cut at the header edge; th
   await expect(page.locator('.git-header .git-tablist .git-tab.active')).toContainText('customer-onboarding-portal-dirty');
   const cut = await page.evaluate(() => {
     const list = document.querySelector('.git-tablist')!.getBoundingClientRect();
-    const outer = document.querySelector('.git-header .ph-navigation')!.getBoundingClientRect();
+    const outer = document.querySelector('.git-header .ph-tabs-inline')!.getBoundingClientRect();
     return Array.from(document.querySelectorAll('.git-tablist .git-tab:not(.off)')).flatMap((t) => {
       const r = t.getBoundingClientRect();
       const lo = Math.max(list.left, outer.left), hi = Math.min(list.right, outer.right);
@@ -328,15 +336,16 @@ test('UX-G1: open repo tabs shrink instead of sitting cut at the header edge; th
     });
   });
   expect(cut, 'tabs cut at the strip edge').toEqual([]);
-  const actions = page.locator('.git-header .ph-actions');
-  for (const v of [/^Pull\b/, /^(Push|Publish)\b/, /^Stash\b/, /^Pop\b/]) await expect(actions.getByRole('button', { name: v }).first()).toBeInViewport();
-  await expect(actions.locator('.tbtn.icon-only'), 'every verb keeps its label at 1440 px').toHaveCount(0);
+  const bar = page.locator('.git-bar');
+  await expect(page.getByTestId('git-sync')).toBeInViewport();
+  await expect(page.locator('.git-header').getByRole('button', { name: 'Sync options' })).toBeInViewport();
+  for (const v of ['New branch', 'Stash']) await expect(bar.getByRole('button', { name: v, exact: true }), 'every verb keeps its label at 1440 px').toHaveText(v);
   await page.screenshot({ path: test.info().outputPath('git-tabs-light.png') });
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.screenshot({ path: test.info().outputPath('git-tabs-dark.png') });
 });
 
-test('Git header matrix: Pull · Push · Stash · Pop, ⋯, Focus, + and the active repo name are never clipped (1440/1280/1100 × right panel × 1/4 tabs × a long branch)', async ({ page }) => {
+test('Git header matrix: the sync button and its arrow, ⋯, Focus, +, the branch button, the views and the active repo name are never clipped (1440/1280/1100 × right panel × 1/4 tabs × a long branch)', async ({ page }) => {
   test.setTimeout(180_000);
   const repos = [];
   for (const n of ['payments-gateway-service', 'customer-onboarding-portal', 'wallet-ledger-reconciliation', 'bo_common_ui']) repos.push(await seedCardRepo('hdr-' + n));
@@ -344,7 +353,6 @@ test('Git header matrix: Pull · Push · Stash · Pop, ⋯, Focus, + and the act
   execFileSync('git', ['-C', repos[0].dir, 'checkout', '-q', '-b', long]);
   await stubForge(page);
   const active = repos[0].id;
-  const verbs = [/^Pull\b/, /^Pull options$/, /^(Push|Publish)\b/, /^Stash\b/, /^Pop\b/, /^Stashes$/];
   for (const width of [1440, 1280, 1100]) {
     for (const panel of [true, false]) {
       for (const tabs of [1, 4]) {
@@ -357,15 +365,17 @@ test('Git header matrix: Pull · Push · Stash · Pop, ⋯, Focus, + and the act
           localStorage.setItem('otto_git_open_tabs', JSON.stringify({ openRepoIds: ids, activeRepoId: act, sub: {} }));
         }, [panel, repos.slice(0, tabs).map((r) => r.id), active] as const);
         await page.reload();
-        const actions = page.locator('.git-header .ph-actions-wrap');
-        await expect(actions.getByRole('button', { name: /^Pull\b/ }).first()).toBeVisible({ timeout: 30_000 });
+        const bar = page.locator('.git-bar');
+        const sync = page.getByTestId('git-sync');
+        await expect(sync).toBeVisible({ timeout: 30_000 });
+        await expect(bar.locator('.switch-branch')).toBeVisible();
         await page.waitForTimeout(400); // ui-guards: allow — the header's fit settles over a frame or two
         // The active repo stays a named tab, and Focus and + stay whole (R2-001).
         const repo = page.locator('.git-header .git-tablist .git-tab.active');
         await expect(repo, what + ': the active repo is named').toContainText('hdr-payments-gateway-service');
         const shown = await repo.evaluate((el) => { const n = el.querySelector<HTMLElement>('.git-tab-name')!; return { w: n.clientWidth, full: n.scrollWidth }; });
         expect(shown.w, what + ': the active repo name is readable (' + shown.w + ' of ' + shown.full + ' px)').toBeGreaterThanOrEqual(Math.min(shown.full, 64));
-        const targets = [...verbs.map((v) => actions.getByRole('button', { name: v }).first()), page.locator('.git-header .ph-more'), page.locator('.git-header .git-focus'), page.locator('.git-header .git-tab-new'), repo];
+        const targets = [sync, page.locator('.git-header').getByRole('button', { name: 'Sync options' }), bar.locator('.switch-branch'), ...(await bar.getByRole('tab').all()), page.locator('.git-header .ph-more'), page.locator('.git-header .git-focus'), page.locator('.git-header .git-tab-new'), repo];
         // …and "+N" with the repos that don't fit, whenever it shows.
         if (await page.getByTestId('git-tabs-overflow').isVisible()) targets.push(page.getByTestId('git-tabs-overflow'));
         for (const t of targets) {

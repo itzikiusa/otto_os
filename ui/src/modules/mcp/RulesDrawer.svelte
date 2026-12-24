@@ -1,7 +1,7 @@
 <script lang="ts">
-  // Workspace allowlists and policy-as-code stay close to the server registry:
-  // the Servers section's Detail pane (inline beside the list while it keeps
-  // 480 px, else a right sheet — resizable, Esc, focus return).
+  // The allowlists and policies of every server at once, with import and export
+  // (a server's own are on its page): the Detail pane of Connections (inline
+  // while the content keeps 480 px, else a right sheet).
   import Icon from '../../lib/components/Icon.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import type { McpServerDetail } from '../../lib/api/types';
@@ -23,7 +23,7 @@
   });
 </script>
 
-<DetailPane open module="mcp" pane="rules" title="Rules" onclose={onClose} testid="mcp-rules-drawer">
+<DetailPane open module="mcp" pane="rules" title="Allowlists and policies" onclose={onClose} testid="mcp-rules-drawer">
   <section class="rule-section">
     <button
       class="section-head"

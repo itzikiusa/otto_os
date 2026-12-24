@@ -250,7 +250,7 @@
           <StatusBadge status={runStatus(run.status)} variant="text" />
           <Badge label={modeLabel(run)} />
           {#if run.read_only}<Badge><Icon name="lock" size={12} /> Read-only</Badge>{/if}
-          <span class="meta">Started <RelTime iso={run.started_at} /></span>
+          <span class="meta">Started <RelTime long iso={run.started_at} /></span>
           {#if data.now.session_status}<span class="meta">Session: {sessionLabel(data.now.session_status, run.session_id)}</span>{/if}
           {#if run.session_id}
             <button class="btn small" onclick={() => void openAgentSession(run.session_id ?? '')}>Watch</button>
@@ -296,7 +296,7 @@
                   </ApprovalActions>
                 </div>
               </div>
-              <span class="meta"><RelTime iso={a.at} /></span>
+              <span class="meta"><RelTime long iso={a.at} /></span>
             </li>
           {/each}
         </ul>
@@ -316,7 +316,7 @@
                 <Icon name={ITEM_ICON[e.item.kind]} size={13} />
                 <span title="otto.{e.item.tool}">{toolName(e.item.tool)}</span>
                 <span class="detail grow">{e.item.kind === 'tool_call' ? 'called' : e.item.detail}</span>
-                <span class="meta"><RelTime iso={e.at} /></span>
+                <span class="meta"><RelTime long iso={e.at} /></span>
               </li>
             {:else}
               <li class="ev run">
@@ -325,7 +325,7 @@
                 <StatusBadge status={runStatus(e.run.status)} variant="text" />
                 {#if e.run.read_only}<Badge><Icon name="lock" size={12} /> Read-only</Badge>{/if}
                 <span class="detail grow" title={e.run.summary || e.run.error || undefined}>{e.run.summary || e.run.error || ''}</span>
-                <span class="meta"><RelTime iso={e.at} /></span>
+                <span class="meta"><RelTime long iso={e.at} /></span>
               </li>
             {/if}
           {/each}

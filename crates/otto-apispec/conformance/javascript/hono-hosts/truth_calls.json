@@ -1,0 +1,12 @@
+{
+ "GET /today": {
+  "query": {
+   "edition": "evening"
+  }
+ },
+ "POST /articles": {
+  "json": {
+   "title": "Snow"
+  }
+ }
+}

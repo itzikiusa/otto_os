@@ -153,9 +153,9 @@ test('drill-down surfaces live subagent child steps, streaming command output, c
 
 test('elapsed reads seconds, minutes and hours, live while running', () => {
   const now = Date.parse('2026-11-13T10:02:05Z');
-  assert.equal(taskElapsed({ startedAt: '2026-11-13T10:00:00Z', endedAt: null }, now), '2m 5s');
-  assert.equal(taskElapsed({ startedAt: '2026-11-13T10:00:00Z', endedAt: '2026-11-13T10:00:09Z' }, now), '9s');
-  assert.equal(taskElapsed({ startedAt: '2026-11-13T08:00:00Z', endedAt: '2026-11-13T09:05:00Z' }, now), '1h 5m');
+  assert.equal(taskElapsed({ startedAt: '2026-11-13T10:00:00Z', endedAt: null }, now), '2 min 5 s');
+  assert.equal(taskElapsed({ startedAt: '2026-11-13T10:00:00Z', endedAt: '2026-11-13T10:00:09Z' }, now), '9 s');
+  assert.equal(taskElapsed({ startedAt: '2026-11-13T08:00:00Z', endedAt: '2026-11-13T09:05:00Z' }, now), '1 h 5 min');
   assert.equal(taskElapsed({ startedAt: null, endedAt: null }, now), null);
 });
 

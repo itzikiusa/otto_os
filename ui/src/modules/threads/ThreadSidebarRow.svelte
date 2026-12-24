@@ -1,14 +1,15 @@
 <script lang="ts">
-  // One inbox row (T3 Code / Orca) on the shared lib/components/InboxRow:
-  // three lines, the whole row one button —
-  //   1. the project's badge and name … the status WORD, else the time;
-  //   2. the title, bold while it needs you or finished unread;
-  //   3. the branch (worktree icon in a worktree) … the agent's glyph.
+  // One Threads row on the shared lib/components/InboxRow, the same look as an
+  // Agents row: an icon coloured by the status, the title, then one quiet line
+  // — the status WORD and what it is about ("Needs you: wants to run make",
+  // "Working: running tests, 4 min", "Idle: finished 2 min ago"), the project
+  // when it isn't the workspace's own name, the branch when it fits whole
+  // (worktree icon in a worktree) and the agent's glyph.
   // A subagent (a thread working under this one, folded under it by default)
   // is two lines: title, then its word · glyph. The words are fixed
-  // (threadInbox.ts): Approval · Question · Failed · Done · Working 18s for a
-  // thread; Working · Needs you · Done · Failed · Stopped for a subagent — and
-  // a thread whose subagent needs you says "Needs you" itself.
+  // (threadInbox.ts): Needs you · Working · Failed · Limited · Done · Idle for
+  // a thread; Working · Needs you · Done · Failed · Stopped for a subagent —
+  // and a thread whose subagent needs you says "Needs you" itself.
   // Pin / beside / ⋯ appear on hover or focus over line 3's end; on touch they
   // live in the row's long-press menu (use:rowMenu).
   import { getContext } from 'svelte';
@@ -18,11 +19,12 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
-  import { now, rel } from '../../lib/stores/now.svelte';
+  import { nowMinute, rel } from '../../lib/stores/now.svelte';
+  import { agoText, sessionDetail, sessionRowIcon } from '../../lib/sessionRow';
   import { ws } from '../../lib/stores/workspace.svelte';
   import type { Session } from '../../lib/api/types';
   import { agentThreadBadge, personalAgentName } from '../../lib/personalAgentBadges';
-  import { harnessLabel, projectName } from './threadsHelpers';
+  import { harnessLabel, isPlainShellSession, projectName } from './threadsHelpers';
   import { worktreeProjects } from './worktreeProjects.svelte';
   import { threads } from './threadsStore.svelte';
   import { isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
@@ -41,7 +43,6 @@
   import { knownThread, THREAD_FOLDS, type ThreadFolds } from './threadReveal';
   import { THREAD_SELECTION, type ThreadSelection } from './threadSidebarSelection.svelte';
   import { threadRowState, threadStateById } from './threadNav.svelte';
-  import { threadRunStates } from './threadRunStates.svelte';
   import { externalSessionKind, nativeTaskKind } from './threadDelegation';
   import { openThreadNativeTask, threadNativeTasks } from './threadDelegation.svelte';
   import { openLinkedThread } from './openLinkedThread';
@@ -128,21 +129,29 @@
   ));
   const runtime = $derived(isRuntimeThread(s));
   $effect(() => {
-    // Approval vs Question needs the request's kind (one queued read); a
+    // What it asks for needs the request itself (one queued read); a
     // working row's start comes from the row itself (inboxLive.workingSince).
     if (runtime && cls === 'needs') inboxLive.ensure(s.id);
   });
   const word = $derived(
     s.archived ? (threadOrigin(s) === 'factory' && runtimeThreads.get(s.id)?.last_turn_status === 'completed' ? 'Done' : 'Closed') :
     child ? subagentWord(cls === 'working' ? 'working' : st.key, { limited: st.label === 'Limited', quiet: st.label === 'Quiet' }) :
-    subNeeds || (cls === 'needs' && threadRunStates.waits(s.id)) ? 'Needs you' : statusWord(cls, {
-      kinds: inboxLive.kindsOf(s.id),
-      workingSince: cls === 'working' ? inboxLive.workingSince(s.id, s.meta as Record<string, unknown> | null) : null,
-      now: cls === 'working' ? now() : 0,
-      limited: st.label === 'Limited',
-      quiet: st.label === 'Quiet',
-    }),
+    cls === 'needs' ? 'Needs you' :
+    cls === 'rest' ? (history || st.key === 'stale' ? null : st.label) :
+    statusWord(cls, { limited: st.label === 'Limited', quiet: st.label === 'Quiet' }),
   );
+  const age = $derived(rel(s.last_active_at, { long: true }));
+  /** The words after the status, the same as in an Agents row. */
+  const detail = $derived.by(() => {
+    if (history || child || !word) return null;
+    const since = cls === 'working' && st.key !== 'stale' ? inboxLive.workingSince(s.id, s.meta as Record<string, unknown> | null) : null;
+    return sessionDetail(s, cls === 'rest' ? 'other' : cls, {
+      task: cls === 'working' ? inboxLive.doingOf(s.id) : null,
+      request: inboxLive.requestOf(s.id),
+      workedMs: since ? nowMinute() - since : 0,
+      lastActive: cls === 'needs' || cls === 'working' ? '' : age,
+    }) ?? (subNeeds ? (subs?.needing ?? null) : cls === 'rest' ? agoText(age) : null);
+  });
   const tone = $derived(wordTone(word));
 
   const meta = $derived(s.meta as Record<string, unknown> | undefined);
@@ -150,6 +159,9 @@
   const agentName = $derived(personalAgentName(meta, s.title));
   /** (Its folder is `…/personal/<agent id>`: never shown.) */
   const project = $derived(agentName ?? projectName(s.cwd));
+  /** The heading above already names a project called like its workspace; a
+   *  personal agent's name always shows. */
+  const ownProject = $derived(!!agentName || ws.workspaceById.get(s.workspace_id)?.name !== project);
   /** A personal agent's thread says what started it (lib/personalAgentBadges.ts). */
   const badge = $derived(agentThreadBadge(meta));
   /** A Factory run's threads: the lead names its flow (the project is Factory's to show); its agents sit under it. */
@@ -191,16 +203,17 @@
   <InboxRow
   compact
   title={label}
-  project={child || inRun ? null : project}
+  icon={sessionRowIcon(!isPlainShellSession(s), cls === 'needs')}
+  {detail}
+  project={child || inRun || !ownProject ? null : project}
   {word}
   {tone}
-  time={rel(s.last_active_at)}
+  time={age}
   {tip}
   childKind={external?.kind}
   strong={cls === 'needs' || cls === 'done'}
   {selected}
   inPane={inPane || (!threads.newDraftMode && folded && folds.holdsFocus(s.id))}
-  gutter
   {checked}
   {testid}
   statusTestid="thread-status-{s.id}"
@@ -218,12 +231,14 @@
   {#snippet titleEnd()}
     {#if kids.length + nativeTasks.length > 0}<span class="tr-kids" dir="auto" data-family-count title={folded ? 'Show subagents' : 'Fold subagents'} data-testid="thread-family-count-{s.id}">{familyCountLabel([...kids.map((id) => !!councilOf(runtimeThreads.get(id))), ...nativeTasks.map(() => false)])}</span>{/if}
   {/snippet}
-  {#snippet line3()}
-    {#if runtime && !history && runtimeDrafts.hasContent(s.id)}<span class="tr-draft" data-testid="thread-draft-{s.id}">Draft</span>{/if}
+  {#snippet place()}
     {#if !child && !inRun && branch}
       <Icon name={worktreeBranch ? 'worktree' : 'branch'} size={12} />
       <span class="tr-branch ellipsis" dir="ltr" data-worktree={worktreeBranch ? '' : undefined}>{branch}</span>
     {/if}
+  {/snippet}
+  {#snippet line3()}
+    {#if runtime && !history && runtimeDrafts.hasContent(s.id)}<span class="tr-draft" data-testid="thread-draft-{s.id}">Draft</span>{/if}
     {#if external}
       <span class="tr-child-kind" title={external.title}>
         <ProviderIcon provider={s.provider} size={12} />
@@ -326,11 +341,7 @@
     line-height: 1.35;
   }
   .tr-draft { flex: none; font-weight: 600; color: var(--accent-text); }
-  /* A short branch reads whole ("main", never "m…"); the project gives way. */
-  .tr-branch {
-    flex: none;
-    max-inline-size: 45%;
-  }
+  .tr-branch { min-inline-size: 0; }
   .tr-prov { display: inline-flex; flex-shrink: 0; }
   .tr-child-kind {
     display: inline-flex;

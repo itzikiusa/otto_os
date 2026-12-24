@@ -1,0 +1,8 @@
+name: orchard
+description: An orchard.
+version: 0.0.1
+publish_to: none
+environment:
+  sdk: ^3.12.0
+dependencies:
+  conduit_core: ^7.0.0

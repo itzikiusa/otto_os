@@ -1,6 +1,6 @@
 import { test, expect, type APIRequestContext, type Page, type Locator, type Request } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { expectFullyInViewport } from './helpers';
+import { expectFullyInViewport, selectSessions } from './helpers';
 import { apiCtx, seedWorkspace } from './seed';
 
 // The Agents inbox (spec A1): every session in one list beside the canvas —
@@ -49,6 +49,8 @@ async function scheme(page: Page, s: 'light' | 'dark'): Promise<void> {
 const rows = (page: Page) => page.locator(`[data-testid="agents-list"] .ai-row[data-workspace="${wsId}"]`);
 /** The switch above the list: every workspace, or only this one. */
 const showAll = (page: Page) => page.getByTestId('agents-scope').getByRole('button', { name: 'All workspaces', exact: true });
+/** The current workspace's name: the switcher beside the switch says it. */
+const currentWorkspace = async (page: Page) => ((await page.getByTestId('agents-current-ws').getAttribute('aria-label')) ?? '').replace(/^Current workspace: (.*)\. Switch workspace$/, '$1');
 const showThis = (page: Page) => page.getByTestId('agents-scope').getByRole('button').last();
 
 test('one list with words; a waiting row stays put; the navigator folds to its rail and comes back', async ({ page }) => {
@@ -62,9 +64,11 @@ test('one list with words; a waiting row stays put; the navigator folds to its r
   await expect(page.locator('.navigator')).toBeHidden();
   await expect(page.locator('.sidebar-slot:has(.navigator)')).toHaveAttribute('inert', '');
   await expect(page.locator('nav.rail')).toBeVisible();
-  // No workspace heading above these rows: each one names its workspace.
-  const name = await page.getByTestId('agents-current-ws').innerText();
-  await expect(rows(page).locator('.tr-proj')).toHaveText([name, name, name]);
+  // The workspace's heading is above its rows with only this one shown, too.
+  const name = await currentWorkspace(page);
+  await expect(page.getByTestId('agents-list').getByRole('region', { name, exact: true }).locator('.tr-title')).toHaveCount(3);
+  await expect(page.getByTestId(`agents-workspace-${wsId}`)).toBeInViewport();
+  await expect(rows(page).locator('.tr-proj')).toHaveCount(0);
 
   // Newest first. A session that needs you says so and keeps its place (not the
   // one on screen: arrival opened the latest, and a raise you are watching is seen).
@@ -145,10 +149,10 @@ test('All workspaces groups sessions by default and remembers the view', async (
 test('select mode: Tile lays the checked sessions out side by side', async ({ page }) => {
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   await page.getByLabel('Select Pirlo').check();
   await page.getByLabel('Select Seedorf').check();
-  // The selection bar replaces the pane header: count · Archive · ⋯ (Tile, Delete…) · Done.
+  // The selection bar is the pane's first row meanwhile: count · Archive · ⋯ (Tile, Delete…) · Done.
   const tools = page.getByTestId('agents-select-tools');
   const selectionCount = tools.getByText('2 sessions selected', { exact: true });
   await expect(selectionCount).toBeVisible();
@@ -179,12 +183,13 @@ test('a row opens its session; rename from the row menu; hide and show the list;
   await page.getByRole('button', { name: 'Rename' }).click();
   await expect(page.locator(`[data-testid="agents-row-${ids.Pirlo}"]`)).toContainText('Pirlo il Maestro');
 
-  // The pane header: "Sessions N · ⋯"; ⋯ starts with Hide Sessions ⌘B.
+  // No header row: the list starts with its search. The page's ⋯ has Hide Sessions ⌘B…
   const inbox = page.getByTestId('agents-inbox');
-  await expect(inbox.locator('.side-pane-head .sph-title')).toHaveText('Sessions');
-  await expect(inbox.locator('.side-pane-head .sph-count')).toHaveText('3');
-  await page.getByTestId('agents-inbox-more').click();
-  // …then the pane's own: no-workspace session, Usage (the footer meter hides without numbers), workspaces.
+  await expect(inbox).toHaveAttribute('aria-label', 'Agents');
+  await expect(inbox.locator('.side-pane-head')).toHaveCount(0);
+  await expect(page.getByTestId(`agents-workspace-${wsId}`)).toContainText('3');
+  await page.getByRole('button', { name: 'Agents actions' }).click();
+  // …and the list's own: no-workspace session, Usage (the footer meter hides without numbers), workspaces.
   await expect(page.getByRole('menuitem', { name: 'Usage' })).toBeVisible();
   await page.getByRole('menuitem', { name: 'Hide Sessions' }).click();
   await expect(inbox).toBeHidden();
@@ -263,6 +268,13 @@ test('a revisit reads no more than 0.4.0 did: Agents → Git → Agents is ≤ 3
     const { router } = await import(/* @vite-ignore */ path);
     router.go(m);
   }, to);
+  // The specs beside this one share the daemon, and their events make this page
+  // read too. The window counts what the arrival asks for: it hears none of them.
+  let quiet = false;
+  await page.routeWebSocket('**/ws/events*', (socket) => {
+    const server = socket.connectToServer();
+    server.onMessage((m) => { if (!quiet || !/"type":"(?!ping|pong|hello)/.test(String(m))) socket.send(m); });
+  });
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
   await page.waitForLoadState('networkidle');
@@ -270,6 +282,7 @@ test('a revisit reads no more than 0.4.0 did: Agents → Git → Agents is ≤ 3
   await go('git');
   await expect(page.locator('.navigator')).toBeVisible({ timeout: 15_000 });
   await page.waitForLoadState('networkidle');
+  quiet = true;
   const seen: string[] = [];
   const onReq = (r: Request): void => {
     const u = new URL(r.url());
@@ -426,7 +439,8 @@ test('the Side panel opens on the page’s Session tab (the details card); nothi
 test('Thread from the stage starts the chosen provider as a chat pane here (R2, A2)', async ({ page }) => {
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
-  const create = page.getByRole('button', { name: /^New session/ });
+  // One for the page; each workspace heading also has its own "New session in …".
+  const create = page.getByRole('button', { name: 'New session', exact: true });
   await expect(create).toHaveCount(1);
   await create.click();
   const dialog = page.getByRole('dialog', { name: 'New session' });
@@ -444,7 +458,7 @@ test('Thread from the stage starts the chosen provider as a chat pane here (R2, 
 
 // Threads that need you are needs-you here exactly as on Threads: a pending
 // approval survives "Only what needs you", and an Otto MCP approval card on a
-// thread makes its row say Approval (threadNav `threadClass`, one derivation).
+// thread makes its row say what it wants (threadNav `threadClass`, one derivation).
 test('a thread waiting on an approval or an MCP card needs you, and "Only what needs you" keeps it', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const mk = async (title: string): Promise<string> => {
@@ -464,8 +478,10 @@ test('a thread waiting on an approval or an MCP card needs you, and "Only what n
     const p = await ctx.post(`${base}/api/v1/runtime-sessions/${asking}/prompt`, { data: { text: 'ask' } });
     expect(p.ok(), await p.text()).toBeTruthy();
     await page.goto('/#/agents');
-    await expect(page.getByTestId(`agents-status-${asking}`)).toHaveText('Approval');
-    await expect(page.getByTestId(`agents-status-${carded}`)).toHaveText('Approval');
+    await expect(page.getByTestId(`agents-status-${asking}`)).toHaveText('Needs you');
+    await expect(page.getByTestId(`agents-row-${asking}`).locator('.tr-detail')).toHaveText('wants to run make clean');
+    await expect(page.getByTestId(`agents-status-${carded}`)).toHaveText('Needs you');
+    await expect(page.getByTestId(`agents-row-${carded}`).locator('.tr-detail')).toHaveText('wants to create pr');
     await page.getByTestId(`agents-row-${carded}`).click();
     await expect(page.getByTestId(`thread-pane-${carded}`).getByTestId('pane-status')).toHaveText('Approval');
     await page.getByTestId('agents-sort-toggle').click();
@@ -531,7 +547,7 @@ test('rows keep their place while an agent works and waits, in both scopes', asy
     await page.goto(`/#/agents/${ids.Inzaghi}`);
     await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
     await expect.poll(() => sockets.length).toBeGreaterThan(0);
-    const name = await page.getByTestId('agents-current-ws').innerText();
+    const name = await currentWorkspace(page);
     // The oldest session: any order by status or activity would lift it.
     const target = page.getByTestId(`agents-row-${ids.Pirlo}`);
     const status = page.getByTestId(`agents-status-${ids.Pirlo}`);
@@ -557,15 +573,15 @@ test('rows keep their place while an agent works and waits, in both scopes', asy
       await expect(status).toHaveText(/^Working/);
       await expect(working).toHaveText('1 working');
       expect(await place()).toEqual(before);
-      // The working row's workspace is on screen: its heading, or its own line.
-      const where = all ? page.getByTestId(`agents-workspace-${wsId}`) : target.locator('.tr-proj');
+      // The working row's workspace is on screen in both scopes: its heading.
+      const where = page.getByTestId(`agents-workspace-${wsId}`);
       await expect(where).toBeInViewport();
       await expect(where).toContainText(name);
-      if (all) await expect(pane).toHaveText(new RegExp(`${name}$`));
-      else {
-        await expect(pane).toHaveCount(0);
-        await expect(page.getByTestId(`agents-row-${ids['Scratch shell']}`).locator('.tr-proj')).toHaveText('No workspace');
-      }
+      // The pane says it in both scopes.
+      await expect(pane).toHaveText(new RegExp(`${name}$`));
+      const scratch = page.getByTestId('agents-list').getByRole('region', { name: 'No workspace', exact: true });
+      await expect(scratch.getByTestId(`agents-row-${ids['Scratch shell']}`)).toBeVisible();
+      await expect(page.getByTestId('agents-list').getByRole('region').last()).toHaveAccessibleName('No workspace');
 
       send(ids.Pirlo, { type: 'session_status', status: 'idle' });
       send(ids.Pirlo, { type: 'session_attention', reason: 'prompt_open' });
@@ -662,10 +678,10 @@ test('a very narrow pane and a worker from another workspace still name their wo
   }
   await page.goto(`/#/agents/${ids.Inzaghi}`);
   await expect(rows(page)).toHaveCount(4, { timeout: 20_000 });
-  const name = await page.getByTestId('agents-current-ws').innerText();
+  const name = await currentWorkspace(page);
   const pane = page.locator(`[data-pane-key][data-session="${ids.Inzaghi}"]`).first();
   const title = pane.locator('.pane-title');
-  await expect(title).not.toHaveAttribute('title', /Workspace:/);
+  await expect(pane.getByTestId('pane-workspace')).toHaveText(name);
   await showAll(page).click();
   await expect(pane.getByTestId('pane-workspace')).toBeVisible();
   await pane.evaluate(el => { el.style.flex = 'none'; el.style.width = '190px'; });
@@ -748,7 +764,7 @@ test('a thread in another workspace opens as an Agents pane, with a shortcut to 
     const row = page.getByTestId(`agents-row-${id}`);
     await row.click();
     await expect(page.getByTestId(`thread-pane-${id}`)).toBeVisible();
-    await expect(page.getByTestId('agents-current-ws')).toContainText('Second thread workspace');
+    await expect(page.getByTestId('agents-current-ws')).toHaveAccessibleName(/Second thread workspace/);
     await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#/agents/${id}`);
     await row.click({ modifiers: ['ControlOrMeta'] });
     await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#/threads/${id}`);
@@ -838,7 +854,7 @@ test('session overview exposes waiting workers even when the inbox search hides 
   }, [workers[2], workers[11]]);
   await page.getByTestId('agents-search').fill('seedorf');
   await expect(rows(page)).toHaveCount(1);
-  await page.getByTestId('agents-inbox-more').click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
   await page.getByRole('menuitem', { name: 'Session overview…' }).click();
   const modal = page.getByRole('dialog', { name: 'Session overview' });
   await expect(modal).toContainText('20 sessions');
@@ -868,7 +884,7 @@ test('session overview distinguishes last-known status, missing usage and a real
   });
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3);
-  await page.getByTestId('agents-inbox-more').click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
   await page.getByRole('menuitem', { name: 'Session overview…' }).click();
   const modal = page.getByRole('dialog', { name: 'Session overview' });
   await expect(modal).toContainText('Couldn’t load usage');
@@ -989,9 +1005,9 @@ test('inbox keyboard keeps composition and selection in the search field', async
   await page.goto(`/#/agents/${ids.Seedorf}`);
   await expect(rows(page)).toHaveCount(4);
   const search = page.getByTestId('agents-search');
-  const select = page.getByTestId('agents-select-toggle');
+  const tools = page.getByTestId('agents-select-tools');
   const target = page.getByTestId(`agents-row-${worker}`).locator('.tr-main');
-  await select.press('Enter');
+  await selectSessions(page, true);
   await search.fill('worker');
   await expect(page.getByTestId('agents-match-count')).toHaveText('1 of 4 sessions');
   for (const init of [{ key: 'ArrowDown', isComposing: true }, { key: 'Enter', isComposing: true },
@@ -999,7 +1015,7 @@ test('inbox keyboard keeps composition and selection in the search field', async
     await search.dispatchEvent('keydown', { ...init, bubbles: true, cancelable: true });
     await expect(search).toBeFocused();
     await expect(search).toHaveValue('worker');
-    await expect(select).toHaveAttribute('aria-pressed', 'true');
+    await expect(tools).toBeVisible();
     await expect(page.getByLabel('Select Pirlo worker')).not.toBeChecked();
   }
   await search.press('ArrowDown');
@@ -1007,7 +1023,7 @@ test('inbox keyboard keeps composition and selection in the search field', async
   await target.press('Enter');
   await expect(page.getByLabel('Select Pirlo worker')).toBeChecked();
   await target.press('Escape');
-  await expect(select).toHaveAttribute('aria-pressed', 'false');
+  await expect(tools).toHaveCount(0);
   await expect(target).toBeFocused();
   await target.press('Meta+f');
   await expect(search).toBeFocused();
@@ -1029,7 +1045,7 @@ test('inbox keyboard retry only targets checked, visible sessions after a failed
   await page.goto(`/#/agents/${ids.Seedorf}`);
   await expect(rows(page)).toHaveCount(4);
   const search = page.getByTestId('agents-search');
-  await page.getByTestId('agents-select-toggle').press('Enter');
+  await selectSessions(page, true);
   await page.getByLabel('Select Pirlo worker').check();
   await page.getByLabel('Select Inzaghi').check();
   const archive = page.getByTestId('agents-archive-selected');
@@ -1104,7 +1120,7 @@ test.describe('delayed terminal import', () => {
         await expect.poll(() => intercepted).toBe(true);
         await search.fill('Pir');
         if (focus === 'selection') {
-          await page.getByTestId('agents-select-toggle').press('Enter');
+          await selectSessions(page, true);
           await page.getByLabel('Select Pirlo').check();
           await caller.focus();
         }
@@ -1154,7 +1170,7 @@ test('inbox keyboard requires a fresh choice when a waiting worker leaves the fi
   await page.getByRole('menuitemcheckbox', { name: 'Only what needs you' }).press('Enter');
   const count = page.getByTestId('agents-match-count');
   await expect(count).toHaveText('Only what needs you · 2 of 4 sessions');
-  await page.getByTestId('agents-select-toggle').press('Enter');
+  await selectSessions(page, true);
   await page.getByTestId('agents-select-tools').getByRole('checkbox', { name: 'Select all' }).check();
   const more = page.getByTestId('agents-select-more');
   const openDelete = async () => {
@@ -1199,12 +1215,18 @@ test('inbox keyboard returns to the worker after menu cancellation and narrow Ba
   await expect(target).toBeFocused();
   await captureInbox(page, 'phone');
   await page.keyboard.press('Shift+F10');
-  const rename = page.getByRole('menuitem', { name: 'Rename…' });
-  await expect(rename).toBeFocused();
+  // The menu opens on its first row, as the Threads list's does: Select.
+  const menu = page.locator('.ctx-menu');
+  const rename = menu.getByRole('menuitem', { name: 'Rename…' });
+  await expect(menu.getByRole('menuitem').first()).toHaveText(/^\s*Select\s*$/);
+  await expect(menu.getByRole('menuitem').first()).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(target).toBeFocused();
   await page.keyboard.press('Shift+F10');
-  await rename.press('Enter');
+  await expect(menu.getByRole('menuitem').first()).toBeFocused();
+  for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowDown');
+  await expect(rename).toBeFocused();
+  await page.keyboard.press('Enter');
   const input = page.getByRole('dialog').getByRole('textbox');
   await expect(input).toBeFocused();
   const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
@@ -1314,7 +1336,7 @@ test('session presets compare providers and apply supervised access only after a
   await expect(presets).toHaveValue('Second review');
   const preview = modal.getByRole('group', { name: 'Preset preview' });
   await expect(preview).toContainText('Inherit server permissions');
-  await expect(preview).toContainText('Supervised');
+  await expect(preview).toContainText('Asks before acting');
   await expect(preview).toContainText('Allowance unknown');
   await expect(preview).toContainText('Cost unknown');
   await expect(modal).toContainText('Different provider family');

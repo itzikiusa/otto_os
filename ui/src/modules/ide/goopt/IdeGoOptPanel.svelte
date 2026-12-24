@@ -227,7 +227,7 @@
   .gopt-file { background: var(--surface-2); font-weight: 600; }
   .gopt-item { padding-inline-start: 24px; }
   .gopt-file:hover, .gopt-item:hover { background: var(--hover); }
-  .gopt-item.sel { background: var(--accent-soft); }
+  .gopt-item.sel { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .gopt-fname { flex-shrink: 0; }
   .gopt-dir { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: var(--text-dim); }
   .gopt-kind { flex-shrink: 0; min-inline-size: 52px; padding-inline: 6px; border-radius: var(--radius-s); font-size: var(--fs-xs); text-align: center; background: var(--surface-2); color: var(--text-dim); }

@@ -1,0 +1,71 @@
+{
+ "GET /line/api/crossings": {
+  "query": {
+   "ship": "Odin",
+   "page": 3
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /line/api/crossings": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  },
+  "json": {
+   "id": 1,
+   "ship": "Odin",
+   "car_places": 4,
+   "stops": [
+    {
+     "harbour": "Oban",
+     "hours": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /line/api/crossings/{id}": {
+  "json": {
+   "id": 1,
+   "ship": "Odin",
+   "car_places": 4,
+   "stops": [
+    {
+     "harbour": "Oban",
+     "hours": 2.5
+    }
+   ]
+  }
+ },
+ "PATCH /line/api/crossings/{id}/ship": {
+  "json": {
+   "ship": "Thor"
+  }
+ },
+ "DELETE /line/api/crossings/{id}": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  }
+ },
+ "POST /line/api/crossings/{id}/manifest": {
+  "files": {
+   "manifest": "m.csv"
+  }
+ },
+ "POST /line/api/harbours/{harbour}/bookings": {
+  "form": {
+   "name": "ann"
+  }
+ },
+ "GET /line/api/harbours/{harbour}/weather/{day}": {
+  "path": {
+   "harbour": "oban",
+   "day": "2026-01"
+  }
+ },
+ "GET /line/static/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

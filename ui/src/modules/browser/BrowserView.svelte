@@ -813,8 +813,6 @@
 {/if}
 <style>
   .browser { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; font-variant-numeric: tabular-nums; }
-  .browser :global(.ph-title) { font-size: var(--fs-xl); font-weight: 600; }
-  .browser :global(.dp-views .otab.on) { background: var(--accent-soft); color: var(--accent-text); border-block-end-color: transparent; border-radius: var(--radius-s); }
   .body, .web-pane { flex: 1; display: flex; min-height: 0; min-width: 0; position: relative; }
   @media (max-width: 640px) { .body.sim-split { flex-direction: column; } }
   @media (max-width: 640px), (max-height: 500px) { .web-pane { flex-direction: column; } }

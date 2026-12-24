@@ -34,7 +34,7 @@
       return;
     }
     if (threadsChrome.subagentId === threadId) {
-      threadsChrome.closeSurface('subagent');
+      threads.leaveInspectorTab('subagent');
       threadsChrome.subagentId = null;
       if (threads.inspectorCompact) threads.setInspectorOpen(false);
     }

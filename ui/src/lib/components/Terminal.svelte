@@ -239,7 +239,8 @@
   import { bindLinkOwner, claimUrlPress, textLinkHandlers, type VerifiedTerminalLink } from './terminalLinkMouse';
   import { openExternal } from '../external';
   import { terminalLinksForRow, terminalLinkAt, type TerminalLink } from './terminalLinks';
-  import { activatePathLink, getCachedPathLink, hoverPathLink, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
+  import { createLinkProvider } from './terminalLinkProvider';
+  import { activatePathLink, getCachedPathLink, hoverPathLink, pathLinkTitle, resolvePathLinksBatch, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
   import { confirmer } from '../confirm.svelte';
   import { keyContext, registerFindOwner } from '../keys';
   import { parkFind, takeFind } from './termFindMemo';
@@ -252,6 +253,7 @@
   import Icon from './Icon.svelte';
   import { terminalReply } from './terminalInput';
   import { guardSelection } from './termSelection';
+  import { installBidi } from './termBidi';
   import { attachTermWheel, syncViewportScroll } from './termWheel';
   import { plural } from '../plural';
 
@@ -271,7 +273,7 @@
     onImagePaste?: (png: Blob) => Promise<void>;
     readOnlyReason?: string;
     onstatus?: (status: SessionStatus) => void;
-    onfontfit?: (px: number) => void;
+    onfontfit?: (px: number) => void; maxFont?: number; // tiles side by side share the smallest fitted size
     onsearchresult?: (frame: WsSearchResultFrame) => void;
     showToolbar?: boolean;
     autoFocus?: boolean;
@@ -287,7 +289,7 @@
     findRank?: number;
     onselection?: (text: string) => void;
   }
-  let { sessionId, readOnly = false, resumable = false, restartable = false, onrestart, restartNonce = 0, forceDark = false, preferDom = false, shareToken, socketFactory, transformFrame, onImagePaste, readOnlyReason, onstatus, onfontfit, onsearchresult, onselection, showToolbar = true, autoFocus = false, claimOnAttach = false, keepAlive = false, scrollback = EMBED_SCROLLBACK, resumeOnOpen = true, findRank = 0 }: Props = $props();
+  let { sessionId, readOnly = false, resumable = false, restartable = false, onrestart, restartNonce = 0, forceDark = false, preferDom = false, shareToken, socketFactory, transformFrame, onImagePaste, readOnlyReason, onstatus, onfontfit, onsearchresult, onselection, showToolbar = true, autoFocus = false, claimOnAttach = false, keepAlive = false, scrollback = EMBED_SCROLLBACK, resumeOnOpen = true, findRank = 0, maxFont = Infinity }: Props = $props();
   // Scrollback results: a listbox driven from the find input (aria-activedescendant).
   const findId = $props.id();
 
@@ -301,7 +303,7 @@
   // keeps the shared 11px readable-content floor, including dense split panes.
   const PHONE_MIN_FONT = 15;
   const effFontSize = $derived(
-    viewport.navDrawer ? Math.max(PHONE_MIN_FONT, PHONE_MIN_FONT + ui.termFontSize - 13) : Math.max(ui.termFontSize, 11),
+    viewport.navDrawer ? Math.max(PHONE_MIN_FONT, PHONE_MIN_FONT + ui.termFontSize - 13) : Math.min(maxFont, Math.max(ui.termFontSize, 11)),
   );
 
   let container: HTMLDivElement;
@@ -1350,9 +1352,9 @@
       return false;
     }
     const cur = term.options.fontSize ?? effFontSize;
-    const target = stabilizeAutoFontSize({ curFont: cur, proposedCols: dims.cols, minFitCols: MIN_FIT_COLS, userFontSize: ui.termFontSize, effFontSize, phone: viewport.navDrawer });
-    fittedFontSize = target;
-    onfontfit?.(target);
+    const fitted = stabilizeAutoFontSize({ curFont: cur, proposedCols: dims.cols, minFitCols: MIN_FIT_COLS, userFontSize: ui.termFontSize, effFontSize, phone: viewport.navDrawer });
+    const target = Math.min(maxFont, fitted); fittedFontSize = target;
+    onfontfit?.(fitted);
     if (target !== cur) {
       term.options.fontSize = target;
       dims = fit.proposeDimensions();
@@ -1770,17 +1772,17 @@
     if (!line.isWrapped && !nextLine?.isWrapped && lineText.length < Math.max(16, (term?.cols ?? 80) - 4) && !/^[ \t]/.test(lineText) && !/^[ \t]/.test(nextText)) {
       const key = `${allowFiles ? 1 : 0}\0${lineText}`, cached = rowLinkCache.get(key);
       if (cached) return cached.map((h) => ({ ...h, range: { start: { x: h.startX, y: row }, end: { x: h.endX, y: row } } }));
-      const hits = terminalLinksForRow(buffer, row, allowFiles);
+      const hits = terminalLinksForRow(buffer, row, allowFiles, true);
       if (hits.every((h) => h.range.start.y === row && h.range.end.y === row)) rowLinkCache.set(key, hits.map((h) => ({ ...h, startX: h.range.start.x, endX: h.range.end.x })));
       return hits;
     }
-    return terminalLinksForRow(buffer, row, allowFiles);
+    return terminalLinksForRow(buffer, row, allowFiles, true);
   }
   function activateLink(event: MouseEvent, link: VerifiedTerminalLink): void {
     event.preventDefault();
     if (event.button !== 0) return;
     if (link.kind === 'url') { if (socketFactory) { void copyWithToast(link.text, 'the link'); return; } void openExternal(link.text); }
-    else if (!event.ctrlKey && localFileContext().allowed) void activatePathLink(link, localFileContext().target);
+    else if (!event.ctrlKey && localFileContext().allowed) void activatePathLink(link, localFileContext().target, { at: event });
   }
   function pasteTextWithGuard(
     pastedText: string,
@@ -1835,36 +1837,20 @@
     if (!hit) { cancelHoverProbe(); hoveredLink = null; term?.element?.removeAttribute('title'); return; }
     const { target } = localFileContext();
     hoveredLink = hit; cancelHoverProbe();
-    if (hit.resolvedPath) term?.element?.setAttribute('title', `${hit.resolvedPath}${hit.isDir ? ' (folder)' : ''} — right-click for more`);
+    if (hit.resolvedPath) term?.element?.setAttribute('title', pathLinkTitle(hit.resolvedPath, hit.isDir, hit.matches));
     else if (hit.path) {
       term?.element?.setAttribute('title', hit.path);
       hoverProbeTimer = setTimeout(() => { hoverProbeTimer = null; if (hoveredLink === hit && writes.backlog === 0) hoverPathLink(hit, target, (title) => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); }); }, 200);
     } else term?.element?.setAttribute('title', hit.text);
   }
 
-  function makeLinkProvider(engine: Terminal): LinkProvider {
-    const toXtermLink = (hit: VerifiedTerminalLink & { range: { start: { x: number; y: number }; end: { x: number; y: number } } }) => ({
-      text: hit.text, range: hit.range, decorations: { pointerCursor: true, underline: true },
-      ...textLinkHandlers(engine, hit),
-    });
-    return {
-      provideLinks(row, callback) {
-        const buffer = term?.buffer.active;
-        if (!buffer) return callback(undefined);
-        const context = localFileContext();
-        const hits = cachedLinksForRow(buffer, row, context.allowed);
-        // A negative first-pass lookup says nothing about other repository
-        // roots. Register recognized paths immediately. Only the hovered or
-        // clicked path needs a lookup, and the resolver verifies it before use.
-        callback(hits.length ? hits.map((hit) => {
-          const known = hit.path && getCachedPathLink(hit.path, context.target);
-          return toXtermLink(known && known.exists && known.path
-            ? { ...hit, resolvedPath: known.path, isDir: known.is_dir }
-            : hit);
-        }) : undefined);
-      },
-    };
-  }
+  const makeLinkProvider = (engine: Terminal): LinkProvider => createLinkProvider({
+    hits: (row) => (term ? cachedLinksForRow(term.buffer.active, row, localFileContext().allowed) : []),
+    known: (path) => getCachedPathLink(path, localFileContext().target),
+    verify: (paths) => resolvePathLinksBatch(paths, localFileContext().target),
+    busy: () => writes.backlog > 0,
+    handlers: (link) => textLinkHandlers(engine, link),
+  });
 
   // ── Engine lifecycle: build / bind / park / adopt ─────────────────────────
   // The ENGINE is the xterm (+ fit/search addons), its socket and that
@@ -2373,7 +2359,7 @@
     const parkable = untrack(() => keepAlive && !shareToken && !socketFactory);
     const adopted = parkable && untrack(() => adoptEngine(sessionId));
     if (!adopted) untrack(buildTerm);
-    untrack(bindTerm);
+    untrack(bindTerm); if (rtl && term) installBidi(term);
     // Edit ▸ Select All (⌘A) while this terminal has focus selects the whole
     // BUFFER. xterm renders only the visible rows, so a DOM-level select-all
     // would grab just what is on screen.
@@ -3099,15 +3085,11 @@
   /* Experimental RTL (ui.rtlBidi, DOM renderer only). xterm renders each run as
      a fixed-width `inline-block` span, which is atomic to the bidi algorithm —
      so words stay left-to-right. Forcing the spans back to inline flow makes the
-     whole row one bidi paragraph; `unicode-bidi: plaintext` then gives each line
-     a per-line base direction (RTL when it starts with Hebrew). The browser then
-     lays the line out exactly like native bidi: Hebrew right-to-left with English
-     embedded left-to-right. Cost: the monospace grid no longer aligns to exact
-     columns (fine for prose, imperfect for TUI tables/boxes). */
-  .term-host.rtl-bidi :global(.xterm-rows > div) {
-    unicode-bidi: plaintext;
-  }
-  .term-host.rtl-bidi :global(.xterm-rows > div span) {
+     whole row one bidi paragraph, which the browser lays out like native bidi.
+     termBidi.ts marks the rows with such text (.bidi) and sets the direction of
+     each, and maps the mouse and the selection to what is drawn. Other rows keep
+     the column grid. */
+  .term-host.rtl-bidi :global(.xterm-rows > div.bidi span) {
     display: inline !important;
     unicode-bidi: normal !important;
     width: auto !important;

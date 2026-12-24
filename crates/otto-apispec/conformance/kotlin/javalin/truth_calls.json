@@ -1,0 +1,57 @@
+{
+ "GET /api/patients": {
+  "query": {
+   "ward": "b",
+   "page": 2
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/patients": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "bed_no": 2,
+   "visits": [
+    {
+     "reason": "x",
+     "hours": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/patients/{patientId}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "bed_no": 2,
+   "visits": [
+    {
+     "reason": "x",
+     "hours": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/patients/{patientId}/bed": {
+  "form": {
+   "bed": 4
+  }
+ },
+ "POST /api/patients/{patientId}/scan": {
+  "files": {
+   "scan": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

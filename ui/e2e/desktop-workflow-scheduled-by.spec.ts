@@ -66,7 +66,7 @@ test('a workflow launched by a scheduled task names it in Triggers, and the link
   await expect(line).toBeVisible({ timeout: 15_000 });
   await expect(line).toContainText('Also started by scheduled task');
   await expect(line).toContainText('E2E Morning Launcher');
-  await expect(line).toContainText('Daily at 09:00 · UTC · paused');
+  await expect(line).toContainText('Daily at 9:00 AM · UTC · paused');
 
   await line.getByRole('button', { name: 'E2E Morning Launcher' }).click();
   await expect(page).toHaveURL(new RegExp(`#/scheduled-tasks/${taskId}$`));

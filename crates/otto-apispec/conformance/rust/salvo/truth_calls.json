@@ -1,0 +1,57 @@
+{
+ "GET /api/beds": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  }
+ },
+ "POST /api/beds": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "row_no": 2,
+   "herbs": [
+    {
+     "kind": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/beds/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "row_no": 2,
+   "herbs": [
+    {
+     "kind": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/beds/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/beds/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /plots/{row}/{side}": {
+  "path": {
+   "row": "3",
+   "side": "abc"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

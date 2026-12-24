@@ -196,3 +196,38 @@ test('a late delete does not load a different workspace or leave a stale history
   await store.remove('T2');
   assert.equal(store.runsError.T2, undefined);
 });
+
+function formAsk() {
+  const opened: string[] = [];
+  const ctx = componentFunctions(page, ['openForm', 'startCreate', 'answerFormAsk'], {
+    formAsk: null, formWanted: false, ws: { currentId: 'A' }, active: true, isPageActive: () => ctx.active,
+  });
+  const form = { startCreate: () => opened.push('new'), startEdit: (t: { id: string }) => opened.push(t.id) };
+  return { ctx, form, opened };
+}
+
+test('New task and Edit wait for the form to load, then open once', () => {
+  const { ctx, form, opened } = formAsk();
+  ctx.startCreate();
+  assert.equal(ctx.formWanted, true);
+  assert.deepEqual(opened, []);
+  ctx.answerFormAsk(form);
+  ctx.answerFormAsk(form);
+  assert.deepEqual(opened, ['new']);
+  ctx.openForm(task);
+  ctx.answerFormAsk(form);
+  assert.deepEqual(opened, ['new', 't']);
+});
+
+test('a form that loads after you left the workspace or the page does not open', () => {
+  const { ctx, form, opened } = formAsk();
+  ctx.openForm(task);
+  ctx.ws.currentId = 'B';
+  ctx.answerFormAsk(form);
+  ctx.openForm(null);
+  ctx.active = false;
+  ctx.answerFormAsk(form);
+  ctx.active = true;
+  ctx.answerFormAsk(form);
+  assert.deepEqual(opened, []);
+});

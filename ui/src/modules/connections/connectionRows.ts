@@ -1,4 +1,5 @@
-import { getCollator } from '../../lib/intlCache.ts';
+import { formatDate, getCollator } from '../../lib/intlCache.ts';
+import { plural } from '../../lib/plural.ts';
 // Pure model of the Connections list (ConnectionsPage): one row shape for
 // saved profiles and Kafka clusters, the words each row says, the search /
 // filter, and the grouping into sections. No Svelte, no fetches — unit-tested
@@ -6,7 +7,8 @@ import { getCollator } from '../../lib/intlCache.ts';
 
 import type { BrokerCluster, Connection, ConnectionSection, Id } from '../../lib/api/types';
 import type { ConnCheck } from '../../lib/stores/connectionList.svelte';
-import { resourceWord, type StatusWord } from '../../lib/statusWords.ts';
+import { resourceWord } from '../../lib/resourceWords.ts';
+import type { StatusWord } from '../../lib/statusWords.ts';
 import { connectionRoute, hostOf } from '../../lib/database/connectionTarget.ts';
 import { KIND_LABEL } from '../../lib/database/kindLabel.ts';
 import { fuzzyMatch } from '../../lib/commandSearch.ts';
@@ -28,6 +30,8 @@ export interface ListItem {
   database?: string;
   destination: string;
   via?: string;
+  /** Kafka: how many bootstrap servers the profile lists. */
+  brokers?: number;
   sectionId: Id | null;
   environment: Connection['environment'];
   readOnly: boolean;
@@ -52,17 +56,18 @@ export function fromConnection(c: Connection): ListItem {
   };
 }
 
-export function fromCluster(cl: BrokerCluster): ListItem {
-  const host = cl.bootstrap_servers.split(',')[0]?.trim() ?? '';
+export function fromCluster(cl: BrokerCluster, lastOpened: string | null = null): ListItem {
+  const servers = cl.bootstrap_servers.split(',').map((s) => s.trim()).filter(Boolean);
+  const host = servers[0] ?? '';
   return {
     id: cl.id,
     name: cl.name,
     kind: 'kafka',
-    host, destination: host,
+    host, destination: host, brokers: servers.length,
     sectionId: cl.section_id ?? null,
     environment: cl.environment,
     readOnly: cl.read_only,
-    lastOpened: null,
+    lastOpened,
     cluster: cl,
   };
 }
@@ -168,6 +173,70 @@ export function shortReason(msg: string): string | null {
   if (!m) return null;
   const first = m.split(/(?<=[a-z)])[.:;] |\n/i)[0] ?? m;
   return first.length > 60 ? `${first.slice(0, 57)}…` : first;
+}
+
+/** "MySQL, shop" · "SSH, bastion.internal" · "Kafka, 3 brokers". */
+export function targetText(item: ListItem): string {
+  const where = item.kind === 'kafka' ? (item.brokers ? plural(item.brokers, 'broker') : '') : item.database || item.destination;
+  return [KIND_LABEL[item.kind], where].filter(Boolean).join(', ');
+}
+
+/** "14 min", "3 h", "2 days"; '' under a minute. */
+export function spanText(ms: number): string {
+  const min = Math.floor(ms / MIN);
+  if (!(min >= 1)) return '';
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  return h < 24 ? `${h} h` : plural(Math.floor(h / 24), 'day');
+}
+
+/** "Used 14 min ago", "Used yesterday", "Used Dec 18", "Never used". */
+export function usedText(lastOpened: string | null, now: number): string {
+  const at = lastOpened ? Date.parse(lastOpened) : NaN;
+  if (Number.isNaN(at)) return 'Never used';
+  const day = new Date(at), today = new Date(now);
+  const midnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  // Rounded: a day around a clock change is 23 or 25 hours long.
+  const days = Math.round((midnight(today) - midnight(day)) / (24 * 60 * MIN));
+  if (days <= 0) {
+    const span = spanText(now - at);
+    return span ? `Used ${span} ago` : 'Used just now';
+  }
+  if (days === 1) return 'Used yesterday';
+  return `Used ${formatDate(day, { month: 'short', day: 'numeric', ...(day.getFullYear() === today.getFullYear() ? {} : { year: 'numeric' }) })}`;
+}
+
+export interface RowLine { text: string; tone: 'live' | 'bad' | '' }
+
+/** Opening a connection records a check too. One this close to the open says
+ *  nothing the "Used …" does not. */
+const OPEN_CHECK_MS = 2 * MIN;
+
+/** The one status line of a row: what is open and for how long, why the last
+ *  test failed, or when you last used it. `status` null = a test is running. */
+export function rowLine(status: RowWord | null, row: {
+  opened: boolean; drafts: number; lastOpened: string | null;
+  /** When its open terminal started, epoch ms. */
+  since?: number | null;
+  check?: Pick<ConnCheck, 'ok' | 'at'>;
+}, now: number): RowLine {
+  if (!status) return { text: 'Testing…', tone: '' };
+  if (row.opened) {
+    if (status.reason) return { text: `${status.word}: ${status.reason}`, tone: 'bad' };
+    const word = status.word === 'Not checked' || status.word === 'Reachable' ? 'Open' : status.word;
+    const live = word === 'Connected';
+    const span = live && row.since ? spanText(now - row.since) : '';
+    return {
+      text: row.drafts ? `${word}, ${plural(row.drafts, 'draft')}` : span ? `${word} ${span}` : word,
+      tone: live ? 'live' : status.tone === 'danger' ? 'bad' : '',
+    };
+  }
+  if (row.check && !row.check.ok) return { text: `Last test failed${status.reason ? `: ${status.reason}` : ''}`, tone: 'bad' };
+  const used = row.lastOpened ? Date.parse(row.lastOpened) : NaN;
+  if (status.word === 'Reachable' && !(row.check && Math.abs(row.check.at - used) < OPEN_CHECK_MS)) {
+    return { text: ['Reachable', status.latency].filter(Boolean).join(', '), tone: 'live' };
+  }
+  return { text: usedText(row.lastOpened, now), tone: '' };
 }
 
 export interface ListFilter {
@@ -411,8 +480,9 @@ export interface ListGroup {
   items: ListItem[];
   /** The section behind a group (its ⋯ menu), null for Ungrouped. */
   section: ConnectionSection | null;
-  /** Keep a section with only pins manageable without calling it empty. */
-  allPinned?: boolean;
+  /** Everything in it is listed above, under Open now or Pinned: keep the
+   *  section manageable without calling it empty. */
+  listedAbove?: boolean;
 }
 
 const SECTION_COLLATOR = getCollator();
@@ -448,7 +518,8 @@ export function orderedSections(sections: readonly ConnectionSection[]): Connect
  * The list's groups: one per section (tree order, the path as its heading),
  * then "Ungrouped". With no sections at all it is one heading-less group.
  * Empty sections are listed too (so they can be renamed or deleted) unless a
- * search or filter is narrowing the list.
+ * search or filter is narrowing the list. "Open now" (`isOpen`) and "Pinned"
+ * come first, and a row in one of them is not repeated in its section.
  *
  * When `isConnected` is provided, connected rows sort FIRST within every group
  * (alphabetical among connected, then alphabetical among non-connected), and
@@ -461,25 +532,26 @@ export function groupItems(
   narrowed: boolean,
   isConnected?: (item: ListItem) => boolean,
   isPinned: (item: ListItem) => boolean = (item) => !!item.conn?.pinned,
+  isOpen: (item: ListItem) => boolean = () => false,
 ): ListGroup[] {
   const sortItems = (list: ListItem[]): ListItem[] => {
     if (!isConnected) return list.sort(byName);
     return list.sort((a, b) => (isConnected(a) ? 0 : 1) - (isConnected(b) ? 0 : 1) || byName(a, b));
   };
-  const pins = items.filter(isPinned);
-  const regular = pins.length ? items.filter(item => !isPinned(item)) : items;
-  const first: ListGroup[] = pins.length
-    ? [{ key: 'pinned', label: 'Pinned', items: pins.sort(byName), section: null }]
-    : [];
+  const openNow: ListItem[] = [], pins: ListItem[] = [], regular: ListItem[] = [];
+  for (const item of items) (isOpen(item) ? openNow : isPinned(item) ? pins : regular).push(item);
+  const first: ListGroup[] = [];
+  if (openNow.length) first.push({ key: 'open', label: 'Open now', items: openNow.sort(byName), section: null });
+  if (pins.length) first.push({ key: 'pinned', label: 'Pinned', items: pins.sort(byName), section: null });
   const groups: ListGroup[] = [];
   if (sections.length === 0) {
-    if (regular.length) groups.push({ key: 'all', label: pins.length ? 'Other connections' : null, items: sortItems([...regular]), section: null });
+    if (regular.length) groups.push({ key: 'all', label: first.length ? 'Other connections' : null, items: sortItems(regular), section: null });
     return [...first, ...groups];
   }
   const idx = buildSectionIndex(sections);
   const bySection = new Map<Id, ListItem[]>();
   const looseList: ListItem[] = [];
-  const pinnedSections = new Set(pins.map(item => item.sectionId));
+  const above = new Set([...openNow, ...pins].map(item => item.sectionId));
   for (const item of regular) {
     if (!item.sectionId || !idx.known.has(item.sectionId)) {
       looseList.push(item);
@@ -495,7 +567,7 @@ export function groupItems(
   for (const s of orderedSections(sections)) {
     const inIt = sortItems(bySection.get(s.id) ?? []);
     if (inIt.length === 0 && narrowed) continue;
-    groups.push({ key: s.id, label: idx.paths.get(s.id) ?? s.name, items: inIt, section: s, allPinned: !inIt.length && pinnedSections.has(s.id) });
+    groups.push({ key: s.id, label: idx.paths.get(s.id) ?? s.name, items: inIt, section: s, listedAbove: !inIt.length && above.has(s.id) });
   }
   if (looseList.length > 0) groups.push({ key: 'ungrouped', label: 'Ungrouped', items: sortItems(looseList), section: null });
   if (!isConnected) return [...first, ...groups];
@@ -505,15 +577,14 @@ export function groupItems(
   return [...first, ...active, ...rest];
 }
 
-export type LibraryView = 'library' | 'pinned' | 'recent';
-export type DirectoryColumn = 'name' | 'kind' | 'destination' | 'environment' | 'session';
+export type DirectoryColumn = 'used' | 'name' | 'kind' | 'destination' | 'environment' | 'session';
 export type DirectoryOrder = { column: DirectoryColumn; descending: boolean; sessions?: ReadonlyMap<string, string> };
 
 const DIR_COLLATOR = getCollator(undefined, { numeric: true });
 
-// A saved profile stays in its folder, even after pinning or opening.
-// Recent uses an ID snapshot taken at entry so opening a tab never moves
-// the item under the pointer on return. Always resolve against current access.
+// "Last used" follows an ID snapshot taken when it is chosen, so opening a tab
+// never moves the item under the pointer on return. Always resolve against
+// current access.
 export function recentIds(items: readonly ListItem[]): string[] {
   const dec: { item: ListItem; ts: number }[] = [];
   for (let i = 0; i < items.length; i++) {
@@ -524,17 +595,26 @@ export function recentIds(items: readonly ListItem[]): string[] {
   return dec.map((d) => d.item.id);
 }
 
-export function directoryGroups(
-  items: ListItem[], sections: ConnectionSection[], view: LibraryView, narrowed: boolean,
-  searching: boolean, order: DirectoryOrder | null,
-): ListGroup[] {
-  const groups: ListGroup[] = searching || view !== 'library'
-    ? [{ key: view, label: null, items, section: null }]
-    : groupItems(items, sections, narrowed, undefined, () => false);
-  if (!order) return groups;
-  const dir = order.descending ? -1 : 1;
-  const value = (item: ListItem) => order.column === 'session' ? order.sessions?.get(item.id) ?? 'zz'
-    : order.column === 'kind' ? KIND_LABEL[item.kind] : item[order.column];
+/** The most recently used first (`ids`, the snapshot), then the never used by name. */
+export function byLastUsed(items: readonly ListItem[], ids: readonly string[]): ListItem[] {
+  const at = new Map(ids.map((id, i) => [id, i]));
+  return [...items].sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length) || byName(a, b));
+}
+
+/** One list: Open now, Pinned, then the sections. `flat` (a search, or sorted by
+ *  last use) keeps the order the rows arrive in, without headings. */
+export function directoryGroups(items: ListItem[], sections: ConnectionSection[], o: {
+  narrowed: boolean; flat: boolean; order: DirectoryOrder | null;
+  isPinned?: (item: ListItem) => boolean; isOpen?: (item: ListItem) => boolean;
+}): ListGroup[] {
+  const { order } = o;
+  const groups: ListGroup[] = o.flat
+    ? [{ key: 'flat', label: null, items, section: null }]
+    : groupItems(items, sections, o.narrowed, undefined, o.isPinned, o.isOpen);
+  if (!order || order.column === 'used') return groups;
+  const dir = order.descending ? -1 : 1, column = order.column;
+  const value = (item: ListItem) => column === 'session' ? order.sessions?.get(item.id) ?? 'zz'
+    : column === 'kind' ? KIND_LABEL[item.kind] : item[column];
   return groups.map(g => {
     const dec = g.items.map((item) => ({ item, v: value(item) }));
     dec.sort((a, b) => dir * DIR_COLLATOR.compare(a.v, b.v) || byName(a.item, b.item));
@@ -570,5 +650,5 @@ export function stepSearchSelection<T extends { id: string }>(
 }
 
 export const directoryColumns = [
-    ['name', 'Connection'], ['kind', 'Engine'], ['destination', 'Destination'], ['environment', 'Environment'], ['session', 'Session'],
+    ['used', 'Last used'], ['name', 'Connection'], ['kind', 'Engine'], ['destination', 'Destination'], ['environment', 'Environment'], ['session', 'Session'],
   ] as const;

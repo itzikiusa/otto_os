@@ -114,26 +114,29 @@ for (const s of ['light', 'dark'] as const) {
       await scheme(page, s);
       await mockBrokersApi(page, seed.clusterId);
       await page.addInitScript((wsId) => localStorage.setItem('otto_workspace', wsId as string), seed.workspaceId);
-      await page.goto('/#/brokers');
-      await expect(page.getByTestId('brokers-cluster-list')).toBeVisible({ timeout: 30_000 });
+      await page.goto('/#/connections');
+      await expect(row(page)).toBeVisible({ timeout: 30_000 });
     }
-    const row = (page: Page) => page.locator('.cluster', { hasText: seed.clusterName }).first();
+    /** The cluster's row in the one connections list. */
+    const row = (page: Page) => page.locator(`[data-connection-id="${seed.clusterId}"]`).first();
+    const views = (page: Page) => page.getByRole('tablist', { name: 'Kafka cluster views' });
+    const all = (page: Page) => page.getByRole('button', { name: 'All connections', exact: true });
     const tab = (page: Page, name: string) => page.getByRole('tablist', { name: 'Kafka cluster views' }).getByRole('tab', { name });
 
     test.describe('desktop', () => {
       test.use({ viewport: DESKTOP, isMobile: false, hasTouch: false });
-      test('cluster list, nested Groups / Subjects lists and the message Detail pane', async ({ page }) => {
+      test('list and cluster, Groups / Subjects lists and the message Detail pane', async ({ page }) => {
         await open(page);
-        await row(page).locator('[data-side-row]').click();
-        await expect(row(page).locator('[data-side-row]')).toHaveAttribute('aria-selected', 'true');
-        await expect(page.locator('.cluster-head .ph-title')).toHaveText(seed.clusterName);
+        await row(page).locator('.tr-main').click();
+        await expect(views(page)).toBeVisible();
+        await expect(page.getByRole('tablist', { name: 'Open connections' }).getByRole('tab', { selected: true })).toContainText(seed.clusterName);
         await shot(page, `brokers-desktop-${s}`);
-        // ⋯ › Hide Clusters, then Show Clusters in the page header.
-        await page.getByTestId('brokers-cluster-list-more').click();
-        await page.getByRole('menuitem', { name: /Hide Clusters/ }).click();
-        await expect(page.getByTestId('brokers-cluster-list')).toBeHidden();
-        await page.getByTestId('show-list-pane').click();
-        await expect(page.getByTestId('brokers-cluster-list')).toBeVisible();
+        // All, then back to the open cluster: the list and the work are one click apart.
+        await all(page).click();
+        await expect(row(page)).toBeVisible();
+        await expect(views(page)).toBeHidden();
+        await page.getByTestId('conn-open-tab').filter({ visible: true }).click();
+        await expect(views(page)).toBeVisible();
         // Consumer groups: a list pane that opens on the first group.
         await tab(page, 'Consumer groups').click();
         const groups = page.getByTestId('brokers-groups-list');
@@ -164,13 +167,12 @@ for (const s of ['light', 'dark'] as const) {
 
     test.describe('tablet', () => {
       test.use({ viewport: TABLET, isMobile: true, hasTouch: true });
-      test('cluster list beside the cluster; the message detail fits or is a sheet', async ({ page }) => {
+      test('the cluster has the page; its groups sit beside the group', async ({ page }) => {
         await open(page);
-        await row(page).locator('[data-side-row]').tap();
-        await expect(page.locator('.cluster-head .ph-title')).toHaveText(seed.clusterName);
+        await row(page).locator('.tr-main').tap();
+        await expect(views(page)).toBeVisible();
         await expectNoHorizontalOverflow(page);
         await shot(page, `brokers-tablet-${s}`);
-        // No room for two lists beside the group: the groups push (Back in the page header).
         await tab(page, 'Consumer groups').tap();
         const groups = page.getByTestId('brokers-groups-list');
         await expect(groups.locator('.grow-row', { hasText: 'audit' })).toBeVisible();
@@ -180,27 +182,26 @@ for (const s of ['light', 'dark'] as const) {
         await expect(page.locator('.gid.big')).toHaveText('audit');
         await expect(page.locator('.gid.big')).toBeInViewport();
         await shot(page, `brokers-tablet-group-${s}`);
-        await page.getByRole('button', { name: 'Back to Groups', exact: true }).tap();
         await expect(groups.locator('.grow-row', { hasText: 'audit' })).toHaveAttribute('aria-current', 'true');
       });
     });
 
     test.describe('phone', () => {
       test.use({ viewport: PHONE, isMobile: true, hasTouch: true });
-      test('push: clusters → cluster → Back → again; groups push inside; message sheet; ☰ and Side panel', async ({ page }) => {
+      test('push: list → cluster → list → again; groups push inside; message sheet; ☰ and Side panel', async ({ page }) => {
         await open(page);
-        const r = row(page).locator('[data-side-row]');
+        const r = row(page).locator('.tr-main');
         await expect(r).toBeVisible();
         await expectNoHorizontalOverflow(page);
         await shot(page, `brokers-phone-list-${s}`);
         await r.tap();
-        const back = page.getByRole('button', { name: 'Back to Clusters', exact: true });
+        const back = all(page);
         await expect(back).toBeVisible();
-        await expect(page.getByTestId('brokers-cluster-list')).toBeHidden();
+        await expect(row(page)).toBeHidden();
         await expectNoHorizontalOverflow(page);
         await shot(page, `brokers-phone-content-${s}`);
         await back.tap();
-        await expect(r).toHaveAttribute('aria-selected', 'true');
+        await expect(row(page)).toContainText('Go to', { useInnerText: false });
         await r.tap();
         // Consumer groups: the group list is the page, a group is pushed.
         await tab(page, 'Consumer groups').tap();

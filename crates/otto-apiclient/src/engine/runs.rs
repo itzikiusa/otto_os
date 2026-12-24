@@ -161,6 +161,9 @@ pub async fn start_run(
     .await?;
     if let Some(binding) = binding.as_mut() {
         binding.flow_check = flow_run.is_some();
+        if !agent {
+            binding.confirmed_messages = options.confirm_messages.clone();
+        }
     }
     let unique_rids: std::collections::HashSet<&str> = steps
         .iter()
@@ -180,7 +183,7 @@ pub async fn start_run(
     };
     let mut secrets_loaded: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(unique_rids.len());
-    let mut secret_rids: Vec<String> = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
     let mut requests = Vec::with_capacity(steps.len());
     let mut snapshot = Vec::with_capacity(steps.len());
     for step in &steps {
@@ -199,18 +202,27 @@ pub async fn start_run(
                 loaded
             }
         };
-        if auth_has_secret_marker(&request.auth) && secrets_loaded.insert(rid.to_string()) {
-            secret_rids.push(rid.to_string());
+        // The run sends the headers and scripts of now; a saved login is read
+        // at every step. A part that is gone stops the run before it starts.
+        let request = with_saved_parts(&api, &wid, request).await?;
+        if secrets_loaded.insert(rid.to_string()) {
+            if let Some(login) = SavedLinks::of(request.extras.as_ref())?.auth {
+                entries.push(api_secrets::saved_ref(&login));
+            } else if auth_has_secret_marker(&request.auth) {
+                entries.push(api_secrets::request_ref(rid));
+            }
         }
         snapshot.push(json!({"request_id":rid,"name":request.name,"method":request.method,"url":request.url,"updated_at":request.updated_at,
             "assertions":step.get("assertions"),"extract":step.get("extract")}));
         requests.push(request);
     }
-    if !secret_rids.is_empty() {
+    if !entries.is_empty() {
         let secrets = ctx.secrets();
-        let blobs = futures_util::future::join_all(secret_rids.into_iter().map(|rid| async move {
-            api_secrets::load_blob_async(secrets, &api_secrets::request_ref(&rid)).await
-        }))
+        let blobs = futures_util::future::join_all(
+            entries
+                .into_iter()
+                .map(|entry| async move { api_secrets::load_blob_async(secrets, &entry).await }),
+        )
         .await;
         for blob in blobs {
             secret_values.extend(blob.into_values());
@@ -469,6 +481,7 @@ pub async fn run_planned(
             body,
             auth: json!({"type": "none"}),
             ssh_connection_id: None,
+            k8s_route: None,
             // Loopback is allowed for this run only: never a hop beyond it.
             extras: Some(json!({"settings": {"follow_redirects": false}})),
             position: i as i64,
@@ -916,6 +929,7 @@ mod tests {
                     body: String::new(),
                     auth: json!({"type": "none"}),
                     ssh_connection_id: None,
+                    k8s_route: None,
                     extras: None,
                     position: i,
                 })

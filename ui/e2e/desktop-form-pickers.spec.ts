@@ -58,8 +58,7 @@ test('a time zone is found by the name it is stored under', async ({ page }) => 
   await expect(made).toBeOK();
   const agent = await made.json();
   await ctx.dispose();
-  await page.goto(`/#/personal-agents/${agent.id}`);
-  await page.getByRole('button', { name: 'Routines', exact: true }).click();
+  await page.goto(`/#/personal-agents/${agent.id}/routines`);
   await page.getByRole('button', { name: 'Add routine', exact: true }).click();
   const zone = page.getByTestId('pa-routine-form').getByLabel('Timezone', { exact: true });
   await expect(zone).toHaveAttribute('aria-expanded', 'false');
@@ -99,6 +98,8 @@ async function openTask(page: Page): Promise<void> {
   await expect(made).toBeOK();
   const task = await made.json();
   await ctx.dispose();
+  // A paused task is in the list, not in the week.
+  await page.addInitScript(() => localStorage.setItem('otto.schedule.view', 'list'));
   await page.goto('/#/scheduled-tasks');
   const row = page.locator(`[data-task-id="${task.id}"]`);
   await row.getByRole('button', { name: /^(More actions|Actions|More)/ }).first().click();

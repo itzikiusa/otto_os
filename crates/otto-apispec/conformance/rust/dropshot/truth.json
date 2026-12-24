@@ -1,0 +1,1144 @@
+{
+ "framework": "Dropshot",
+ "version": "0.18.0",
+ "how_obtained": "the endpoints of the router of the application plus its own OpenAPI document; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "title": "String",
+      "type": "string"
+     }
+    },
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "home",
+   "tags": [
+    "yard"
+   ],
+   "raw_path": "/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/files/{path}",
+   "raw_path": "/files/{path}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/gates/east",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "gate_east",
+   "raw_path": "/gates/east",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/gates/west",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "gate_west",
+   "raw_path": "/gates/west",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/old",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "303": {},
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "old",
+   "raw_path": "/old",
+   "status_without_login": 303,
+   "status_with_login": 303,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "303": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/probe",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "probe",
+   "raw_path": "/probe",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/sheds",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "nullable": true,
+      "type": "string"
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "format": "uint64",
+      "minimum": 0,
+      "nullable": true,
+      "type": "integer"
+     }
+    },
+    {
+     "name": "x-trace-id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "items": {
+       "$ref": "#/components/schemas/Shed"
+      },
+      "title": "Array_of_Shed",
+      "type": "array"
+     }
+    },
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "list",
+   "summary": "All sheds",
+   "raw_path": "/sheds",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "name",
+      "in": "query"
+     },
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "lot_no": {
+          "type": "integer"
+         },
+         "beams": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "wood": {
+             "type": "string"
+            },
+            "length": {
+             "type": "number"
+            }
+           }
+          }
+         },
+         "note": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/sheds",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Shed"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Shed"
+     }
+    },
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "add",
+   "raw_path": "/sheds",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "lot_no": {
+         "type": "integer"
+        },
+        "beams": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "wood": {
+            "type": "string"
+           },
+           "length": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "request_id": {
+         "type": "string"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/sheds/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "remove",
+   "raw_path": "/sheds/{id}",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/sheds/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Shed"
+     }
+    },
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "show",
+   "raw_path": "/sheds/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "lot_no": {
+         "type": "integer"
+        },
+        "beams": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "wood": {
+            "type": "string"
+           },
+           "length": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "request_id": {
+         "type": "string"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/sheds/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Shed"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Shed"
+     }
+    },
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "replace",
+   "raw_path": "/sheds/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "lot_no": {
+         "type": "integer"
+        },
+        "beams": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "wood": {
+            "type": "string"
+           },
+           "length": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "request_id": {
+         "type": "string"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/sheds/{id}/name",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/Rename"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Rename"
+     }
+    },
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "rename",
+   "raw_path": "/sheds/{id}/name",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "request_id": {
+         "type": "string"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/sheds/{id}/photo",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "format": "binary",
+      "type": "string"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Stored"
+     }
+    },
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "photo",
+   "raw_path": "/sheds/{id}/photo",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "size": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "request_id": {
+         "type": "string"
+        },
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/slips/{from}/to/{to}",
+   "parameters": [
+    {
+     "name": "from",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "to",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Slip"
+     }
+    },
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "find_slip",
+   "deprecated": true,
+   "raw_path": "/slips/{from}/to/{to}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "from": {
+         "type": "string"
+        },
+        "to": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/staff/people/{name}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "dismiss",
+   "raw_path": "/staff/people/{name}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/staff/rota",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Array_of_String",
+      "type": "array"
+     }
+    },
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "operationId": "rota",
+   "raw_path": "/staff/rota",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "4XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "5XX": {
+     "application/json": {
+      "$ref": "#/components/schemas/Error"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "hook",
+   "other_parameters": "declared",
+   "file": "src/lib.rs",
+   "line": 23
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/live",
+   "raw_path": "/live",
+   "parameters": [],
+   "kind": "websocket",
+   "status_without_login": 400,
+   "status_with_login": 400,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  }
+ ],
+ "components": {
+  "Beam": {
+   "properties": {
+    "length": {
+     "format": "double",
+     "type": "number"
+    },
+    "wood": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "length",
+    "wood"
+   ],
+   "type": "object"
+  },
+  "Error": {
+   "description": "Error information from a response.",
+   "properties": {
+    "error_code": {
+     "type": "string"
+    },
+    "message": {
+     "type": "string"
+    },
+    "request_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "message",
+    "request_id"
+   ],
+   "type": "object"
+  },
+  "Rename": {
+   "properties": {
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "type": "object"
+  },
+  "Shed": {
+   "properties": {
+    "beams": {
+     "default": [],
+     "items": {
+      "$ref": "#/components/schemas/Beam"
+     },
+     "type": "array"
+    },
+    "id": {
+     "format": "uint64",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "lot_no": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "name": {
+     "type": "string"
+    },
+    "note": {
+     "nullable": true,
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "lot_no",
+    "name"
+   ],
+   "type": "object"
+  },
+  "Slip": {
+   "properties": {
+    "from": {
+     "type": "string"
+    },
+    "to": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "from",
+    "to"
+   ],
+   "type": "object"
+  },
+  "Stored": {
+   "properties": {
+    "size": {
+     "format": "uint",
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "size"
+   ],
+   "type": "object"
+  }
+ }
+}

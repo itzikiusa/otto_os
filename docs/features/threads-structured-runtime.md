@@ -654,7 +654,7 @@ of scope for live checks (account: no Grok subscription).
 | A thread starts and answers | yes (live) | starts (`get_state`, commands, live); **no answer: pi has no signed-in provider** (empty `auth.json`, no API key) — the thread now says "pi has no signed-in provider · run `pi` and /login" (unit; the raw pi message was seen live) |
 | Otto MCP tools reach it | yes: `otto_broadcast_message` through its code-mode `execute` (live) | the `otto` server is registered by Otto's `-e` extension (`mcp_servers.updated: otto added`, live); no call without a model |
 | A governed call approved in the thread | yes: the `mcp_approvals` card for `otto.broadcast_message` raised by the thread, approved, the waiting call ran (live) | – (login) |
-| Supervised asks first | yes: command and the MCP `execute` each asked (live, `acp_live`) | pi has no approval round-trip; Supervised is the read-only tool set (code) |
+| Asks before acting | yes: command and the MCP `execute` each asked (live, `acp_live`) | pi has no approval round-trip; Asks before acting is the read-only tool set (code) |
 | Subagent of a Codex parent | yes: Codex opened it with `otto_thread_open`, it answered, the reply woke Codex (live) | – (login) |
 | Parent delegating to Codex | yes: it opened a Codex child (`child_of … by: agent`), which answered (live) | – (login) |
 | Provider switch Codex → it → Codex | yes: the handoff carried the word to it and back (live) | – (login) |
@@ -673,7 +673,7 @@ Installed versions and what each advertised: [ACP capabilities](./acp-capabiliti
 |---|---|---|---|---|
 | Starts a session | yes (live) | yes (live) | yes (live) | yes (live) |
 | Otto MCP tools (`mcpServers` stdio) | yes (live) | yes under full access (live) | yes (live) | yes (live) |
-| Supervised asks first | yes (live) | **no**: grok denies unapproved tools without a request ("denied by prompt policy"); a notice says so and suggests Full access (live + unit) | yes, through `OPENCODE_CONFIG_CONTENT` (live) | only for actions Muse's own rules don't cover; a workspace shell write ran unasked (live) |
+| Asks before acting | yes (live) | **no**: grok denies unapproved tools without a request ("denied by prompt policy"); a notice says so and suggests Full access (live + unit) | yes, through `OPENCODE_CONFIG_CONTENT` (live) | only for actions Muse's own rules don't cover; a workspace shell write ran unasked (live) |
 | Auto-accept edits | `accept-edits` mode | `--permission-mode acceptEdits` (code; not run live) | permission object | `onRequest` |
 | Plan mode | yes (live) | no ACP plan mode | yes, `mode` option (unit; advertised live) | none |
 | Model / effort | live / `thought_level` | flag / `reasoning_effort` | live / `effort` | live / none offered |
@@ -875,7 +875,7 @@ against claude 2.1.330, codex 0.171.0, agy 1.5.15, grok 1.0.92, muse 1.4.23):
   ACP agents report no status: their servers stay "Added".
 - **Approvals.** An approval-gated Otto or governed tool asks in the thread's
   attention dock; the governed call waits up to 5 min and runs on the answer.
-  Supervised Codex asks MCP tool approval itself, as an elicitation with an
+  Under Asks before acting, Codex asks MCP tool approval itself, as an elicitation with an
   empty form (`_meta.codex_approval_kind: "mcp_tool_call"`): it is an approval
   (Allow · Always allow · Allow for this thread · Deny).
 - **Elicitation.** Claude's `elicitation` control request and Codex's
@@ -1404,14 +1404,14 @@ side — the runner switch (`wf_step_runner`), how long a step's thread is kept
 | `ui/src/modules/threads/runtime/Runtime{SubagentCard,AgentRow,ThreadCallRow}.svelte`, `agentRows.ts` | one compact row for another agent: a subagent, or the agent's `thread_open` / `thread_message` call |
 | `ui/src/modules/threads/runtime/Runtime{QueueBar,TurnStatus}.svelte` | background work, the queue (Steer / Send now / Edit / Remove) and Closed · Reopen; the turn's status line (working, own turn, stopped, stalled, partly done) |
 | `ui/src/modules/threads/{RelatedThreadsList,ThreadPopover}.svelte`, `relatedThreads.ts`, `relatedCollect.ts`, `relatedMessage.ts` | ⋯ › Send to another thread… (connected threads, rooms; open, open beside, message, start a room) |
-| `ui/src/modules/threads/ThreadDetailsCard.svelte` (on the shell `ui/src/lib/components/DetailsCard.svelte`), `ui/src/lib/components/ProjectBadge.svelte`, `threadDetails.ts`, `threadSubagents.ts` | the thread details card (folder, branch, the one git action, Changes, Subagents) and the project badge |
+| `ui/src/modules/threads/ThreadDetailsCard.svelte` (on the shell `ui/src/lib/components/DetailsCard.svelte`), `ui/src/lib/components/ProjectBadge.svelte`, `threadDetails.ts`, `threadSubagents.ts` | the thread's details at the foot of the side panel (folder, context, subagents; on a phone also branch, git action and Changes) and the project badge |
 | `ui/src/lib/paletteThreads.svelte.ts`, `ui/src/lib/threadSwitch.ts`, `ui/src/modules/threads/{threadSwitcher.ts,threadSwitcherSource.svelte.ts}` | ⌘K's Threads group (needs you first, frozen while open, New thread: <query>) |
 | `ui/src/modules/threads/worktreeBranch.ts` | a new thread's worktree branch name (prompt slug, repo prefix, collision suffix, dated) |
-| `ui/src/modules/threads/threadsPageMenu.ts` | the toolbar ⋯: the thread's actions, then New thread, Send to another thread…, Thread details, Terminal drawer and the layout |
+| `ui/src/modules/threads/threadsPageMenu.ts` | the toolbar ⋯: the thread's actions, then New thread, Send to another thread…, Terminal and the layout |
 | `ui/src/lib/stores/runtimeDraftPersistence.ts`, `runtimeDraftRecovery.svelte.ts`, `runtimeDrafts.svelte.ts` | draft snapshot acknowledgement, serialized persistence and recovery |
 | `ui/src/modules/threads/runtime/Runtime{Questions,QuestionCard,ToolImages,ContextChips,DraftStatus}.svelte` | typed questions, image enlargement, context preview/removal and save status |
 | `ui/src/modules/threads/runtime/composerContext.ts` | attributed review conversations and file/hunk/line excerpts assembled on send |
-| `ui/src/modules/threads/runtime/runtimeMenu.ts` | the thread menu: Reopen, Close, Delete (confirmed unless "Closing a session tab" is Always delete) |
+| `ui/src/modules/threads/runtime/runtimeMenu.ts` | the thread menu: Reopen, End, Delete (confirmed unless "Ending a session" is Always delete) |
 | `crates/otto-agent-protocol/src/runtime/council.rs`, `ui/src/modules/threads/runtime/{council.ts,councilStage.svelte.ts,councilStore.svelte.ts,CouncilStagePicker.svelte}` | Council: seats created all or none, the judge's prompt from each seat's latest exchange; the stage multi-select, seats opened in panes, the ⋯ council items |
 | `ui/e2e/desktop-threads-runtime.spec.ts` | E2E against `otto-fake-codex` and `otto-fake-claude` (global-setup's shims exec them for `app-server` / `--input-format stream-json`) |
 
@@ -1423,7 +1423,7 @@ side — the runner switch (`wf_step_runner`), how long a step's thread is kept
   and take the view's slash commands (`/btw` side chat — itself a PTY
   thread — `/diff`, `/files`, `/terminal`, `/new`, `/clear`, `/fork`, `/review`);
   any other `/command` goes to the agent as typed (T3 Code's provider
-  commands). The thread's terminal drawer is a plain shell in its folder
+  commands). The thread's terminal is a plain shell in its folder
   (`meta.terminal_of`). The composer's model / effort pick and attached
   images ride `POST …/prompt` (`model`, `effort`, `images`).
 - **Idle agent processes are released** (T3 Code #32325, #34934): every
@@ -1720,9 +1720,10 @@ notices end in `[otto-thread:<id>[,<id>…]:started|finished|failed|stopped|remo
 After T3 Code's header and work log, so the conversation stays the loudest
 thing on screen:
 
-- **Toolbar** — sidebar, breadcrumb, Thread details and ⋯. See the
+- **Toolbar** — sidebar, title with folder and branch, the next git step, ⋯
+  and the side panel. See the
   [thread menu](threads.md#thread) for Open, View and copy options. The
-  terminal drawer is also available through `/terminal` and ⌘K. Use
+  **Terminal** is also available through `/terminal` and ⌘K. Use
   **Send to another thread…** to open the relay and rooms.
 - **Related threads**: one chip beside the title, shown only while the thread
   has related threads (linked by `otto.thread_open`, a delegated thread's
@@ -1737,7 +1738,7 @@ thing on screen:
   terminal is the drawer (no Terminal surface); **Connections** joins the +
   menu once the thread has database activity (or its tab is open).
 - **Work log**: a finished stretch of tool calls and thinking folds into one
-  "Worked for 2m 14s · 6 steps" line that opens to every call. A stretch that
+  "Worked for 2 min 14 s · 6 steps" line that opens to every call. A stretch that
   is still running, or holds a failure, an approval (pending or decided), a
   notice, a subagent or a task list never folds. Thinking reads inline (three
   lines, then More). A running group reads "npm test +2 more". Rows drop a

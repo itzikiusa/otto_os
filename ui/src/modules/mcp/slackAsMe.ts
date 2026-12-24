@@ -1,6 +1,6 @@
 // "As you: send without asking" — the one broad permission that lets agents
 // post or react AS THE PERSON in Slack. Two places offer it (the tool's
-// Details and a waiting request), with the same confirm and the same save.
+// own pane in Access and a waiting request), with the same confirm and the same save.
 import { api } from '../../lib/api/client';
 import { confirmer } from '../../lib/confirm.svelte';
 import type { Id, McpAutoApproveRule, SlackMeTeam } from '../../lib/api/types';
@@ -15,7 +15,7 @@ export const isReaction = (tool: string): boolean => tool.endsWith('slack_react'
 export function confirmAsMe(tool: string, account: SlackMeTeam): Promise<boolean> {
   const action = isReaction(tool) ? 'react to any message' : 'message anyone';
   return confirmer.ask(
-    `Any eligible agent session, in every workspace, can then ${action} as you (${account.user} in ${account.team}) without asking first. Direct messages are included, and people see it as coming from you. Otto records every call in Audit. To turn this off, open MCP → Tools → ${tool} → Details.`,
+    `Any eligible agent session, in every workspace, can then ${action} as you (${account.user} in ${account.team}) without asking first. Direct messages are included, and people see it as coming from you. Otto records every call under Requests → History. To turn this off, open MCP → Access → ${tool}.`,
     {
       title: isReaction(tool) ? 'Let agents react as you without asking?' : 'Let agents send as you without asking?',
       confirmLabel: isReaction(tool) ? 'React without asking' : 'Send without asking',

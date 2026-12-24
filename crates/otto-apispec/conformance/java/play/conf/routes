@@ -1,0 +1,23 @@
+# The routes of the workshop.
+
+GET     /                               controllers.HomeController.index()
+HEAD    /probe                          controllers.HomeController.probe
+OPTIONS /probe                          controllers.HomeController.probe
+
+# Defaults, optional and fixed values
+GET     /tools                          controllers.ToolController.list(request: Request, page: Int ?= 1, kind: java.util.Optional[String])
+GET     /tools/newest                   controllers.ToolController.show(id: Long = 1L)
+GET     /tools/:id                      controllers.ToolController.show(id: Long)
++ nocsrf
+POST    /tools                          controllers.ToolController.create(request: Request)
+PUT     /tools/:id                      controllers.ToolController.replace(request: Request, id: Long)
+PATCH   /tools/:id/shelf                controllers.ToolController.move(request: Request, id: Long)
+DELETE  /tools/:id                      controllers.ToolController.remove(id: Long)
+POST    /tools/:id/photo                controllers.ToolController.photo(request: Request, id: Long)
+
+GET     /drawings/$code<[a-z]{2}[0-9]+>  controllers.HomeController.text(code: String)
+GET     /files/*path                    controllers.HomeController.text(path: String)
+GET     /search                         controllers.HomeController.search(q: String, tag: java.util.List[String])
+
+->      /staff                          staff.Routes
+GET     /assets/*file                   controllers.Assets.at(path = "/public", file)

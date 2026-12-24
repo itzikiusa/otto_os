@@ -28,6 +28,9 @@ otto.api_history	Which API calls did I send recently?
 otto.api_execute	Fire the saved REST request
 otto.api_upsert_request	Save a new HTTP request in my collection
 otto.api_run_automation	Start the API automation sequence
+otto.api_list_presets	List the presets of my API client
+otto.api_save_preset	Save this login as a preset for my API requests
+otto.api_use_preset	Use the preset on every request in the collection
 otto.list_repos	Which git repositories are available?
 otto.git_status	What's changed in my git working tree?
 otto.list_prs	Show open pull requests in this repository

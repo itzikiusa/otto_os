@@ -5,8 +5,8 @@
 //! fsmonitor, hooks) — use `otto_git::LocalGit`, or
 //! `otto_git::hardened_command()` / `hardened_std_command()` (or the leaf
 //! `otto_git_cmd::` builders they wrap) where LocalGit
-//! doesn't fit. Test modules (everything from a file's first `#[cfg(test)]`)
-//! are exempt: they build fixture repos.
+//! doesn't fit. Test modules (everything from a file's first `#[cfg(test)]`,
+//! and a module's own `tests.rs`) are exempt: they build fixture repos.
 
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             rust_files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
+        } else if p.extension().is_some_and(|x| x == "rs")
+            && p.file_name().is_some_and(|x| x != "tests.rs")
+        {
             out.push(p);
         }
     }

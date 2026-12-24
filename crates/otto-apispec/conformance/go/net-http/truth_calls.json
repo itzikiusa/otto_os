@@ -1,0 +1,34 @@
+{
+ "GET /api/items": {
+  "query": {
+   "limit": 4
+  },
+  "cookies": {
+   "hall": "B"
+  }
+ },
+ "POST /api/items": {
+  "json": {
+   "title": "hat",
+   "place": {
+    "hall": "A",
+    "seat": 4
+   }
+  }
+ },
+ "PATCH /api/items/{itemID}": {
+  "form": {
+   "title": "cap"
+  }
+ },
+ "POST /api/items/{itemID}/photos": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /photos/{path}": {
+  "path": {
+   "path": ""
+  }
+ }
+}

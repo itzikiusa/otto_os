@@ -263,14 +263,22 @@ const CARD_SPECS: { key: string; title: string; fm: string[]; headings: string[]
 
 const HTTP_OP = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)/i;
 
+/** The status and owners any note may declare, whatever its type. */
+export function declaredFacts(frontmatter: unknown): { status: string | null; owners: string[] } {
+  const fm = lowerMap(mapping(frontmatter));
+  const status = pick(fm, ['status', 'state', 'lifecycle']);
+  return {
+    status: typeof status === 'string' && status.trim() ? status.trim() : null,
+    owners: asList(pick(fm, ['owners', 'owner', 'team', 'maintainers', 'maintainer'])),
+  };
+}
+
 /** Build the structured model, or `null` for a plain/reserved note. */
 export function structuredModel(note: NoteLike): StructuredModel | null {
   const kind = noteKind(note.meta.okf_type);
   if (!kind || note.meta.reserved) return null;
   const fm = lowerMap(mapping(note.meta.frontmatter));
-  const owners = asList(pick(fm, ['owners', 'owner', 'team', 'maintainers', 'maintainer']));
-  const statusRaw = pick(fm, ['status', 'state', 'lifecycle']);
-  const status = typeof statusRaw === 'string' && statusRaw.trim() ? statusRaw.trim() : null;
+  const { status, owners } = declaredFacts(note.meta.frontmatter);
   const resourceRaw = pick(fm, ['resource']);
   const resource = typeof resourceRaw === 'string' && resourceRaw.trim() ? resourceRaw.trim() : null;
 

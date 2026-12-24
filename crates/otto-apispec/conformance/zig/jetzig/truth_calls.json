@@ -1,0 +1,41 @@
+{
+ "GET /lamps": {
+  "query": {
+   "page": 2
+  }
+ },
+ "POST /lamps": {
+  "json": {
+   "name": "x",
+   "kind": "oil",
+   "range": 2.5,
+   "lit": true,
+   "note": "n"
+  }
+ },
+ "PUT /lamps/{id}": {
+  "json": {
+   "name": "x",
+   "kind": "oil",
+   "range": 2.5,
+   "lit": true,
+   "note": "n"
+  }
+ },
+ "PATCH /lamps/{id}": {
+  "json": {
+   "lit": true
+  }
+ },
+ "POST /photos": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "c"
+  },
+  "headers": {
+   "Accept": "text/html"
+  }
+ }
+}

@@ -44,11 +44,14 @@ test('session ⋯ menu stays inside the viewport on a bottom-row tile', async ({
   // Short window: the 2×2 tiled grid puts the bottom row's header low enough
   // that the (~12-item) menu cannot fit below it without clamping.
   await page.setViewportSize({ width: 1200, height: 520 });
-  await page.addInitScript((id) => localStorage.setItem('otto_workspace', id as string), wsId);
+  await page.addInitScript((id) => {
+    localStorage.setItem('otto_workspace', id as string);
+    localStorage.setItem('otto_nav_all_ws', '0'); // The tiles follow the list: this workspace only.
+  }, wsId);
   await page.goto('/#/agents');
   // The page opens in tabbed view with no open tabs — switch to tiled so every
   // seeded session renders as a grid tile.
-  await page.locator('button[aria-label="Tiled view"]').click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(page.locator('.pane')).toHaveCount(TITLES.length, { timeout: 30_000 });
 
   // Pick the tile whose header sits lowest in the viewport.

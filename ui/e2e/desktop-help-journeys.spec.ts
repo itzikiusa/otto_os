@@ -10,7 +10,7 @@ const journeys = [
   { id: 'browser', title: 'Browser', query: 'Reload file', line: 'rereads a Mac path', labels: ['Reload file', 'Open file…', 'Back to browser'] },
   { id: 'ide', title: 'IDE', query: 'go.sum', capture: 'go-sum', line: 'To check a missing', labels: ['Files', 'Preview Go Mod Tidy…'] },
   { id: 'ide', title: 'IDE', query: 'saved report', capture: 'saved-report', line: 'To open a saved report', labels: ['project', 'Security', 'Files', '⋯ → Security'] },
-  { id: 'connections', title: 'Connections', query: 'Open sessions', line: 'return from the workbench', labels: ['All connections', 'Open sessions', 'Current', 'Draft'] },
+  { id: 'connections', title: 'Connections', query: 'Open sessions', line: 'return from the workbench', labels: ['All connections', 'Open', 'Open sessions', 'Current', 'Draft'] },
   { id: 'database', title: 'Database Explorer', query: 'Use for queries', line: 'Double-click a database or schema', labels: ['Use for queries', 'In use'] },
   { id: 'database', title: 'Database Explorer', query: 'BLOB', line: 'Double-click a BLOB', labels: ['Pretty JSON', 'Source', 'Hex'] },
   { id: 'database', title: 'Database Explorer', query: 'Stage change', line: 'To change an editable value', labels: ['Edit', 'Format JSON', 'Stage change', 'Review & apply'] },
@@ -19,7 +19,7 @@ const journeys = [
   { id: 'browser', title: 'Browser', query: 'Downloads from web pages', capture: 'download-settings', line: 'lets an admin choose', labels: ['Downloads from web pages', 'Keep in quarantine', 'Block'] },
   { id: 'ide', title: 'IDE', query: 'Apply to lines', capture: 'wrap', line: 'To add a prefix or suffix', labels: ['Multi-cursor & column editing', 'Wrap', 'Before each line', 'After each line', 'Apply to lines'] },
   { id: 'kubernetes', title: 'Kubernetes', query: 'Remove cluster', line: 'The card menu includes', labels: ['Open', 'Test connection', 'Refresh capabilities', 'Manage access…', 'Edit…', 'Remove cluster…', 'Update kubeconfig…'] },
-  { id: 'mcp', title: 'MCP Control Plane', query: 'Connect from outside', line: 'select a named set of tools', labels: ['Profiles', 'Make default', 'Connect from outside', '.mcp.json', 'HTTP', 'Codex'] },
+  { id: 'mcp', title: 'MCP', query: 'Connect from outside', line: 'show only the tools of one profile', labels: ['Profile menu', 'Manage profiles…', 'Make default', 'Connect from outside', '.mcp.json', 'HTTP', 'Codex'] },
 ];
 
 // The first-use destinations the F7-187 audit names (IDE, Agents,
@@ -29,12 +29,12 @@ const journeys = [
 const arrives: Record<string, (page: Page, narrow: boolean) => Promise<void>> = {
   ide: page => expect(page.getByRole('heading', { level: 1, name: 'IDE', exact: true })).toBeVisible(),
   connections: page => expect(page.getByRole('heading', { level: 1, name: 'Connections', exact: true })).toBeVisible(),
-  // Agents has no page title wide (the tab strip is its row): its Sessions
-  // list is the landmark, plus the Navigator's current page where it shows.
+  // Agents has no page title wide (the tab strip is its row): its list
+  // is the landmark, plus the Navigator's current page where it shows.
   agents: async (page, narrow) => {
-    await expect(page.getByRole('complementary', { name: 'Sessions', exact: true })).toBeVisible();
+    await expect(page.getByRole('complementary', { name: 'Agents', exact: true })).toBeVisible();
     if (!narrow) await expect(page.getByRole('navigation', { name: 'Navigator' }).locator('[data-nav-id="agents"]')).toHaveAttribute('aria-current', 'page');
-    else await expect(page.getByRole('heading', { level: 1, name: 'Sessions', exact: true })).toBeVisible();
+    else await expect(page.getByRole('heading', { level: 1, name: 'Agents', exact: true })).toBeVisible();
   },
 };
 

@@ -1,8 +1,13 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
-import { openPage, openApiEditor, expectNoHorizontalOverflow, expectFullyInViewport } from './helpers';
+import { chooseBodyView, openPage, openApiEditor, expectNoHorizontalOverflow, expectFullyInViewport } from './helpers';
 import { mkdirSync } from 'node:fs';
 test.setTimeout(45000);
+// A cluster's views are the tabs of its one header.
+const clusterView = (page: Page, name: string) => page.getByRole('tablist', { name: 'Kafka cluster views' }).getByRole('tab', { name });
+// The group list is read as one catalog (`?view=catalog`).
+const GROUPS = /\/groups\?view=catalog$/;
+const catalog = (groups: object[]) => ({ generation: 1, seq: 1, lag_pending: false, groups });
 
 async function setup(page: Page, kind: 'broker' | 'database') {
   const {ctx, base} = await apiCtx();
@@ -16,8 +21,8 @@ async function setup(page: Page, kind: 'broker' | 'database') {
     await page.route('**/brokers/clusters/*/overview', r => r.fulfill({json:{brokers:[],topic_count:2,internal_topic_count:0,partition_count:2,consumer_group_count:2,controller_id:0}}));
     await page.route('**/brokers/clusters/*/test', r => r.fulfill({json:{ok:true,latency_ms:1}}));
     await page.route('**/brokers/clusters/*/metrics', r => r.fulfill({json:{messages_per_sec:0,throughput:[]}}));
-    await openPage(page, 'brokers');
-    await page.locator('.cluster .cn', {hasText:`Review Kafka ${id}`} ).click();
+    await page.goto(`/#/brokers/${entity.id}`);
+    await expect(page.locator('.brokers-page')).toBeVisible({ timeout: 30_000 });
   } else {
     await page.route('**/db/capabilities', r => r.fulfill({json:{engine:'mysql',query_language:'sql',version:'8.0',can_write:true,explain:true}}));
     await page.route('**/db/schema**', r => r.fulfill({json:[]}));
@@ -30,7 +35,7 @@ async function setup(page: Page, kind: 'broker' | 'database') {
 
 test('Replay rejects blank timestamps and out of range numeric selectors', async ({page}) => {
   await setup(page,'broker');
-  await page.locator('.tabs button', {hasText:'Replay'}).click();
+  await clusterView(page,'Replay').click();
   await page.getByLabel('Source topic').fill('orders-dlq');
   await page.getByLabel('Target topic').fill('orders');
   const replay = page.getByRole('button', {name:'Replay',exact:true});
@@ -56,14 +61,14 @@ test('Replay rejects blank timestamps and out of range numeric selectors', async
 test('Groups ignores delayed details after choosing another group', async ({page}) => {
   let release!: () => void;
   const held = new Promise<void>(resolve => release = resolve);
-  await page.route('**/groups', r => r.fulfill({json:[{group_id:'alpha',state:'Stable',members:1},{group_id:'beta',state:'Stable',members:2}]}));
+  await page.route(GROUPS, r => r.fulfill({json:catalog([{group_id:'alpha',state:'Stable',members:1},{group_id:'beta',state:'Stable',members:2}])}));
   await page.route('**/groups/*', async r => {
     const group_id = r.request().url().split('/').pop();
     if (group_id === 'alpha') await held;
     return r.fulfill({json:{group_id,state:'Stable',members:[],offsets:[],total_lag:0}});
   });
   await setup(page,'broker');
-  await page.locator('.tabs button', {hasText:'Groups'}).click();
+  await clusterView(page,'Groups').click();
   await expect(page.getByRole('status', { name: 'Loading this group' })).toBeVisible();
   await page.locator('.grow-row', {hasText:'beta'}).click();
   await expect(page.locator('.detail .gid.big')).toHaveText('beta');
@@ -77,11 +82,11 @@ test('Groups ignores delayed details after choosing another group', async ({page
 test('Groups discards an old reset preview after switching groups', async ({page}) => {
   let release!: () => void;
   const held = new Promise<void>(resolve => release = resolve);
-  await page.route('**/groups', r => r.fulfill({json:[{group_id:'alpha',state:'Stable',members:1},{group_id:'beta',state:'Stable',members:2}]}));
+  await page.route(GROUPS, r => r.fulfill({json:catalog([{group_id:'alpha',state:'Stable',members:1},{group_id:'beta',state:'Stable',members:2}])}));
   await page.route('**/groups/*', r => r.fulfill({json:{group_id:r.request().url().split('/').pop(),state:'Stable',members:[],offsets:[],total_lag:0}}));
   await page.route('**/groups/alpha/reset?dry_run=true', async r => {await held; return r.fulfill({json:{total_lag_before:100,total_lag_after:0,partitions:[]}});});
   await setup(page,'broker');
-  await page.locator('.tabs button',{hasText:'Groups'}).click();
+  await clusterView(page,'Groups').click();
   await expect(page.locator('.detail .gid.big')).toHaveText('alpha');
   await page.getByRole('button',{name:'Preview',exact:true}).click();
   await page.locator('.grow-row',{hasText:'beta'}).click();
@@ -123,8 +128,12 @@ test('Database saved and history failures offer retry; tabs follow keyboard focu
   fail = false;
   await page.getByTestId('db-side').getByRole('button',{name:'Retry',exact:true}).click();
   await expect(page.getByText('No saved queries', { exact: true })).toBeVisible();
+  // History is read when it is first shown.
+  fail = true;
   await tabs.getByRole('tab',{name:'History',exact:true}).click();
   await expect(page.getByTestId('db-side').getByRole('button',{name:'Retry',exact:true})).toBeVisible();
+  await expect(page.getByText('No query history yet', { exact: true })).toHaveCount(0);
+  fail = false;
   await page.getByTestId('db-side').getByRole('button',{name:'Retry',exact:true}).click();
   await expect(page.getByText('No query history yet', { exact: true })).toBeVisible();
   await tabs.getByRole('tab',{name:'History',exact:true}).press('Home');
@@ -163,7 +172,7 @@ for (const variant of variants) test(`Loaded data workbenches ${variant.name}`, 
   await editor.fill('SELECT id, customer, notes FROM customers LIMIT 20');
   await page.getByRole('button',{name:/^Run\s+⌘/}).click();
   await expect(page.getByText('Example customer',{exact:true})).toBeVisible();
-  if (variant.name === 'phone') await page.getByRole('group',{name:'Result view'}).getByRole('button',{name:'Record',exact:true}).click();
+  if (variant.name === 'phone') { await page.getByRole('button',{name:/^Result view:/}).click(); await page.getByRole('menuitemcheckbox',{name:/^Record/}).click(); }
   await page.getByText('Example customer',{exact:true}).scrollIntoViewIfNeeded();
   await shot('database');
 
@@ -171,18 +180,17 @@ for (const variant of variants) test(`Loaded data workbenches ${variant.name}`, 
   await openApiEditor(page);
   await page.getByLabel('Request URL',{exact:true}).fill('https://fixture.invalid/customers');
   await page.getByRole('button',{name:'Send',exact:true}).click();
-  await expect(page.getByRole('button',{name:'Tree',exact:true})).toBeVisible();
-  await page.getByRole('button',{name:'Tree',exact:true}).click();
+  await chooseBodyView(page,'Tree');
   await expect(page.locator('.api-page[aria-busy="true"]')).toHaveCount(0);
   await shot('api');
 
-  await page.route('**/groups', r => r.fulfill({json:[{group_id:'customer-notification-consumers',state:'Stable',members:2},{group_id:'audit-log-consumers',state:'Empty',members:0}]}));
+  await page.route(GROUPS, r => r.fulfill({json:catalog([{group_id:'customer-notification-consumers',state:'Stable',members:2},{group_id:'audit-log-consumers',state:'Empty',members:0}])}));
   await page.route('**/groups/*', r => r.fulfill({json:{group_id:r.request().url().split('/').pop(),state:'Stable',members:[],offsets:[{topic:'customer-notifications',partition:0,current_offset:98432,high_watermark:98652,lag:220}],total_lag:220}}));
   await setup(page,'broker');
-  await page.locator('.tabs button',{hasText:'Groups'}).click();
+  await clusterView(page,'Groups').click();
   await expect(page.locator('.detail .gid.big')).toHaveText('customer-notification-consumers');
   await shot('brokers');
-  await page.locator('.tabs button',{hasText:'Replay'}).click();
+  await clusterView(page,'Replay').click();
   await page.getByLabel('Source topic').fill('customer-notifications-dlq');
   await page.getByLabel('Target topic').fill('customer-notifications');
   await page.getByRole('combobox',{name:'Selector',exact:true}).selectOption('timestamp');
@@ -250,13 +258,13 @@ test('SSH connection form retains a draft through delayed save failure', async (
     await held;
     return r.fulfill({status:503,json:{code:'upstream',message:'Fixture save unavailable'}});
   });
-  await dialog.getByRole('button',{name:'Create connection',exact:true}).click();
-  await expect(dialog.getByRole('button',{name:'Saving…',exact:true})).toBeDisabled();
+  await dialog.getByRole('button',{name:/^Create connection/}).click();
+  await expect(dialog.getByRole('button',{name:/^Saving…/})).toBeDisabled();
   release();
-  await expect(page.getByText('Fixture save unavailable',{exact:true})).toBeVisible();
+  await expect(dialog.getByText('Fixture save unavailable',{exact:true})).toBeVisible();
   await expect(dialog.getByLabel('Name',{exact:true})).toHaveValue('Private bastion draft');
   await expect(dialog.getByLabel('Host',{exact:true})).toHaveValue('fixture.invalid');
-  await expect(dialog.getByRole('button',{name:'Create connection',exact:true})).toBeEnabled();
+  await expect(dialog.getByRole('button',{name:/^Create connection/})).toBeEnabled();
 });
 
 test('Kafka topic search opens a failed detail with recovery', async ({page}) => {
@@ -264,7 +272,7 @@ test('Kafka topic search opens a failed detail with recovery', async ({page}) =>
   await page.route('**/topics/stats',r => r.fulfill({json:{}}));
   await page.route('**/topics/customer-notifications',r => r.fulfill({status:503,json:{code:'upstream',message:'Topic details unavailable'}}));
   await setup(page,'broker');
-  await page.locator('.tabs button',{hasText:'Topics'}).click();
+  await clusterView(page,'Topics').click();
   await page.getByLabel('Filter topics').fill('customer');
   await expect(page.locator('.grid tbody tr')).toHaveCount(1);
   await page.getByText('customer-notifications',{exact:true}).click();
@@ -279,7 +287,7 @@ test('Replay confirms the exact valid selector and displays fixture evidence', a
     return r.fulfill({json:{replay_id:'fixture-replay',source_topic:'orders-dlq',target_topic:'orders',count:1,evidence:[{partition:0,offset:10,key_preview:'order-1',target_partition:0,target_offset:22}]}});
   });
   await setup(page,'broker');
-  await page.locator('.tabs button',{hasText:'Replay'}).click();
+  await clusterView(page,'Replay').click();
   await page.getByLabel('Source topic').fill('orders-dlq');
   await page.getByLabel('Target topic').fill('orders');
   await page.getByLabel('Count (1–5000)',{exact:true}).fill('1');
@@ -299,7 +307,7 @@ test('Partial replay retains acknowledged evidence and warns before retry', asyn
     return r.fulfill({json:{replay_id:'partial-replay',source_topic:'orders-dlq',target_topic:'orders',count:1,evidence_saved:true,error:'Replay stopped after 1 acknowledged messages. Retrying can duplicate messages.',evidence:[{partition:0,offset:10,key_preview:'acknowledged-order',target_partition:0,target_offset:22}]}});
   });
   await setup(page,'broker');
-  await page.locator('.tabs button',{hasText:'Replay'}).click();
+  await clusterView(page,'Replay').click();
   await page.getByLabel('Source topic').fill('orders-dlq');
   await page.getByLabel('Target topic').fill('orders');
   await page.getByLabel('Count (1–5000)',{exact:true}).fill('3');

@@ -120,7 +120,8 @@ for (const scheme of ['light', 'dark'] as const) {
     await expect(plan.locator('.plan-raw')).toContainText('ALL');
     await plan.getByRole('button', { name: 'Close plan', exact: true }).click();
     await expect(plan).toHaveCount(0);
-    await expect(page.getByText('No results yet', { exact: true })).toBeVisible();
+    // Nothing to show again: the editor has the whole height, no empty panel.
+    await expect(page.locator('.qe-results')).toBeHidden();
     expect(seenQueries).toEqual([]);
   });
 }

@@ -1,0 +1,58 @@
+{
+ "GET /records": {
+  "query": {
+   "genre": "jazz",
+   "limit": 5
+  }
+ },
+ "POST /records": {
+  "json": {
+   "id": "1",
+   "title": "Blue",
+   "year": 1971,
+   "tracks": [
+    {
+     "no": 1,
+     "title": "All I want"
+    }
+   ]
+  },
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  },
+  "more": [
+   {
+    "json": {
+     "id": "1"
+    },
+    "headers": {
+     "Authorization": "Basic Ym9zczpsZXRtZWlu"
+    }
+   }
+  ]
+ },
+ "PUT /records/{record-id}": {
+  "json": {
+   "id": "1",
+   "title": "Blue",
+   "year": 1971,
+   "tracks": [
+    {
+     "no": 1,
+     "title": "All I want"
+    }
+   ]
+  }
+ },
+ "DELETE /records/{record-id}": {
+  "headers": {
+   "Authorization": "Basic Ym9zczpsZXRtZWlu"
+  }
+ },
+ "POST /v2/orders": {
+  "form": {
+   "record": "1",
+   "copies": 2
+  }
+ }
+}

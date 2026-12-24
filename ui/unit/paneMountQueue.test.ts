@@ -203,7 +203,7 @@ test('TiledView.attach: clicking a queued tile in a multi-leaf split keeps focus
     pinned: new Set<string>(),
     savePinned: () => { saved++; },
     ws: {
-      openSession: (id: string) => {
+      focusTile: (id: string) => {
         const i = leaves.indexOf(id);
         if (i >= 0) focusedIdx = i;
       },

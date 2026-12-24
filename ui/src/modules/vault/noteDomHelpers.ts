@@ -299,7 +299,8 @@ export function highlightAndScrollFirstMatch(root: HTMLElement, term: string): b
     const idx = text.toLowerCase().indexOf(lower);
     if (idx < 0) continue;
     const parent = node.parentElement;
-    if (!parent || parent.closest('script, style')) continue;
+    // The page's own words around the note (facts line, links) are not the note.
+    if (!parent || parent.closest('script, style, [data-note-chrome]')) continue;
     const range = document.createRange();
     range.setStart(node, idx);
     range.setEnd(node, idx + needle.length);
@@ -333,7 +334,12 @@ export function enhanceRenderedNoteDom(host: HTMLElement, notePath: string): voi
   // 2. Deduplicate repeated heading IDs (`h-foo`, `h-foo--2`, …) and add copy button.
   const seenHeadingIds = new Map<string, number>();
   for (const heading of Array.from(host.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'))) {
-    if (heading.closest('div.note-embed') || heading.querySelector('.h-copy-btn')) continue;
+    if (heading.closest('div.note-embed')) continue;
+    if (heading.querySelector('.h-copy-btn')) {
+      // Kept from the last render (the title is its own block): still an occurrence.
+      seenHeadingIds.set(heading.id, (seenHeadingIds.get(heading.id) ?? 0) + 1);
+      continue;
+    }
     const baseId = heading.id;
     const occ = seenHeadingIds.get(baseId) ?? 0;
     seenHeadingIds.set(baseId, occ + 1);

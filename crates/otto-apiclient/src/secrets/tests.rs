@@ -499,3 +499,35 @@ fn jwt_claims_saturates_extreme_negative_exp_without_overflow_panic() {
         .expect("expires_in_s present");
     assert_eq!(exp_in, i64::MIN);
 }
+
+#[test]
+fn swapping_and_chaining_secret_renames_preserves_every_value() {
+    let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect()
+    };
+    let run = |ks: &[&str], renames: &[(&str, &str)], vals: &[(&str, &str)]| {
+        let mut blob = map(&[("A", "val-a"), ("B", "val-b")]);
+        let keys: Vec<String> = ks.iter().map(|k| (*k).into()).collect();
+        apply_secret_changes(&mut blob, &keys, &map(renames), map(vals));
+        blob
+    };
+    assert_eq!(
+        run(&["A", "B"], &[("A", "B"), ("B", "A")], &[]),
+        map(&[("A", "val-b"), ("B", "val-a")])
+    );
+    assert_eq!(
+        run(&["B", "C"], &[("A", "B"), ("B", "C")], &[]),
+        map(&[("B", "val-a"), ("C", "val-b")])
+    );
+    assert_eq!(
+        run(&["A", "B"], &[("A", "B"), ("B", "A")], &[("A", "new-a")]),
+        map(&[("A", "new-a"), ("B", "val-a")])
+    );
+    assert_eq!(
+        run(&["A", "B"], &[("A", "B")], &[("A", "new-a")]),
+        map(&[("A", "new-a"), ("B", "val-a")])
+    );
+}

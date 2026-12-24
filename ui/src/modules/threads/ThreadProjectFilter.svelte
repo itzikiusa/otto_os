@@ -3,10 +3,12 @@
   // The sidebar's project filter (T3): "Search projects…", "Group by project"
   // (folders instead of one inbox list, remembered here), All projects, then
   // each project with a check (multi-select), a pin star and a ⚙ for the
-  // project's own menu. A clamped popover under the filter button.
+  // project's own menu. Under them, always in reach, the list's actions
+  // (Select threads, Add project…). A clamped popover under the filter button.
   import { onMount, tick } from 'svelte';
-  import Icon from '../../lib/components/Icon.svelte';
+  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import { placeAnchored, type AnchorPlacement } from '../../lib/anchorPlace';
+  import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { threads } from './threadsStore.svelte';
   import { compactPath } from './threadsHelpers';
@@ -20,10 +22,11 @@
     anchor: HTMLElement;
     projects: readonly Project[];
     homePath: string | null;
+    actions?: readonly MenuItem[];
     onclose: () => void;
     onsettings: (e: MouseEvent, p: Project) => void;
   }
-  let { anchor, projects, homePath, onclose, onsettings }: Props = $props();
+  let { anchor, projects, homePath, actions = [], onclose, onsettings }: Props = $props();
 
   let query = $state('');
   let panelEl = $state<HTMLDivElement | null>(null);
@@ -56,6 +59,13 @@
     void shown.length;
     void tick().then(place);
   });
+
+  function run(action: MenuItem): void {
+    const back = anchor; // closing unmounts this popover and clears the prop
+    onclose();
+    back.focus();
+    action.action?.();
+  }
 
   function focusables(): HTMLElement[] {
     if (!panelEl) return [];
@@ -94,7 +104,7 @@
       return;
     }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      const rows = [...(panelEl?.querySelectorAll<HTMLButtonElement>('.pf-row') ?? [])];
+      const rows = [...(panelEl?.querySelectorAll<HTMLButtonElement>('.pf-row:not(:disabled)') ?? [])];
       if (!rows.length) return;
       e.preventDefault();
       const cur = rows.indexOf(document.activeElement as HTMLButtonElement);
@@ -107,12 +117,12 @@
   }
 </script>
 
-<button type="button" class="pf-catch" aria-label="Close project filter" title="Close" tabindex="-1" onclick={onclose}></button>
+<button type="button" class="pf-catch" aria-label="Close the filter menu" title="Close" tabindex="-1" onclick={onclose}></button>
 <div
   bind:this={panelEl}
   class="pf-panel"
   role="dialog"
-  aria-label="Filter by project"
+  aria-label="Filter and select"
   tabindex="-1"
   style:top="{pos.top}px"
   style:left="{pos.left}px"
@@ -120,10 +130,10 @@
   data-testid="threads-project-filter-popover"
   onkeydown={onKey}
 >
-  <div class="pf-search">
+  <div class="pf-search"><div class="input-group">
     <Icon name="search" size={13} />
     <input bind:this={searchEl} bind:value={query} type="search" dir="auto" placeholder="Search projects…" aria-label="Search projects" />
-  </div>
+  </div></div>
   <div class="pf-list">
     <button
       type="button"
@@ -181,6 +191,21 @@
       <p class="pf-empty">No projects match.</p>
     {/each}
   </div>
+  {#if actions.length}
+    <div class="pf-actions" role="group" aria-label="List actions">
+      {#each actions as a, i (a.label ?? i)}
+        {#if a.separator}
+          <hr class="pf-sep" />
+        {:else}
+          <button type="button" class="pf-row" title={a.title} disabled={a.disabled} aria-pressed={a.checked} onclick={() => run(a)}>
+            <span class="pf-check">{#if a.checked}<Icon name="check" size={12} />{:else if a.icon}<Icon name={a.icon as IconName} size={14} />{/if}</span>
+            <span class="pf-name">{a.label}</span>
+            {#if a.hint}<span class="pf-path">{a.hint}</span>{/if}
+          </button>
+        {/if}
+      {/each}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -205,34 +230,26 @@
     background: var(--surface);
     box-shadow: var(--glass-shadow);
   }
-  .pf-search {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 10px;
-    border-block-end: 1px solid var(--border);
-    color: var(--text-dim);
-  }
-  .pf-search:focus-within {
-    color: var(--text);
-    box-shadow: inset 0 -1px 0 0 var(--accent-text);
-  }
-  .pf-search input {
-    flex: 1;
-    min-width: 0;
-    block-size: 26px;
-    border: 0;
-    padding: 0;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    outline: none;
-  }
+  .pf-search { padding: 6px; border-block-end: 1px solid var(--border); }
   .pf-list {
-    flex: 1;
-    min-height: 0;
+    flex: 1 1 auto;
+    min-height: 124px;
     overflow-y: auto;
     padding: 4px;
+  }
+  .pf-actions {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: var(--sp-2);
+    border-block-start: 1px solid var(--border);
+  }
+  .pf-actions .pf-row { inline-size: 100%; }
+  .pf-actions .pf-row:hover:not(:disabled) { background: var(--hover); }
+  .pf-actions .pf-row:disabled { opacity: var(--disabled-opacity); cursor: default; }
+  .pf-actions .pf-check { color: var(--text-dim); }
+  @media (pointer: coarse) {
+    .pf-actions .pf-row { block-size: 44px; }
   }
   .pf-rowwrap {
     display: flex;

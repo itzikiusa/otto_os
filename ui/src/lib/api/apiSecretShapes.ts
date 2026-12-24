@@ -16,7 +16,14 @@ export const SECRET_MEMBERS: Record<string, readonly string[]> = {
   basic: ['password'],
   api_key: ['value'],
   oauth2: ['client_secret', 'refresh_token', 'password', 'access_token'],
+  jwt: ['signing_key'],
 };
+
+/** The header a signed token goes in, for code to paste elsewhere: the token
+ *  itself exists only while Otto sends. */
+export function signedTokenHeader(a: Extract<ApiAuth, { type: 'jwt' }>): [name: string, value: string] {
+  return [a.header.trim() || 'Authorization', [a.prefix.trim(), MASK].filter(Boolean).join(' ')];
+}
 
 /** Header/query keys that carry credentials — mirrors
  *  `api_secrets::sensitive_header_key` (name-shaped + well-known headers). */
@@ -153,6 +160,7 @@ export function unmaskHistory(
 export function forDuplicate<T extends SecretBearing>(d: T): T & { blanked: boolean } {
   let blanked = false;
   const auth = { ...d.auth } as Record<string, unknown>;
+  delete auth.saved; // the daemon's mark beside a saved login: the link itself is copied
   for (const m of SECRET_MEMBERS[d.auth.type] ?? []) {
     const v = auth[m];
     if (typeof v === 'object' && v !== null && typeof (v as { $secret?: unknown }).$secret === 'string') {

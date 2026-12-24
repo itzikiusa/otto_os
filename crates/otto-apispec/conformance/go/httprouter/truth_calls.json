@@ -1,0 +1,19 @@
+{
+ "GET /v1/letters": {
+  "query": {
+   "unread": "yes"
+  }
+ },
+ "POST /v1/letters": {
+  "json": {
+   "id": "1",
+   "subject": "hello",
+   "grams": 2.5
+  }
+ },
+ "GET /stamps/{filepath}": {
+  "path": {
+   "filepath": "penny.txt"
+  }
+ }
+}

@@ -18,10 +18,12 @@
   interface Props {
     wsId: string;
     policy: McpPolicy | null;
+    /** Opened on a server's page: a new rule starts as this server's. */
+    server?: { id: string };
     onclose: () => void;
     onsaved: () => void;
   }
-  let { wsId, policy, onclose, onsaved }: Props = $props();
+  let { wsId, policy, server, onclose, onsaved }: Props = $props();
 
   // The form edits a snapshot of `policy` (the modal is re-created per open), so
   // capture it once — untracked — to seed the fields without a reactive read.
@@ -34,7 +36,8 @@
   let reason = $state(init?.reason ?? '');
   let global = $state(init ? init.workspace_id == null : false);
   let matchText = $state(
-    init ? JSON.stringify(init.match ?? {}, null, 2) : '{\n  "tool_glob": "*"\n}',
+    init ? JSON.stringify(init.match ?? {}, null, 2)
+      : JSON.stringify({ ...(untrack(() => server) ? { server_id: untrack(() => server)!.id } : {}), tool_glob: '*' }, null, 2),
   );
   const matchKeys = [
     'server_id',

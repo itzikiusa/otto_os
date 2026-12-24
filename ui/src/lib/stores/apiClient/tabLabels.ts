@@ -1,8 +1,15 @@
+import { splitMessageUrl } from '../../api/messageShape';
+
 // Never use the raw address as a title, including while the URL is only
 // partially typed. Keep environment placeholders unresolved.
 type Tab = { method: string; kind: string; url: string; name: string };
 
+/** A saved message is addressed by its connection's id, which says nothing. */
+const ID = /^[0-9A-HJKMNP-TV-Z]{26}$/i;
+
 function destination(raw: string) {
+  const message = splitMessageUrl(raw.trim());
+  if (message) return { host: ID.test(message.connection) ? '' : message.connection, path: message.destination };
   const address = raw.trim().split(/[?#]/, 1)[0];
   if (!address) return { host: '', path: '' };
   try {
@@ -20,7 +27,7 @@ function destination(raw: string) {
 
 export function requestAddress(url: string): string {
   const { host, path } = destination(url);
-  return host + path;
+  return host && path && !path.startsWith('/') ? `${host} · ${path}` : host + path;
 }
 
 /** Resolve collisions once for all open tabs. The prompt and compact strip

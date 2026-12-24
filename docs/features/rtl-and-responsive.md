@@ -160,10 +160,10 @@ opt-in toggle** specifically for terminal text:
 text spells out the trade-off verbatim:
 
 > ⚠ Lays out Hebrew right-to-left with English embedded left-to-right, using the
-> browser's bidi engine (switches the terminal off the GPU renderer). Because text
-> is reflowed for reading, the monospace grid no longer lines up exactly — great
-> for chat-style output, imperfect for TUI tables or box art. Toggling reloads
-> open terminals.
+> browser's bidi engine (switches the terminal off the GPU renderer). Lines with
+> such text are reflowed for reading, so a table or box that contains Hebrew may
+> not line up; all other lines keep the monospace grid. Toggling reloads open
+> terminals.
 
 **Mechanism (`Terminal.svelte`):**
 
@@ -182,12 +182,12 @@ text spells out the trade-off verbatim:
    the browser's bidi engine can actually reorder; WebGL cannot.
 
 2. **Bidi reflow via CSS.** With the DOM renderer active, the host div gets the
-   `.rtl-bidi` class (`class:rtl-bidi={ui.rtlBidi}`), and these global rules turn
-   each row into a single bidi paragraph:
+   `.rtl-bidi` class (`class:rtl-bidi={ui.rtlBidi}`), and this global rule turns
+   each row that contains right-to-left text (class `.bidi`, set by
+   `termBidi.ts` after every repaint) into a single bidi paragraph:
 
    ```css
-   .term-host.rtl-bidi :global(.xterm-rows > div)       { unicode-bidi: plaintext; }
-   .term-host.rtl-bidi :global(.xterm-rows > div span)  {
+   .term-host.rtl-bidi :global(.xterm-rows > div.bidi span)  {
      display: inline !important;     /* xterm uses inline-block (atomic to bidi) */
      unicode-bidi: normal !important;
      width: auto !important;
@@ -195,16 +195,26 @@ text spells out the trade-off verbatim:
    }
    ```
 
-   `unicode-bidi: plaintext` gives each line a **per-line base direction** — RTL
-   when the line starts with Hebrew, LTR otherwise — matching native bidi: Hebrew
+   `termBidi.ts` also sets each line's **base direction** — RTL when its first
+   letter is Hebrew, LTR otherwise — matching native bidi: Hebrew
    flows right-to-left with embedded English left-to-right. Forcing the spans back
    to `display: inline` is the crux: xterm normally lays each run as a fixed-width
    `inline-block`, which the bidi algorithm treats as one atomic box (so words
    would *not* reorder); inline flow makes the whole row reorderable.
 
-3. **Cost.** Because runs are reflowed for reading, the fixed monospace column
-   grid no longer aligns exactly — fine for prose/agent chat output, imperfect for
-   TUI tables and box-drawing art. This is the documented, accepted trade-off.
+3. **Mouse, selection and links follow the text.** xterm turns a pointer into a
+   column by dividing by the cell width, and paints a selection at column × width.
+   On a reflowed row both point elsewhere. `installBidi` (`termBidi.ts`) asks the
+   browser where each cell of such a row is drawn and answers xterm's mouse and
+   selection code with that, so a drag, a double-click, a link, a touch selection
+   and a click in a mouse-aware CLI all hit the character under the pointer. The
+   highlight covers the drawn text, in more than one piece when Hebrew and English
+   mix, and the copy is in reading order.
+
+4. **Cost.** A reflowed row leaves the fixed column grid: a table or box with
+   Hebrew inside may not line up. Rows without right-to-left text are not touched.
+   Matches of ⌘F in a reflowed row are still marked by column, so that marker can
+   sit beside the word; the row is the right one.
 
 ### 2.4 Hebrew glyphs — the Cousine font
 
@@ -574,10 +584,9 @@ violation across the WCAG 2.0/2.1 A/AA tag set, on every page, on every profile.
 - Verified by an extensive Playwright matrix incl. light, RTL, and a11y gates.
 
 **Limitations**
-- **Terminal RTL trades off strict grid alignment.** The DOM-renderer bidi reflow
-  breaks exact monospace column alignment — good for prose/chat output, imperfect
-  for TUI tables and box-drawing. It also disables the GPU renderer for that
-  terminal.
+- **Terminal RTL trades off strict grid alignment** in the rows that contain
+  right-to-left text: a table or box with Hebrew inside may not line up. It also
+  disables the GPU renderer for that terminal.
 - RTL/theme/direction/isolation are **per-device only** — not synced to the
   account or across devices.
 - The two RTL toggles are independent on purpose; **layout RTL does not reflow the
@@ -597,7 +606,7 @@ violation across the WCAG 2.0/2.1 A/AA tag set, on every page, on every profile.
 |---|---|
 | **Terminal is a black void on a phone** | WebGL context failed/lost. On phone Otto already forces the DOM renderer (`useWebgl = !rtl && !viewport.isPhone`); if you see this on desktop, a GPU reset should auto-fall-back via `onContextLoss → dispose`. Reload the session to rebuild the terminal. |
 | **Hebrew in the terminal is reversed / left-aligned** | Terminal bidi is off. Enable **Settings → Appearance → "Right-to-left text in the terminal"** (`otto_term_rtl_bidi`); this forces the DOM renderer + per-line bidi. Toggling reloads open terminals. |
-| **Terminal RTL works but TUI tables/box art are misaligned** | Expected: the bidi reflow drops exact monospace columns. Turn the toggle off for TUI-heavy sessions; it's intended for prose/agent chat. |
+| **Terminal RTL works but TUI tables/box art are misaligned** | Expected for rows that contain Hebrew or Arabic: they are reflowed for reading. Rows without it keep their columns. |
 | **Hebrew glyphs look wrong / non-mono** | Pick **Cousine** (or any option — Cousine is the Hebrew fallback in all stacks) in Terminal font; ensure `@fontsource/cousine` loaded (it's imported in `main.ts`). |
 | **Layout didn't mirror after switching to RTL** | The flip is `el.dir` on `<html>` via `applyTheme()`. Confirm `otto_direction=rtl` in localStorage and that the page booted (it's applied at boot + on every change). A component using *physical* CSS (`left`/`right`) instead of logical properties won't mirror — that's a bug to fix in that component. |
 | **Content runs off the right edge / clipped (horizontal overflow)** | The E2E `expectNoHorizontalOverflow` guards this. If reproduced, the offending pane is using a fixed width or not wrapping — panes should use `overflow-x: auto`/`hidden` and the flex chain needs `min-width:0`. |

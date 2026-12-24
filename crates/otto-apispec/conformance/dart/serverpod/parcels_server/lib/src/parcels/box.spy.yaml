@@ -1,0 +1,4 @@
+class: Box
+fields:
+  colour: String
+  weight: double

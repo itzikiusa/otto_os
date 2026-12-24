@@ -186,6 +186,10 @@ of them).
   `new Date(ts).toLocaleString()` in the `title`.
 - Show absolute dates in the user's locale (`toLocaleDateString()` /
   `toLocaleString()`), and never hand-build `MM/DD`.
+- **Times follow the reader's clock:** "09:00" where the locale counts to 24,
+  "9:00 AM" where it counts to 12. `lib/intlCache.ts` decides; don't pass
+  `hourCycle` for text a person reads. A saved wall time ("09:00") goes through
+  `clockText()`.
 - **Money:** `$` with 2 decimals under $1,000 ("$0.42", "$12.30"), and
   grouping above that. Don't mix mono and sans for money in one row.
 - **Percentages:** whole numbers unless the difference matters ("99.9%").

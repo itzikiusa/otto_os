@@ -9,8 +9,10 @@ export const searchOptionId = (id: string): string => `conn-search-opt-${id}`;
 export function restoreSearchPreview(list: HTMLElement, body: HTMLElement, selected: () => string | null) {
   const frame = requestAnimationFrame(() => {
     const id = selected();
-    if (!id || !list.isConnected || (document.activeElement !== document.body &&
-        document.activeElement?.id !== 'app-content')) return;
+    // The page just left keeps focus until the next paint, though it is inert.
+    const held = document.activeElement;
+    if (!id || !list.isConnected || (held && held !== document.body && held.id !== 'app-content' &&
+        !held.closest('[inert]'))) return;
     resyncViewportFit();
     body.querySelector<HTMLInputElement>('.conn-search-field input')?.focus({ preventScroll: true });
     void scrollSearchRowIntoView(list, id);

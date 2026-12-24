@@ -421,7 +421,7 @@ test.describe('tiled scrollback budget', () => {
     await page.goto('/#/agents');
     await page.locator('[data-testid^="agents-row-"] .tr-main', { hasText: titles[0] }).first().click();
     await expect(page.locator('[data-pane-key]').first()).toBeVisible({ timeout: 20_000 });
-    await page.locator('button[aria-label="Tiled view"]').click();
+    await page.getByTestId('agents-view-tiles').click();
     await expect(page.locator('[data-tile-id]')).toHaveCount(15, { timeout: 30_000 });
     const live = () =>
       page.evaluate(() =>
@@ -435,6 +435,8 @@ test.describe('tiled scrollback budget', () => {
 
     // 15 tiles are narrow: the header folds Zoom into its ⋯ menu (tier ≥ 5).
     const tile = page.locator('[data-tile-id]').first();
+    // A tile's header shows its zoom button to the pointer (or the keyboard).
+    await tile.locator('.pane-head').hover();
     const zoom = tile.locator('button[title="Zoom in on this session"]');
     if (await zoom.isVisible()) await zoom.click();
     else {

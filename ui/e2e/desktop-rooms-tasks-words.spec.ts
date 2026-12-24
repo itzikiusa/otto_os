@@ -47,9 +47,12 @@ test('a cron schedule reads in words; Fires next folds the repeated list', async
     expect(r.ok(), await r.text()).toBeTruthy();
   }
   await ctx.dispose();
-  await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), wsId);
+  await page.addInitScript((id) => {
+    localStorage.setItem('otto_workspace', id);
+    localStorage.setItem('otto.schedule.view', 'list');
+  }, wsId);
   await openPage(page, 'scheduled-tasks');
-  await expect(page.getByText('Sun–Thu at 08:30 · UTC')).toBeVisible();
+  await expect(page.getByText('Sun–Thu at 8:30 AM · UTC')).toBeVisible();
   await expect(page.locator('code.cron')).toHaveCount(0);
   const radar = page.getByTestId('fires-next-radar');
   await expect(radar.locator('.radar-list')).toHaveCount(0);

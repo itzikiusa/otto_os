@@ -30,7 +30,8 @@ test('infinite interactive scripts stay cancellable without freezing the page', 
     });
     let sends=0;
     await page.route('**/api/v1/workspaces/*/api-client/execute',route=>{sends++;return route.fulfill({json:{status:200,status_text:'OK',headers:[],body:'{"ok":true}',duration_ms:1,size_bytes:11}});});
-    await openApiEditor(page);await page.getByLabel('Request URL').fill('https://example.test/worker');
+    // The page opens on a saved request, which may be one of another spec with a script in another language.
+    await openApiEditor(page);await page.getByRole('button',{name:'New request',exact:true}).click();await page.getByLabel('Request URL').fill('https://example.test/worker');
     await setScript(page,'while(true){}');
     await page.locator('.builder').getByRole('button',{name:'Send',exact:true}).click();
     const cancel=page.getByTitle('Stop the in-flight request');

@@ -104,7 +104,7 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
   expect(overflows).toBe(true);
   // …yet + sits wholly inside the header's inline-tabs slot.
   const within = await page.locator('.git-tab-new').evaluate((btn) => {
-    const slot = btn.closest('.ph-navigation') ?? btn.parentElement!;
+    const slot = btn.closest('.ph-tabs-inline') ?? btn.parentElement!;
     const b = btn.getBoundingClientRect();
     const s = slot.getBoundingClientRect();
     return b.left >= s.left - 0.5 && b.right <= s.right + 0.5 && b.width >= 20;
@@ -113,11 +113,11 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
   await expectFullyInViewport(page, page.locator('.git-tab-new'), 'open-repo + button');
   // …and the strip USES the header's free width: it used to stop at 50% of
   // the row, ellipsizing repo names beside an empty half-row. Its trailing
-  // edge must reach close to where the header's own actions begin (the Git
-  // header now carries branch / Pull / Publish), or the row's end without any.
+  // edge must reach close to where the header's own actions begin (the sync
+  // button and what it says beside it), or the row's end without any.
   // (polled: the strip settles a frame after the last tab's branch loads)
   await expect.poll(() => page.locator('.git-tab-new').evaluate((btn) => {
-    const row = btn.closest('.ph-navigation') as HTMLElement;
+    const row = btn.closest('.ph-row') as HTMLElement;
     const actions = Array.from(row.querySelectorAll<HTMLElement>('.ph-actions > *, .ph-more'))
       .map((el) => el.getBoundingClientRect())
       .filter((r) => r.width > 0 && r.height > 0);
@@ -134,7 +134,7 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
     for (const width of [1025, 1100, 1280, 1440]) {
       await page.setViewportSize({ width, height: 800 });
       await expect.poll(() => page.locator('.git-tabs').evaluate((strip) => {
-        const slot = strip.closest('.ph-navigation')!.getBoundingClientRect();
+        const slot = strip.closest('.ph-tabs-inline')!.getBoundingClientRect();
         const list = strip.querySelector('.git-tablist')!.getBoundingClientRect();
         const active = strip.querySelector('.git-tab.active')!.getBoundingClientRect();
         const add = strip.querySelector('.git-tab-new')!.getBoundingClientRect();
@@ -173,6 +173,19 @@ test('a repository is removed from its tab; its folder stays on disk', async ({ 
 
 test('a repository whose folder is gone is removed beside Retry', async ({ page }) => {
   const { id, dir } = seeded[21];
+  // The daemon lists a repository for a few seconds after its folder is gone.
+  // Hold it in that window until it is removed, however slow the machine is.
+  const { ctx, base } = await apiCtx();
+  const row = ((await (await ctx.get(`${base}/api/v1/git/repos`)).json()) as { id: string }[]).find((r) => r.id === id);
+  await ctx.dispose();
+  expect(row).toBeTruthy();
+  let removed = false;
+  page.on('response', (r) => { if (r.request().method() === 'DELETE' && r.url().endsWith('/repos/' + id) && r.ok()) removed = true; });
+  await page.route('**/api/v1/git/repos', async (route) => {
+    const response = await route.fetch();
+    const rows = (await response.json()) as { id: string }[];
+    await route.fulfill({ response, json: removed || rows.some((r) => r.id === id) ? rows : [...rows, row] });
+  });
   rmSync(dir, { recursive: true, force: true });
   await openPage(page, `git/${id}`);
   const failed = page.getByTestId('load-error');
@@ -180,6 +193,7 @@ test('a repository whose folder is gone is removed beside Retry', async ({ page 
   await expect(failed.getByRole('button', { name: 'Retry' })).toBeVisible();
   await failed.getByRole('button', { name: 'Remove from Otto…' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect.poll(() => removed).toBe(true);
   await expect(page.locator(`.git-tab-main[data-repo-id="${id}"]`)).toHaveCount(0);
   await expect(page.getByText('Repository not found')).toHaveCount(0);
   expect(await registeredIds()).not.toContain(id);

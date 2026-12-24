@@ -20,11 +20,13 @@ Brokers (Kafka viewer)*) is authoritative; the TypeScript types in
 
 ## 1. Overview & where it lives
 
-The feature is reached from the **Message Brokers** area of the Otto UI. Its
-left rail is a sectioned, Conduktor-style **sidebar** of saved cluster profiles;
-opening a cluster gives you a **multi-tab** workspace (Overview / Topics /
-Consumer Groups / Schema Registry / Replay / Lag Alerts). Each open cluster is a
-tab in a tabstrip, so you can flip between clusters without losing context.
+Kafka clusters are rows of the **Connections** list (`#/connections`). Opening
+one shows its views (Overview / Topics / Consumer Groups / Schema Registry /
+Replay / Lag Alerts) under **Connections → Open** (`#/database/<cluster id>`).
+Each open cluster is a tab beside your databases and terminals, so you can flip
+between clusters without losing context. The old page address still works:
+`#/brokers/<id>` opens that cluster, `#/brokers` the last one (else the first),
+and a cluster that no longer exists leaves you on the list with a notice.
 
 | Concern | Location |
 |---|---|
@@ -36,7 +38,7 @@ tab in a tabstrip, so you can flip between clusters without losing context.
 | Domain / API DTOs | `crates/otto-brokers/src/types.rs` |
 | Schema Registry client | `crates/otto-brokers/src/schema_registry.rs` |
 | Metrics (throughput + Prometheus scrape) | `crates/otto-brokers/src/metrics.rs` |
-| UI module | `ui/src/modules/brokers/` (`BrokersPage`, `ClusterForm`, `TopicsTab`, `TopicDetail`, `GroupsTab`, `SchemaTab`, `OverviewTab`, `ReplayPanel`, `LagAlertsPanel`, …) |
+| UI module | `ui/src/modules/brokers/` (`ClusterViewer`, `ClusterForm`, `TopicsTab`, `TopicDetail`, `GroupsTab`, `SchemaTab`, `OverviewTab`, `ReplayPanel`, `LagAlertsPanel`, …); `BrokersPage` only sends old `#/brokers` links to the cluster. The list is `ui/src/modules/connections/` |
 | Persistence | SQLite migrations `0040_brokers`, `0047_broker_ssh`, `0048_broker_cluster_sections`, `0052_broker_audit`, `0055_broker_ops`, `0095_unified_connection_sections` (cluster folders now live in the shared `connection_sections` tree — see the unified Connections hub) |
 | Secrets | macOS Keychain refs `broker-{id}` (SASL) / `broker-sr-{id}` (Schema Registry) |
 
@@ -79,8 +81,8 @@ pool is evicted whenever a cluster profile is edited or deleted.
 
 ## 2. Adding a cluster
 
-Open the **Add cluster** form (the `+` button on the *Clusters* sidebar header,
-or the **Add a cluster** button on the empty state). Required fields are **Name**
+Open the **Add cluster** form: **New connection → Kafka cluster…** on the
+Connections page, or **Add a Kafka cluster** when the list is empty. Required fields are **Name**
 and **Bootstrap servers**; everything else depends on how the cluster
 authenticates.
 
@@ -96,7 +98,8 @@ authenticates.
   read metrics from <url>" instead of asking you to set one.
 - **SSH tunnel** *(optional)* — bastion to reach a private cluster (see §4).
 - **Environment** — `dev` / `staging` / `prod`. `prod` arms the write-guard.
-- **Accent color** *(optional)* — a hex color for the sidebar dot/tab.
+- **Accent color** *(optional)* — a hex color for the dot beside the cluster's
+  name in the list and in its header.
 - **Read-only** — arms the write-guard regardless of environment.
 
 After saving, use **Test** in the cluster header (or right-click → Test). The
@@ -150,35 +153,34 @@ edit never silently disarms the guard.
 
 ---
 
-## 3. The sidebar: sections, multi-tab, drag-and-drop
+## 3. The list: sections and tabs
 
-The sidebar groups cluster profiles into **sections** (folders) that nest into a
-tree. Clusters that aren't filed appear under **Ungrouped**. Since the unified
-Connections hub, this is the SAME section tree the Connections and Database
-pages use (`/workspaces/{id}/connection-sections`; migration `0095` merged the
-old broker-only folders in, ids preserved) — so a folder created here shows up
-on the Connections page and vice versa, and clusters can be managed from either
-place.
+The Connections list groups profiles and clusters into **sections** (folders)
+that nest. Clusters that aren't filed appear under **Ungrouped**. It is one
+section tree for every kind (`/workspaces/{id}/connection-sections`; migration
+`0095` merged the old broker-only folders in, ids preserved).
 
-- **New section** — the folder button on the sidebar header (or right-click a
-  section → *New sub-section*).
-- **Move a cluster** — drag it onto a section header, or drop it on *Ungrouped*
-  to remove it from its section.
-- **Reparent a section** — drag the section header onto another (you can't nest
-  a section inside itself or a descendant; the UI blocks that).
-- **Rename / Delete** — right-click a section. Deleting a section cascades to its
-  sub-sections; the clusters inside fall back to **Ungrouped** (they are never
-  deleted).
-- **Collapse** — each section header has a caret; collapse state is local to your
-  view.
+- **New section** — **New connection → New section…**, or **⋯ → Add
+  sub-section…** on a section.
+- **Move a cluster** — drag its row onto a section's heading, or onto
+  **Ungrouped** to take it out. **⋯ → Move to section** does the same from the
+  keyboard or a phone.
+- **Reparent a section** — drag its heading onto another section's heading, or
+  onto **Ungrouped** for the top level; or use **⋯ → Move into**. You can't nest
+  a section inside itself or a descendant. **Open now** and **Pinned** take no
+  drops.
+- **Rename / Delete** — the section's **⋯** or right-click menu. Deleting a section cascades to
+  its sub-sections; the clusters inside fall back to **Ungrouped** (they are
+  never deleted).
+- **Collapse** — click a section's name or its arrow; collapse state is local to
+  your view.
 
 Global clusters (`workspace_id = null`) are not assignable to a section and
 always render as Ungrouped.
 
-**Multi-tab:** selecting a cluster opens it as a tab in the tabstrip; multiple
-clusters can be open at once. The colored dot uses the cluster's accent color.
-On a phone the sidebar and the cluster content stack as two independently
-collapsible, scrollable sections.
+**Multi-tab:** opening a cluster adds a tab to the workbench; multiple clusters
+can be open at once. On a phone the open cluster fills the page, and
+**Connections** at the top returns to the list.
 
 Sections are workspace-scoped and stored in `broker_cluster_sections`
 (migration `0048`).

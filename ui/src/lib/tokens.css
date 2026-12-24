@@ -181,9 +181,11 @@
   /* Sidebar redesign (sidebars/redesign.md "New tokens"). Native Dark values
      here; other themes set their own --sel-fill.
      --sel-fill / --sel-edge  the raised neutral selection pill (Rail,
-                              list-pane rows, Side-panel strip): a state
-                              carried by weight + edge too, never fill alone
-     --field-fill             the quiet filled search field (no border)
+                              list-pane rows, the selected part of tabs and
+                              switches): a state carried by weight + edge
+                              too, never fill alone
+     --field-fill             the quiet search field (no border) and the
+                              track of tabs and switches
      --tint-<group>           Navigator group icon tints — aliases of --cat-*
                               so the palette doesn't grow; GRAPHICS only
      --knock                  the check / ✕ / ! knocked out of a status glyph
@@ -191,8 +193,8 @@
                               --status-working)
      --env-dev / --env-prod   the workspace environment dot (always with the word)
      --badge-*                live Navigator / Rail / BottomNav badges */
-  --sel-fill: #272732;
-  --sel-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.07);
+  --sel-fill: #31313e;
+  --sel-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.1);
   --field-fill: rgba(255, 255, 255, 0.07);
   --tint-work: var(--cat-1);
   --tint-automate: var(--cat-4);
@@ -335,7 +337,7 @@ html[data-theme='pro-dark'][data-scheme='dark'] {
   --accent-text: color-mix(in srgb, var(--accent) 51%, var(--text));
   --term-bg: #0c0c10;
   --accent: #6c5ce7;
-  --sel-fill: #262632;
+  --sel-fill: #30303e;
 }
 
 /* ---------- Warm theme ---------- */
@@ -372,7 +374,7 @@ html[data-theme='warm'][data-scheme='dark'] {
   --accent-text: color-mix(in srgb, var(--accent) 48%, var(--text));
   --term-bg: #11100e;
   --accent: #2bb673;
-  --sel-fill: #2d2a24;
+  --sel-fill: #38342c;
   /* White on this bright green is 2.61:1 — fill with the accent itself and
      put dark text on it instead (6.8:1). */
   --accent-solid: var(--accent);
@@ -399,6 +401,8 @@ html[data-theme='warm'][data-scheme='dark'] {
                          banded, so it keeps the stronger 84% tint)
    --glass-tint-bar      toolbar strip + status bar (over the ambient)
    --glass-tint-raised   menus, popovers, palette (over app content)
+   --ambient-image-tinted  the backdrop under text with no card (Home's rows):
+                         the toolbar's tint painted over it
    --glass-blur(-raised) the backdrop-filter that goes with them
    --glass-border        the hairline edge of a floating glass surface
    --glass-shadow        elevation of a floating glass surface
@@ -409,6 +413,7 @@ html[data-theme='warm'][data-scheme='dark'] {
   --glass-tint: color-mix(in srgb, var(--bg-sidebar) 72%, transparent);
   --glass-tint-native: color-mix(in srgb, var(--bg-sidebar) 84%, transparent);
   --glass-tint-bar: color-mix(in srgb, var(--bg) 72%, transparent);
+  --ambient-image-tinted: linear-gradient(var(--glass-tint-bar), var(--glass-tint-bar)), var(--ambient-image);
   --glass-tint-raised: color-mix(in srgb, var(--surface) 90%, transparent);
   --glass-blur: blur(24px) saturate(1.5);
   --glass-blur-raised: blur(20px) saturate(1.4);
@@ -473,8 +478,8 @@ html[data-scheme='light']:not([data-theme='pro-dark']) .otto-force-dark {
   --text: #f3f3f6;
   --text-dim: #b4b4c0;
   --term-bg: #101014;
-  --sel-fill: #272732;
-  --sel-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.07);
+  --sel-fill: #31313e;
+  --sel-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.1);
   --danger: #ffa49f;
   --warning: #e3b64a;
   --success: #5dd372;
@@ -613,7 +618,7 @@ html[data-scheme='light']:not([data-theme='pro-dark']) .otto-force-dark,
   --syn-operator: #bcbec4;
   --syn-unresolved: #f75464;
   --syn-inlay-bg: rgba(188, 190, 196, 0.12);
-  --syn-inlay-fg: #868a91;
+  --syn-inlay-fg: #a0a4ab;
   --syn-rb-1: #e6b450;
   --syn-rb-2: #c77dbb;
   --syn-rb-3: #56a8f5;
@@ -647,7 +652,7 @@ html[data-scheme='light']:not([data-theme='pro-dark']) .otto-force-dark,
   --syn-operator: #a9b7c6;
   --syn-unresolved: #bc3f3c;
   --syn-inlay-bg: rgba(169, 183, 198, 0.12);
-  --syn-inlay-fg: #787878;
+  --syn-inlay-fg: #b3b3b3;
   --syn-rb-1: #ffc66d;
   --syn-rb-2: #9876aa;
   --syn-rb-3: #6897bb;
@@ -682,7 +687,7 @@ html[data-scheme='light']:not([data-theme='pro-dark']),
   --syn-operator: #080808;
   --syn-unresolved: #d92626;
   --syn-inlay-bg: rgba(8, 8, 8, 0.07);
-  --syn-inlay-fg: #6c707e;
+  --syn-inlay-fg: #5b5f6d;
   --syn-rb-1: #a66f00;
   --syn-rb-2: #871094;
   --syn-rb-3: #0451a5;
@@ -716,7 +721,7 @@ html[data-scheme='light']:not([data-theme='pro-dark']),
   --syn-operator: #d4d4d4;
   --syn-unresolved: #f14c4c;
   --syn-inlay-bg: rgba(212, 212, 212, 0.1);
-  --syn-inlay-fg: #858585;
+  --syn-inlay-fg: #aaaaaa;
   --syn-rb-1: #ffd700;
   --syn-rb-2: #da70d6;
   --syn-rb-3: #179fff;
@@ -750,7 +755,7 @@ html[data-scheme='light']:not([data-theme='pro-dark']),
   --syn-operator: #1f1f1f;
   --syn-unresolved: #e51400;
   --syn-inlay-bg: rgba(31, 31, 31, 0.07);
-  --syn-inlay-fg: #6e7681;
+  --syn-inlay-fg: #59616c;
   --syn-rb-1: #0431fa;
   --syn-rb-2: #319331;
   --syn-rb-3: #7b3814;
@@ -863,4 +868,9 @@ html[data-theme="native"][data-palette="studio"][data-scheme="light"] {
 html[data-theme="native"][data-palette="studio"][data-scheme="dark"] {
   --bg: #10181d; --bg-sidebar: #0c1217; --surface: #1b242a; --surface-2: #213039; --surface-3: #243441;
   --text: #f2f7fa; --text-dim: #bdcdd7;
+}
+/* The selected row and tab follow each dark palette instead of the shared
+   blue-grey (Atlas and Prism keep the native surfaces). */
+html[data-theme="native"][data-palette]:not([data-palette="atlas"], [data-palette="prism"])[data-scheme="dark"] {
+  --sel-fill: var(--surface-3);
 }

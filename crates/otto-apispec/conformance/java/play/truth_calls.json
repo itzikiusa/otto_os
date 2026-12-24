@@ -1,0 +1,58 @@
+{
+ "GET /shop/tools": {
+  "query": {
+   "page": 2,
+   "kind": "saw"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /shop/tools": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "shelf_no": 2,
+   "parts": [
+    {
+     "kind": "awl",
+     "sharp": true
+    }
+   ]
+  }
+ },
+ "PUT /shop/tools/{id}": {
+  "json": {
+   "name": "Bo"
+  }
+ },
+ "PATCH /shop/tools/{id}/shelf": {
+  "form": {
+   "shelf": "4"
+  }
+ },
+ "POST /shop/tools/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /shop/search": {
+  "query": {
+   "q": "x",
+   "tag": "y"
+  }
+ },
+ "GET /shop/drawings/{code}": {
+  "path": {
+   "code": "ab12"
+  }
+ },
+ "GET /shop/assets/{file}": {
+  "path": {
+   "file": "logo.txt"
+  }
+ }
+}

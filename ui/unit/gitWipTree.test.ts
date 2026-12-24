@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  bucketChanges, buildTree, countsOf, discardConfirm, filterChanges, listRows, splitPath, sumLines, treeRows, wipCountInputs, wipTarget, type TFolder,
+  KIND_LETTER, addCounts, bucketChanges, buildTree, countsOf, discardConfirm, filterChanges, listRows, plainPick, plainRows, splitPath, sumLines, treeRows, wipCountInputs, wipTarget, type TFolder,
 } from '../src/modules/git/wip/wipTree.ts';
 import type { FileChange, FileDiff } from '../src/lib/api/types';
 
@@ -31,6 +31,40 @@ test('an untracked directory is a named change with its literal trailing slash i
       ['assets/', 'f:assets/'], ['generated/', 'f:src/generated/'],
     ]);
   }
+});
+
+test('a plain list is every change by file name, with the folder only where two share a name', () => {
+  const rows = plainRows([ch('src/b/index.ts'), ch('README.md')], [ch('src/a/index.ts')], [ch('docs/new.md', 'untracked')]);
+  assert.deepEqual(rows.map((r) => [r.file.name, r.dir, r.section]), [
+    ['index.ts', 'src/a', 'unstaged'], ['index.ts', 'src/b', 'staged'], ['new.md', '', 'untracked'], ['README.md', '', 'staged'],
+  ]);
+  // Including a file changes its side, not its place.
+  const after = plainRows([ch('src/b/index.ts'), ch('README.md'), ch('src/a/index.ts')], [], [ch('docs/new.md', 'untracked')]);
+  assert.deepEqual(after.map((r) => r.id), rows.map((r) => r.id));
+  assert.equal(KIND_LETTER.untracked, 'A', 'a new file reads as added');
+});
+
+test('a half-included file is one row; a staged deletion under a new file keeps two', () => {
+  const half = plainRows([ch('a.ts')], [ch('a.ts')], []);
+  assert.deepEqual(half.map((r) => [r.id, r.section, r.mixed]), [['a.ts', 'unstaged', true]]);
+  const two = plainRows([ch('a.ts', 'deleted')], [], [ch('a.ts', 'untracked')]);
+  assert.deepEqual(two.map((r) => [r.section, r.mixed]), [['staged', false], ['untracked', false]]);
+  assert.equal(new Set(two.map((r) => r.id)).size, 2);
+});
+
+test('Shift picks the rows between, and only those the click changes', () => {
+  const rows = plainRows([ch('a'), ch('c')], [ch('b'), ch('c')], [ch('d', 'untracked')]);
+  assert.deepEqual(plainPick(rows, 'b', null, false, true), ['b']);
+  assert.deepEqual(plainPick(rows, 'd', 'a', true, true), ['b', 'c', 'd'], 'a is included already');
+  assert.deepEqual(plainPick(rows, 'a', 'd', true, false), ['a', 'c'], 'leaving out takes the included parts');
+  assert.deepEqual(plainPick(rows, 'b', 'gone', true, true), ['b']);
+  assert.deepEqual(plainPick(rows, 'gone', 'a', true, true), []);
+});
+
+test('a half-included file counts the lines of both sides', () => {
+  assert.deepEqual(addCounts({ added: 2, deleted: 1 }, { added: 3, deleted: 0 }), { added: 5, deleted: 1, incomplete: undefined });
+  assert.deepEqual(addCounts(undefined, { added: 3, deleted: 0 }), { added: 3, deleted: 0 });
+  assert.deepEqual(addCounts({ added: null, deleted: null }, { added: 3, deleted: 0 }), { added: null, deleted: null });
 });
 
 const stat = (path: string, added: number | null, deleted: number | null, is_binary = false): FileDiff =>

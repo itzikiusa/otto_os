@@ -1,0 +1,26 @@
+logger:
+  enable: false
+  pretty_backtrace: false
+  level: error
+  format: compact
+
+server:
+  port: 5150
+  host: http://localhost
+  middlewares:
+    static:
+      enable: true
+      must_exist: true
+      precompressed: false
+      folder:
+        uri: "/assets"
+        path: "assets"
+      fallback: "assets/logo.txt"
+
+workers:
+  mode: ForegroundBlocking
+
+auth:
+  jwt:
+    secret: ZHJhd24gYnkgbG90cywgdXNlZCBieSBub2JvZHkgYnV0IHRoaXMgdGVzdA==
+    expiration: 604800

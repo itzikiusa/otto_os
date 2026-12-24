@@ -601,7 +601,7 @@ test.describe('workflows page (desktop)', () => {
     // Open it, then watch the run flip to success IN PLACE — no re-navigation —
     // once the delay elapses (live auto-update).
     await row.click();
-    await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
+    await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open full run', exact: true }).click();
     const run = page.locator(`[data-testid="wf-run-page"][data-run-id="${runId}"]`);
     await expect(run).toBeVisible({ timeout: 10_000 });
     await expect(run).toHaveAttribute('data-state', 'succeeded', { timeout: 25_000 });

@@ -11,15 +11,20 @@ A scheduled task is a recurring job: "every hour, review the tickets updated in 
 
 ## Getting started
 
-1. Open **Personal Agents** in the sidebar, switch to the **Scheduled tasks** tab and choose **New task**.
+1. Open **Personal Agents** in the sidebar, switch to the **Schedule** tab and choose **New task**.
 2. Optionally pick **Start from a preset** to fill in a ready-made job.
 3. Give it a **Name** and pick a **Type**: **Run an agent** or **Hand off to a workflow**.
 4. For an agent, pick the **Provider** and model, then write the **Prompt** — what the agent should do and report.
 5. Pick a **Cadence** and, for daily, weekly and cron, a **Timezone**.
 6. Pick a **Destination**, or leave **None (store only)**.
-7. Choose **Save**, then **Run now** to try it straight away. Choose **Runs** to see the result and **View report**.
+7. Choose **Save**. In the **List** view, choose **Run now** to try it straight away, then **Runs** to see the result and **View report**.
 
 ## Everything it can do
+
+**Week and List**
+- **Week** shows the next seven days with your scheduled tasks and your agents’ routines together. Times are in your own timezone, including the days the clocks change. **Due since** marks a run that is late and starts as soon as it can. Use the arrows for later weeks.
+- Choose a task to see its runs, or a routine to open it on its agent. A job that runs many times a day is one row with its number of runs.
+- **List** shows every task, paused ones included, with its buttons. Otto remembers which view you chose.
 
 **What runs**
 - **Run an agent:** any installed provider (Claude, Codex, Antigravity…) or a custom provider slug registered in Settings, with an optional model.
@@ -47,14 +52,14 @@ A scheduled task is a recurring job: "every hour, review the tickets updated in 
 - **Weekly security scan**, **Weekly code-quality review**, **Weekly dependency / PR scan** — each fills in a worktree sandbox; the security and dependency presets turn on "only notify on change".
 
 **Managing tasks**
-- Choose **Runs** for history or **Run now** to start an enabled task. A paused task offers **Run once** and **Resume**.
+- In the **List** view, choose **Runs** for history or **Run now** to start an enabled task. A paused task offers **Run once** and **Resume**.
 - Open **⋯** for **Edit…**, **Pause** (when enabled), **Convert to workflow** or **Delete…**.
 - **Convert to workflow** creates a workflow with the same schedule. For an active task, choose **Convert and pause the task** to avoid running and delivering twice.
 - Run rows show status, start time, summary, attempts, delivered / delivery failed / no change, and links to **View report**, **Open session** and the workflow run.
 - The last 100 runs of each task are kept.
 
 **From other agents**
-- 8 `otto.*` MCP tools let an agent list, read and see runs of tasks. The 5 that create, change, enable, run or delete are off until an admin turns them on in MCP Control Plane, and each call asks for approval by default.
+- 8 `otto.*` MCP tools let an agent list, read and see runs of tasks. The 5 that create, change, enable, run or delete are off until an admin turns them on in MCP, and each call asks for approval by default.
 
 ## Keyboard shortcuts
 
@@ -78,5 +83,5 @@ A scheduled task is a recurring job: "every hour, review the tickets updated in 
 
 - [Workflows](#/walkthroughs/workflows)
 - [Personal Agents](#/walkthroughs/personal-agents)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Agents](#/walkthroughs/agents)

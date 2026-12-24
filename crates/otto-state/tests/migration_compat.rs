@@ -268,3 +268,66 @@ async fn first_scheduled_edit_after_upgrade_sees_new_columns_on_every_writer() {
     assert_eq!(after.name, before.name);
     pool.close().await;
 }
+
+/// A request that uses presets, on the schema with their table: the previous
+/// build reads and saves it with its own columns, sees the links and the guard
+/// beside its login (by which it refuses to send), and loses neither.
+#[tokio::test]
+async fn the_previous_build_reads_and_keeps_a_request_that_uses_presets() {
+    use otto_state::{ApiClientRepo, NewApiRequest};
+    use serde_json::{json, Value};
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = otto_state::open(&tmp.path().join("otto.db")).await.unwrap();
+    sqlx::query("INSERT INTO workspaces(id,name,root_path,created_at) VALUES ('w','Sample','/sample','2026-01-01T00:00:00Z')")
+        .execute(&pool).await.unwrap();
+    let repo = ApiClientRepo::new(pool.clone());
+    let auth = json!({"type": "none", "saved": {"$secret": "otto.api.saved.p1"}});
+    let extras = json!({"v": 1, "saved": {"auth": "p1", "headers": ["p2"], "pre": ["p3"]},
+        "scripts": {"pre": "x = 1", "pre_lang": "python"}});
+    let made = repo
+        .create_request(NewApiRequest {
+            id: None,
+            workspace_id: "w".into(),
+            collection_id: None,
+            name: "Orders".into(),
+            method: "GET".into(),
+            url: "https://orders.example/".into(),
+            headers: json!([]),
+            query: json!([]),
+            body_mode: "none".into(),
+            body: String::new(),
+            auth: auth.clone(),
+            ssh_connection_id: None,
+            k8s_route: None,
+            extras: Some(extras.clone()),
+            position: 0,
+        })
+        .await
+        .unwrap();
+    // The columns that build names, and its UPDATE.
+    const READ: &str = "SELECT id, workspace_id, collection_id, name, method, url, headers_json, \
+        query_json, body_mode, body, auth_json, ssh_connection_id, k8s_route_json, extras_json, \
+        position, created_at, updated_at FROM api_requests WHERE id = ?";
+    let row = sqlx::query(READ)
+        .bind(&made.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let text = |name: &str| sqlx::Row::get::<String, _>(&row, name);
+    let (read_auth, read_extras) = (text("auth_json"), text("extras_json"));
+    assert_eq!(serde_json::from_str::<Value>(&read_auth).unwrap(), auth);
+    assert_eq!(serde_json::from_str::<Value>(&read_extras).unwrap(), extras);
+    sqlx::query(
+        "UPDATE api_requests SET name = 'Renamed', auth_json = ?, extras_json = ? WHERE id = ?",
+    )
+    .bind(read_auth)
+    .bind(read_extras)
+    .bind(&made.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let after = repo.get_request(&made.id).await.unwrap();
+    assert_eq!((after.auth, after.extras), (auth, Some(extras)));
+    assert_eq!(after.name, "Renamed");
+    pool.close().await;
+}

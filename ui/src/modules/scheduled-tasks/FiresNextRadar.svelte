@@ -120,7 +120,7 @@
       <Icon name="clock" size={13} />
       <h3>Fires next</h3>
       <!-- The tasks are listed right below: say what fires first, fold the rest. -->
-      <span class="radar-count" dir="auto">{#if upcoming.length}<button type="button" class="radar-first" onclick={() => openItem(upcoming[0])}>{upcoming[0].title}</button> · <RelTime iso={upcoming[0].nextAt} />{:else if !agentsLoadError}No upcoming runs scheduled{/if}</span>
+      <span class="radar-count" dir="auto">{#if upcoming.length}<button type="button" class="radar-first" onclick={() => openItem(upcoming[0])}>{upcoming[0].title}</button> · <RelTime long iso={upcoming[0].nextAt} />{:else if !agentsLoadError}No upcoming runs scheduled{/if}</span>
       <span class="grow"></span>
       {#if active.total > 0}
         <button
@@ -155,7 +155,7 @@
               <span class="radar-title" dir="auto">{item.title}</span>
               <span class="radar-sub" dir="auto">{item.subtitle}</span>
               <span class="grow"></span>
-              <span class="radar-when" title={fmtRadarTime(item.nextAt)}><RelTime iso={item.nextAt} /></span>
+              <span class="radar-when" title={fmtRadarTime(item.nextAt)}><RelTime long iso={item.nextAt} /></span>
             </button>
           </li>
         {/each}

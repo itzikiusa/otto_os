@@ -1,0 +1,34 @@
+{
+ "GET /api/trucks": {
+  "query": {
+   "minTonnes": 4
+  }
+ },
+ "POST /api/trucks": {
+  "json": {
+   "plate": "A1",
+   "tonnes": 12
+  }
+ },
+ "PUT /crane/{id}": {
+  "json": {
+   "x": 4
+  },
+  "untyped": [
+   "x"
+  ]
+ },
+ "PATCH /crane/{id}": {
+  "json": {
+   "x": 4
+  },
+  "untyped": [
+   "x"
+  ]
+ },
+ "POST /api/stones/": {
+  "json": {
+   "kind": "slate"
+  }
+ }
+}

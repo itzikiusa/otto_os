@@ -766,6 +766,8 @@
   .ctx-menu.ctx-wide { max-inline-size: min(360px, var(--ctx-max-width)); }
   /* Searchable menus list branches and repositories, whose names differ at the end. */
   .ctx-menu.ctx-filterable { max-inline-size: min(440px, var(--ctx-max-width)); }
+  /* Short names must not make it so narrow that the search field's words are cut. */
+  .ctx-menu.ctx-wide.ctx-filterable { min-inline-size: min(320px, var(--ctx-max-width)); }
   @media (pointer: coarse) {
     .ctx-keys { display: none; }
     .ctx-item { min-height: 44px; padding-block: 6px; padding-inline: 10px 12px; }
@@ -775,6 +777,9 @@
   .ctx-label { text-align: match-parent; flex: 1 1000 auto; min-inline-size: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ctx-hint { flex: 0 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; margin-inline-start: 12px; font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
   .ctx-item.disabled .ctx-hint { opacity: 1; }
+  /* All words must show: room kept for a short name is not taken from the hint, which only leaves some for a long one. */
+  .ctx-wide .ctx-label { min-inline-size: 0; }
+  .ctx-wide .ctx-hint { flex-shrink: 0; max-inline-size: max(60%, 160px); }
   .ctx-sep { height: 1px; background: var(--border); margin: 4px; flex-shrink: 0; }
   /* Keep the search field in place while the options list itself scrolls.
      This also keeps the accessible menu rectangle inside the viewport. */

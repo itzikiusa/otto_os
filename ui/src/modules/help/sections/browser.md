@@ -133,6 +133,6 @@ See [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts) for the global ones.
 
 - [Vault](#/walkthroughs/vault)
 - [Agents](#/walkthroughs/agents)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Settings](#/walkthroughs/settings)
 - [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts)

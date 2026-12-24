@@ -1,4 +1,5 @@
 import type { Terminal } from '@xterm/xterm';
+import { bidiColumnAt } from './termBidi.ts';
 
 // Touch gestures are independent of terminal rendering (DOM or WebGL) and
 // viewport width: a phone in landscape is still operated with a finger.
@@ -130,7 +131,9 @@ function cellAt(term: Terminal, x: number, y: number, extend = false): { col: nu
   if (!box || !box.width || !box.height || !term.rows || !term.cols) return null;
   if (!extend && (x < box.left || x >= box.left + box.width || y < box.top || y >= box.top + box.height)) return null;
   const clamp = (v: number, n: number): number => Math.min(n - 1, Math.max(0, Math.floor(v * n)));
-  return { col: clamp((x - box.left) / box.width, term.cols) + 1, row: term.buffer.active.viewportY + clamp((y - box.top) / box.height, term.rows) };
+  const row = clamp((y - box.top) / box.height, term.rows);
+  const col = bidiColumnAt(term, row, x) ?? clamp((x - box.left) / box.width, term.cols) + 1;
+  return { col: Math.min(col, term.cols), row: term.buffer.active.viewportY + row };
 }
 
 // Cached prefers-reduced-motion media query so coast frames don't re-evaluate matchMedia at 60fps.

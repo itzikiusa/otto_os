@@ -73,7 +73,8 @@ for (const phone of [false, true]) {
     await expect(frame.contentFrame().getByRole('heading', { name: 'Layout review' })).toBeVisible();
     await expect(files.getByRole('tree')).toHaveCount(0);
     await expectNoHorizontalOverflow(page);
-    await expect(panel.getByRole('region', { name: 'Files results' })).toBeVisible();
+    await expect(panel.getByRole('tabpanel', { name: /^Files/ })).toBeVisible();
+    await expect(panel.getByTestId('threads-tab-files')).toHaveAttribute('title', 'Files in results');
     await expect(panel.getByTestId('thread-details-card')).toHaveCount(0);
     const initial = (await panel.boundingBox())!;
     expect((await frame.boundingBox())!.y - initial.y).toBeLessThanOrEqual(100);

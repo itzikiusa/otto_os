@@ -1,19 +1,15 @@
 <script lang="ts">
   import { getDateTimeFormat } from '../../lib/intlCache';
-  // One personal agent's settings: About · Activity · Memory. Its chat and
-  // routines live on the home (`#/personal-agents/<id>`); older section slugs
-  // (overview, runs, routines, …) land on the section holding them.
-  import Tabs from '../../lib/components/Tabs.svelte';
+  // One section of a personal agent in the panel beside its chat: Runs
+  // ('activity'), Memory or Setup ('about'). The panel (AgentPanel.svelte) owns
+  // the tabs and the route; Routines is its own component.
   import RelTime from '../../lib/components/RelTime.svelte';
-  import { tick, untrack } from 'svelte';
+  import { untrack } from 'svelte';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { confirmRunAndDeliver } from '../../lib/confirmOutward';
   import { personalAgentsApi } from '../../lib/api/personalAgents';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
-  import PageHeader from '../../lib/components/PageHeader.svelte';
-  import PageBody from '../../lib/components/PageBody.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -31,19 +27,18 @@
   import { openAgentSession } from '../../lib/openAgentSession';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
-  import { viewport } from '../../lib/stores/viewport.svelte';
   import { formatModelLabel, modelsForProvider } from '../../lib/providerModels';
   import { harnessLabel } from '../../lib/providers';
-  import { confirmResume } from './routineDelivery';
   import { routineWhen } from './cadence';
   import type { PersonalAgentAutonomy, PersonalAgentRun } from '../../lib/api/types';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { currentModels, firstLine } from './agentHome';
   import { leadLine } from '../../lib/plainText';
   import RunReport from '../../lib/components/RunReport.svelte';
-  import { paAgentPort, paTab, type PaTab } from '../../lib/uiCommands/personalAgentsPort';
+  import { paAgentPort, type PaTab } from '../../lib/uiCommands/personalAgentsPort';
   import AgentPersonality from './AgentPersonality.svelte';
-  import { confirmDeleteAgent } from './confirmDelete';
+  import AgentCapabilityStrip from './AgentCapabilityStrip.svelte';
+  import { agentResets } from './agentActions.svelte';
   import { routineLabel, runBadge } from '../../lib/personalAgentBadges';
 
   const AgentMemoryInspectorLazy = lazyComponent(() => import('./AgentMemoryInspector.svelte'));
@@ -51,43 +46,18 @@
 
   interface Props {
     agentId: string;
-    embedded?: boolean;
+    section: PaTab;
   }
-  let { agentId, embedded = false }: Props = $props();
-
-  type Tab = PaTab;
-  const TABS: { id: Tab; label: string }[] = [
-    { id: 'about', label: 'About' },
-    { id: 'activity', label: 'Runs' },
-    { id: 'memory', label: 'Memory' },
-  ];
-  // The tab is part of the URL (`#/personal-agents/<id>/<tab>`), so Run now can
-  // land on History and a reload / back keeps the section.
-  const tab = $derived<Tab>(paTab(router.parts[2]));
-  let tabTransition = 0;
-  let sheetTools = $state<HTMLDivElement>();
-  const tabBase = $props.id();
-  async function goTab(t: Tab, event?: MouseEvent): Promise<void> {
-    const list = (event?.currentTarget as HTMLElement | undefined)?.closest('[role="tablist"]') ?? sheetTools?.querySelector('[role="tablist"]');
-    const seq = ++tabTransition;
-    // `#/personal-agents/<id>` alone is the agent's home (its conversation);
-    // every tab of this settings page has its own path, Overview included.
-    const accepted = await router.goChecked(`personal-agents/${agentId}/${t}`);
-    await tick();
-    await Promise.resolve();
-    if (seq !== tabTransition || !list?.isConnected || list.closest('[inert]')) return;
-    // hashchange may follow this microtask; focus the accepted target only.
-    const target = accepted ? t : tab;
-    list.querySelector<HTMLButtonElement>(`[role="tab"][data-tab="${target}"], [id="${tabBase}-tab-${target}"]`)?.focus();
-  }
+  let { agentId, section }: Props = $props();
+  const tab = $derived(section);
   /** The edit sheet's open section (null = closed). */
   let editing = $state<null | 'about' | 'setup'>(null);
   let soulOpen = $state(false);
   // Opened once, the autonomy panel stays mounted (collapsing it keeps drafts);
   // `#/personal-agents/<id>/autonomy` lands with it open.
   let advancedSeen = $state(router.parts[2] === 'autonomy');
+  $effect(() => { if (router.parts[2] === 'autonomy') advancedSeen = true; });
   let activityOpen = $state(false);
-  let busy = $state(false);
 
   const agent = $derived(personalAgents.agent(agentId));
   const schedules = $derived(personalAgents.schedulesByAgent[agentId] ?? []);
@@ -124,27 +94,8 @@
     personalAgents.autonomyById = { ...personalAgents.autonomyById, [agentId]: a };
   };
 
-  // Reset: memories + conversations + schedules + run history (confirmed by
-  // typing the agent's name — the server checks it too).
-  let memoryReload = $state(0);
-  async function resetAgent(): Promise<void> {
-    if (!agent) return;
-    const name = agent.name;
-    const typed = await confirmer.promptText(
-      `Reset “${name}”? It forgets everything it learned (memory), its chat is closed, and its routines and run history are deleted. Its persona, rules, goals and model stay. Type the agent’s name to confirm.`,
-      { title: 'Reset agent', confirmLabel: 'Reset agent', placeholder: name, mustMatch: name.trim(), danger: true },
-    );
-    if (typed === null) return;
-    try {
-      await personalAgentsApi.reset(agentId, typed);
-      memoryReload += 1;
-      void personalAgents.loadSchedules(agentId);
-      void personalAgents.loadRuns(agentId);
-      toasts.success(`Reset ${name}`);
-    } catch (e) {
-      toasts.error(`Couldn’t reset ${name}`, loadErrorText(e));
-    }
-  }
+  /** A reset (agentActions) empties the memory: read it again. */
+  const memoryReload = $derived(agentResets.count[agentId] ?? 0);
 
   const AGENT_RUN_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   /** Stop a running run — asks first, naming the schedule or the start time. */
@@ -166,55 +117,6 @@
     void personalAgents.loadRuns(agentId);
   }
 
-  async function runNow(scheduleId?: string): Promise<void> {
-    // Outward-facing: the run delivers its report the moment it finishes.
-    if (agent && !(await confirmRunAndDeliver(agent.name, agent.delivery))) return;
-    busy = true;
-    try {
-      await personalAgents.runNow(agentId, scheduleId);
-      goTab('activity');
-    } catch (e) {
-      toasts.error(`Couldn’t run ${agent?.name ?? 'the agent'}`, loadErrorText(e));
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function toggleAgent(): Promise<void> {
-    if (!agent || busy) return;
-    const owner = agent;
-    const was = owner.enabled;
-    busy = true;
-    try {
-      if (!was) {
-        const routines = await personalAgentsApi.schedules(owner.id);
-        if (!(await confirmResume(owner.name, routines, owner.delivery))) return;
-        if (owner.id !== agentId || owner.workspace_id !== ws.currentId || JSON.stringify(owner.delivery) !== JSON.stringify(agent?.delivery)) {
-          toasts.error('The agent changed', 'Check its current delivery settings and try again.');
-          return;
-        }
-      }
-      await personalAgents.setEnabled(owner.id, !was);
-    } catch (e) {
-      toasts.error(was ? `Couldn’t pause ${owner.name}` : `Couldn’t enable ${owner.name}`, loadErrorText(e));
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function removeAgent(): Promise<void> {
-    if (!agent) return;
-    const name = agent.name;
-    if (!(await confirmDeleteAgent(agent, !!autonomy?.primary))) return;
-    try {
-      await personalAgents.remove(agentId);
-      toasts.success(`Deleted ${name}`);
-      router.go('personal-agents/agents');
-    } catch (e) {
-      toasts.error(`Couldn’t delete ${name}`, loadErrorText(e));
-    }
-  }
-
   // Agent UI control (lib/uiCommands/personalAgents.ts): re-read Autonomy
   // after a save made outside the tab, open a run's report.
   let autonomyReload = $state(0);
@@ -233,8 +135,8 @@
     if (!r.finished_at) return '…';
     const ms = Date.parse(r.finished_at) - Date.parse(r.started_at);
     if (!Number.isFinite(ms) || ms < 0) return '';
-    if (ms < 60_000) return `took ${Math.round(ms / 1000)}s`;
-    return `took ${Math.round(ms / 60_000)}m`;
+    if (ms < 60_000) return `took ${Math.round(ms / 1000)} s`;
+    return `took ${Math.round(ms / 60_000)} min`;
   }
 
   /** The run's routine name ('' for a run without one). */
@@ -371,18 +273,6 @@
     ? 'Runs as its owner; only the owner or a workspace admin can change this.'
     : '');
 
-  const PAUSE_TIP = 'While paused, its routines don’t run and other agents can’t hand it work. Chat and Run now still work.';
-  function moreMenu(e: MouseEvent): void {
-    if (!agent) return;
-    ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      // Pausing stops its routines and refuses delegation to it; chat and Run now still work.
-      { label: agent.enabled ? 'Pause routines & delegation' : 'Resume', icon: agent.enabled ? 'pause' : 'refresh', title: agent.enabled ? PAUSE_TIP : 'Let its routines run and other agents hand it work again', action: () => void toggleAgent() },
-      { label: 'Reset agent…', icon: 'undo', action: () => void resetAgent() },
-      { separator: true },
-      { label: 'Delete agent…', icon: 'trash', danger: true, action: () => void removeAgent() },
-    ]);
-  }
-
   async function makeMain(): Promise<void> {
     if (makingMain) return;
     const id = agentId;
@@ -408,56 +298,7 @@
   }
 </script>
 
-<div class="agent-page" class:embedded>
-{#if !embedded}
-<!-- Settings is a page of the agent inside Personal Agents, not a separate
-     place: the trail leads back to the hub and to the agent's chat. -->
-<PageHeader
-  title={agent?.name ?? 'Personal agent'}
-  crumbs={viewport.isPhone ? [] : [
-    { label: 'Personal Agents', onclick: () => router.go('personal-agents/agents') },
-    ...(agent ? [{ label: agent.name, onclick: () => router.go(`personal-agents/${agentId}`) }] : []),
-  ]}
-  tabsPlacement="below"
->
-  {#snippet badge()}
-    {#if agent}
-      {#if !agent.enabled}<Badge tone="warn" label="Paused" title={PAUSE_TIP} />{/if}
-      {#if autonomy?.primary && !viewport.isPhone}<Badge tone="accent" title="Your main agent — creates agents, delegates to them, and they report back to it"><Icon name="star" size={12} /> Main agent</Badge>{/if}
-    {/if}
-  {/snippet}
-  {#snippet actions()}
-    {#if agent}
-      {#if !agent.enabled}
-        <button class="btn small primary" data-icon="refresh" disabled={busy} aria-label="Resume {agent.name}" onclick={toggleAgent} title="Let its routines run again"><Icon name="refresh" size={12} /> Resume</button>
-      {/if}
-      {#if viewport.isPhone}
-        <button class="btn small" data-icon="chevronLeft" data-label="Back to chat" aria-label="Back to chat with {agent.name}" title="Back to chat" onclick={() => router.go(`personal-agents/${agentId}`)}><Icon name="chevronLeft" size={12} /> Back to chat</button>
-      {/if}
-      <button class="btn small" data-icon="play" disabled={busy} aria-label="Run now {agent.name}" onclick={() => runNow()}><Icon name="play" size={12} /> Run now</button>
-      <button class="icon-btn" data-keep aria-label="More for {agent.name}" title="Pause, reset or delete" onclick={moreMenu}><Icon name="more" size={14} /></button>
-    {/if}
-  {/snippet}
-  {#snippet tabs()}
-    <label class="tab-picker">
-      <span class="tab-picker-label">Section</span>
-      <select class="input" aria-label="Agent sections" value={tab} onchange={(e) => void goTab((e.currentTarget as HTMLSelectElement).value as Tab)}>
-        {#each TABS as t (t.id)}<option value={t.id}>{t.label}</option>{/each}
-      </select>
-    </label>
-    <div class="tabs">
-      <Tabs tabs={TABS} value={tab} activate="click" idBase={tabBase} onchange={(id) => void goTab(id as Tab)} label="Agent sections" />
-    </div>
-  {/snippet}
-</PageHeader>
-{:else}
-  <div class="sheet-tools" bind:this={sheetTools}>
-    <Tabs tabs={TABS} value={tab} activate="click" idBase={tabBase} onchange={(id) => void goTab(id as Tab)} label="Agent sections" />
-    <button type="button" class="icon-btn" aria-label="More for {agent?.name ?? 'agent'}" title="Pause, reset or delete" onclick={moreMenu}><Icon name="more" size={14} /></button>
-  </div>
-{/if}
-<PageBody width="readable" padded={!embedded}>
-<div class="agent-body" id={embedded ? `${tabBase}-panel-${tab}` : undefined} role={embedded ? 'tabpanel' : undefined} aria-labelledby={embedded ? `${tabBase}-tab-${tab}` : undefined}>
+<div class="agent-page">
   {#if !agent}
     {#if personalAgents.loadingAgents}
       <Skeleton rows={3} height={64} label="the agent" />
@@ -475,6 +316,7 @@
       />
     {/if}
   {:else if tab === 'about'}
+    <AgentCapabilityStrip {agent} autonomy={autonomy ?? undefined} {schedules} />
     <p class="muted about-note">Changes save as you go.</p>
     <div class="about">
       <section class="pa-panel who" data-pa-persona>
@@ -574,7 +416,7 @@
           {@const name = runNames.get(r.id) ?? ''}
           <li class="run" data-run-id={r.id}>
             <StatusBadge status={runStatus(r.status)} variant="text" />
-            <span class="run-when"><RelTime iso={r.started_at} /></span>
+            <span class="run-when"><RelTime long iso={r.started_at} /></span>
             <Badge label={name} title={name} />
             {#if r.read_only}<Badge title="This run could read and report, but not change anything"><Icon name="lock" size={12} /> Read-only</Badge>{/if}
             {#if duration(r)}<span class="meta">{duration(r)}</span>{/if}
@@ -632,13 +474,10 @@
     <RunReport run={reportRun} routine={routineOf(reportRun)} name={scheduleName(reportRun)} onclose={() => (reportRun = null)} />
   {/if}
 </div>
-</PageBody>
-</div>
 
 <style>
-  .agent-page.embedded { height: auto; }
-  .sheet-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-block-end: 16px; }
-  .agent-page { display: flex; flex-direction: column; height: 100%; min-height: 0; font-variant-numeric: tabular-nums; }
+  /* The panel is 300 px to half the window wide: lay out by its own width. */
+  .agent-page { container-type: inline-size; padding: var(--sp-5) var(--sp-6) var(--sp-6); font-variant-numeric: tabular-nums; }
   .pa-accent-text { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-text); }
   .pa-more { margin-top: 16px; }
   .pa-more > summary { cursor: pointer; font-size: var(--fs-m); font-weight: 600; color: var(--text); padding: 6px 0; }
@@ -646,18 +485,8 @@
   .pa-stack { display: flex; flex-direction: column; gap: 16px; }
   .mono { font-family: var(--font-mono); }
   .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tab-picker { display: none; }
-  .tabs { display: flex; gap: 4px; overflow-x: auto; padding-inline: 2px; }
-  @media (max-width: 640px) {
-    .tabs { display: none; }
-    .tab-picker {
-      display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0;
-    }
-    .tab-picker-label { color: var(--text-dim); font-size: var(--fs-s); flex: none; }
-    .tab-picker select { flex: 1; min-width: 0; }
-  }
-  .about { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
-  @media (max-width: 640px) { .about { grid-template-columns: minmax(0, 1fr); } }
+  .about { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-items: start; }
+  @container (min-width: 620px) { .about { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   /* "Who it is" spans the row; Personality and Setup share the next one — no half-empty row. */
   .about > .who { grid-column: 1 / -1; }
   .who { grid-column: 1 / -1; }

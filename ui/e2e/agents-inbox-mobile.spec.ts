@@ -3,7 +3,7 @@ import { apiCtx, seedWorkspace } from './seed';
 import { expectFingerSized, expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 
 // Phone (spec A1 + A6): #/agents is the inbox; a tap pushes the session
-// full-height; "Sessions" (or the system Back) returns to the list.
+// full-height; "Agents" (or the system Back) returns to the list.
 
 let ctx: APIRequestContext;
 let base = '';
@@ -31,7 +31,7 @@ test.afterEach(async () => {
   await ctx?.dispose();
 });
 
-test('a long session title shrinks before the Back label does: "‹ Sessions" stays whole', async ({ page }) => {
+test('a long session title shrinks before the Back label does: "‹ Agents" stays whole', async ({ page }) => {
   const title = 'A very long session title that cannot fit beside the Back on any phone at all';
   const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/sessions`, {
     data: { kind: 'agent', provider: 'shell', title, cwd: '/tmp', meta: { origin: 'e2e' } },
@@ -42,7 +42,7 @@ test('a long session title shrinks before the Back label does: "‹ Sessions" st
   await expect(row).toBeVisible({ timeout: 20_000 });
   await row.tap();
   const back = page.getByTestId('agents-back-to-list');
-  await expect(back).toHaveText('Sessions');
+  await expect(back).toHaveText('Agents');
   // The laid-out label is as wide as its first word's text (nothing ellipsized).
   const { shown, needed } = await back.evaluate((b) => {
     const label = b.querySelector('.pb-label') as HTMLElement;
@@ -69,7 +69,8 @@ test('changing terminal status leaves room for the session name and controls on 
   await expect(status).toHaveText('Needs you');
   for (const [width, height] of [[320, 640], [834, 1194], [1194, 834]]) {
     await page.setViewportSize({ width, height });
-    await expect(page.getByRole('button', { name: /^New session/ })).toHaveCount(width === 320 ? 0 : 1);
+    // The page's own New session, not a workspace heading's "New session in …".
+    await expect(page.getByRole('button', { name: /^New session(?! in )/ })).toHaveCount(width === 320 ? 0 : 1);
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/prompt-${info.project.name}-${width}.png`, scale: 'css' });
     for (const el of [title, status]) {
       await expectFullyInViewport(page, el);
@@ -87,10 +88,10 @@ test('the list is the page; a tap pushes the terminal; Back returns', async ({ p
   expect(box!.height).toBeGreaterThanOrEqual(44);
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/agents-inbox-${info.project.name}.png` });
 
-  // ONE header row: the list's header is the page's (☰ · Sessions N · New · ⋯ · Side panel).
+  // ONE header row: the list's header is the page's (☰ · Agents N · New · ⋯ · Side panel).
   await expect(page.locator('.mtopbar')).toHaveCount(0);
   const head = page.locator('.page-header-bar').first();
-  await expect(head.locator('.ph-title')).toHaveText('Sessions');
+  await expect(head.locator('.ph-title')).toHaveText('Agents');
   await expect(head.getByTestId('open-navigator')).toBeVisible();
   await expect(head.getByTestId('agents-inbox-new')).toBeVisible();
   await expect(head.getByTestId('open-side-panel')).toBeVisible();
@@ -98,9 +99,9 @@ test('the list is the page; a tap pushes the terminal; Back returns', async ({ p
   await row.tap();
   await expect(page.locator('.term-host').first()).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId('agents-inbox')).toBeHidden();
-  // …and the pushed session's pane header IS the row: ‹ Sessions · word · title · ⋯ · Side panel.
+  // …and the pushed session's pane header IS the row: ‹ Agents · word · title · ⋯ · Side panel.
   await expect(page.locator('.mtopbar')).toHaveCount(0);
-  await expect(page.getByTestId('agents-back-to-list')).toHaveText('Sessions');
+  await expect(page.getByTestId('agents-back-to-list')).toHaveText('Agents');
   await expect(page.locator('.pane-head [data-testid="open-side-panel"]')).toBeVisible();
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/agents-session-${info.project.name}.png` });
 
@@ -129,20 +130,26 @@ test('a terminal\'s ‹ steps back to the list; the system Back then leaves Agen
   await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/^#\/settings/);
 });
 
-// Phone targets are 44 px: the list's Select / Sort, its New session, and the
+// Phone targets are 44 px: the list's filter (Select is in it), New session, and the
 // app bar's controls (design review H8).
 test('the list and the app bar give 44 px targets', async ({ page }) => {
   await page.goto('/#/agents');
   await expect(page.getByTestId('agents-inbox')).toBeVisible({ timeout: 20_000 });
   // …and the workspace switch (design review 2, H8). With no usage numbers the
   // footer says nothing and is not shown (decision 13); Usage is in the ⋯.
-  const targets = [page.getByTestId('agents-select-toggle'), page.getByTestId('agents-sort-toggle'), page.getByTestId('agents-inbox-new'), page.getByTestId('agents-current-ws')];
+  const targets = [page.getByTestId('agents-sort-toggle'), page.getByTestId('agents-inbox-new'), page.getByTestId('agents-current-ws')];
   await expect(page.getByTestId('threads-open-usage')).toHaveCount(0);
   for (const t of targets) {
     const box = (await t.boundingBox())!;
     expect(Math.round(box.height), await t.getAttribute('aria-label') ?? await t.innerText()).toBeGreaterThanOrEqual(44);
     expect(Math.round(box.width), await t.getAttribute('aria-label') ?? await t.innerText()).toBeGreaterThanOrEqual(44);
   }
+  // Select is one tap into the filter menu, and just as tall there.
+  await page.getByTestId('agents-sort-toggle').tap();
+  const select = page.getByRole('menuitem', { name: 'Select sessions', exact: true });
+  expect(Math.round((await select.boundingBox())!.height)).toBeGreaterThanOrEqual(44);
+  await page.keyboard.press('Escape');
+  await expect(select).toHaveCount(0);
   // The one header row's buttons: 44 tall, 38 wide (components sheet "Phone header row").
   for (const b of await page.locator('.page-header-bar .ph-row button:visible').all()) {
     const box = (await b.boundingBox())!;

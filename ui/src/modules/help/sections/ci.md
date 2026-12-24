@@ -8,7 +8,7 @@ summary: Follow Jenkins builds, Argo CD deployments and GitHub Actions runs.
 
 ## What it's for
 
-Open **CI/CD** in the sidebar or under **More**. Choose a connection in the toolbar
+Open **CI/CD** in the sidebar, under **Infrastructure**. Choose a connection in the toolbar
 to see its console. If your saved connection is unavailable, select
 **Choose connection**. The connection determines what you see.
 
@@ -84,7 +84,7 @@ CI Admin lets you edit Jenkins and Argo CD connections. CI Edit lets you edit yo
   failing stage's last log lines, the stages, failed tests, parameters and
   the Jenkinsfile at that commit, redacted first. **Show what the agent
   receives** shows exactly that.
-- You pick the agent, model and access (Supervised by default). The agent
+- You pick the agent, model and access (**Asks before acting** by default). The agent
   gets no Jenkins credential. **Open in IDE** shows its proposed Jenkinsfile
   as a diff to apply.
 
@@ -107,7 +107,7 @@ CI Admin lets you edit Jenkins and Argo CD connections. CI Edit lets you edit yo
 - Read-only: `jenkins_list_controllers`, `jenkins_list_jobs`,
   `jenkins_get_build`, `jenkins_lint` and `jenkins_steps`.
 - `jenkins_build_log` is off until you enable it in
-  [MCP Control Plane](#/walkthroughs/mcp) → **Tools**.
+  [MCP](#/walkthroughs/mcp) → **Tools**.
 - No agent tool builds, aborts or replays.
 
 ## Keyboard shortcuts
@@ -136,6 +136,6 @@ CI Admin lets you edit Jenkins and Argo CD connections. CI Edit lets you edit yo
 
 - [Containers](#/walkthroughs/containers)
 - [IDE](#/walkthroughs/ide)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Kubernetes](#/walkthroughs/kubernetes)
 - [Threads](#/walkthroughs/threads)

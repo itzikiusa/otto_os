@@ -1,0 +1,45 @@
+{
+ "POST /parcel/list": {
+  "json": {
+   "page": 2,
+   "name": "x"
+  }
+ },
+ "POST /parcel/find": {
+  "json": {
+   "id": 3
+  }
+ },
+ "POST /parcel/send": {
+  "json": {
+   "parcel": {
+    "id": 1,
+    "name": "x",
+    "kind": "letter",
+    "boxes": [
+     {
+      "colour": "y",
+      "weight": 2.5
+     }
+    ],
+    "sentOn": "2026-01-02T03:04:05.000Z"
+   }
+  }
+ },
+ "POST /parcel/rename": {
+  "json": {
+   "id": 3,
+   "name": "x"
+  }
+ },
+ "POST /parcel/remove": {
+  "json": {
+   "id": 3
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

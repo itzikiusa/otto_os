@@ -43,6 +43,7 @@ fn api_auth_secret_members(auth_type: &str) -> &'static [&'static str] {
         "basic" => &["password"],
         "api_key" => &["value"],
         "oauth2" => &["client_secret", "refresh_token", "password", "access_token"],
+        "jwt" => &["signing_key"],
         _ => &[],
     }
 }
@@ -120,6 +121,8 @@ pub fn excluded_table(name: &str, portable: bool) -> bool {
             | "auth_sessions"
             | "phone_devices"
             | "phone_pairings"
+            | "api_script_approvals"
+            | "api_script_programs"
             | "transcript_index"
             | "provider_models"
             | "workflow_node_cache"
@@ -141,6 +144,7 @@ pub fn excluded_table(name: &str, portable: bool) -> bool {
                 | "connection_sections"
                 | "api_collections"
                 | "api_requests"
+                | "api_saved_parts"
                 | "api_environments"
                 | "api_automations"
                 | "workflows"
@@ -171,6 +175,7 @@ pub fn excluded_table(name: &str, portable: bool) -> bool {
                 | "mcp_policies"
                 | "mcp_profiles"
                 | "broker_clusters"
+                | "message_connections"
                 | "aws_accounts"
                 | "k8s_clusters"
                 | "git_accounts"
@@ -351,6 +356,8 @@ pub fn secret_key(key: &str) -> bool {
             | "secret_keys_json"
             | "secret_env_keys"
             | "secret_header_keys"
+            // Only says that there is one, so a restored row can ask for it.
+            | "has_password"
             | "token_type"
             | "tokens_input"
             | "tokens_output"
@@ -966,9 +973,11 @@ pub fn sanitize_with(
                             | "workspaces"
                             | "connections"
                             | "api_requests"
+                            | "api_saved_parts"
                             | "api_environments"
                             | "mcp_servers"
                             | "broker_clusters"
+                            | "message_connections"
                             | "aws_accounts"
                             | "k8s_clusters"
                             | "workspace_integrations"

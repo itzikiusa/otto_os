@@ -7,7 +7,7 @@
   // time Otto continues, oldest first (runWaits.ts).
   import Icon from '../../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
-  import { elapsed } from '../../../lib/statusWords';
+  import { roughSpan } from './runTime';
   import type { RunState, WorkflowRun } from '../../../lib/api/types';
   import type { RunSync } from '../runSync.svelte';
   import ApprovalGate from './ApprovalGate.svelte';
@@ -26,12 +26,14 @@
     onopenstep: (nodeId: string, tab?: string) => void;
     /** "Edit & re-run…": the start form, pre-filled from this run. */
     onrunagain?: (run: WorkflowRun) => void;
+    /** False where the failed step already shows its own error (the inbox preview). */
+    failure?: boolean;
   }
-  let { run, runState, sync, now, nodeName, onopenstep, onrunagain }: Props = $props();
+  let { run, runState, sync, now, nodeName, onopenstep, onrunagain, failure: showFailure = true }: Props = $props();
 
-  const waits = $derived(runWaits(run, runState, nodeName));
+  const waits = $derived(runWaits(run, runState, nodeName).filter((w) => showFailure || w.kind !== 'failure'));
   const people = $derived(waits.filter((w) => w.kind !== 'failure').length);
-  const waited = (since: number): string => (since > 0 && now > since ? `waiting ${elapsed(now - since)}` : '');
+  const waited = (since: number): string => (since > 0 && now > since ? `waiting ${roughSpan(now - since)}` : '');
 
   function failureEndedIso(startedAt: string | null | undefined, durationMs: number | null | undefined, fallback: string | null | undefined): string | null | undefined {
     const endedMs = startedAt && durationMs != null ? Date.parse(startedAt) + durationMs : NaN;

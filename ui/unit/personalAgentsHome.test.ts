@@ -1,19 +1,29 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { focusAgent, currentModels, firstLine, nextRunWords, plainText, railOrder, starterPrompts } from '../src/modules/personal-agents/agentHome.ts';
-import { daysOf, nextForDays, scheduleForDays, timezones, workdays } from '../src/modules/personal-agents/cadence.ts';
+import { daysOf, nextForDays, routineLine, scheduleForDays, timezones, workdays } from '../src/modules/personal-agents/cadence.ts';
+import { clockText } from '../src/lib/intlCache.ts';
 import { paTab } from '../src/lib/uiCommands/personalAgentsPort.ts';
 import { errorText, isLostConversation, isRunHandoff, plainToolError, runNoticeOf, toolWords, workLabel } from '../src/modules/threads/runtime/timeline.ts';
 
 test('a time reads one way everywhere: today, tomorrow, else weekday + date', () => {
   const now = new Date(2026, 10, 6, 10, 0); // Fri 6 Nov 10:00 local
   const at = (d: number, h: number) => new Date(2026, 10, d, h, 0).toISOString();
-  const time = (d: number, h: number) => new Date(2026, 10, d, h, 0).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-  assert.equal(nextRunWords(at(6, 14), now), `Today, ${time(6, 14)}`);
-  assert.equal(nextRunWords(at(7, 9), now), `Tomorrow, ${time(7, 9)}`);
-  assert.ok(nextRunWords(at(9, 9), now).endsWith(`, ${time(9, 9)}`));
+  const time = (_d: number, h: number) => clockText(`${h}:00`);
+  assert.equal(nextRunWords(at(6, 14), now), `today ${time(6, 14)}`);
+  assert.equal(nextRunWords(at(7, 9), now), `tomorrow ${time(7, 9)}`);
+  assert.ok(nextRunWords(at(9, 9), now).endsWith(` ${time(9, 9)}`));
   assert.ok(nextRunWords(at(20, 9), now).endsWith(time(20, 9)));
   assert.equal(nextRunWords('not a time', now), '');
+});
+
+test('a routine reads as one line, and says a time only once', () => {
+  assert.equal(routineLine('Sun–Thu at 09:00', { day: 'tomorrow', time: '09:00' }), 'Sun to Thu, 09:00. Next tomorrow');
+  assert.equal(routineLine('Daily at 9:00 AM', { day: 'Sun 8 Nov', time: '9:00 AM' }), 'Daily, 9:00 AM. Next Sun 8 Nov');
+  assert.equal(routineLine('Every 2 h', { day: 'today', time: '14:00' }), 'Every 2 h. Next today 14:00');
+  assert.equal(routineLine('Daily at 22:42 (20:42 UTC)', { day: 'today', time: '22:42' }), 'Daily, 22:42 (20:42 UTC). Next today');
+  assert.equal(routineLine('Daily at 11:00 AM', { day: 'today', time: '1:00 AM' }), 'Daily, 11:00 AM. Next today 1:00 AM');
+  assert.equal(routineLine('Daily at 09:00', null), 'Daily, 09:00');
 });
 
 test('older settings slugs land on About, Activity or Memory', () => {
@@ -84,9 +94,9 @@ test('a routine kept in another timezone reads in the viewer’s time, its own z
   try {
     const { routineWhen } = await import('../src/modules/personal-agents/cadence.ts');
     const now = new Date('2026-11-06T10:00:00Z');
-    assert.equal(routineWhen({ schedule: { cadence: 'daily', at: '20:42' }, timezone: 'UTC' }, now), 'Daily at 22:42 (20:42 UTC)');
+    assert.equal(routineWhen({ schedule: { cadence: 'daily', at: '20:42' }, timezone: 'UTC' }, now), `Daily at ${clockText('22:42')} (${clockText('20:42')} UTC)`);
     // In the viewer's own zone: no zone at all.
-    assert.equal(routineWhen({ schedule: { cadence: 'daily', at: '09:00' }, timezone: 'Asia/Jerusalem' }, now), 'Daily at 09:00');
+    assert.equal(routineWhen({ schedule: { cadence: 'daily', at: '09:00' }, timezone: 'Asia/Jerusalem' }, now), `Daily at ${clockText('09:00')}`);
   } finally {
     process.env.TZ = prev;
   }

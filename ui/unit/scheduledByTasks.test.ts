@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { clockText } from '../src/lib/intlCache.ts';
 import * as cadence from '../src/lib/cadence.ts';
 import { loadSource } from './sourceHarness.ts';
 
@@ -45,14 +46,14 @@ test('lists only the workflow-kind tasks that launch THIS workflow, in name orde
     ),
   );
   assert.deepEqual(rows, [
-    { id: 'a', name: 'Morning digest', cadence: 'Daily at 09:00 · Europe/London', route: 'scheduled-tasks/a' },
+    { id: 'a', name: 'Morning digest', cadence: `Daily at ${clockText('09:00')} · Europe/London`, route: 'scheduled-tasks/a' },
     { id: 'b', name: 'Zeta nightly', cadence: 'Every day', route: 'scheduled-tasks/b' },
   ]);
 });
 
 test('a paused task says so, and an empty workflow id matches nothing', () => {
   const [row] = plain(helper.scheduledByTasks([task({ enabled: false })], 'wf-a'));
-  assert.equal(row.cadence, 'Daily at 09:00 · Europe/London · paused');
+  assert.equal(row.cadence, `Daily at ${clockText('09:00')} · Europe/London · paused`);
   assert.deepEqual(plain(helper.scheduledByTasks([task({ workflow_id: '' })], '')), []);
   assert.deepEqual(plain(helper.scheduledByTasks([], 'wf-a')), []);
 });

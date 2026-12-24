@@ -76,6 +76,16 @@ pub struct McpServerSpec {
     pub env: std::collections::BTreeMap<String, String>,
 }
 
+/// Where a developer tool (`go`, `python3`, …) is on this computer, as the IDE
+/// finds it outside a project: on the `PATH` of the login shell, then among the
+/// toolchains a person added or installed in the IDE. Implemented by otto-ide.
+pub trait ToolSource: Send + Sync {
+    fn find_tool<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::auth::BoxFuture<'a, Option<std::path::PathBuf>>;
+}
+
 /// The project environment an IDE terminal starts with: the merged Run env
 /// (login shell → SDK → `.env` → project vars) of the IDE project at `root`,
 /// resolved for `user_id`. Implemented by the server (otto-ide owns the

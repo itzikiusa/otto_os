@@ -620,7 +620,6 @@
     flex-direction: column;
     overflow: hidden;
   }
-  .settings-body :global(.ph-title) { font-size: var(--fs-xl); font-weight: 600; }
   .settings-body:not(.wide) :global(.page-body-inner.readable) {
     max-inline-size: var(--settings-col);
   }

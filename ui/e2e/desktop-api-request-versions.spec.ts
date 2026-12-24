@@ -37,7 +37,7 @@ const savedElsewhere = async (change: Record<string, unknown>) => {
 
 const url = (p: Page) => p.getByLabel('Request URL', { exact: true });
 const notice = (p: Page) => p.getByTestId('api-newer-saved');
-const edited = (p: Page) => p.locator('.edited');
+const edited = (p: Page) => p.locator('.req-tab.active .req-tab-dirty');
 const save = (p: Page) => p.getByRole('button', { name: 'Save', exact: true }).click();
 const conflict = (p: Page) => p.getByRole('dialog', { name: 'Changed elsewhere' });
 
@@ -74,7 +74,8 @@ async function openWindow(browser: Browser, colorScheme: 'light' | 'dark' = 'lig
       },
     });
   }, ws);
-  await page.goto('/#/api');
+  // Its own link: a bare `#/api` opens the request saved last by any test beside this one.
+  await page.goto(`/#/api/${id}`);
   await expect(url(page)).toHaveValue(ORIGINAL.url, { timeout: 60_000 });
   await expect(edited(page)).toHaveCount(0);
   await expect.poll(() => acks, { timeout: 30_000 }).toBeGreaterThan(0);
@@ -238,7 +239,7 @@ test('a rename elsewhere is kept by a save here, without a question', async ({ b
   const { page, close } = await openWindow(browser);
   await url(page).fill(MINE);
   await savedElsewhere({ name: 'Orders, renamed' });
-  await expect(page.getByLabel('Request name', { exact: true })).toHaveValue('Orders, renamed');
+  await expect(page.locator('.req-tab.active .req-tab-label')).toHaveText('Orders, renamed');
   await expect(notice(page)).toHaveCount(0);
   await save(page);
   await expect(edited(page)).toHaveCount(0);

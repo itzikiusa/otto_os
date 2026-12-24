@@ -2,7 +2,7 @@
 // a 30-day window ending today with four providers, models, kinds of work and
 // sessions — what one isolated daemon with no transcripts cannot show. Every
 // /usage/* request is counted so specs can assert what opening a view costs.
-import type { Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
 import { cannedLimits, routeLimits } from './usage-remaining-fixture';
 
 const DAY = 86_400_000;
@@ -76,6 +76,36 @@ export function usageSummary(days = 30) {
   };
 }
 
+/** What `?day=` answers: that day of the window, and nothing of the others. */
+export function usageDaySummary(day: string, days = 30) {
+  const base = usageSummary(days);
+  const daily = base.daily.filter((d) => d.day === day);
+  const { events = 0, input_tokens = 0, output_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, total_tokens = 0, cost_usd = 0 } = daily[0] ?? {};
+  const all = { events, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, cost_usd };
+  return {
+    ...base, days: 1, daily, daily_models: base.daily_models.filter((m) => m.day === day),
+    providers: [{ provider: 'claude', ...all }], models: [{ provider: 'claude', model: 'claude-opus-5-5', ...all }],
+    by_kind: [{ feature: 'review', sessions: 2, ...all }], sessions: base.sessions.slice(5, 7), session_count: 2,
+    total_events: events, total_tokens, total_cost_usd: cost_usd, total_input_tokens: input_tokens,
+    total_output_tokens: output_tokens, total_cache_read_tokens: cache_read_tokens, total_cache_write_tokens: cache_write_tokens,
+  };
+}
+
+/** Choose a row of the Usage page's ⋯ menu. A row waits for what it needs
+ *  (Budgets… for the budgets), so a disabled one is asked again. */
+export async function usageMore(page: Page, name: string): Promise<void> {
+  const menu = page.locator('.ctx-menu');
+  const row = menu.getByRole('menuitem', { name, exact: true });
+  await expect(async () => {
+    if (!(await menu.isVisible())) await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
+    if (await row.isDisabled({ timeout: 2_000 })) {
+      await page.keyboard.press('Escape');
+      throw new Error(`${name} is not ready`);
+    }
+    await row.click({ timeout: 2_000 });
+  }).toPass({ timeout: 30_000 });
+}
+
 export const USAGE_STATUS = { available: true, enabled: true, binary: '/fixture/clickhouse', version: '25.1', data_dir: '/fixture/usage', retention_days: 180, metrics_interval_secs: 60, usage_rows: 12_345, metric_rows: 900, disk_bytes: 48_000_000, priced_as_of: '2026-11-01' };
 
 export interface UsageRoutes {
@@ -96,7 +126,10 @@ export async function routeUsage(page: Page, opts: { budgetRows?: unknown[]; emp
     const json = (body: unknown) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     if (path === '/usage/status') return json(USAGE_STATUS);
     if (path === '/usage/summary') {
-      const base = usageSummary(Number(url.searchParams.get('days') ?? 30));
+      const days = Number(url.searchParams.get('days') ?? 30);
+      const day = url.searchParams.get('day');
+      if (day) return json(usageDaySummary(day, days));
+      const base = usageSummary(days);
       const s = { ...base, models: [...base.models, ...(opts.extraModels ?? [])] };
       return json(opts.empty ? { ...s, total_events: 0, total_tokens: 0, total_cost_usd: 0, providers: [], daily: [], sessions: [], session_count: 0, by_kind: [], models: [], daily_models: [] } : s);
     }

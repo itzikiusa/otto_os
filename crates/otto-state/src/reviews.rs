@@ -103,6 +103,7 @@ fn row_to_review(r: &sqlx::sqlite::SqliteRow, comments: Vec<ReviewComment>) -> R
             .ok()
             .flatten()
             .and_then(|text| serde_json::from_str(&text).ok()),
+        base: r.try_get("base_branch").unwrap_or_default(),
     })
 }
 
@@ -196,7 +197,19 @@ impl ReviewsRepo {
             summary_md: None,
             summary_fallback: None,
             scope_plan: None,
+            base: None,
         })
+    }
+
+    /// Record the branch this run compares against (`Review.base`).
+    pub async fn set_base(&self, id: &Id, base: &str) -> Result<()> {
+        sqlx::query("UPDATE pr_reviews SET base_branch = ? WHERE id = ?")
+            .bind(base)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(dberr("set review base"))?;
+        Ok(())
     }
 
     /// Update the status (and optionally the error field) of a review row.
@@ -256,7 +269,7 @@ impl ReviewsRepo {
     /// restart recovery reads only the rows: agents, scope plan, status).
     pub async fn list_running(&self) -> Result<Vec<Review>> {
         let rows = sqlx::query(
-            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, base_branch, created_at \
              FROM pr_reviews WHERE status = 'running'",
         )
             .fetch_all(&self.pool)
@@ -525,7 +538,7 @@ impl ReviewsRepo {
     pub async fn get_review(&self, id: &Id) -> Result<Review> {
         let row_fut = async {
             sqlx::query(
-            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, base_branch, created_at \
              FROM pr_reviews WHERE id = ?",
         )
                 .bind(id)
@@ -543,7 +556,7 @@ impl ReviewsRepo {
     /// decided comments it would decode for nothing.
     pub async fn review_head(&self, id: &Id) -> Result<Review> {
         let row = sqlx::query(
-            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, base_branch, created_at \
              FROM pr_reviews WHERE id = ?",
         )
             .bind(id)
@@ -559,7 +572,7 @@ impl ReviewsRepo {
     pub async fn recent_heads_in_workspace(&self, ws: &Id, limit: i64) -> Result<Vec<Review>> {
         let rows = sqlx::query(
             "SELECT r.id, r.repo_id, r.pr_number, r.status, r.error, r.agents_json, \
-                    r.created_at, r.scope_plan_json \
+                    r.created_at, r.scope_plan_json, r.base_branch \
              FROM pr_reviews r JOIN repos gr ON gr.id = r.repo_id \
              WHERE gr.workspace_id = ? ORDER BY r.created_at DESC LIMIT ?",
         )
@@ -595,7 +608,7 @@ impl ReviewsRepo {
     /// Fetch the most-recent review for a (repo, pr_number) pair, with its comments.
     pub async fn latest_for_pr(&self, repo_id: &Id, pr_number: u64) -> Result<Option<Review>> {
         let row = sqlx::query(
-            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, base_branch, created_at \
              FROM pr_reviews WHERE repo_id = ? AND pr_number = ?
              ORDER BY created_at DESC LIMIT 1",
         )
@@ -883,7 +896,7 @@ impl ReviewsRepo {
     /// batched query instead of N+1).
     pub async fn list_for_pr(&self, repo_id: &Id, pr_number: i64) -> Result<Vec<Review>> {
         let rows = sqlx::query(
-            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, base_branch, created_at \
              FROM pr_reviews WHERE repo_id = ? AND pr_number = ?
              ORDER BY created_at DESC",
         )
@@ -1219,6 +1232,35 @@ mod tests {
         ctx.head_sha = Some("abc1234".into());
         repo.set_run_context(&id, &ctx).await.unwrap();
         assert_eq!(repo.get_run_context(&id).await.unwrap(), Some(ctx));
+    }
+
+    /// `Review.base` comes back from every read that serves a run, and a run
+    /// that never recorded one stays without it.
+    #[tokio::test]
+    async fn the_base_a_review_compared_against_survives_every_read() {
+        let pool = mem_pool().await;
+        let repo = ReviewsRepo::new(pool.clone());
+        let repo_id: Id = "ra".into();
+        sqlx::query(
+            "INSERT INTO repos(id,workspace_id,name,path,created_at) \
+             VALUES('ra','w1','ra','/tmp/ra','2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let unrecorded = repo.create_review(&repo_id, 7).await.unwrap();
+        assert_eq!(repo.get_review(&unrecorded.id).await.unwrap().base, None);
+        let run = repo.create_review(&repo_id, 0).await.unwrap();
+        repo.set_base(&run.id, "main").await.unwrap();
+        repo.set_status(&run.id, ReviewStatus::Done, None)
+            .await
+            .unwrap();
+        let main = Some("main".to_string());
+        assert_eq!(repo.get_review(&run.id).await.unwrap().base, main);
+        assert_eq!(repo.review_head(&run.id).await.unwrap().base, main);
+        let latest = repo.latest_for_pr(&repo_id, 0).await.unwrap();
+        assert_eq!(latest.unwrap().base, main);
+        assert_eq!(repo.list_for_pr(&repo_id, 0).await.unwrap()[0].base, main);
     }
 
     /// backend-performance-4-04: the projector's head reads carry no comments,

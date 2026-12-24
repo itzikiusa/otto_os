@@ -47,7 +47,6 @@
   const saved = untrack(() => restore);
   let width = $state(0);
   let toolsHeight = $state(0);
-  let filtersOpen = $state(untrack(() => statusFilter !== 'all' || !!workflowFilter));
   const split = $derived(viewport.isDesktop && width >= 820);
   let selectedId = $state<string | null>(saved?.focusId ?? null);
   function openRow(r: InboxRun) {
@@ -73,11 +72,11 @@
     focusRunRow(saved.focusId);
   });
 
-  const STATUS_CHIPS: { id: RunStatusFilter; label: string; apiStatus?: string }[] = [
-    { id: 'all', label: 'All' },
+  const STATUSES: { id: RunStatusFilter; label: string; apiStatus?: string }[] = [
+    { id: 'all', label: 'Any status' },
     { id: 'failed', label: 'Failed', apiStatus: 'error' },
     { id: 'running', label: 'Running', apiStatus: 'running' },
-    { id: 'succeeded', label: 'Succeeded', apiStatus: 'success' },
+    { id: 'succeeded', label: 'Finished', apiStatus: 'success' },
     { id: 'canceled', label: 'Canceled', apiStatus: 'canceled' },
   ];
 
@@ -108,8 +107,8 @@
     const p = new URLSearchParams({ limit: '30' });
     if (q) p.set('q', q);
     if (workflowFilter) p.set('workflow_id', workflowFilter);
-    const chip = STATUS_CHIPS.find((c) => c.id === statusFilter);
-    if (chip?.apiStatus) p.set('status', chip.apiStatus);
+    const status = STATUSES.find((c) => c.id === statusFilter);
+    if (status?.apiStatus) p.set('status', status.apiStatus);
     if (cursor) p.set('cursor', cursor);
     return p.toString();
   }
@@ -222,7 +221,9 @@
   const focusedIdx = $derived(focusedRunId ? allRows.findIndex((r) => r.id === focusedRunId) : -1);
   const filtered = $derived(!!q || statusFilter !== 'all' || !!workflowFilter);
   const noMatches = $derived(filtered && allRows.length === 0);
-  const filterName = $derived(workflows.find((w) => w.id === workflowFilter)?.name ?? 'All workflows');
+  const narrowed = $derived(statusFilter !== 'all' || !!workflowFilter);
+  const statusName = $derived(STATUSES.find((c) => c.id === statusFilter)?.label ?? '');
+  const workflowName = $derived(workflows.find((w) => w.id === workflowFilter)?.name ?? 'One workflow');
   const nothing = $derived(!definitionsLoading && !loading && !error && !filtered && !next && !allRows.length);
   const recentEmptyTitle = $derived.by(() => {
     if (q) return `No runs match “${q}”`;
@@ -245,13 +246,14 @@
     focusedRunId = null;
   }
 
-  function pickWorkflow(e: MouseEvent): void {
-    const el = e.currentTarget as HTMLElement;
-    ctxMenu.showAt(el, [
-      { label: 'All workflows', checked: !workflowFilter, pinned: true, action: () => (workflowFilter = null) },
+  /** Status and workflow, in the one filter menu. */
+  function pickFilter(e: MouseEvent): void {
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      ...STATUSES.map((c) => ({ label: c.label, checked: statusFilter === c.id, pinned: true, action: () => (statusFilter = c.id) })),
       { separator: true, pinned: true },
+      { label: 'All workflows', checked: !workflowFilter, pinned: true, action: () => (workflowFilter = null) },
       ...workflows.map((w) => ({ label: w.name, checked: w.id === workflowFilter, action: () => (workflowFilter = w.id) })),
-    ], { filter: workflows.length > 8, filterPlaceholder: 'Find a workflow' });
+    ], { filter: workflows.length > 8, filterPlaceholder: 'Find a workflow', align: 'end' });
   }
 
   function focusRunRow(id: string): void {
@@ -302,47 +304,29 @@
 
 <svelte:window onkeydown={onWindowKeydown} />
 
-{#snippet nothingMore()}{/snippet}
-
 {#snippet tools()}
   <div class="tools" bind:clientHeight={toolsHeight}>
-    <span class="search">
+    <span class="side-search search">
       <Icon name="search" size={13} />
       <input
         bind:this={searchEl}
         type="search"
         dir="auto"
         bind:value={query}
-        placeholder={viewport.isMobile ? "Search runs" : "Search runs, workflows or repos"}
+        placeholder={viewport.isMobile ? 'Find a run' : 'Find a run, workflow or repo'}
         aria-label="Search runs" aria-keyshortcuts="/"
         data-testid="wf-runs-search"
         onkeydown={(e) => { if (e.key === 'Escape' && query) { e.preventDefault(); query = ''; q = ''; } }}
       />
-      {#if !viewport.isMobile && !query}<kbd>/</kbd>{/if}
     </span>
-    {#if viewport.isMobile}
-      <button class="btn ghost" aria-expanded={filtersOpen} onclick={() => filtersOpen = !filtersOpen}>
-        <Icon name="filter" size={14} /> Filters{statusFilter !== 'all' || workflowFilter ? ' •' : ''}
-      </button>
-    {/if}
-    {#if !viewport.isMobile || filtersOpen}
-    <div class="status-chips" role="group" aria-label="Filter by run status">
-      {#each STATUS_CHIPS as c (c.id)}
-        <button
-          type="button"
-          class="wfchip"
-          aria-pressed={statusFilter === c.id}
-          data-testid={c.id === 'failed' ? 'wf-runs-filter-failed' : `wf-runs-filter-${c.id}`}
-          onclick={() => (statusFilter = statusFilter === c.id && c.id !== 'all' ? 'all' : c.id)}
-        >{c.label}</button>
-      {/each}
-    </div>
-    <button type="button" class="btn ghost picker" title={filterName} aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
-      <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
-    </button>
-    {/if}
-    {#if filtered && (!noMatches || loading || error)}
-      <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>
+    <button type="button" class="icon-btn filter" aria-haspopup="menu" aria-pressed={narrowed} aria-label="Filter by status or workflow" title="Filter by status or workflow" data-testid="wf-runs-filter" onclick={pickFilter}><Icon name="filter" size={14} /></button>
+    {#if filtered && (narrowed || !noMatches)}
+      <!-- What narrows the list, each one removable. -->
+      <div class="on" role="group" aria-label="Filters in use">
+        {#if statusFilter !== 'all'}<button type="button" class="chip accent on-chip" title="Remove this filter" data-testid="wf-runs-filter-status" onclick={() => (statusFilter = 'all')}>{statusName}<Icon name="x" size={12} /></button>{/if}
+        {#if workflowFilter}<button type="button" class="chip accent on-chip" title="Remove this filter" data-testid="wf-runs-filter-workflow" onclick={() => (workflowFilter = null)}><span class="ellipsis" dir="auto">{workflowName}</span><Icon name="x" size={12} /></button>{/if}
+        {#if !noMatches || loading || error}<button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>{/if}
+      </div>
     {/if}
   </div>
 {/snippet}
@@ -359,14 +343,14 @@
     {@render tools()}
     {#if folds.needs.length}
       <div data-testid="wf-runs-needs">
-        <InboxFold label="Needs you" count={folds.needs.length} actions={nothingMore}>
+        <InboxFold label="Needs you">
           {#each folds.needs as run (run.id)}<RunRow {run} unread={false} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
         </InboxFold>
       </div>
     {/if}
     {#if folds.running.length}
       <div data-testid="wf-runs-running">
-        <InboxFold label="Running" count={folds.running.length} actions={nothingMore}>
+        <InboxFold label="Running">
           {#each folds.running as run (run.id)}<RunRow {run} unread={false} now={liveNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
         </InboxFold>
       </div>
@@ -378,21 +362,21 @@
       {/snippet}
     {#if failed.length}
       <div data-testid="wf-runs-failed">
-        <InboxFold label="Failed" count={failed.length} actions={nothingMore}>
+        <InboxFold label="Failed">
           {#each failed as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
         </InboxFold>
       </div>
     {/if}
     <div data-testid="wf-runs-recent">
       {#if finished.length}
-        <InboxFold label="Completed" count={finished.length} actions={nothingMore}>
+        <InboxFold label="Finished">
           {#each finished as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
         </InboxFold>
       {/if}
     </div>
     {#if canceled.length}
       <div data-testid="wf-runs-canceled">
-        <InboxFold label="Canceled" count={canceled.length} actions={nothingMore}>
+        <InboxFold label="Canceled">
           {#each canceled as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
         </InboxFold>
       </div>
@@ -422,46 +406,33 @@
 
 <style>
   .inbox-layout { min-inline-size: 0; }
-  .split { display: grid; grid-template-columns: clamp(340px, 36%, 520px) minmax(0, 1fr); align-items: start; }
-  .run-summary { position: sticky; inset-block-start: 0; max-block-size: calc(100dvh - 128px); overflow: auto; padding: var(--sp-6); min-inline-size: 0; }
-  .split .runs-inbox { margin: 0; min-block-size: calc(100dvh - 128px); border-inline-end: 1px solid var(--separator); }
+  .split { display: grid; grid-template-columns: clamp(320px, 31%, 420px) minmax(0, 1fr); align-items: start; min-block-size: 100%; }
+  .run-summary { position: sticky; inset-block-start: 0; max-block-size: calc(100dvh - 128px); overflow: auto; padding: 22px var(--sp-8); min-inline-size: 0; }
+  .split .runs-inbox { align-self: stretch; margin: 0; border-inline-end: 1px solid var(--separator); }
   .runs-inbox { max-inline-size: 760px; margin-inline: auto; min-inline-size: 0; padding-inline: var(--sp-4); }
-  .tools .search { flex: 1 1 100%; block-size: 36px; }
-
   .runs-inbox { display: flex; flex-direction: column; padding-block-end: var(--sp-6); }
-  .runs-inbox > div + div:not(:empty) { padding-block-start: var(--sp-3); }
+  .runs-inbox > div ~ div:not(:empty) { padding-block-start: var(--sp-4); }
   .tools {
     display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); min-inline-size: 0;
-    padding-block: var(--sp-5) var(--sp-3); background: var(--bg); border-block-end: 1px solid var(--separator);
+    padding-block: var(--sp-5) var(--sp-3); background: var(--bg);
+    /* Over the list's own side padding: the sticky layer's edge falls on the divider, not beside it. */
+    margin-inline: calc(-1 * var(--sp-4)); padding-inline: var(--sp-4);
   }
   @media (min-height: 620px) { .tools { position: sticky; inset-block-start: 0; z-index: var(--z-sticky); } }
-  .status-chips { display: flex; align-items: stretch; flex-wrap: wrap; gap: var(--sp-1); flex: 1 1 100%; }
-  .wfchip {
-    flex: auto; border: 1px solid transparent; border-radius: var(--radius-s); padding: var(--sp-2);
-    font: inherit; font-size: var(--fs-s); min-block-size: 30px; color: var(--text-dim); background: transparent; cursor: pointer;
-  }
-  .wfchip:hover { background: var(--hover); }
-  .picker { min-inline-size: 0; max-inline-size: 78%; margin-inline-end: auto; }
-  .search {
-    display: flex; align-items: center; gap: var(--sp-3); inline-size: 200px; max-inline-size: 100%; block-size: 28px;
-    padding-inline: var(--sp-4); border: 1px solid var(--border-strong); border-radius: var(--radius-m); background: var(--surface); color: var(--text-dim);
-  }
-  .search:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-soft); }
-  .search input { flex: 1; min-inline-size: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-m); outline: none; }
-  .search input::placeholder { color: var(--text-dim); opacity: 1; }
-  .status-chips > button[aria-pressed='true'],
-  .picker[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-line); }
+  .search { flex: 1 1 140px; inline-size: auto; }
+  .filter[aria-pressed='true'] { background: var(--sel-fill); box-shadow: var(--sel-edge); color: var(--text); }
+  .on { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); min-inline-size: 0; }
+  .on .on-chip { max-inline-size: 100%; min-inline-size: 0; }
   .more { display: flex; justify-content: center; padding-block: var(--sp-4); }
   @media (pointer: coarse) {
     .tools button, .search { min-block-size: var(--hit-min); min-inline-size: var(--hit-min); }
+    /* The text is 16px here through app.css, as in every field on a touch screen (iOS focus zoom). */
+    .tools .search { min-block-size: 44px; }
+    .tools .filter { min-block-size: 44px; min-inline-size: 44px; }
     /* Real touch targets replace the expanded hit areas that overlap adjacent rows. */
     .tools button::after { content: none; }
   }
   @media (max-width: 640px) {
-    .runs-inbox { padding-inline: var(--sp-4); }
     .tools { padding-block: var(--sp-3); }
-    .status-chips > button { padding-inline: var(--sp-3); }
-    .tools .search { flex: 1 1 140px; inline-size: auto; block-size: 44px; }
-    .search input { font-size: max(16px, var(--fs-l)); }
   }
 </style>

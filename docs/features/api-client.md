@@ -88,27 +88,34 @@ workspace is active. Switching the active workspace reloads and resets nothing.
 
 | Surface | File | What you get |
 |---|---|---|
-| **Full page** | `ui/src/modules/api/ApiPage.svelte` | Page header with the **environment switcher**, **Import…**, **Sync with Git…** and **New request**; a left pane that *lists* (Collections · Automations · History); a main area for request tabs, **Environments** or an **automation** editor. The address and Send button span the editor and response. Otto stacks the two panes when the available space is narrow. |
+| **Full page** | `ui/src/modules/api/ApiPage.svelte` | Page header with the **environment button** beside the title, **Add a repository…**, **New request** and ⋯ (Automations, Import, Sync with Git, Customize view); a left pane that *lists* (Requests · Automations · History); a main area for request tabs, **Environments** or an **automation** editor. The address and Send button span the editor and response. Otto stacks the two panes when the available space is narrow. |
 | **Right-side panel** | `ui/src/modules/api/ApiPanel.svelte` | A compact version: a "Load…" dropdown (saved requests + recent history), the same editor (compact), a foldable environment section, and the response viewer. Reuses the same store, so the page and panel edit the *same* draft. |
 
 An API client with nothing in it (no saved requests, collections, history or
 edited tab) opens on a **"Create your first request"** state with *New
-request*, *Import from curl, Postman or OpenAPI…* and *Try an example request*.
+request*, *Import from curl, Postman or OpenAPI…*, *Add a repository…*, *Send a
+message to Kafka, SQS, RabbitMQ or ActiveMQ* and *Try an example request*.
 Paste a URL or curl command and choose **New request** to review the draft.
 A multiline curl paste opens the draft directly. Leave the field blank to
 start from scratch. None of these actions sends a request.
 On a phone the list and the editor are two screens (a back button in the
-header returns to the list).
+header returns to the list); **Requests | Automations | History** is the row
+under the page's title.
 
 Header:
 
-- **Environment ▾** — always visible; shows the active environment. The menu
-  switches environments, opens **Manage environments…** (the Environments
-  editor in the main area) and creates a new one. With eight or more
+- **Environment ▾** — beside the title; shows the active environment, with a
+  *prod* badge when it is a production one. The menu switches environments,
+  **Look inside “X”…** shows its variables and the session overrides without
+  leaving the request, **Manage environments…** opens the Environments editor
+  in the main area, and **New environment…** creates one. With eight or more
   environments, type to narrow the menu. Management actions remain visible.
-- **Import…** — one sheet for a pasted `curl` command, a Postman / OpenAPI /
-  HAR file, or a whole Postman account.
-- **Sync with Git…** — the git sync sheet (see [Import / export](#import--export)).
+- **⋯** — Automations, Import…, Sync with Git… and **Customize view**, which
+  pins any of them (and Quick look and Environments) to the toolbar and picks
+  the view the page opens on. Pins saved earlier are kept.
+- **⋯ → Import…** — one sheet for a pasted `curl` command, a Postman / OpenAPI /
+  HAR file, a whole Postman account or a repository.
+- **⋯ → Sync with Git…** — the git sync sheet (see [Import / export](#import--export)).
 - **New request** (`⌘T` on this page) opens an unsent draft.
 
 Main area (full page):
@@ -116,7 +123,8 @@ Main area (full page):
 - **Tabs** — open many drafts at once; `+` (or `⌘T`) opens a new one (an
   untouched blank tab is reused), `×` closes one. Each tab shows the method + a
   label (the saved name, else `METHOD /path`, else `New Request`) and a dot
-  while it has unsaved changes. The Environments editor and an open automation
+  while it has unsaved changes. Double-click a tab, or its ⋯ → **Rename…**, to
+  rename the request. The Environments editor and an open automation
   appear as an extra tab. Clicking a request tab returns to it. When three
   or more requests are open, choose the count beside **+** to find a tab
   by name, method, host or path.
@@ -133,12 +141,14 @@ Main area (full page):
   debounced, flushed on page hide) and restored by `loadAll()` — so reopening
   Otto brings back the calls you had open, not only History. Device-local:
   tabs don't roam to other machines; two windows are last-write-wins.
+- **End of the tab strip** — where the open request is saved, **Save** and its
+  ⋯ (see [Request actions](#request-actions)).
 - **Builder pane** — `RequestBuilder.svelte`.
 - **Response pane** — `ResponseViewer.svelte`.
 
 Left pane (a three-way segmented control that never wraps):
 
-- **Collections** — `CollectionsTree.svelte`
+- **Requests** — `CollectionsTree.svelte`
 - **Automations** — `AutomationsView.svelte` (the list; the editor is
   `AutomationEditor.svelte` in the main area)
 - **History** — `HistoryList.svelte`
@@ -166,28 +176,33 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
 
 ### Collections tree (`CollectionsTree.svelte`)
 
-- **Search** matches each word against the method, name, URL and ancestor
-  folders. Combine a folder name with a path, then choose a method under
-  **All methods**. Enter opens the first matching request, Down focuses it
+- **Find** matches each word against the method, name, URL and ancestor
+  folders. Combine a folder name with a path, then choose a method with the
+  filter button beside it (*Filter by method*); while one is chosen the pane
+  says "POST only" with the number of matches. Messages have an entry per
+  broker (*SQS messages*). Enter opens the first matching request, Down focuses it
   and Escape clears the filters. Searching leaves your folder layout intact.
-- **Collections actions → New collection…** is available to editors.
+- **⋯ → New collection…** and **Add a repository…** (beside Find) are available
+  to editors. A collection read from a repository has a branch mark, and its row
+  is the marked one while its page is open.
 - **Row menu** (`⋯` on hover, or right-click) on a collection/folder: **New
   request here** (opens a tab the save sheet files into that folder), **New
-  folder…**, **Export as OpenAPI**, **Rename…**, **Delete…** — deleting removes
+  folder…**, **Export as OpenAPI**, for one read from a repository **Compare with
+  the code** and **Update from repo…**, **Rename…**, **Delete…** — deleting removes
   descendant folders too; **requests inside become ungrouped, not deleted**
   (confirmed both client-side and server-side). On a request: **Open**,
   **Delete…**.
 - **Ungrouped** — requests with no `collection_id` are listed under an "Ungrouped"
   header at the bottom.
-- **Request rows** show the name above the address without credentials,
-  query or fragment. Selecting an open request returns to its tab. Otto
+- **Request rows** take one line: the method and the name. Hovering shows the
+  full address without credentials, query or fragment. Selecting an open request returns to its tab. Otto
   reuses the active tab unless you’re editing it or a request is in flight.
 - Collections sort by `position` then name; requests likewise. Folder counts
   include nested requests.
 
 ### Saving a request
 
-**Save** (`⌘S`) in the request header row:
+**Save** (`⌘S`) at the end of the tab strip:
 
 1. A request that is already saved is saved in place (name edits included).
 2. A new request opens the **Save request** sheet: a **Name** and **Save to** —
@@ -221,8 +236,8 @@ by a release that did not remember versions is asked about if it differs from
 the saved request.
 
 > **What gets saved:** A saved request persists `name`, `method`, `url`,
-> `headers`, `query`, `body_mode`, `body`, `auth`, the **SSH tunnel** choice
-> (`ssh_connection_id`), its `collection_id`/`position`, **and** an `extras`
+> `headers`, `query`, `body_mode`, `body`, `auth`, the **Send through** choice
+> (`ssh_connection_id` or `k8s_route`), its `collection_id`/`position`, **and** an `extras`
 > object carrying **Scripts, Docs, Settings (timeout/redirects/TLS), GraphQL
 > variables and the transport kind** — reloading or loading the request fresh
 > from a collection restores all of them, including gRPC `.proto` and selected method. Secret auth members are stored as Keychain `$secret` markers,
@@ -230,12 +245,15 @@ the saved request.
 
 ### Import / export
 
-- **Import…** (header) — one sheet with three ways in: a pasted **curl
-  command** (opens as a new unsaved tab), a **File** (Editor only), or a
-  **Postman account** (every collection and environment via the Postman API).
+- **Import…** (the page's ⋯) — one sheet with four ways in: a pasted **curl
+  command** (opens as a new unsaved tab), a **File** (Editor only), a
+  **Postman account** (every collection and environment via the Postman API), or a
+  **Repository** (see [API from a repository](#api-from-a-repository)).
   The file picker accepts `.json/.har/.yaml/.yml`. The
-  format is auto-detected and parsed **client-side** into a new collection (with
-  nested folders):
+  format is auto-detected and becomes a new collection (with nested folders).
+  Postman and HAR are parsed client-side; the daemon reads OpenAPI
+  (`POST …/import-openapi`), follows shared schemas and parameters (`$ref`),
+  converts Swagger 2 and gives bodies an example:
   - **Postman v2.1** (`info` + `item[]`)
   - **OpenAPI 3 / Swagger** (`openapi`/`swagger`), in JSON or YAML
   - **HAR** (`log.entries`)
@@ -243,8 +261,9 @@ the saved request.
   YAML"; any other document throws "Unrecognized format".
 - **Export as OpenAPI** — in a collection's row menu. Calls
   `GET …/collections/{id}/openapi` and saves the returned OpenAPI 3 JSON as
-  `<name>.openapi.json`.
-- **Sync with Git…** (header, Editor only) — pull/push Postman collection
+  `<name>.openapi.json`. A collection read from a repository exports its whole
+  stored document, with your edits in it.
+- **Sync with Git…** (the page's ⋯, Editor only) — pull/push Postman collection
   files to/from a git repo connected to the workspace. The sheet states which
   repository and branch the commit goes to and that secrets export as `***`:
   - **Pull** imports every recognized collection file (stored under
@@ -255,6 +274,69 @@ the saved request.
     `POST /repos/{id}/api-collections/push` (optional target branch → open a PR
     from the Git tab afterwards).
 
+### API from a repository
+
+Reads the code of a repository and makes one collection with folders,
+parameters, logins, example bodies, an environment and a full OpenAPI document.
+Start it from **Import… → Repository**, **Collections actions → Add a
+repository…** or the empty start page. No request is sent while it is read,
+built or updated.
+
+1. **Pick** a repository Otto knows, or a folder on the computer Otto runs on.
+   A repository needs access to its workspace and Git; any other folder needs
+   the right to run agents. A home folder or a place that keeps secrets is
+   refused.
+2. **Read.** Otto starts from the repository's own OpenAPI file if there is one,
+   and reads routes, bodies, responses and logins from the code. Well-known
+   frameworks in Go, Java, Kotlin, JavaScript, TypeScript, Python, C#, PHP, Ruby,
+   Rust, C++, Swift, Dart and Zig are read. If a Vault you can read holds
+   `<repo>/api-openapi.yaml`, it fills gaps and the review says so. You can close
+   the dialog: the reading goes on in the daemon and a toast says when it is
+   done. It shows how many of the files are read. **Stop reading** stops it at
+   once. A daemon restart forgets a reading. The reading runs in a process of its
+   own with limits on time and memory: if a repository makes it crash or hang,
+   that reading fails with the reason, and Otto, your sessions and the collection
+   you already have are not affected.
+3. **Review.** Every route with the file and line it was read from (a click opens
+   the IDE there), what came from the spec, the code or the documentation, and
+   what **Needs a look**. That includes routes the documentation has and the code
+   does not; they are not added to the collection. Reading code is never
+   complete: the review and the collection say so, with the number of places that
+   need a look, and name what is known to be missing, such as a library that is not
+   on this computer. Nothing is saved yet.
+4. **Create collection.** Addresses are `{{<repo>_url}}/…` and logins are
+   variables of the environment you name or pick. Secret variables are added by
+   name only; you type the value in the environment. Example values that look
+   like secrets are left out. If saving fails, nothing is left behind. A new
+   environment becomes the active one when none was chosen; Otto never switches
+   away from one you picked.
+
+The collection shows a branch icon. **Compare with the code** in its row menu
+(or `#/api/repo/<collectionId>`) opens its page:
+
+- how many requests are checked against the code, whether the spec is valid and
+  its examples fit, and which variables still need a value;
+- a switch **Needs a look**, **Changed** and **All**; **OpenAPI file** to view, copy
+  or save the document;
+- **Update from repo** reads the folder again and lists what would change before
+  it does anything. Only generated parts follow the code: what you edited stays,
+  a route that left the code is flagged, and no request is ever deleted. Untick a
+  line to leave it for next time. All ticked lines are saved together or not at
+  all: if somebody saves one of the requests meanwhile, Otto says so and you
+  apply again;
+- **Fill gaps…** (only when something is unknown) starts one agent session that
+  looks for it. Off until you start it. Its proposals are a draft, each checked
+  against the types in the code, and stay marked after you accept them. What you
+  accept is saved together or not at all;
+- **Try…** sends the collection's GET requests to an environment you pick. It
+  names the environment and host and asks first. It never leaves that address: a
+  redirect is shown (*redirects to login.example.com, not followed*), even when
+  the request itself follows redirects. An environment or host that looks like
+  production is refused, and so is one that sends through a Kubernetes cluster.
+  When neither the name nor the host says it is something else (staging, dev,
+  test, local…), Otto says it can't tell whether this is production and needs
+  one more tick from you.
+
 ---
 
 ## 4. The request builder (all fields)
@@ -264,22 +346,24 @@ the saved request.
 On the full page, the method, URL and **Send** span the request and response
 panes. The request stays editable while you inspect the last response.
 Use **⌘Enter** or **Ctrl+Enter** to send. On a phone, **Response** jumps to
-the result and **Edit request** returns to the fields. **Collections** takes
+the result and **Edit request** returns to the fields. **Requests** takes
 you back to your saved requests.
 
-### Header row
+### Request actions
 
-- **Name** — edit it in place (placeholder: `METHOD /path`), next to where the
-  request is saved (`Payments API / Customers`, *Ungrouped*, or *Not saved*)
-  and an *Edited* marker.
+`RequestActions.svelte`, at the end of the tab strip (in the compact panel, in
+the name row):
+
+- **Where it is saved** — `Payments API / Customers`, *Ungrouped*, or *Not
+  saved*. The tab itself carries the name and the unsaved dot.
 - **Save** (`⌘S`) — see [Saving a request](#saving-a-request).
-- **⋯** — Duplicate (`⌘D` on this page), Save as a copy…, Copy as curl,
-  Generate code…, Import from curl…, Session variables…, Cookie jar…, Delete
-  request….
+- **⋯** — Rename…, Duplicate (`⌘D` on this page), Save as a copy…, Move to…,
+  Copy as curl, Generate code…, Import from curl…, Variables used, Session
+  variables…, Cookie jar…, Delete request….
 
 ### Transport kind
 
-A selector chooses the transport: **HTTP · SSE · WebSocket · gRPC**. The tab
+A selector chooses the transport: **HTTP · SSE · WebSocket · gRPC · Message**. The tab
 strip and URL bar change with it:
 
 | Kind | Method shown | Tabs available | How it runs |
@@ -287,7 +371,8 @@ strip and URL bar change with it:
 | **HTTP** | yes | Params, Headers, Body, Auth, Scripts, Docs, Settings | `POST …/execute` |
 | **SSE** | yes | (same as HTTP) | Streaming relay over `ws://…/ws/api-client/stream` |
 | **WebSocket** | no | Params, Headers, Auth, Settings | Streaming relay (same socket) |
-| **gRPC** | no | Message, Metadata | `POST …/grpc/invoke` |
+| **gRPC** | no | Message, Metadata, Settings (Send through only) | `POST …/grpc/invoke` |
+| **Message** | the broker | Message, Headers / Attributes / Properties, Options (not for Kafka), Docs | `POST …/messages/send`, see [Messages](#messages) |
 
 Tabs show what they hold (`Params 2`, `Body JSON`, `Auth Bearer`) and open
 with a one-line explanation of what the tab does. ←/→ move between them.
@@ -295,14 +380,21 @@ with a one-line explanation of what the tab does. ←/→ move between them.
 ### URL bar
 
 - **Method** — `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS` (HTTP/SSE only).
-- **URL** — `{{var}}` tokens are highlighted live (amber when the variable is
-  not set). Placeholder hints differ by kind (`https://…`, `wss://…`,
-  `https://grpc…:443`).
-- **Variables line** — under the URL, every `{{variable}}` the request uses
-  (URL, params, headers, body, auth) with what it resolves to, in the daemon's
-  order: *generated* (built-ins), a session value, the active environment's
-  value, *secret* (Keychain, never shown), or *not set* (sent literally). Each
-  chip's tooltip says where the value comes from.
+- **URL** — `{{var}}` tokens are coloured in place: green when the variable has
+  a value, amber when it doesn't. Hovering one shows the value and where it
+  comes from (*secret* values are never shown). Placeholder hints differ by
+  kind (`https://…`, `wss://…`, `https://grpc…:443`).
+- **Missing value** — while a `{{variable}}` the request uses (URL, params,
+  headers, body, auth) has no value, one line under the URL names it with a
+  field and **Set**. The value goes into the active environment, or into this
+  session when there is none or you can't edit it. A request with a missing
+  variable is sent literally; a message with one isn't sent, and shows the same
+  line above its parts.
+- **⋯ → Variables used** lists every variable with what it resolves to, in the
+  daemon's order: *generated* (built-ins), a session value, the active
+  environment's value, *secret* (Keychain, never shown), or *not set*. Each
+  opens its own menu: copy the value, set or clear a session override, edit it
+  in the environment.
   - **Paste a `curl …` command into the URL field** and it is imported
     automatically (parsed by the daemon). Besides `-X/-H/-d/-u/-G`, the parser
     understands attached forms (`-XPOST`, `-HAccept:…`), `-F`/`--form`
@@ -327,6 +419,8 @@ with a one-line explanation of what the tab does. ←/→ move between them.
 - **Generate code…** — a request snippet in **cURL, JavaScript (fetch),
   TypeScript (fetch), Python (requests), or Go (net/http)**; stored secrets
   appear as `***`.
+- **Message connections…** — on a message, in place of the curl, code and
+  cookie entries (see [Messages](#messages)).
 - **Cookie jar…** — this workspace's cookie jar (see [§6](#6-sending--reading-responses)).
 - **Session variables…** — session/runtime variables editor (see [§5](#5-environments--variables)).
 - The **private addresses** workspace toggle lives in the Settings tab
@@ -369,12 +463,15 @@ tokens and passwords move to the Keychain on save:
 | **Bearer token** | Token | `Authorization: Bearer <token>` |
 | **Basic auth** | Username, Password | `Authorization: Basic base64(user:pass)` |
 | **API key** | Key name, Value, **Send as: a header \| a query parameter** | header or query param |
+| **Signed token (JWT)** | Algorithm (HS256, HS384, HS512, RS256, ES256), Key, **Key is used as** (text, the base64 text of the key, or bytes decoded from base64; HS only), Subject, Valid for (minutes), More claims (a JSON object; a `{{variable}}` stands for one JSON value, or for text inside quotes), Header, Prefix | The daemon signs a new token for every send: `<Header>: <Prefix> <token>` (`Authorization` and `Bearer` unless you change them; an empty prefix sends the bare token). The key stays in the Keychain, and neither the key nor a token is in history, copied code or exports. |
 | **OAuth 2.0** | How to sign in (in the browser / client credentials / username and password / refresh token), Token URL, Client ID/secret, Username/Password, Refresh token, Scope | **Get token** calls `POST …/oauth2/token` server-side; the returned `access_token` is stored on the draft and attached as `Authorization: <token_type> <access_token>`. |
 
-All auth fields accept `{{var}}` substitution.
+All auth fields accept `{{var}}` substitution. The picker starts with your login
+presets (see [Presets](#presets)).
 **Authorization Code + PKCE** adds the browser consent flow described below; the three server-side grants remain available.
 
-**Scripts** *(HTTP only)* — two JS editors:
+**Scripts** *(HTTP only)* — two editors, each with its own language
+(JavaScript, Python, Shell, Go, Java or Rust):
 
 - **Pre-request Script** — runs before sending; can mutate the request
   (`pm.request.method/url/body`, `pm.request.headers.add/upsert/remove/get`) and
@@ -385,7 +482,94 @@ All auth fields accept `{{var}}` substitution.
   set variables for chaining. Supported matchers: `toBe`, `toEqual`/`eql`,
   `toContain`, `toBeTruthy`, `toBeFalsy`, `above`, `below`.
 
-> **Interactive runs execute scripts in a dedicated client-side Worker**;
+Both have `pm.jwt.sign(claims, key, {algorithm, expiresInMinutes, keyEncoding})`
+and `pm.crypto.hmacSha256(text, key, 'hex' | 'base64')`; they return a string at
+once. **Insert example** starts with *Sign a token before sending*. A key that is
+in the Keychain can't be read by a script: use the login type **Signed token
+(JWT)** for it.
+
+#### Languages
+
+JavaScript runs in the app, as described above. Every other language runs as a
+program on this computer, with the tool installed here:
+
+| Language | How it reaches Otto | One call |
+|---|---|---|
+| Python | `from otto import pm` | `pm.request.headers.upsert("X-Id", "42")` |
+| Shell (bash, or zsh with a `#!` line) | functions | `pm_header_set X-Id 42` |
+| Go | `import "otto/pm"`, a `main` function | `pm.Request.Headers.Upsert("X-Id", "42")` |
+| Java | class `Pm`, a class with `main` | `Pm.request.headers.upsert("X-Id", "42");` |
+| Rust | `mod pm;`, a `main` function | `pm::request::headers::upsert("X-Id", "42");` |
+
+- **Insert example** has the same five examples in every language. What a script
+  prints goes to the log under **Tests**.
+- A script has its standard library only; nothing is downloaded. It has no network
+  and can't read your files, runs for up to 10 seconds, and ends with the send.
+- **Not installed** beside a language means that its tool is missing. The line below
+  the picker says what to install. Otto never takes another version silently.
+- **Go, Java and Rust are compiled** when you save, and otherwise with the first
+  send. Beside the language stands *Compiling…*, *Ready* or *Doesn't compile*.
+  Saving always works; a send stops with the error. A send that comes while a script
+  compiles waits for it. The programs are kept for the next time and count under
+  **Settings → Storage → Caches**; a new version of the tool compiles them again.
+- An error names the line of your own script; **Line 3** goes there.
+- A **shell** script fails when its last command fails, as everywhere. Start it with
+  `set -e` to stop at the first command that does. `pm_var_get`, `pm_header_get` and
+  `pm_response_json` return 1 when there is nothing. The tools are those in `/usr/bin`
+  and `/bin`.
+- Python, Go, Java and Rust scripts can't start other programs. macOS has no rule that
+  hides the command lines of your running programs from a script.
+- **Which tool.** One you added in the IDE under **SDKs, toolchains & debuggers**, else
+  the one your terminal finds, else one the IDE installed. At least Python 3.8, Go 1.21,
+  Java 11 (a JDK) or Rust 1.65; Rust also needs Apple's command line tools.
+- **The question before a new script.** A script you didn't write here (from an
+  import, a repository, an agent or somebody else) is shown once before it runs.
+  Otto remembers your answer for exactly that text. An automation that runs alone
+  stops with that reason instead, and an agent can't answer it.
+- Who may run them: people who may open a session in the workspace.
+- A preset keeps its language. **Make a copy** joins two scripts only when both are
+  JavaScript; empty the request's own script first otherwise.
+- Git sync keeps the language. Postman runs only JavaScript, so in its place there
+  is a note, and Otto says after the push which scripts that concerns.
+
+### Presets
+
+A **preset** is a login, a group of headers or a script saved under a name. Many
+requests use the same one; change it once and all of them send the new version.
+
+- **Save as preset…** is beside a filled-in login (Auth), your headers (Headers)
+  and each script (Scripts). The request uses the preset from then on; save the
+  request to keep that. The Content-Type of the body stays with the request.
+- **Use a preset** adds one to another request. A request has one login preset,
+  and any number of headers and script presets in the order you put them.
+- **Order.** Headers presets come first, in their order, then the request's own
+  headers; a later header with the same name (upper or lower case) replaces the
+  earlier one. Script presets run first, each on its own, then the request's own
+  script. Before sending, one that fails stops the send and is named. A login
+  preset replaces the request's own login.
+- **Edit** changes it for every request that uses it; the dialog lists them.
+  **Make a copy** makes it the request's own: it sends the same, and later
+  changes don't reach it.
+- **⋯ → Presets…** lists all of them with who uses them, to edit, rename or
+  delete. Deleting one that is in use names the requests and first gives each its
+  own copy.
+- **On a collection.** ⋯ of a collection or folder → **Use a preset…** puts one on
+  every request in it, folders included, and says which requests were left as they
+  were and why. A request that has another login keeps it unless you tick to
+  replace it.
+- **Needs a key.** An agent can make a login preset without knowing its key. Enter
+  the key once, in **Presets** or where a request uses it. Until then the send
+  stops with one sentence. *Agent* beside a name says that an agent made or last changed it.
+- **Hosts.** The secret of a login preset goes only to hosts a person let it go to;
+  a new one asks first.
+- **Gone.** If a preset a request uses no longer exists, the send stops and says
+  so. It is never sent without the login.
+- The same presets count in every way of sending: Send, automations, agents,
+  SSE and WebSocket (headers and login), gRPC and messages (headers only), copied
+  code. An export has the headers and scripts written into the request, and the
+  login as its type without the secret.
+
+> **Interactive runs execute JavaScript in a dedicated client-side Worker**;
 > **automation runs execute them in the daemon** (a `boa`-based engine exposing
 > the same `pm` API). Interactive scripts have a 5-second elapsed deadline;
 > Cancel, closing their tab, workspace changes and replacement sends terminate
@@ -414,8 +598,9 @@ All auth fields accept `{{var}}` substitution.
 > Failed/canceled scripts do not publish partial variables, and a failed
 > pre-request script does not send HTTP. Neither runtime is a security sandbox.
 > Scripts
-> **persist with the saved request** (in `extras.scripts`) and round-trip to
-> Postman `prerequest`/`test` events on git sync.
+> **persist with the saved request** (in `extras.scripts`, with `pre_lang` / `post_lang` for
+> other languages than JavaScript) and round-trip to Postman `prerequest`/`test`
+> events on git sync.
 
 **Docs** — free-form **Markdown** notes for the request, with a rendered
 preview. Saved with the request (`extras.docs_md`) and exported as the OpenAPI
@@ -428,7 +613,7 @@ operation `description` / Postman request description.
 - **Verify TLS certificate** (default on; turning it off accepts self-signed /
   invalid certs for that request). Saved with the request
   (`extras.settings`) and honoured by automation runs.
-- **SSH tunnel** (HTTP only) — pick one of the workspace's `ssh`-kind
+- **Send through → SSH tunnel** (HTTP and SSE) — pick one of the workspace's `ssh`-kind
   connections to route the request through a **SOCKS5-over-SSH** proxy, so it
   egresses from the bastion's IP. Use this for upstreams that **IP-whitelist**
   callers. The picker lists your SSH connections (add bastions in the
@@ -440,6 +625,100 @@ operation `description` / Postman request description.
   other Settings, this choice **is persisted on the saved request**. The SSRF
   guard still applies — the target is a public, IP-restricted host, not a
   private one only reachable through the bastion.
+- **Send through → Kubernetes** (HTTP, GraphQL, SSE, WebSocket, gRPC) — see
+  [Through a Kubernetes cluster](#through-a-kubernetes-cluster).
+
+#### Through a Kubernetes cluster
+
+**Send through → Kubernetes: port-forward** sends the request into a cluster from
+the **Kubernetes** page, without exposing the service. Pick the cluster, the
+namespace, the target (a service, pod, deployment or stateful set) and the port
+from live, searchable lists. A URL such as
+`http://orders.shop.svc.cluster.local:8080` fills in the namespace, service and
+port. Until all four are chosen the page says how the request goes instead.
+
+- **The URL stays what you typed.** Its host is still the Host header and the
+  name the TLS certificate is checked for; only the connection goes to the
+  forwarded port. So an ingress controller works as a target too: keep the
+  public URL and forward to the controller's service.
+- **A default per environment** — Environments → *Send requests through*. One
+  collection then works on staging and on another cluster by switching the
+  environment. The request's own choice wins, and *Directly from this Mac*
+  overrides the environment for one request.
+- **Access** is the Kubernetes page's: Edit access to Kubernetes, the cluster's
+  policy and its namespace limits. Every send writes an audit line. This also
+  holds on clusters without a policy, so somebody who may only view Kubernetes
+  can't send through one.
+- **Production clusters** ask you to type the target's name before a request that
+  may change something: any method but GET, HEAD and OPTIONS (so also a GraphQL
+  POST), a WebSocket and a gRPC call. An automation can't confirm this, so such a
+  step fails and says so.
+- **Redirects** to another scheme, host or port are not followed: they would leave
+  the cluster.
+- The forward is shared by all requests to the same target, closes after 10 idle
+  minutes and opens again when its pod is replaced.
+- History shows *through staging · service/orders:8080 in shop*, and OpenAPI and
+  Postman exports carry the same note. A copied cURL command or generated code
+  can't carry the route; the page says so.
+
+### Messages
+
+A message is a request that goes to a broker: **Kafka**, **SQS**, **RabbitMQ** or
+**ActiveMQ** (Classic and Artemis). Start one from the method menu → **Message**,
+the empty start page, or ⌘K **New message**. It is saved in a collection and has
+tabs, variables, history, versions, drafts, search, duplicate and export like any
+request. An OpenAPI export leaves messages out; the Postman export
+keeps them. Reading messages is not part of it; use the Message Brokers and AWS
+pages for that.
+
+**Where it goes.** The request bar holds the broker, the connection and the
+destination. Kafka topics and SQS queues come from live lists. RabbitMQ and
+ActiveMQ give no list over the protocols used here: type the name, or pick one
+that a saved message on that connection already uses.
+
+| Broker | Destination | What it has of its own |
+|---|---|---|
+| Kafka | topic | key, partition (empty: from the key), headers |
+| SQS | queue URL, region under **Options** | group and deduplication ID (FIFO), delay up to 900 s, attributes as String, Number or Binary |
+| RabbitMQ | exchange and routing key, or an empty exchange and a queue | persistent, **Must reach a queue** (mandatory), content type, expiry, priority, message and correlation ID, reply to, type |
+| ActiveMQ | queue or topic | TextMessage or BytesMessage, persistent, priority 0–9, time to live, correlation ID, reply to, JMS type |
+
+The body is JSON, text or base64 (sent as bytes; not for SQS). **Copies** sends
+1 to 100, one after the other; `{{$index}}` is the number of the copy, from 1. A
+message with a variable that has no value isn't sent.
+
+**Connections.** ⌘K **Message connections…**, or the connection button. Kafka
+uses the clusters of **Message Brokers** and SQS the accounts of **AWS**; they are
+listed there and edited on their own pages. RabbitMQ and ActiveMQ connections are
+kept here, as many as you like: name, environment, hosts (tried in order), port,
+virtual host, user, password, TLS with a CA and a client certificate, and the way
+to the broker (directly, an SSH tunnel, or a Kubernetes port-forward). ActiveMQ is
+reached over **STOMP** (61613, with TLS 61614), so that port must be on. The
+password and the client key go to the Keychain; changing the address asks for the
+password again. **Test** connects and signs in, and sends nothing. A saved-state
+archive carries these connections without their secrets, so a restored one asks for
+its password.
+
+**What comes back.** One line per copy with what the broker confirmed: partition
+and offset (Kafka), message ID (SQS), publisher confirm (RabbitMQ) or receipt
+(ActiveMQ), and the time.
+
+- *Returned*: RabbitMQ has no queue for it. That is an error, not a success.
+- *Refused*: the broker said no, with its reason.
+- *Unknown*: the connection broke, or no clear answer came, after the message was
+  handed over. Otto never sends it again by itself; look at the consumer before
+  you do. For Kafka the client library's own resending is off too, unlike a
+  produce on the Message Brokers page, and the answer has 30 seconds.
+- *Not sent*: nothing left this Mac.
+
+Sending stops at the first copy that isn't confirmed.
+
+**Before it leaves.** A production connection, and a read-only Kafka cluster, ask
+before every send and name the connection, the destination and the count. A
+Keychain variable going to a connection that no saved message uses yet asks too.
+The access rules of Message Brokers and AWS apply. In an automation a message is a
+step like a request; a run that would deliver to production asks once, before the
+first step.
 
 ### gRPC panel
 
@@ -465,7 +744,7 @@ every reachable workspace. Exactly one can be **active** at a time, app-wide.
 - **Find an environment** by its name or a variable name in the environment
   editor. Search excludes values. Press Enter to inspect the first match.
   Opening an environment for editing leaves your active environment in place.
-- **Switch** — the header's **Environment ▾** menu (always visible) or **Make
+- **Switch** — the **Environment ▾** menu beside the page title or **Make
   active** in the editor (`POST …/environments/{id}/activate`).
 - **New environment** / **⋯ → Rename…, Delete…** — Editor only, and a
   person's credential only: an environment's variables decide where its bound
@@ -478,6 +757,9 @@ every reachable workspace. Exactly one can be **active** at a time, app-wide.
 - **Secret** (lock toggle) — the value moves to the Keychain on save and renders
   masked afterwards; making a stored secret plain asks first (the stored value
   is deleted unless retyped).
+- **Send requests through** — a Kubernetes route every request of the environment
+  takes unless it has its own (see
+  [Through a Kubernetes cluster](#through-a-kubernetes-cluster)).
 - **⋯ → Secure plaintext secrets…** — the one-pass Keychain sweep (see
   [§11](#11-security)), with a confirmation that says what moves.
 
@@ -508,11 +790,13 @@ client, records a history entry, and returns the response.
 
 ### Response header
 
-- **Status chip** — toned by class (2xx success / 3xx info / 4xx warning / 5xx
+- **Status** — toned by class (2xx success / 3xx info / 4xx warning / 5xx
   danger) with the status text; the tooltip names the class in words.
-- **Time** and **size** chips, then the **Content-Type**.
+- **Time** and **size** (`142 ms, 180 B`). The **Content-Type** is the last line
+  of the body's view menu.
 - **Copy** — the body as shown (pretty, raw or filtered).
-- **⋯** — **Add to Docs as example** (appends the status and body to the
+- **⋯** — **Pin as baseline** (compare later responses in the Diff tab), **Add
+  to Docs as example** (appends the status and body to the
   request's Docs; kept once the request is saved), **Download response…** (the
   original bytes when available, with a suggested name from `Content-Disposition`
   or `response.<ext>`), **Send to an agent…** (the context-packet dialog).
@@ -526,7 +810,8 @@ client, records a history entry, and returns the response.
 
 ### Body tab
 
-- **Pretty · Raw · Tree · Preview**. JSON is pretty-printed (memoized,
+- **Pretty ▾** — one menu for **Pretty · Raw · Tree · Preview** and **Wrap
+  lines**. JSON is pretty-printed (memoized,
   size-gated: bodies over **256 KB** are shown raw to avoid blocking the UI)
   by re-indenting the text, so numbers read exactly as sent
   (`12345678901234567890`, `1.10`); Tree and a JSONPath result parse it, so
@@ -539,7 +824,8 @@ client, records a history entry, and returns the response.
   request offers them in `Accept-Encoding` unless you set that header), and
   text is decoded in the `charset` its `Content-Type` names (ISO-8859-1,
   Shift_JIS…), else as UTF-8.
-- **JSONPath filter** — in Pretty view, a `$.a.b[0].c`-style filter narrows the
+- **Search** — the magnifier beside the view menu opens the search field;
+  Escape closes and clears it. In Pretty view, a `$.a.b[0].c`-style filter narrows the
   view (debounced).
 - **Truncation** — text display is capped at **512 KB**; a notice says "Showing
   the first 512 KB… Download the response from ⋯ to get all of it."
@@ -559,9 +845,11 @@ client, records a history entry, and returns the response.
   the jar: it reads it again after a send or a clear, from any window.
 - **Timeline** — per-phase steps: Request → Sent → Waiting (TTFB, incl. connect +
   TLS) → Redirected (if any) → Downloaded → Completed, each with timings.
-- **Tests** — present when a post-response script ran: per-test *Passed* /
+- **Tests** — for HTTP requests. When a post-response script ran: per-test *Passed* /
   *Failed* with a `passed/total` count, plus a **Console** of `console.*` +
   `[pre]`/`[test]` logs.
+- **Diff** — this response against the pinned one, or against the previous
+  send. Nothing to compare yet: the tab offers to pin this response.
 
 ### Streaming (SSE / WebSocket)
 
@@ -708,7 +996,7 @@ Extracted variables are local to the run; saved environment values are not modif
 > Automations replay the request's **stored** fields — including its persisted
 > **Scripts** (pre/post run server-side; `pm.test` results appear alongside the
 > step's assertions and affect its pass/fail), **Settings** and **GraphQL
-> variables**. Runs accept an explicit environment id or use the active environment at start. Non-HTTP transports (SSE/WS/gRPC) are not runnable in automations.
+> variables**. Runs accept an explicit environment id or use the active environment at start. Messages run as steps too: the status is 200 when every copy was confirmed, else 502, and checks read the result as JSON (`$.confirmed`, `$.deliveries[0].offset`). SSE, WebSocket and gRPC are not runnable in automations.
 
 Use **Run once per data row (advanced)** to provide an array of objects. Each row overlays the selected environment independently; extracted variables chain only within that row. Dataset values stay in memory. Runs accept at most 1 MiB of dataset JSON and 1000 total step executions.
 
@@ -738,6 +1026,12 @@ mutations and execution require Editor.** Cross-workspace IDs 404
 | `PATCH /collections/{id}` | Editor | `UpsertApiCollectionReq` → `Collection` |
 | `DELETE /collections/{id}` | Editor | → 204 (orphans its requests) |
 | `GET /collections/{id}/openapi` | Viewer | → OpenAPI 3 JSON |
+| `POST /import-openapi` | Editor | `{text}` → a draft collection; saves nothing |
+| `GET·POST /repo/jobs`, `GET·DELETE /repo/jobs/{id}` | Viewer / Editor to start | readings of repositories (your own) |
+| `POST /repo/jobs/{id}/apply` | Editor, person only | makes or updates the collection |
+| `GET /repo/collections`, `GET /collections/{id}/repo` | Viewer | → `RepoLink[]`, `RepoCollection` |
+| `POST·DELETE /collections/{id}/repo/gaps`, `POST …/gaps/accept` | Editor, person only | the “Fill gaps” agent and its draft |
+| `GET·POST /collections/{id}/repo/try` | Editor (send: person only) | the plan, then GET requests only |
 | `GET /overview` (`?q&collection_id&kind=all\|requests\|environments\|automations`) | Viewer | → `ApiOverview {collections, requests, environments, automations}`; request metadata and masked environment variables only |
 | `GET /requests` (`?collection_id`) | Viewer | → `Request[]` |
 | `GET /requests/summaries` (`?collection_id`) | Viewer | → `ApiOverviewRequest[]` — id, name, method, url, collection, auth type, SSH flag, agent stamp, updated_at; no body/headers/scripts/docs |
@@ -757,6 +1051,9 @@ mutations and execution require Editor.** Cross-workspace IDs 404
 | `POST /storage/prune` | Editor | → `ApiClientStorage`; applies the configured (opt-in) retention now |
 | `POST /execute` | Editor | `ExecuteApiReq` → `ApiResponse` |
 | `POST /requests/{id}/execute` | Editor | `{environment_id?, vars?, timeout_ms?, confirm?, confirm_new_host?, shape?, decode_jwt?}` → `{history_id, request_id, name, response, resolved, jwt_claims?, warnings, script_tests}`; nested `{{` vars → 400, unsafe method/new host without its confirm flag → 409, send failure → 502 |
+| `GET·POST /message-connections`, `PATCH·DELETE /message-connections/{id}`, `POST …/{id}/duplicate`, `POST …/test` | Viewer / Editor, person only to change | the brokers messages go to |
+| `GET /message-destinations/{kind}/{id}` | Viewer | → topics or queues, where the broker lists them |
+| `POST /messages/send` | Editor | `SendMessageReq` → `SendMessageResp`; production without `confirm` → 409, no connection → 502 |
 | `POST /grpc/describe` | Editor | `{proto}` → service/method descriptors |
 | `POST /grpc/invoke` | Editor | `{url, proto, method, body, headers}` → `ApiResponse` |
 | `POST /grpc/reflect` | Editor | `{url, headers}` → service listing |
@@ -783,11 +1080,11 @@ survives reloads without any of it entering these server shapes.)
 
 ```
 ApiRequest      { id, workspace_id, collection_id?, name, method, url,
-                  headers[], query[], body_mode, body, auth, ssh_connection_id?,
+                  headers[], query[], body_mode, body, auth, ssh_connection_id?, k8s_route?,
                   position, created_at, updated_at }
 UpsertApiRequestReq { collection_id?, name, method, url, headers, query,
-                  body_mode, body, auth, ssh_connection_id? }  // ← exactly these are saved
-ApiEnvironment  { id, workspace_id, name, variables{key:value}, is_active, created_at }
+                  body_mode, body, auth, ssh_connection_id?, k8s_route? }  // ← exactly these are saved
+ApiEnvironment  { id, workspace_id, name, variables{key:value}, k8s_route?, is_active, created_at }
 ApiHistoryEntry { id, workspace_id, method, url, status?, duration_ms?,
                   request(snapshot), response(snapshot), executed_at }
 ApiResponse     { status, status_text, headers[], body, body_base64,
@@ -818,12 +1115,16 @@ ApiResponse     { status, status_text, headers[], body, body_base64,
   daemon), including sending WS messages live.
 - Call **gRPC** **unary** and **server-streaming** methods, from an uploaded
   `.proto` or via **server reflection**.
+- Deliver **messages** to Kafka, SQS, RabbitMQ and ActiveMQ and see what the broker
+  confirmed (see [Messages](#messages)).
 - Organize requests into nested **collections/folders**; **import** Postman v2.1 /
-  OpenAPI 3 / HAR; **export** a collection to OpenAPI; **sync** collections
+  OpenAPI 3 / HAR; read an **API from a repository** and keep it up to date;
+  **export** a collection to OpenAPI; **sync** collections
   with git as Postman files.
 - Parameterize with **environments** + `{{var}}` + dynamic `{{$guid}}` etc.;
   set **session/runtime variables** by hand or from scripts.
-- Run **pre-request / post-response JS scripts** (Postman-ish `pm` API) for
+- Run **pre-request / post-response scripts** (Postman-ish `pm` API; JavaScript,
+  Python, Shell, Go, Java, Rust) for
   request mutation, variable chaining, and tests/assertions.
 - Chain saved requests into **automations** with assertions + JSONPath extraction.
 - Read responses with pretty/raw view, JSONPath filtering, image preview, header
@@ -846,6 +1147,7 @@ ApiResponse     { status, status_text, headers[], body, body_base64,
   allowed; `file:`, `data:`, etc. are rejected.
 - **Send a `binary` (single-file) body** — there is no binary body mode (use
   **Multipart** with one **File** row).
+- **Read messages from a broker**, or list RabbitMQ and ActiveMQ queues.
 - **Call client-streaming or bidirectional gRPC** — only unary and
   server-streaming are supported.
 - **Treat scripts as a sandbox** — interactive runs execute in a dedicated
@@ -908,9 +1210,10 @@ you can't point the workbench at the daemon — or any other localhost service.)
 
 The API client uses the macOS **Keychain** (via `otto-keychain`), like the rest
 of Otto. Secret auth members — bearer tokens, basic-auth passwords, API-key
-values, OAuth client secrets / refresh tokens / passwords / access tokens — are
-moved to the Keychain on save (`otto.api.request.<id>`, one blob per request)
-and the DB row keeps only a `{"$secret": …}` marker. Environment variables
+values, OAuth client secrets / refresh tokens / passwords / access tokens, the
+key of a signed token — are
+moved to the Keychain on save (`otto.api.request.<id>`, one blob per request;
+`otto.api.saved.<id>` for a login preset, with the hosts a person let it go to) and the DB row keeps only a `{"$secret": …}` marker. Environment variables
 marked **secret** (lock toggle) live in `otto.api.env.<id>`; the row's
 `variables` never holds their values and GET never returns them. Markers
 resolve **in-memory at execute time only** — exports (git sync, OpenAPI,
@@ -952,9 +1255,19 @@ sensitive data your endpoints returned; clear history when appropriate.
   longer carries it there. A binding with no recorded host yet (saved before
   this release) keeps following the selected environment for agents too, until
   a person's next send records one.
+- **A Keychain variable inside a login follows the variable's own rule too.** With
+  `{{API_TOKEN}}` as the token of a request, the value goes only to hosts of
+  requests a person saved, wherever the request itself was saved to. Another host
+  asks a person once per login, or every time while an agent was the last to
+  change the request; an agent is refused.
+- **A login preset has a list of hosts**, not one: many requests use it. A new
+  login preset has none. The first send to a host asks the person, and their yes
+  adds it; an agent, a workflow or an automation can only use hosts already on the
+  list. An agent may rename a login preset or give it a new key, but not change
+  its other settings while it keeps a key it can't read.
 - **Redirects never carry a credential to another host.** A request with an
   API-key header, or one using a Keychain environment variable (which may sit
-  in any header or body), stops at a redirect to a different host (an
+  in any header, in the body or in the login), stops at a redirect to a different host (an
   `http`→`https` upgrade on the same host is still followed): the 3xx comes back
   as the response, and the Trace says *redirect to another host (…) not
   followed because this request carries credentials*. `Authorization` and
@@ -985,7 +1298,7 @@ counts as Editor). The Viewer/Editor split matches the contract; see
 
 ## 12. Agents (MCP tools)
 
-Otto exposes the saved-request workflow to its own sessions as six inward tools,
+Otto exposes the saved-request workflow to its own sessions as nine inward tools,
 with matching `otto.api_*` tools on the governed outward MCP server:
 
 | Inward tool | Purpose |
@@ -996,6 +1309,9 @@ with matching `otto.api_*` tools on the governed outward MCP server:
 | `otto_api_execute` | Execute one saved request; unsafe methods and new hosts use explicit confirm flags. |
 | `otto_api_upsert_request` | Create or update a saved request (approval-gated; refuses to move a request that carries stored credentials to another host). |
 | `otto_api_run_automation` | Run a saved automation and return its step report. |
+| `otto_api_list_presets` | The presets with their kind and how many requests use them; one of them whole, without its key. |
+| `otto_api_save_preset` | Make a preset, or change one: what is left out keeps its value (approval-gated). |
+| `otto_api_use_preset` | Put a preset on requests, or on a whole collection with its folders; says which requests were skipped and why (approval-gated). |
 
 For example, *“call the login request against staging and show me the token
 expiry”* becomes `otto_api_list {q:"login"}`, followed by `otto_api_execute`
@@ -1004,13 +1320,23 @@ as `jwt_claims.…exp_iso`, never the token. Each call appears in the session's
 Activity trail; the durable History row gets an `agent` chip, participates in
 the **Agent runs** filter, and arrives live through `api_history_appended`.
 
+**Presets without handwork.** *“All requests in Orders need our internal token in
+`x-internal-token`”* becomes `otto_api_save_preset` with a **Signed token (JWT)**
+login and `otto_api_use_preset {preset, collection_id:"Orders"}`. The agent needs
+no key: it names an environment variable (`{{JWT_KEY}}`, also one kept in the
+Keychain) or leaves the key empty, and the preset then says **Needs a key** until
+a person enters it. A key an agent does pass goes to the Keychain and is shown as
+`•••` in the approval, the audit log and the activity list. `presets` on
+`otto_api_upsert_request` sets the presets of one request. Deleting a preset stays
+with the person.
+
 Execution is saved-requests-only: agents cannot provide an ad-hoc URL, and
 override values containing `{{` are rejected. Secrets resolve server-side and
 are scrubbed from every result, with names only in `resolved.secrets_used`.
 Confirm flags are agent-side speed bumps; `api_execute`,
-`api_upsert_request` and `api_run_automation` are DANGEROUS and
-human-approval-gated on both surfaces — the in-session tools
-(`otto_api_execute`, `otto_api_upsert_request`, `otto_api_run_automation`) go
+`api_upsert_request`, `api_run_automation`, `api_save_preset` and
+`api_use_preset` are DANGEROUS and human-approval-gated on both surfaces — the
+in-session tools (`otto_api_execute`, `otto_api_upsert_request`, …) go
 through the same governed invoke as the outward `otto.api_*` tools. Because a session still holds the owner's API token, the
 daemon applies these protections even when the route is called with raw curl.
 
@@ -1030,8 +1356,15 @@ scripts it did not intend to change.
 |---|---|
 | `blocked address … (SSRF guard)` / *blocked by the private-address guard* | The URL (or a DNS result, or a redirect target) is an internal/loopback/private/link-local/CGNAT address. Blocked by default; a workspace admin can use **Allow private addresses…** for local development servers. A redirect toward one comes back unfollowed with a Trace note. A message saying *always blocked* is a cloud-metadata address or Otto's own daemon port: allowing private addresses does not lift it. |
 | *DNS lookup failed* / *connection refused* / *TLS certificate problem: …* | Send failures name their cause from the underlying error: the name didn't resolve, nothing listens on that host and port, or the server's certificate was rejected (with the reason — unknown authority, expired, wrong host name). |
+| *this cluster login may not port-forward in …* | The kubeconfig's user lacks `create` on `pods/portforward` in that namespace. Ask for it, or pick a namespace where you have it. |
+| *no ready pod behind service …* / *nothing listens on port …* | The target has no running pod, or the port is wrong or the app is still starting. Pick another port under **Send through**, or look at the pods on the Kubernetes page. |
+| *needs_confirm=k8s_prod* in an automation or a script | The step would change something on a production cluster. Only a person can confirm that, from the API page. |
+| *the broker closed the connection at sign-in* (ActiveMQ) | The port is not the STOMP one, or it expects TLS. Use the STOMP connector's port (61613, with TLS 61614), not 61616. |
+| *It isn't known whether the message arrived* | The connection broke after the message was handed over. Check the consumer or the queue before sending again. |
+| *needs_confirm=production* or a 403 for an agent's message | Only a person can confirm a message to production, from the API page. |
 | `needs_confirm=new_host` naming *its bound host* | A stored secret would go to a host other than the one it is bound to (an agent may have edited the request's url). Send it yourself and confirm, or put the url back. |
-| *the pre-request script computes with secret '…'* | Daemon-side scripts see `{{NAME}}` placeholders, not secret values; put `{{NAME}}` in the request itself (signing with a stored secret is not supported). |
+| *the pre-request script computes with secret '…'* | Daemon-side scripts see `{{NAME}}` placeholders, not secret values; put `{{NAME}}` in the request itself. To sign a token with a stored key, use the login type **Signed token (JWT)**. |
+| *The preset “…” needs a key* | Its login was made without the key. Enter it in **Auth** or in **⋯ → Presets…**; an agent can't do that for you. |
 | `blocked url scheme: …` / `url has no host` | Only `http(s)/ws(s)/grpc(s)` with a host are allowed. No `file:`/`data:`. |
 | `request timed out after 60s` | Default timeout. Raise it in **Settings → Request timeout** (ms). |
 | TLS / certificate errors | Turn off **Settings → Verify TLS certificate** for that request to accept self-signed/invalid certs. gRPC has no such toggle; it trusts the macOS trust store (an internal / corporate CA you installed) plus the bundled Mozilla roots, like REST. |
@@ -1067,13 +1400,15 @@ scripts it did not intend to change.
 | Area | File(s) |
 |---|---|
 | UI page / panel | `ui/src/modules/api/ApiPage.svelte`, `ApiPanel.svelte` |
-| Editor / response / left pane | `RequestBuilder.svelte`, `ResponseViewer.svelte` (+ `JsonTree.svelte`), `CollectionsTree.svelte`, `HistoryList.svelte`, `AutomationsView.svelte` |
+| Editor / response / left pane | `ApiTabBar.svelte` (+ `RequestActions.svelte`), `EnvironmentButton.svelte`, `RequestBuilder.svelte` (+ `MissingVariable.svelte`), `ResponseViewer.svelte` (+ `ResponseBodyTools.svelte`, `JsonTree.svelte`), `CollectionsTree.svelte`, `HistoryList.svelte`, `AutomationsView.svelte` |
 | Main-area editors / sheets | `EnvironmentsView.svelte`, `AutomationEditor.svelte`, `SaveRequestDialog.svelte`, `ImportDialog.svelte`, `GitSyncDialog.svelte`, `RetentionDialog.svelte` (compact panel: `EnvSelector.svelte`) |
 | Plain-language helpers | `ui/src/lib/api/apiVars.ts` (variable resolution, method/status tones), `ui/src/lib/api/jsonTree.ts` |
 | UI store / scripts / import / codegen | `ui/src/lib/stores/apiClient.svelte.ts` (façade over `ui/src/lib/stores/apiClient/{model,revisions,tabs.svelte,drafts.svelte,saves,execute.svelte,curl,cookies.svelte,collectionsSync,automations.svelte}.ts`), `apiStream.svelte.ts`, `ui/src/lib/api/scripts.ts`, `importers.ts`, `codegen.ts` |
 | Backend (REST handlers) | `crates/otto-server/src/routes/api_client.rs` (+ `api_client/*`: handler groups and `ctx.rs`, the `ApiClientCtx` impl for the server), `grpc.rs`, `api_stream.rs`, `api_automation_runs.rs`, `api_oauth.rs` |
+| API from a repository | `crates/otto-apirepo` (jobs, review, update, gaps, trying), `crates/otto-apispec` (the reader), `ui/src/modules/api/repo/` |
 | REST execute engine | `crates/otto-apiclient/src/engine/` — environment + Keychain resolution (`env.rs`), secret ↔ host binding (`binding.rs`), cookie jars and clients (`client.rs`), SSH/SOCKS tunnels (`tunnel.rs`), send (`send.rs`, `auth.rs`, `multipart.rs`), history + retention (`history.rs`), ad-hoc and saved execute (`execute.rs`), automation steps (`steps.rs`); everything it needs from the daemon goes through the `ApiClientCtx` trait (`mod.rs`) |
 | Request / environment secrets | `crates/otto-apiclient/src/secrets.rs` (Keychain blobs, `$secret` markers, scrubbing) |
+| Scripts in other languages | `crates/otto-apiclient/src/script_run/` — run and limits (`process.rs`), what a script asks of Otto (`pm.rs`, libraries in `lib/`), layout and errors per language (`langs.rs`), tools (`tools.rs`, found by `crates/otto-ide/src/script_tools.rs`), compiled programs in `<data>/api-client-scripts` (`cache.rs`), approval (`rights.rs`, table `api_script_approvals`), routes (`http.rs`); the sandbox is `SandboxPolicy::for_script` in `otto-sandbox` |
 | Engines (gRPC, automation scripts) | `crates/otto-apiclient/src/grpc.rs` (tonic/protox/prost-reflect), `crates/otto-apiclient/src/scripts.rs` (boa_engine `pm` runtime) — `routes/grpc.rs` is the thin auth wrapper |
 | SSRF guard | `crates/otto-netguard/src/lib.rs` |
 | Domain / contract DTOs | `crates/otto-core/src/domain.rs`, `crates/otto-core/src/api.rs`, `docs/contracts/api.md` |

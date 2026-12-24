@@ -1,0 +1,1024 @@
+{
+ "framework": "Conduit",
+ "version": "7.0.0",
+ "how_obtained": "Application.document: the OpenAPI document of the framework itself, with the routes of plain functions; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "ANY",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/rows/{row}/trees/{spot}",
+   "parameters": [
+    {
+     "name": "row",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "spot",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Spot"
+   ],
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "row": {
+         "type": "string"
+        },
+        "spot": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/v1/rows/{row}/trees/{spot}",
+   "parameters": [
+    {
+     "name": "row",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "spot",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "options",
+   "tags": [
+    "Spot"
+   ],
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/trees",
+   "parameters": [
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer"
+     }
+    },
+    {
+     "name": "name",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "list",
+   "tags": [
+    "Tree"
+   ],
+   "observed": {
+    "parameters": [
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "name",
+      "in": "query"
+     },
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "branches": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "height": {
+             "type": "number"
+            },
+            "apples": {
+             "type": "integer"
+            }
+           }
+          }
+         },
+         "planted": {
+          "nullable": true
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/trees",
+   "parameters": [
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Tree"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "plant",
+   "tags": [
+    "Tree"
+   ],
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "branches": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "height": {
+            "type": "number"
+           },
+           "apples": {
+            "type": "integer"
+           }
+          }
+         }
+        },
+        "planted": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/trees/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "fell",
+   "tags": [
+    "Tree"
+   ],
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/trees/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Tree"
+   ],
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "branches": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "height": {
+            "type": "number"
+           },
+           "apples": {
+            "type": "integer"
+           }
+          }
+         }
+        },
+        "planted": {
+         "nullable": true
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "message": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/trees/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Tree"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "replace",
+   "tags": [
+    "Tree"
+   ],
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "branches": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "height": {
+            "type": "number"
+           },
+           "apples": {
+            "type": "integer"
+           }
+          }
+         }
+        },
+        "planted": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/trees/{id}/name",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/NewName"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "rename",
+   "tags": [
+    "TreeName"
+   ],
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/files/{path}",
+   "raw_path": "/files/{path...}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "static",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/octet-stream",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/octet-stream": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/ping",
+   "raw_path": "/ping",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/sides/east",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Side"
+   ],
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/sides/west",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Side"
+   ],
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/staff",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    },
+    "400": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "error": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "401": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "error": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "403": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "error": {
+        "type": "string"
+       },
+       "scope": {
+        "type": "string",
+        "description": "The required scope for this operation."
+       }
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": []
+   },
+   "operationId": "rota",
+   "tags": [
+    "Staff"
+   ],
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "driver": {
+          "type": "string"
+         },
+         "hours": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/staff/{name}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "400": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "error": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "401": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "error": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "403": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "error": {
+        "type": "string"
+       },
+       "scope": {
+        "type": "string",
+        "description": "The required scope for this operation."
+       }
+      }
+     }
+    },
+    "204": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": []
+   },
+   "tags": [
+    "Staff"
+   ],
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/staff/{name}/shifts",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "400": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "error": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "401": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "error": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "403": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "error": {
+        "type": "string"
+       },
+       "scope": {
+        "type": "string",
+        "description": "The required scope for this operation."
+       }
+      }
+     }
+    },
+    "204": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": []
+   },
+   "tags": [
+    "Staff"
+   ],
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "ANY",
+   "path": "/stamped",
+   "raw_path": "/stamped",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "stamp": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "delivered",
+   "tags": [
+    "Hook"
+   ],
+   "other_parameters": "declared",
+   "file": "lib/channel.dart",
+   "line": 41
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/live",
+   "raw_path": "/live",
+   "parameters": [],
+   "kind": "websocket",
+   "status_without_login": 400,
+   "status_with_login": 400,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  }
+ ],
+ "components": {
+  "Tree": {
+   "title": "Tree",
+   "type": "object",
+   "properties": {
+    "id": {
+     "title": "id",
+     "type": "integer"
+    },
+    "name": {
+     "title": "name",
+     "type": "string"
+    },
+    "branches": {
+     "title": "branches",
+     "type": "array",
+     "items": {
+      "title": "Branch",
+      "type": "object",
+      "properties": {
+       "height": {
+        "title": "height",
+        "type": "number"
+       },
+       "apples": {
+        "title": "apples",
+        "type": "integer"
+       }
+      }
+     }
+    },
+    "planted": {
+     "title": "planted",
+     "type": "string",
+     "format": "date-time"
+    }
+   }
+  },
+  "NewName": {
+   "title": "NewName",
+   "type": "object",
+   "properties": {
+    "name": {
+     "title": "name",
+     "type": "string"
+    }
+   }
+  }
+ }
+}

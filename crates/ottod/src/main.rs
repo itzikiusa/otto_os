@@ -83,6 +83,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
+    // `ottod repo-reader`: reads one repository into an API collection, or its
+    // Go routes for a security scan, out of process so nothing in a repository
+    // can take the daemon down.
+    if std::env::args().nth(1).as_deref() == Some(otto_apirepo::reader::CHILD_ARG) {
+        return if otto_apirepo::reader::child_main() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     // Subcommand dispatch. `ottod mcp-tools` runs the first-party read-only MCP
     // tool server (Task B2b) over stdio instead of starting the daemon. It is
     // spawned as a child of an agent's CLI via the workspace `.mcp.json`, talks
@@ -145,6 +155,8 @@ fn main() -> ExitCode {
     }
 
     if let Ok(exe) = std::env::current_exe() {
+        otto_apirepo::reader::set_reader_host(exe.clone());
+        otto_security::routes_discovery::set_go_finder(otto_apirepo::reader::go_routes);
         otto_server::register_api_script_host(exe);
     }
     // Test harnesses put isolated stand-ins first. A user-local bin
@@ -533,6 +545,12 @@ async fn run(cfg: Config) -> Result<(), String> {
     let browser_handle = ctx.browser.clone();
     // …and IDE LSP/DAP/network-bridge subprocesses.
     let ide = Arc::clone(&ctx.ide);
+    // API-client scripts in other languages than JavaScript.
+    otto_server::api_script_run::set_host(
+        &cfg.data_dir,
+        otto_server::otto_ide::script_tools::source(Arc::clone(&ide), ctx.pool.clone()),
+        ctx.pool.clone(),
+    );
     // …and the structured agent runtime (detached into runtime-holders across restart).
     let agent_runtime = ctx.agent_runtime.clone();
     // …and Otto-managed embedded container runtimes (kiri daemon).
@@ -588,6 +606,9 @@ async fn run(cfg: Config) -> Result<(), String> {
         }
     };
     tokio::join!(drain_one(network_task), drain_one(alt_task));
+    // kubectl port-forwards of API requests: nothing sends through them any
+    // more, and a child must not outlive the daemon.
+    otto_server::otto_k8s::forward::shutdown();
 
     let signal_at = *shutdown_rx.borrow();
     let deadline = teardown_deadline(std::time::Instant::now(), signal_at);
@@ -1014,6 +1035,7 @@ async fn teardown(
     usage: &otto_usage::UsageEngine,
     deadline: std::time::Instant,
 ) {
+    otto_server::api_script_run::stop_all();
     teardown_subsystems(manager, plugins, browser, ide, telemetry, deadline).await;
     teardown_usage(usage, deadline).await;
 }

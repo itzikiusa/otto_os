@@ -3,7 +3,7 @@
 The **Vault** is Otto's documentation home: point it at a folder of markdown
 files on disk — including a **live Obsidian vault** — and Otto gives you an
 Obsidian-parity knowledge base (file tree, editor ⇄ reading view, wikilinks,
-backlinks, tags, full-text search, quick switcher, a scalable graph view) plus
+backlinks, tags, one find field for titles and text, a scalable graph view) plus
 things Obsidian doesn't have: a deterministic **OKF (Open Knowledge Format)**
 validator, per-directory index generation, and **full MCP access** so every
 agent session can read *and write* the same docs.
@@ -28,7 +28,7 @@ contract is `docs/contracts/api.md` → *Vault v3 — the docs home*.
 | Keep docs as plain files | A **vault = a registered local directory** of `.md` files; Otto never owns them |
 | Use an existing Obsidian vault | Register its folder — wikilinks, tags, aliases, embeds all parse natively |
 | Browse & edit | Virtualized file tree, CodeMirror editor with `[[` / `#` completion, autosave, reading view |
-| Navigate knowledge | Backlinks with context snippets, outgoing links, outline, properties, quick switcher (⌘O) |
+| Navigate knowledge | Backlinks with context snippets at the end of each note, its outline and links in the margin, properties, one find field (⌘O) |
 | Find things | FTS5 search with `tag:` / `path:` / `type:` operators; vault notes also appear in **global ⌘F** |
 | See the shape of it | A Canvas2D graph view with a Web-Worker Barnes-Hut layout, built for 100k notes / millions of edges |
 | Standardize docs | **OKF v0.1/v0.2**: deterministic validator (E1–E3 / W1–W6), reserved `index.md`/`log.md`, concept templates, index generation |
@@ -101,7 +101,7 @@ No external setup, accounts, or dependencies. From the Vault page:
 2. Tick **OKF vault** (default on) to enable Open Knowledge Format validation,
    templates, and the OKF panel. It's a per-vault flag you can toggle later.
 3. Registration kicks a **full scan**; the header shows "Indexing vault…" while
-   `scan_state = scanning`, then note/link/unresolved counts.
+   `scan_state = scanning`.
 
 You can register **multiple vaults** — all of them visible from every
 workspace (global library; a root path can be registered only once). The
@@ -137,11 +137,39 @@ pass.
 
 ## 4. Walkthrough — the UI
 
-Three-pane, Obsidian-style layout: left sidebar (Files / Search / Tags), center
-(note or graph), right panel (Backlinks / Outgoing / Outline / Properties /
-OKF). Both side panes are drag-resizable and persisted; the status bar shows
-**backlinks · words · characters · OKF badge · vault root path**. On phones the
-layout stacks (left pane becomes a top strip).
+The page header holds the vault's name (click it to switch vaults), the page's
+three views — **Notes**, **Graph** and **Docs agent** — one **find field** and
+**+ Note**. Daily note, Edit history, Trash and restore, Rebuild search index
+and OKF status are under **⋯**; *Customize view* pins Daily note and Note
+details to the header. Below it: the list pane (**Files** / **Tags**, plus
+**Search** while results are kept as a list) and the open note. The list pane
+is drag-resizable and persisted. On a phone the list is the page; an open note
+takes the whole screen and Back returns to the list.
+
+**The note as a page.** In Read, a note is one column of text:
+
+- The note's **title** always shows once at the top. When the text's first heading
+  says the same, that heading is the title; otherwise (Otto's own template starts
+  with *Overview*) the title is drawn above the text and its first heading is a
+  section like the others.
+- Under the title, one dim **facts line**: the kind, tags (click = tag search),
+  the note's `status` and `owner`/`owners`/`team` when it names them, the declared
+  verification, *Updated*, and *N sections missing*. The kind and the missing
+  count open the full card (§4.2a). It stays on one line: in a narrow pane tags
+  leave it first, then the date, the verification, the missing count and the
+  owner. They are all in the full card. A phone gives it two lines: the kind and
+  the tags, then the rest. A plain note has no card, so its line
+  wraps instead.
+- At the end, **Linked from N notes**: who links here, each with the sentence
+  that does. The notes this one links to as well come first, then the rest by path.
+  Three to start with, **Show N more**, and a filter.
+- In the margin, **On this page** (the outline, the heading you are at marked),
+  **Links to** and **Refine with Otto**. It hides when the pane is narrow.
+- The last line has the note's path, reading time, words and *Create story*.
+  In Edit and Split it is a slim line under the editor.
+
+**Note details** (⌥⌘B, or the note's ⋯) holds everything in full (§4.3). It is
+closed until you open it, and then stays as you left it.
 
 The center pane is **tabbed**: every opened note/file is a tab (⌘-click or
 middle-click a tree row — or its context menu → "Open in new tab" — to open
@@ -150,7 +178,7 @@ the active tab, and the center mode (note / file / graph / docs-agents) are
 **persisted per vault** — switching to another module and back, or fully
 restarting the app, restores exactly the view you left, including a
 docs-agents run you were watching. When any docs-agent run is active, the
-topbar shows a pulsing **"N agent runs active"** chip regardless of the
+header shows a pulsing **"N agent runs active"** chip regardless of the
 current view — click it to jump to the runs. If the run you have open is deleted in
 another window, it closes with a short notice and the form is back.
 
@@ -191,7 +219,8 @@ pre-fills `type/title/description/tags/status/generated/sources` frontmatter (dr
 
 ### 4.2 Editor ⇄ reading view
 
-Each note opens with a breadcrumb and an **edit ⇄ read toggle** (**⌘E**); the
+The row above the note holds Back / Forward, the open tabs, the save state,
+**Read / Edit / Split** (**⌘E** switches Read and Edit) and the note's **⋯**; the
 chosen mode is remembered per vault.
 
 **Editing** is CodeMirror (markdown), with:
@@ -202,7 +231,7 @@ chosen mode is remembered per vault.
   agent, another session), the write returns **409** and a banner offers
   **Reload disk version** / **Overwrite**. It never auto-retries.
 - **`[[` wikilink completion** — live, server-side fuzzy over titles,
-  **aliases**, and paths (the same endpoint as the quick switcher). Picking an
+  **aliases**, and paths (the same endpoint as the find field). Picking an
   alias inserts `[[File|alias]]`.
 - **`#` tag completion** from the vault's existing tags (with counts).
 
@@ -257,13 +286,14 @@ rendered view when it lands, and the result joins the same 8-entry render cache.
 A note whose frontmatter `type` is a recognised OKF concept — **Service**,
 **API Endpoint**, **Runbook**, **Repository**, **Decision**, **Metric**,
 **Data Asset** (incl. Database Table / Collection / Redis Key) or **Flow** —
-opens in the reading view with a structured panel above the unchanged
-markdown body (`ui/src/modules/vault/StructuredNote.svelte`, model in
+has a full card above the unchanged
+markdown body. It is closed until you click the kind or the missing count in the
+facts line, which opens it for that note (`ui/src/modules/vault/StructuredNote.svelte`, model in
 `structuredNote.ts`). Plain notes, reserved files (`index.md`, `log.md`) and
 the editor are untouched. The panel holds:
 
 - **Metadata header** — the type, `status`, `owner`/`owners`/`team`,
-  `resource` (an API endpoint's `METHOD /path` is shown as the operation) and
+  the declared verification, *Updated*, `resource` (an API endpoint's `METHOD /path` is shown as the operation) and
   tag chips (click = tag search).
 - **Key-field cards** — endpoints, environments, dependencies, data stores,
   SLOs, errors / options / safe actions / dimensions (by kind). Each card reads
@@ -295,8 +325,9 @@ the editor are untouched. The panel holds:
   open-PR count — a forge call — is opt-in (**Count open PRs** on the repo
   card, cached 120 s).
 
-The layout button in the note header hides/shows the panels (a per-device
-preference).
+**Show / Hide structured panels** in the note's ⋯ keeps the card open or closed for
+every note (a per-device preference). With the card closed, Live context still
+shows what it matched, without its header, and nothing when nothing matches.
 
 ### 4.2b Non-markdown file viewers
 
@@ -315,11 +346,11 @@ tabs / persistence as notes):
 - **Everything else** — syntax-highlighted code (language from the
   extension), capped at 10k lines / 2 MB with a truncation notice.
 
-### 4.3 Right panel — backlinks, outgoing, outline, properties
+### 4.3 Note details — backlinks, outgoing, outline, properties
 
 - **Backlinks** ("linked mentions") — every note linking *to* this one, each
   with a **context snippet**; click to jump. The count also shows in the
-  status bar.
+  note's ⋯.
 - **Outgoing links** — this note's links (embeds marked `⧉`, unresolved
   flagged).
 - **Outline** — the heading tree; click to scroll the reading view.
@@ -332,7 +363,8 @@ tabs / persistence as notes):
 
 ### 4.4 Search & tags
 
-Left-sidebar **Search** mode runs FTS5 (`bm25`-ranked) over titles + bodies
+The find field (§4.5), and the **Search** list it can be kept as (**⌘⇧F**, a tag,
+or *Search in folder*), run FTS5 (`bm25`-ranked) over titles + bodies
 with **highlighted snippets**. Operators compose inside the query:
 
 ```
@@ -379,19 +411,27 @@ Vault notes are also **first-class results in the global ⌘F search**
 (`kind: "vault_note"`), routed back to `#/vault` with the right vault + note
 selected.
 
-### 4.5 Quick switcher (⌘O)
+### 4.5 Find a note or search text (⌘O)
 
-**⌘O** opens the switcher: server-side fuzzy matching over **title, aliases,
-and path** (subsequence scoring), so a 100k-note vault never ships its full
-note list to the client. Alias hits display as `alias → real title`. **Enter**
-opens; **Shift+Enter** (or Enter with no hits) **creates a note by that name**.
-Reserved OKF files are excluded from switcher results.
+The header's **Find a note or search text** field, **⌘O** or **⌘P** opens one
+dialog for both. Titles come first: server-side fuzzy matching over **title,
+aliases, and path** (subsequence scoring), so a 100k-note vault never ships its
+full note list to the client. Alias hits display as `alias → real title`.
+Below them, **In the text** lists the notes whose text matches, with the
+matching words; opening one goes to the match. The filter chips add the search
+operators, and a query with an operator searches the text only.
+
+**Enter** opens and **⌘Enter** opens in a new tab. **Shift+Enter** creates a note
+by that name, and so does Enter when neither titles nor text match. **Keep as
+a list** moves the results into the list pane's Search view. Recent searches are
+offered while the field is empty. Reserved OKF files are excluded from the
+title results.
 
 ### 4.6 The OKF card — Open Knowledge Format
 
 OKF v0.2 (with v0.1 compatibility) is the vault's documentation standard: markdown + YAML frontmatter
 concepts, `index.md`/`log.md` reserved files, markdown links between concepts.
-For OKF vaults the right panel's **OKF** section (and the status-bar badge)
+For OKF vaults the **OKF** section of Note details (also under the page's ⋯)
 exposes:
 
 - **Validate** — the deterministic conformance checker ("never eyeball
@@ -428,7 +468,7 @@ independently check the generated bundle (§6b).
 
 ### 4.7 Graph view
 
-The graph toolbar button switches the center pane to a **Canvas2D graph of the
+The header's **Graph** view shows a **Canvas2D graph of the
 whole vault** — engineered so scale is a rendering problem, not a feature
 limit (design budget: **100k nodes / 1–2M edges on an M-series laptop**):
 
@@ -478,7 +518,7 @@ Clicking a (non-ghost, non-tag) node opens the note.
 
 ### 4.8 Recovering deleted files and reviewing edits
 
-The toolbar's **Trash and restore** button opens the trash browser, including
+**⋯ → Trash and restore** opens the trash browser, including
 files deleted by earlier Otto versions. Each entry shows its path and deletion
 time. Restore to its original path or enter a new destination; an existing file
 is never overwritten. Folder restores preserve the folder contents. Legacy
@@ -581,14 +621,14 @@ a pin is never bypassed). See
 Two authoring surfaces live directly in the vault, reusing managed agent
 sessions, the shared provider registry, Otto MCP tools, and inline terminals:
 
-- **Docs agent (create)** — the ✨ toolbar button (or a folder context menu →
+- **Docs agent (create)** — the header's **Docs agent** view (or a folder context menu →
   **Docs agent here**). Configure 1–4 writers (provider + optional model), a
   summarizer, an optional review roster, and the request. Prepared prompts
   cover repo deep-dive, flow catalog, API+OpenAPI, datastores, messaging, and
   incremental updates. With one writer, it writes finals directly; with
   several, writers draft independently and the summarizer becomes the final
   author. Finished runs link every written note.
-- **Refine with AI (edit)** — the ✨ button on an open note starts one resumable
+- **Refine with Otto (edit)** — in the note's margin and its ⋯; starts one resumable
   session per note. Each turn applies the instruction with optimistic
   `if_hash`; the view reloads after success unless local edits are unsaved.
 

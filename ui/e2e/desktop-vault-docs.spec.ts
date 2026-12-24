@@ -6,8 +6,8 @@ import { expectNoHorizontalOverflow, openPage } from './helpers';
 
 // Vault v3 (the docs home) — desktop vertical, against the ISOLATED daemon and
 // a REAL on-disk markdown bundle: register → tree → open note (reading view,
-// wikilinks, tags) → backlinks → edit + autosave → search (FTS + operators) →
-// quick switcher → rename rewrites links ON DISK → trash → OKF validation.
+// wikilinks, tags) → backlinks → edit + autosave → the find field (titles, FTS +
+// operators, kept as a list) → rename rewrites links ON DISK → trash → OKF validation.
 // The API half runs first (serial) so UI failures don't mask engine failures.
 
 let workspaceId = '';
@@ -156,7 +156,7 @@ test('ui: tree, reading view, wikilink nav, backlinks, reading stats', async ({ 
   await expect(read.locator('span.tag', { hasText: '#jwt' })).toBeVisible();
   await expect(read.locator('a.internal-link.unresolved')).toHaveCount(1);
 
-  // The note header shows the reading statistics.
+  // The end of the note says where it lives and how long it is.
   await expect(page.locator('.note-view .read-stats')).toHaveAttribute('title', /\d+ words.*\d+ chars/);
 
   // Wikilink navigation → deploy runbook opens, backlinks list the linker.
@@ -167,19 +167,24 @@ test('ui: tree, reading view, wikilink nav, backlinks, reading stats', async ({ 
   await expect(page.locator('.right .item .t', { hasText: 'Auth API' })).toBeVisible();
 });
 
-test('ui: Note details is the Vault\'s Detail pane; hiding it is remembered', async ({ page }) => {
+test('ui: Note details is the Vault\'s Detail pane, closed until asked; the choice is remembered', async ({ page }) => {
   await page.addInitScript(() => {
     if (sessionStorage.getItem('nd-seeded')) return;
     sessionStorage.setItem('nd-seeded', '1');
     localStorage.setItem('otto_right_open', '0');
     localStorage.setItem('otto_right_tab', 'git');
     localStorage.removeItem('otto_vault_right_open');
+    // A toolbar pinned before the page changed still has its toggle.
+    localStorage.setItem('otto.pagePrefs', JSON.stringify({ vault: { actions: ['new-note', 'right-panel'] } }));
   });
   await openPage(page, 'vault');
   // The previous test left auth-api open; the view is restored with it.
   await expect(page.locator('.read')).toBeVisible({ timeout: 15_000 });
   const toggle = page.getByTestId('vault-details-toggle');
   const pane = page.getByTestId('vault-details');
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  await expect(pane).toHaveCount(0);
+  await toggle.click();
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   await expect(pane.getByRole('tab', { name: 'Details', exact: true })).toHaveAttribute('aria-selected', 'true');
   await expect(pane.locator('.right')).toContainText('Backlinks');
@@ -225,15 +230,21 @@ test('ui: edit + autosave persists to disk', async ({ page }) => {
     .toContain('Autosaved line from e2e.');
 });
 
-test('ui: search panel, tags panel, quick switcher', async ({ page }) => {
+test('ui: find field, results kept as a list, tags panel, titles by alias', async ({ page }) => {
   await openPage(page, 'vault');
 
-  // Search with FTS.
+  // Search with FTS from the one find field, then keep the results as a list.
   const views = page.getByRole('tablist', { name: 'Vault views' });
-  await views.getByRole('tab', { name: 'Search' }).click();
+  await expect(views.getByRole('tab', { name: 'Search' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Find a note or search text' }).click();
+  const find = page.getByRole('dialog', { name: 'Find a note or search text' });
+  await find.getByRole('combobox').fill('charging customer');
+  await expect(find.locator('.text-hit .t', { hasText: 'Orders API' })).toBeVisible();
+  await find.getByRole('button', { name: 'Keep as a list' }).click();
+  await expect(find).toHaveCount(0);
+  await expect(views.getByRole('tab', { name: 'Search' })).toHaveAttribute('aria-selected', 'true');
   const query = page.getByRole('combobox', { name: 'Search this vault' });
-  await query.fill('charging customer');
-  await query.press('Enter');
+  await expect(query).toHaveValue('charging customer');
   await expect(page.locator('.hit .t', { hasText: 'Orders API' })).toBeVisible();
   await page.locator('.hit .t', { hasText: 'Orders API' }).click();
   await expect(page.locator('.crumbs')).toContainText('orders-api');
@@ -245,9 +256,9 @@ test('ui: search panel, tags panel, quick switcher', async ({ page }) => {
   await tag.locator('.side-row-main').click();
   await expect(query).toHaveValue('tag:oncall');
 
-  // Quick switcher via alias.
+  // The same field finds a note by its alias.
   await page.keyboard.press(process.platform === 'darwin' ? 'Meta+o' : 'Control+o');
-  const sw = page.locator('[role="dialog"][aria-label="Quick switcher"] input');
+  const sw = find.getByRole('combobox');
   await sw.fill('the auth service');
   await expect(page.locator('.hit .via', { hasText: 'Auth API' }).first()).toBeVisible();
   await page.keyboard.press('Enter');
@@ -320,6 +331,8 @@ test('ui: OKF panel validates and reports', async ({ page }) => {
   await page.getByTestId('page-header').getByTitle(/ — switch vault$/).click();
   await expect(page.getByRole('menuitemcheckbox', { name: 'OKF mode (validation + templates)', exact: true })).toHaveAttribute('aria-checked', 'true');
   await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'More note actions' }).click();
+  await page.getByRole('menuitemcheckbox', { name: /^Note details/ }).click();
   await page.getByTestId('vault-details').getByRole('button', { name: /^OKF\b/ }).click();
   await page.locator('.okf-actions').getByRole('button', { name: 'Validate', exact: true }).click();
   // The conformance tick is an icon now, not a ✓ glyph in the text.

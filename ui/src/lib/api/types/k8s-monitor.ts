@@ -426,6 +426,8 @@ export interface StartApiAutomationRunReq {
   environment_id?: Id | null;
   stop_on_failure?: boolean;
   dataset?: Record<string, unknown>[];
+  /** Production message connections a person confirmed (409 needs_confirm=message). */
+  confirm_messages?: Id[];
 }
 export interface ApiAutomationRun {
   id: Id; workspace_id: Id; automation_id: Id; environment_id: Id | null;

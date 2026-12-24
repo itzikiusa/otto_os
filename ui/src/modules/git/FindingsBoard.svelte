@@ -3,10 +3,10 @@
   import { plural } from '../../lib/plural';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   // The Review Findings workflow board. For a completed review it lists the
-  // persisted Finding rows (GET /reviews/{id}/findings) as expandable cards — a
-  // status chip + severity chip + category + path:Lstart–Lend + reviewer +
-  // artifact chips (commit/test/Jira), the 7 action buttons (FindingActions), and
-  // on expand the evidence/reasoning/suggested-fix + the event timeline
+  // persisted Finding rows (GET /reviews/{id}/findings), each once, as expandable
+  // cards — severity + title + status, then category + path:Lstart–Lend +
+  // reviewer + artifact chips (commit/test/Jira) beside the actions
+  // (FindingActions), and on expand the evidence/reasoning/suggested-fix + the event timeline
   // (GET /findings/{id}). Filters by status + severity; a header with counts and a
   // Proof Pack button. Refetches on the finding events of this review.
   import { sentenceCase, severityLabel } from '../../lib/labels';
@@ -43,8 +43,13 @@
     reviewId: string;
     workspaceId: string;
     readOnly?: boolean;
+    /** Hand findings to a new agent session: the selected ones, or with none
+     *  selected every open or accepted one. Absent: no "Send to agent". */
+    onhandoff?: (e: MouseEvent, findings: Finding[]) => void;
+    /** Tracked findings (null while loading, 0 when they can't be read) and how many are selected. */
+    onstate?: (s: { total: number | null; picked: number }) => void;
   }
-  let { reviewId, workspaceId, readOnly = false }: Props = $props();
+  let { reviewId, workspaceId, readOnly = false, onhandoff, onstate }: Props = $props();
 
   let findings: Finding[] = $state.raw([]);
   let loading = $state(true);
@@ -63,6 +68,7 @@
   let sevFilter: FindingSeverity | 'all' = $state('all');
 
   let showProofPack = $state(false);
+  let showFilters = $state(false);
 
   const STATUSES: FindingStatus[] = ['open', 'accepted', 'fixed', 'verified', 'false_positive', 'waived'];
   const SEVERITIES: FindingSeverity[] = ['critical', 'high', 'medium', 'low', 'info'];
@@ -86,6 +92,7 @@
   onDestroy(() => {
     for (const off of offs) off();
     quiet.stop();
+    onstate?.({ total: null, picked: 0 });
   });
 
   // Generation guard: switching reviews quickly must never let the previous
@@ -180,6 +187,8 @@
     ),
   );
 
+  const filterOn = $derived(statusFilter !== 'all' || sevFilter !== 'all');
+
   // --- triage at scale: groups, multi-select, keyboard -----------------------
   let groupBy: GroupBy = $state('file');
   const GROUPS: [GroupBy, string][] = [['file', 'By file'], ['severity', 'By severity']];
@@ -190,6 +199,10 @@
   const visibleIds = $derived(new Set(filtered.map((f) => f.id)));
   const selectedList = $derived(filtered.filter((f) => selected[f.id]));
   const hiddenSelectedCount = $derived(findings.filter((f) => selected[f.id] && !visibleIds.has(f.id)).length);
+  const sendable = $derived(selectedList.length ? selectedList : ordered.filter((f) => f.status === 'open' || f.status === 'accepted'));
+  $effect(() => {
+    onstate?.({ total: loading ? null : loadError ? 0 : findings.length, picked: findings.filter((f) => selected[f.id]).length });
+  });
   let focusIdx = $state(-1);
   let showKeys = $state(false);
   let listEl: HTMLElement | null = $state(null);
@@ -288,7 +301,9 @@
 </script>
 
 <div class="fb" data-workspace-id={workspaceId}>
-  <!-- Header: counts + Proof Pack -->
+  <!-- Header: counts, selection, filter, Proof Pack, hand-off. A host that
+       takes over when nothing is tracked (onstate) says so itself. -->
+  {#if findings.length > 0 || !onstate}
   <div class="fb-header">
     <span class="fb-count">{plural(findings.length, 'finding')}</span>
     {#if statusCounts['verified']}
@@ -298,10 +313,25 @@
       <Badge label={`${statusCounts['open']} open`} />
     {/if}
     <span class="grow"></span>
+    {#if findings.length > 0}
+      {#if !readOnly}
+        <button class="btn small ghost" disabled={filtered.length === 0 || selectedList.length === filtered.length}
+          onclick={() => (selected = Object.fromEntries(filtered.map((f) => [f.id, true])))}>Select all</button>
+      {/if}
+      <button class="btn small ghost" aria-expanded={showFilters || filterOn} disabled={filterOn} onclick={() => (showFilters = !showFilters)}
+        title={filterOn ? 'A filter is on: clear it to hide this row' : 'Filter by status or severity, and group'}>Filter</button>
+    {/if}
     <button class="btn small ghost" onclick={() => (showProofPack = true)} disabled={findings.length === 0}>
       Proof Pack
     </button>
+    {#if onhandoff && !readOnly && findings.length > 0}
+      <button class="btn small" aria-haspopup="menu" disabled={sendable.length === 0} onclick={(e) => onhandoff?.(e, sendable)}
+        title={selectedList.length ? 'One new agent session with the selected findings' : 'One new agent session with every open finding'}>
+        Send to agent ({sendable.length}) <Icon name="chevronDown" size={12} />
+      </button>
+    {/if}
   </div>
+  {/if}
 
   <!-- error + nothing → inline error; error + findings → the board with a stale bar. -->
   <LoadState
@@ -313,9 +343,10 @@
     onretry={() => void load(reviewId)}
   >
     {#snippet emptyView()}
-      <p class="dim fb-empty">No tracked findings for this review yet.</p>
+      {#if !onstate}<p class="dim fb-empty">No tracked findings for this review yet.</p>{/if}
     {/snippet}
     <!-- Filters -->
+    {#if showFilters || filterOn}
     <div class="fb-filters">
       <div class="fb-filter-row" role="group" aria-label="Filter by status">
         <span class="fb-filter-label" aria-hidden="true">Status</span>
@@ -359,10 +390,11 @@
         <span class="grow"></span>
         <button class="icon-btn fb-keys-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts" aria-expanded={showKeys} onclick={() => (showKeys = !showKeys)}>?</button>
       </div>
+    </div>
+    {/if}
       {#if showKeys}
         <p class="dim fb-keys" data-testid="findings-keys">Focus a finding, then: <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>Enter</kbd>/<kbd>Space</kbd> expand · <kbd>o</kbd> open{#if !readOnly} · <kbd>x</kbd> select · <kbd>a</kbd> accept · <kbd>d</kbd> not a problem{/if} · <kbd>?</kbd> this hint</p>
       {/if}
-    </div>
 
     {#if !readOnly}
       <FindingsBulkBar selected={selectedList} hiddenCount={hiddenSelectedCount} onupdated={patchFinding} onclear={clearSelection} />
@@ -388,18 +420,17 @@
             aria-expanded={isOpen}
           >
             <Badge tone={sevTone(f.severity)} label={severityLabel(f.severity)} />
+            <span class="fb-title" title={f.title || f.body.split('\n')[0]}>{f.title || f.body.split('\n')[0]}</span>
             <Badge tone={statusTone(f.status)} label={statusLabel(f.status)} />
             {#if f.regressed}<Badge tone="warn" label="Regressed" />{/if}
             {#if f.requires_human_approval && !f.approved_at}
               <Badge tone="warn" label="Needs approval" />
             {/if}
-            <span class="fb-title" title={f.title || f.body.split('\n')[0]}>{f.title || f.body.split('\n')[0]}</span>
-            <span class="grow"></span>
             <span class="dim fb-caret" aria-hidden="true"><Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} /></span>
           </button>
           </div>
 
-          <div class="fb-meta">
+          {#snippet meta()}<div class="fb-meta">
             {#if f.category}<span class="fb-cat">{f.category}</span>{/if}
             {#if loc(f)}
               {@const fIdeRoute = ideRouteFor(f)}
@@ -423,7 +454,7 @@
                 </button>
               {/if}
             {/if}
-            {#if f.reviewer}<span class="dim fb-reviewer">· {f.reviewer}</span>{/if}
+            {#if f.reviewer}<span class="dim fb-reviewer">{f.status === 'open' ? 'found by' : '·'} {f.reviewer}</span>{/if}
             {#if f.occurrence_count > 1}<span class="dim">· seen {f.occurrence_count} times</span>{/if}
             <span class="grow"></span>
             {#if f.linked_commit}<Badge tone="ok" label={`commit ${f.linked_commit.slice(0, 9)}`} />{/if}
@@ -435,7 +466,8 @@
                 <Badge tone="ok" label={f.jira_key} />
               {/if}
             {/if}
-          </div>
+          </div>{/snippet}
+          {#if readOnly}{@render meta()}{:else}<FindingActions finding={f} lead={meta} onupdated={patchFinding} />{/if}
 
           {#if isOpen}
             <div class="fb-detail">
@@ -499,9 +531,6 @@
                   <LoadState variant="compact" what="the timeline" error="Try again." empty onretry={() => void loadDetail(f.id)} />
                 {/if}
               </div>
-
-              <!-- Action bar -->
-              {#if !readOnly}<FindingActions finding={f} onupdated={patchFinding} />{/if}
             </div>
           {/if}
         </div>
@@ -576,14 +605,13 @@
     flex-wrap: wrap;
     color: var(--text);
   }
-  .fb-title { flex: 1 0 100%; font-size: var(--fs-s); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fb-title { flex: 1 1 200px; font-size: var(--fs-s); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .fb-caret { display: inline-flex; flex-shrink: 0; }
   .fb-meta {
     display: flex;
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
-    margin-top: 4px;
     font-size: var(--fs-xs);
   }
   .fb-cat {

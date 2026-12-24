@@ -1,0 +1,1446 @@
+{
+ "framework": "ASP.NET Core minimal APIs",
+ "version": "10.0.0",
+ "how_obtained": "EndpointDataSource of the running application plus its own OpenAPI document; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/admin/jobs/{jobId}",
+   "parameters": [
+    {
+     "name": "jobId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/admin/jobs/{jobId:guid}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {},
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/admin/jobs/{jobId}",
+   "parameters": [
+    {
+     "name": "jobId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/admin/jobs/{jobId:guid}",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "string"
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/admin/ping",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/admin/ping",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/admin/reindex",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "202": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/admin/reindex",
+   "status_without_login": 401,
+   "status_with_login": 202,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "202": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/plants",
+   "parameters": [
+    {
+     "name": "Page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": [
+       "integer",
+       "string"
+      ],
+      "format": "int32"
+     }
+    },
+    {
+     "name": "per-page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": [
+       "integer",
+       "string"
+      ],
+      "format": "int32"
+     }
+    },
+    {
+     "name": "Light",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Light"
+      }
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Plant"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "plants"
+   ],
+   "raw_path": "/api/v1/plants",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/plants",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/PlantInput"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Plant"
+     }
+    },
+    "400": {
+     "application/problem+json": {
+      "$ref": "#/components/schemas/HttpValidationProblemDetails"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "tags": [
+    "plants"
+   ],
+   "raw_path": "/api/v1/plants",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "light": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {}
+        },
+        "pot": {
+         "type": "object",
+         "properties": {
+          "litres": {
+           "type": "number"
+          },
+          "colour": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/plants/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": "integer",
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "tags": [
+    "plants"
+   ],
+   "raw_path": "/api/v1/plants/{id:int}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/plants/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": "integer",
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Plant"
+     }
+    },
+    "404": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "GetPlant",
+   "tags": [
+    "plants"
+   ],
+   "summary": "One plant",
+   "raw_path": "/api/v1/plants/{id:int}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "light": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {}
+        },
+        "pot": {
+         "nullable": true
+        }
+       }
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/plants/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": "integer",
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/PlantInput"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Plant"
+     }
+    },
+    "404": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "plants"
+   ],
+   "raw_path": "/api/v1/plants/{id:int}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "light": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {}
+        },
+        "pot": {
+         "nullable": true
+        }
+       }
+      }
+     },
+     "400": {},
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/plants/{id}/photo",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": "integer",
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "required": [
+       "photo",
+       "caption"
+      ],
+      "type": "object",
+      "allOf": [
+       {
+        "type": "object",
+        "properties": {
+         "photo": {
+          "$ref": "#/components/schemas/IFormFile"
+         }
+        }
+       },
+       {
+        "type": "object",
+        "properties": {
+         "caption": {
+          "type": "string"
+         }
+        }
+       }
+      ]
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "plants"
+   ],
+   "raw_path": "/api/v1/plants/{id:int}/photo",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "string"
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/plants/{id}/pot",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": "integer",
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Pot"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Pot"
+     }
+    },
+    "400": {
+     "application/json": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "plants"
+   ],
+   "raw_path": "/api/v1/plants/{id:int}/pot",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "litres": {
+         "type": "number"
+        },
+        "colour": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/seeds",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/api/v1/seeds",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/seeds/{code}",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/api/v1/seeds/{code}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/seeds/{code}/sow",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "count",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": [
+       "integer",
+       "string"
+      ],
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "202": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "seeds"
+   ],
+   "raw_path": "/api/v1/seeds/{code}/sow",
+   "status_without_login": 202,
+   "status_with_login": 202,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "202": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PURGE",
+   "path": "/cache",
+   "raw_path": "/cache",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/calendar/{year}",
+   "raw_path": "/calendar/{year:int}/{month:int?}",
+   "parameters": [
+    {
+     "name": "year",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/calendar/{year}/{month}",
+   "parameters": [
+    {
+     "name": "year",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": "integer",
+      "format": "int32"
+     }
+    },
+    {
+     "name": "month",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": [
+       "integer",
+       "string"
+      ],
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/calendar/{year:int}/{month:int?}",
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/charts/{name}",
+   "raw_path": "/charts/{name}.{format?}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/charts/{name}.{format}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/charts/{name}.{format?}",
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "ANY",
+   "path": "/echo",
+   "raw_path": "/echo",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/feed.xml",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/xml": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/feed.xml",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/xml",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/xml": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/files/{path}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/files/{**path}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/health",
+   "raw_path": "/health",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/old",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "301": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/old",
+   "status_without_login": 301,
+   "status_with_login": 301,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "301": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "HEAD",
+   "path": "/probe",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/probe",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/probe",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/probe",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/sensors/heat",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/sensors/heat",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/sensors/light",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "raw_path": "/sensors/light",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "parameters": [],
+   "request_schema": null,
+   "responses": "unknown",
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Greenhouse"
+   ],
+   "other_parameters": "declared",
+   "file": "Program.cs",
+   "line": 51
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/openapi/{documentName}.json",
+   "raw_path": "/openapi/{documentName}.json",
+   "parameters": [
+    {
+     "name": "documentName",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/plain;charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/{path}",
+   "raw_path": "/{*path:nonfile}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "nonfile",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": null,
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  }
+ ],
+ "components": {
+  "HttpValidationProblemDetails": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "title": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "status": {
+     "pattern": "^-?(?:0|[1-9]\\d*)$",
+     "type": [
+      "null",
+      "integer",
+      "string"
+     ],
+     "format": "int32"
+    },
+    "detail": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "instance": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "errors": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    }
+   }
+  },
+  "IFormFile": {
+   "type": "string",
+   "format": "binary"
+  },
+  "Light": {
+   "type": "integer"
+  },
+  "Plant": {
+   "required": [
+    "id",
+    "name",
+    "light",
+    "tags",
+    "pot"
+   ],
+   "type": "object",
+   "properties": {
+    "id": {
+     "pattern": "^-?(?:0|[1-9]\\d*)$",
+     "type": [
+      "integer",
+      "string"
+     ],
+     "format": "int32"
+    },
+    "name": {
+     "type": "string"
+    },
+    "light": {
+     "$ref": "#/components/schemas/Light"
+    },
+    "tags": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "pot": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/components/schemas/Pot"
+      }
+     ]
+    }
+   }
+  },
+  "PlantInput": {
+   "required": [
+    "name"
+   ],
+   "type": "object",
+   "properties": {
+    "name": {
+     "maxLength": 80,
+     "type": "string",
+     "description": "Common name"
+    },
+    "light": {
+     "$ref": "#/components/schemas/Light"
+    },
+    "pot": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/components/schemas/Pot"
+      }
+     ]
+    }
+   }
+  },
+  "Pot": {
+   "required": [
+    "litres",
+    "colour"
+   ],
+   "type": "object",
+   "properties": {
+    "litres": {
+     "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+     "type": [
+      "number",
+      "string"
+     ],
+     "format": "double"
+    },
+    "colour": {
+     "type": [
+      "null",
+      "string"
+     ]
+    }
+   }
+  }
+ }
+}

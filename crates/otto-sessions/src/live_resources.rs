@@ -500,6 +500,29 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &["/workspaces/{}/api-client/cookies"],
         scope: Actor,
     },
+    // RabbitMQ and ActiveMQ connections of the API client's messages.
+    ResourceRule {
+        kind: "message_connection",
+        routes: &[
+            "/workspaces/{}/api-client/message-connections",
+            "/workspaces/{}/api-client/message-connections/{}",
+            "/workspaces/{}/api-client/message-connections/{}/duplicate",
+        ],
+        scope: Path,
+    },
+    // A collection read from a repository; its readings and the "Fill gaps"
+    // run send the same cue themselves while they work.
+    ResourceRule {
+        kind: "api_repo",
+        routes: &[
+            "/workspaces/{}/api-client/repo/jobs",
+            "/workspaces/{}/api-client/repo/jobs/{}",
+            "/workspaces/{}/api-client/repo/jobs/{}/apply",
+            "/workspaces/{}/api-client/collections/{}/repo/gaps",
+            "/workspaces/{}/api-client/collections/{}/repo/gaps/accept",
+        ],
+        scope: Path,
+    },
     ResourceRule {
         kind: "snip",
         routes: &["/snips/{}", "/snips/{}/annotated"],

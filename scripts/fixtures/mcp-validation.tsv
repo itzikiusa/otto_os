@@ -28,6 +28,9 @@ otto.api_history	Did I already call the refunds endpoint earlier?
 otto.api_execute	Fire the saved request against sandbox
 otto.api_upsert_request	Add the refund request to my API collection
 otto.api_run_automation	Run the entire login flow from the API client
+otto.api_list_presets	What presets exist for the API client here?
+otto.api_save_preset	Add an API client preset with our tracing headers
+otto.api_use_preset	Attach that login preset to these three requests
 otto.list_repos	Which local git projects does Otto know of?
 otto.git_status	Is the working copy clean enough to switch branches?
 otto.list_prs	What pull requests are waiting on us?

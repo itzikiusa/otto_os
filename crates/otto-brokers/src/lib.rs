@@ -8,6 +8,7 @@ pub mod decode;
 mod group_lag_cache;
 pub mod http;
 pub mod kafka;
+pub mod messages;
 pub mod metrics;
 pub mod proxy;
 mod replay;

@@ -1,9 +1,10 @@
 <script module lang="ts">
-  /** The word the tag shows (DELETE/OPTIONS shortened to fit the column) —
+  const SHORT: Record<string, string> = { DELETE: 'DEL', OPTIONS: 'OPT', RABBITMQ: 'RMQ', ACTIVEMQ: 'AMQ' };
+  /** The word the tag shows (long ones shortened to fit the column) —
    *  also what a list's ⌘F `findText` should use for this cell. */
   export function methodWord(method: string): string {
     const m = (method || 'GET').toUpperCase();
-    return m === 'DELETE' ? 'DEL' : m === 'OPTIONS' ? 'OPT' : m;
+    return SHORT[m] ?? m;
   }
 </script>
 
@@ -17,12 +18,14 @@
     method: string;
     /** Fixed-width column in lists so names line up. */
     fixed?: boolean;
+    /** The coloured word alone, no fill: dense one-line rows and tabs. */
+    plain?: boolean;
   }
-  let { method, fixed = false }: Props = $props();
+  let { method, fixed = false, plain = false }: Props = $props();
   const m = $derived((method || 'GET').toUpperCase());
 </script>
 
-<span class="mtag {methodTone(m)}" class:fixed>{methodWord(m)}</span>
+<span class="mtag {methodTone(m)}" class:fixed class:plain>{methodWord(m)}</span>
 
 <style>
   .mtag {
@@ -47,6 +50,8 @@
   .post { color: var(--info); background: var(--info-soft); }
   .put { color: var(--warning); background: var(--warning-soft); }
   .delete { color: var(--danger); background: var(--danger-soft); }
+  .plain { padding: 0; background: none; letter-spacing: 0; }
+  .plain.fixed { justify-content: flex-end; }
   /* On a selected row's accent tint the soft fill takes the word below 4.5:1. */
-  :global(.selected) .mtag { background: var(--surface); }
+  :global(.selected) .mtag:not(.plain) { background: var(--surface); }
 </style>

@@ -180,7 +180,7 @@
               <span class="tco-act-meta mono">
                 {#if act.row_count != null}{plural(act.row_count, 'row')}{/if}
                 {#if act.duration_ms != null} · {act.duration_ms}ms{/if}
-                · {rel(act.ts)}
+                · {rel(act.ts, { long: true })}
               </span>
             </div>
 

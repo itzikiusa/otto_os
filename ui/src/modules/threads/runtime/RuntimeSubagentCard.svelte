@@ -12,6 +12,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { plural } from '../../../lib/plural';
+  import { elapsedText } from '../../../lib/durationText';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import { now } from '../../../lib/stores/now.svelte';
   import { threads } from '../threadsStore.svelte';
@@ -73,9 +74,7 @@
     if (!item.started_at) return null;
     const start = Date.parse(item.started_at);
     const end = running ? now() : Date.parse(item.completed_at ?? item.updated_at);
-    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
-    const s = Math.max(0, Math.floor((end - start) / 1000));
-    return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+    return Number.isFinite(start) && Number.isFinite(end) ? elapsedText(end - start) : null;
   });
   const childWorkCount = $derived(
     activity.filter((i) => i.type !== 'assistant_message' && i.type !== 'reasoning').length,

@@ -126,17 +126,44 @@ export async function openApiEditor(page: Page): Promise<void> {
   // only after that, or the onboarding check races the swap.
   const url = page.getByLabel('Request URL', { exact: true });
   const onboarding = page.getByText('Create your first request', { exact: true });
-  // A phone opens on the list (Collections | Automations | History is the page).
+  // A phone opens on the list (Requests | Automations | History is the page).
   const list = page.getByRole('tablist', { name: 'Show' });
-  await expect(url.or(onboarding).or(list).first()).toBeVisible({ timeout: 15_000 });
+  await expect(url.or(onboarding).or(list).filter({ visible: true }).first()).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('.api-page[aria-busy="true"]')).toHaveCount(0, { timeout: 15_000 });
-  if (await onboarding.isVisible()) {
+  // The page opens on the newest saved request; a message has no URL.
+  if (await onboarding.isVisible() || await page.getByTestId('message-address').getByLabel('Broker', { exact: true }).isVisible()) {
     await page.getByRole('button', { name: 'New request', exact: true }).first().click();
   } else if ((page.viewportSize()?.width ?? 1280) <= 640 && !(await url.isVisible())) {
     await page.getByRole('button', { name: 'More actions' }).click();
     await page.getByRole('menuitem', { name: /New request/ }).click();
   }
   await expect(url).toBeVisible();
+}
+
+/** The API page's ⋯: import, Git sync, automations (unless pinned to the toolbar). */
+export async function openApiHeaderMenu(page: Page): Promise<void> {
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
+}
+
+/** Show the API response body as Pretty / Raw / Tree / Preview. */
+export async function chooseBodyView(page: Page, name: 'Pretty' | 'Raw' | 'Tree' | 'Preview'): Promise<void> {
+  await page.getByRole('button', { name: /^Body view: / }).click();
+  await page.getByRole('menuitemcheckbox', { name, exact: true }).click();
+  await expect(page.getByRole('button', { name: `Body view: ${name}`, exact: true })).toBeVisible();
+}
+
+/** The name on the open API request's tab. */
+export const openApiRequestName = (page: Page): Locator => page.locator('.req-tab.active .req-tab-label');
+
+/** Rename the open API request through its ⋯. */
+export async function renameOpenApiRequest(page: Page, name: string): Promise<void> {
+  await page.getByRole('button', { name: 'More request actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Rename…', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('textbox').fill(name);
+  await dialog.getByRole('textbox').press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(openApiRequestName(page)).toHaveText(name);
 }
 
 /**
@@ -491,12 +518,34 @@ export async function showThreadList(page: Page): Promise<void> {
   await expect(list).toBeVisible();
 }
 
-/** Hide Threads' list column (desktop / tablet): its ⋯ › Hide Threads. */
+/** Threads' right panel, open on one of its four tabs. */
+export async function openThreadPanel(page: Page, tab: 'changes' | 'files' | 'browser' | 'more' = 'more'): Promise<Locator> {
+  const panel = page.getByTestId('threads-inspector');
+  if (!(await panel.isVisible())) await page.getByTestId('open-side-panel').click();
+  await page.getByTestId(`threads-tab-${tab}`).click();
+  await expect(panel).toBeVisible();
+  return panel;
+}
+
+/** One of the Threads list's own actions (desktop / tablet): they end its filter menu. */
+export async function threadListAction(page: Page, name: string | RegExp): Promise<void> {
+  await page.getByTestId('threads-project-filter').click();
+  await page.getByTestId('threads-project-filter-popover').getByRole('group', { name: 'List actions' }).getByRole('button', { name }).click();
+}
+
+/** Hide Threads' list column (desktop / tablet): its filter menu › Hide Threads. */
 export async function hideThreadList(page: Page): Promise<void> {
-  const list = page.getByTestId('threads-sidebar');
-  await list.getByRole('button', { name: 'Threads actions' }).click();
-  await page.getByRole('menuitem', { name: /^Hide Threads/ }).click();
-  await expect(list).toBeHidden();
+  await threadListAction(page, /^Hide Threads/);
+  await expect(page.getByTestId('threads-sidebar')).toBeHidden();
+}
+
+/** The Agents list's select mode, from its filter menu; `keys` walks it by keyboard. */
+export async function selectSessions(page: Page, keys = false): Promise<void> {
+  const filter = page.getByTestId('agents-sort-toggle');
+  const select = page.getByRole('menuitem', { name: 'Select sessions', exact: true });
+  await (keys ? filter.press('Enter') : filter.click());
+  await (keys ? select.press('Enter') : select.click());
+  await expect(page.getByTestId('agents-select-tools')).toBeVisible();
 }
 
 /** The saved Outputs tab is inline on desktop. A fresh compact layout always

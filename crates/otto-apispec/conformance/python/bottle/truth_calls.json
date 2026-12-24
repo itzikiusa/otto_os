@@ -1,0 +1,54 @@
+{
+ "GET /api/papers": {
+  "query": {
+   "limit": 1,
+   "section": "news"
+  }
+ },
+ "POST /api/papers": {
+  "json": {
+   "title": "Noon",
+   "price": 3.5
+  },
+  "untyped": [
+   "title"
+  ]
+ },
+ "PUT /api/papers/{paper_id}/cover": {
+  "files": {
+   "cover": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "POST /api/papers/{paper_id}/orders": {
+  "form": {
+   "guest": "Kim",
+   "copies": 2
+  }
+ },
+ "GET /session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "GET /prices/{price}": {
+  "path": {
+   "price": "2.5"
+  }
+ },
+ "GET /codes/{code}": {
+  "path": {
+   "code": "abc"
+  }
+ },
+ "GET /follow/{ids}": {
+  "path": {
+   "ids": "1,2"
+  }
+ }
+}

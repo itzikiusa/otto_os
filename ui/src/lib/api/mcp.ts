@@ -1,12 +1,9 @@
-// MCP server APIs. Two surfaces share this module:
-//
-//  - `mcpApi` (legacy): per-workspace MCP-server *config* CRUD. Enabled servers
-//    are merged into a workspace's `.mcp.json` when an agent session spawns.
-//    Nothing is auto-enabled — `enabled` defaults off and is flipped per server.
-//  - `mcpCpApi` (control plane): the governed registry — health, discovery,
-//    per-tool permissions, allowlists, policy-as-code, approvals, audit, stats,
-//    the governed tool tester, and the outward Otto-as-MCP-server admin. New
-//    names (cp-prefixed) so the legacy config CRUD above is never disturbed.
+// The MCP control plane's API: the governed registry — health, discovery,
+// per-tool permissions, allowlists, policy-as-code, approvals, audit, stats,
+// the governed tool tester, and the outward Otto-as-MCP-server admin. The names
+// are cp-prefixed to stay apart from the legacy config CRUD in ./mcpConfig. The
+// shell loads this module for its approvals: what only the MCP page and
+// Settings call lives in ./mcpConfig and ./mcpTokens.
 
 import { api } from './client';
 import { appLive } from '../live';
@@ -14,9 +11,6 @@ import { approvalFeed } from '../stores/approvalFeed.svelte';
 import type {
   CreateMcpControlServerReq,
   CreateMcpPolicyReq,
-  CreateMcpServerReq,
-  CreateMcpTokenReq,
-  CreateMcpTokenResp,
   DecideMcpApprovalReq,
   EvaluateMcpReq,
   Id,
@@ -32,13 +26,11 @@ import type {
   McpInvokeReq,
   McpInvokeResp,
   McpOttoServerStatus,
-  McpTokenInfo,
   McpPolicy,
   McpPolicyExport,
   McpProfile,
   McpProfileList,
   McpProfileReq,
-  McpServer,
   McpOAuthStatus,
   McpServerDetail,
   McpServerWithTools,
@@ -49,19 +41,9 @@ import type {
   UpdateMcpControlServerReq,
   UpdateMcpOttoServerReq,
   UpdateMcpPolicyReq,
-  UpdateMcpServerReq,
 } from './types';
 
 const enc = encodeURIComponent;
-
-export const mcpApi = {
-  list: (wsId: Id) => api.get<McpServer[]>(`/workspaces/${enc(wsId)}/mcp-servers`),
-  create: (wsId: Id, body: CreateMcpServerReq) =>
-    api.post<McpServer>(`/workspaces/${enc(wsId)}/mcp-servers`, body),
-  update: (id: Id, body: UpdateMcpServerReq) =>
-    api.patch<McpServer>(`/mcp-servers/${enc(id)}`, body),
-  remove: (id: Id) => api.del<void>(`/mcp-servers/${enc(id)}`),
-};
 
 /** Build a `?key=value` query string from defined fields only. */
 function qs(params: Record<string, string | number | undefined | null>): string {
@@ -131,7 +113,9 @@ export const mcpCpApi = {
   cpOAuthSignOut: (id: Id) => api.del<void>(`/mcp/servers/${enc(id)}/oauth`),
 
   // --- tools + per-tool permission + the governed invoke (tester / gateway) ---
-  cpTools: (id: Id) => api.get<McpToolView[]>(`/mcp/servers/${enc(id)}/tools`),
+  /** With `wsId`, each tool also says what a call from that workspace leads to. */
+  cpTools: (id: Id, wsId?: Id | null) =>
+    api.get<McpToolView[]>(`/mcp/servers/${enc(id)}/tools${qs({ workspace_id: wsId })}`),
   cpPatchTool: (toolId: Id, body: PatchMcpToolReq) =>
     api.patch<McpToolView>(`/mcp/tools/${enc(toolId)}`, body),
   cpInvoke: (serverId: Id, name: string, body: McpInvokeReq) =>
@@ -233,14 +217,4 @@ export const mcpCpApi = {
   cpDeleteProfile: (id: Id) => api.del<void>(`/mcp/profiles/${encodeURIComponent(id)}`),
   cpSetDefaultProfile: (id: Id) =>
     api.post<McpProfile>(`/mcp/profiles/${encodeURIComponent(id)}/default`),
-};
-
-/**
- * Multiple scoped MCP tokens (the per-user / per-token access layer). Admin-only
- * (mcp:admin). The raw secret is returned exactly once on create.
- */
-export const mcpTokensApi = {
-  list: () => api.get<{ tokens: McpTokenInfo[] }>(`/mcp/tokens`),
-  create: (body: CreateMcpTokenReq) => api.post<CreateMcpTokenResp>(`/mcp/tokens`, body),
-  revoke: (id: Id) => api.del<void>(`/mcp/tokens/${enc(id)}`),
 };

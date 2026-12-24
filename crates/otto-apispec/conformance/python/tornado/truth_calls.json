@@ -1,0 +1,38 @@
+{
+ "GET /api/v1/stones": {
+  "query": {
+   "limit": 1,
+   "kind": "slate"
+  }
+ },
+ "POST /api/v1/stones": {
+  "json": {
+   "name": "Tile",
+   "weight": 3.5
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "PUT /api/v1/stones/{stone_id}": {
+  "form": {
+   "colour": "grey"
+  }
+ },
+ "POST /api/v1/stones/{stone_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "GET /admin/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ }
+}

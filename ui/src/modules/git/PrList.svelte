@@ -5,9 +5,10 @@
 
 <script lang="ts">
   // PR list — the PR workspace's list pane (ListPane: "Pull requests" count,
-  // + New, ⋯ = Sort / Refresh). Search takes free text + qualifiers
-  // (pr-query.ts) beside the Filters menu,
-  // "Needs you" first (prStatus.needsYou), lazy +/- counts per visible row, multi-select
+  // + New, ⋯ = Sort / Refresh), or with `table` the whole page: one toolbar
+  // row over the table (PrTable). Search takes free text + qualifiers
+  // (pr-query.ts) beside the Filters menu, "Needs you" first in the pane
+  // (prStatus.needsYou), lazy +/- counts per visible row, multi-select
   // "Open N together", and a quiet background refresh every 2 minutes that
   // never resets scroll, selection or the search.
   import { api, ApiError } from '../../lib/api/client';
@@ -27,16 +28,20 @@
   import { ListSelection } from '../../lib/listSelection.svelte';
   import { gitPhoneMenu } from './gitPhoneMenu.svelte';
   import { invalidatePr, prListCache, prListKey } from './pr-cache';
-  import { accountCause, ciOf, groupPrs, hasClientFilter, isMine, matchesPr, mergeRefreshed, parsePrQuery, sortPrs, SORT_LABEL, type PrGroup } from './pr-query';
+  import { accountCause, ciOf, groupPrs, hasClientFilter, isMine, matchesPr, mergeRefreshed, parsePrQuery, patchedRow, sortPrs, SORT_LABEL, type PrGroup } from './pr-query';
   import { needsYou } from './prStatus';
+  import { prWorkspace } from './prWorkspaceStore.svelte';
   import SideSection from '../../lib/components/side/SideSection.svelte';
   import { PrStatsLoader } from './pr-stats.svelte';
   import PrListRow from './PrListRow.svelte';
+  import PrTable from './PrTable.svelte';
+  import { PrChecksQueue } from './prTableChecks';
+  import type { PrRowAction } from './prTable';
   import PrQuickFilters from './PrQuickFilters.svelte';
   import { CLEARED_FILTERS, DEFAULT_PREFS, activeFilters, authorItems, filterItems, listToken, prListUrl, readPrefs, sortItems, writePrefs, type PrListPrefs } from './pr-list-prefs';
   import { tick, untrack } from 'svelte';
   import { latestOnly } from '../../lib/latest';
-  import { checksAskedAt, ciRecheck, getCachedPrChecks, noteChecksAsked, prChecksKey } from './prChecksCache';
+  import { checksAskedAt, checksFailed, ciRecheck, getCachedPrChecks, noteChecksAsked, noteChecksFailed, prChecksKey } from './prChecksCache';
   import { mapLimit, pollWhileVisible } from '../../lib/poll';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
@@ -47,8 +52,10 @@
     activeNumber?: number | null;
     /** Rows with an open tab in the workspace (a small dot). */
     openNumbers?: number[];
-    /** Click = foreground; ⌘/Ctrl-click = background tab. Absent → route to the PR. */
-    onopen?: (pr: PrSummary, opts: { background: boolean }) => void;
+    /** The list is the page: 'wide' = the table with its own toolbar row, 'stack' = a phone. */
+    table?: 'wide' | 'stack' | null;
+    /** Click = foreground; ⌘/Ctrl-click = background tab; `ask` = the table row's button. Absent → route to the PR. */
+    onopen?: (pr: PrSummary, opts: { background: boolean; ask?: PrRowAction }) => void;
     /** "Open N together". */
     onopenmany?: (prs: PrSummary[]) => void;
     /** A fresher copy of one PR (the detail pane's read) — merged into its row. */
@@ -58,7 +65,7 @@
     /** The repository has no pull request at all (every state, no filter): the page's EmptyState takes over. */
     onempty?: () => void;
   }
-  let { repoId, activeNumber = null, openNumbers = [], onopen, onopenmany, patch = null, onfirst, onempty }: Props = $props();
+  let { repoId, activeNumber = null, openNumbers = [], table = null, onopen, onopenmany, patch = null, onfirst, onempty }: Props = $props();
 
   const PER_PAGE = 50;
   const REFRESH_MS = 2 * 60_000;
@@ -300,24 +307,7 @@
     const row = prs[i];
     const scope = review ? 'open' : effState;
     const leftQueue = scope !== 'all' && p.state !== scope;
-    const next: PrSummary = {
-      ...row,
-      title: p.title,
-      author: p.author || row.author,
-      state: p.state,
-      source_branch: p.source_branch,
-      target_branch: p.target_branch,
-      updated_at: p.updated_at,
-      created_at: p.created_at ?? row.created_at,
-      url: p.url || row.url,
-      draft: p.draft ?? row.draft,
-      ci_status: p.ci_status ?? (p.head_sha && p.head_sha !== row.head_sha ? null : row.ci_status),
-      labels: p.labels ?? row.labels,
-      head_sha: p.head_sha ?? row.head_sha,
-      is_mine: p.is_mine ?? row.is_mine,
-      asks_me: p.asks_me ?? row.asks_me,
-      review: p.review !== undefined ? p.review : row.review,
-    };
+    const next = patchedRow(row, p);
     if (!leftQueue && JSON.stringify(next) === JSON.stringify(row)) return;
     const copy = prs.slice();
     if (leftQueue) {
@@ -401,25 +391,38 @@
     try {
       await mapLimit(batch, 2, async p => {
         if (!ticket.current) return;
-        let state = 'unknown';
+        let state = 'unknown', recount = false;
         try {
           const key = prChecksKey(id, p.number, p.head_sha);
           const cached = !p.ci_status && p.head_sha && getCachedPrChecks(key);
           if (!cached) noteChecksAsked(key);
           const data = cached || await api.bg.get<PrChecksResp>(`/repos/${id}/prs/${p.number}/checks`, ticket.signal);
           state = data.ci.state;
-        } catch { if (quiet) return; /* else show unavailable count and Retry below */ }
+          recount = noteChecksFailed(key, data.ci.failed);
+        } catch { if (quiet && p.ci_status) return; /* else show unavailable count and Retry below */ }
         // A newer list or detail read replaces the row object, invalidating
         // the probe even when the PR number didn't change.
-        if (ticket.current && prs.includes(p) && p.ci_status !== state) prs = prs.map(row => row === p ? { ...p, ci_status: state } : row);
+        if (ticket.current && prs.includes(p) && (p.ci_status !== state || recount)) prs = prs.map(row => row === p ? { ...p, ci_status: state } : row);
       });
     } finally {
       if (ticket.current) ciBusy = false;
     }
   }
   const needs = (p: PrSummary): boolean => needsYou(p, isMine(p, myHandles));
-  const groups: PrGroup[] = $derived(groupPrs(sortPrs(visible, prefs.sort, sizeOf), needs));
+  // The wide table keeps the chosen order; the pane and a phone lead with "Needs you".
+  const groups: PrGroup[] = $derived(groupPrs(sortPrs(visible, prefs.sort, sizeOf), table === 'wide' ? () => false : needs));
   const flat = $derived(groups.flatMap((g) => g.items));
+  // The table's Checks column: open rows on screen ask for theirs, a few at a time.
+  const checksQueue = new PrChecksQueue(() => prs, askedAt, (batch) => loadCi(batch, true));
+  $effect(() => () => checksQueue.dispose());
+  $effect(() => {
+    void prs;
+    if (table && !ciBusy) untrack(() => void checksQueue.kick());
+  });
+  const watchRow = (pr: PrSummary) => (el: Element): (() => void) => {
+    const offs = [checksQueue.observe(pr.number)(el), stats?.observe(pr)(el)];
+    return () => offs.forEach((off) => off?.());
+  };
   let firstFor = '';
   $effect(() => {
     if (!onfirst || flat.length === 0 || firstFor === repoId) return;
@@ -435,12 +438,27 @@
     if (!loading && !refreshing && !refreshError && !hasMore && !error && prs.length === 0 && effState === 'all' && !review) untrack(() => onempty?.());
   });
 
+  // The page's "Pull requests 4": only a complete open list says how many.
+  $effect(() => {
+    if (loading || error || hasMore || listTok !== 'open') return;
+    const id = repoId, n = prs.length;
+    untrack(() => prWorkspace.setOpenCount(id, n));
+  });
+  const hasHandles = $derived(myHandles.size > 0 || prs.some((p) => p.is_mine));
+  /** Counts on the quick filters, from the rows loaded so far (0 = not shown). */
+  const quickCounts = $derived({
+    review: review ? prs.length : effState === 'open' ? prs.filter((p) => p.asks_me).length : 0,
+    failing: prs.filter((p) => ciOf(p) === 'failing').length,
+  });
+
   // ── Menus ───────────────────────────────────────────────────────────────
   const paneMenu = (): MenuItem[] => [
     { label: `Sort: ${SORT_LABEL[prefs.sort]}`, icon: 'swap', children: sortItems(prefs, anyStats, setPrefs) },
     { label: 'Refresh', icon: 'refresh', hint: lastUpdated ? `updated ${rel(lastUpdated)}` : undefined, disabled: refreshing, action: () => void refresh(true) },
     ...gitPhoneMenu.items(),
   ];
+
+  const toolbarMenu = (e: MouseEvent): void => ctxMenu.showAt(e.currentTarget as HTMLElement, paneMenu(), { align: 'end' });
 
   function filterMenu(e: MouseEvent): void {
     const trigger = e.currentTarget as HTMLElement;
@@ -453,7 +471,7 @@
         align: 'end',
       });
     ctxMenu.show(e, filterItems({ ...prefs, review, state: review ? 'open' : effState }, {
-      hasHandles: myHandles.size > 0 || prs.some((p) => p.is_mine), authors, pickAuthor,
+      hasHandles, authors, pickAuthor,
       stateLocked: parsed.state !== null, reviewLocked: !!parsed.state && parsed.state !== 'open',
     }, setPrefs));
   }
@@ -466,8 +484,8 @@
     untrack(() => selection.prune((id) => visibleSet.has(id)));
   });
 
-  function open(pr: PrSummary, background: boolean): void {
-    if (onopen) onopen(pr, { background });
+  function open(pr: PrSummary, background: boolean, ask?: PrRowAction): void {
+    if (onopen) onopen(pr, { background, ask });
     else router.go(`git/${repoId}/pr/${pr.number}`);
   }
 
@@ -529,7 +547,13 @@
     action={{ label: selection.size ? `Open ${selection.size} together` : 'Open together', onclick: openSelected }} />
 {/snippet}
 
+{#snippet quickFilters()}
+  <PrQuickFilters {prefs} state={parsed.state} {setPrefs} mine={hasHandles || prefs.mine} counts={quickCounts} segmented={table === 'wide'} />
+{/snippet}
+
 <ListPane
+  head={table !== 'wide'}
+  filterRow={table === 'wide' ? undefined : quickFilters}
   count={loading || error ? null : visible.length}
   primary={{ icon: 'plus', label: 'New pull request', onclick: () => (createOpen = true) }}
   menu={paneMenu}
@@ -541,7 +565,7 @@
   testid="pr-list"
 >
   {#snippet searchRow()}
-    <div class="pr-search-row">
+    <div class="pr-search-row" class:wide={table === 'wide'}>
       <div class="side-search pr-search-field">
       <Icon name="search" size={14} />
       <input
@@ -550,7 +574,7 @@
         class="pr-search"
         type="search"
         bind:value={query}
-        placeholder="Search or label:bug"
+        placeholder="Find a pull request"
         aria-label="Filter pull requests"
         title="Text, #number, author:, label:, base:, head:, is:open|merged|declined|draft|mine, ci:failing"
         onkeydown={(e) => {
@@ -576,11 +600,13 @@
         <Icon name="filter" size={14} />
         {#if activeFilterCount > 0}<span class="pr-badge">{activeFilterCount}</span>{/if}
       </button>
+      {#if table === 'wide'}
+        {@render quickFilters()}
+        <span class="grow"></span>
+        <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="Pull requests actions" title="More" data-testid="pr-list-more" onclick={toolbarMenu}><Icon name="more" size={16} /></button>
+        <button type="button" class="btn" onclick={() => (createOpen = true)}><Icon name="plus" size={14} /> New pull request</button>
+      {/if}
     </div>
-  {/snippet}
-
-  {#snippet filterRow()}
-    <PrQuickFilters {prefs} state={parsed.state} {setPrefs} />
   {/snippet}
 
   <!-- Always mounted: a status region inserted with its text is usually silent. -->
@@ -616,7 +642,7 @@
       <button class="btn small ghost" onclick={showAll}>Show every state</button>
     </div>
   {:else}
-    <div class="pr-rows" role="list" aria-label="Pull requests" {@attach bgOpenKey}>
+    <div class="pr-rows" role={table ? undefined : 'list'} aria-label={table ? undefined : 'Pull requests'} {@attach bgOpenKey}>
       {#snippet rows(items: PrSummary[], strong: boolean)}
         {#each items as pr (pr.number)}
           <PrListRow
@@ -634,7 +660,12 @@
         {/each}
       {/snippet}
       <!-- Headings only when something needs you: "Needs you", then the rest. -->
-      {#each groups as g (g.id)}
+      {#if table && visible.length > 0}
+        <PrTable {groups} stack={table === 'stack'} {activeNumber} openNumbers={openSet} selecting={selection.active} selected={(pr) => selection.has(String(pr.number))}
+          mine={(pr) => isMine(pr, myHandles)} stat={(pr) => stats?.get(pr) ?? null} failed={(pr) => checksFailed(prChecksKey(repoId, pr.number, pr.head_sha))}
+          observe={watchRow} ontoggle={toggleSelect} onrowclick={onRowClick} onopen={open} />
+      {/if}
+      {#each table ? [] : groups as g (g.id)}
         {#if g.id === 'all'}
           {@render rows(g.items, false)}
         {:else}
@@ -689,6 +720,8 @@
   .pr-search-field {
     flex: 1;
   }
+  .pr-search-row.wide { flex-wrap: wrap; gap: 8px; }
+  .wide .pr-search-field { flex: 0 1 300px; }
   .pr-filters {
     position: relative;
     flex: none;

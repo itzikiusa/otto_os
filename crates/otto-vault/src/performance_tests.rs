@@ -26,10 +26,15 @@ async fn backlinks_are_paged_with_a_total_and_a_hard_maximum() {
         )
         .unwrap();
     }
+    std::fs::write(dir.path().join("b.md"), "# B\nSee [[source-200]]").unwrap();
     e.scan(id).await.unwrap();
     // The default page is bounded, whatever the note's fan-in.
     let first = e.backlinks("ws", id, "b.md").await.unwrap();
     assert_eq!(first.len(), 100);
+    assert_eq!(
+        first[0].path, "source-200.md",
+        "the note b links back to is on the first page"
+    );
     assert!(first.iter().all(|row| !row.context.is_empty()));
     assert_eq!(
         e.backlink_ctx.lock().unwrap().len(),

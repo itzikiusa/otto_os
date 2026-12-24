@@ -11,6 +11,7 @@
 
 import { flowNoticeText } from '../../../lib/flowWords.ts';
 import { safeJsonParseObject } from '../../../lib/safeJson.ts';
+import { durationText } from '../../../lib/durationText.ts';
 import type {
   ApprovalDecision,
   ApprovalOption,
@@ -759,15 +760,8 @@ const fmtLocalDate = (d: Date): string => `${d.getFullYear()}-${pad2(d.getMonth(
 const fmtLocalClockSec = (d: Date): string => `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 const fmtLocalDateTime = (d: Date): string => `${fmtLocalDate(d)} ${fmtLocalClockSec(d)}`;
 
-/** "820ms", "14s", "2m 14s", "1h 3m". */
-export function formatDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return '';
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
-}
+/** "820 ms", "14 s", "2 min 14 s", "1 h 3 min". */
+export const formatDuration = durationText;
 
 /** Local short `HH:mm` clock for message rows, or `""` when invalid/absent. */
 export function formatMessageClock(iso: string | null | undefined): string {

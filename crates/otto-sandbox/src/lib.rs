@@ -60,6 +60,21 @@ pub struct SandboxPolicy {
     pub trailing_rules: Vec<String>,
 }
 
+/// What a script and its compiler may use ([`SandboxPolicy::for_script`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptAccess<'a> {
+    /// Folders to read and to run programs from.
+    pub tool: &'a [PathBuf],
+    /// Folders to read.
+    pub read: &'a [PathBuf],
+    /// Folders to read and write; nothing in them can be run.
+    pub write: &'a [PathBuf],
+    /// May start other programs: `tool`, `/bin` and `/usr/bin`.
+    pub fork: bool,
+    /// Names that tell this process and everything it started from others.
+    pub marks: &'a [String],
+}
+
 /// Mach services an agent CLI (claude / codex / agy under node or a native
 /// binary) and its usual toolchain (git, gh, curl, python, npm) need. Chosen
 /// from the services Codex's and Anthropic's Seatbelt profiles allow, then
@@ -941,6 +956,92 @@ impl SandboxPolicy {
                 "com.apple.SystemConfiguration.DNSConfiguration".into(),
             ]),
             trailing_rules: rules,
+        }
+    }
+
+    /// A script a person wrote or imported (the API client's Python, shell, Go,
+    /// Java and Rust scripts) and its compiler: it runs `access.tool`, reads
+    /// that and `access.read`, writes `access.write`, and that is all. No
+    /// network, no home folder (not even whether a file exists there), no
+    /// service of the system. It can't touch other processes, but macOS has no
+    /// rule that hides what they were started with (their arguments, never
+    /// their environment).
+    pub fn for_script(access: &ScriptAccess<'_>) -> Self {
+        let canon = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            paths.iter().map(|p| canonicalize_lenient(p)).collect()
+        };
+        let (tool, read) = (canon(access.tool), canon(access.read));
+        let writable_roots = canon(access.write);
+        let list = |kind: &str, paths: &[&Path]| -> String {
+            let filters: Vec<String> = paths.iter().map(|p| filter(kind, p)).collect();
+            filters.join(" ")
+        };
+
+        let mut trailing_rules = scan_system_rules().to_vec();
+        trailing_rules.push(
+            // /dev/fd: the open files of the process itself.
+            "(allow file-read-data file-write-data (subpath \"/dev/fd\")) \
+             (deny ipc-posix-shm) (deny system-socket) (deny file-ioctl)"
+                .into(),
+        );
+        let mut hidden: Vec<PathBuf> = ["/Users", "/Volumes", "/private/var/folders"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            hidden.push(canonicalize_lenient(Path::new(&home)));
+        }
+        let hidden: Vec<&Path> = hidden.iter().map(PathBuf::as_path).collect();
+        trailing_rules.push(format!(
+            "(deny file-read-metadata {})",
+            list("subpath", &hidden)
+        ));
+        let open: Vec<&Path> = tool
+            .iter()
+            .chain(&read)
+            .chain(&writable_roots)
+            .map(PathBuf::as_path)
+            .collect();
+        // Programs resolve their own path one folder at a time.
+        let above: std::collections::BTreeSet<&Path> =
+            open.iter().flat_map(|p| p.ancestors().skip(1)).collect();
+        let above: Vec<&Path> = above.into_iter().collect();
+        trailing_rules.push(format!(
+            "(allow file-read-metadata {})",
+            list("literal", &above)
+        ));
+        // Named one by one: a rule for all of file-read* does not undo the
+        // refusal of file-read-metadata above.
+        trailing_rules.push(format!(
+            "(allow file-read-metadata file-read-data file-read-xattr {})",
+            list("subpath", &open)
+        ));
+
+        trailing_rules.push("(deny process-exec)".into());
+        let mut programs: Vec<&Path> = tool.iter().map(PathBuf::as_path).collect();
+        if access.fork {
+            programs.extend([Path::new("/bin"), Path::new("/usr/bin")]);
+            // openssl of macOS does not start without its settings.
+            trailing_rules
+                .push("(allow file-read-data (literal \"/private/etc/ssl/openssl.cnf\"))".into());
+            trailing_rules.push("(allow signal (target children))".into());
+        } else {
+            trailing_rules.push("(deny process-fork)".into());
+        }
+        trailing_rules.push(format!(
+            "(allow process-exec {})",
+            list("subpath", &programs)
+        ));
+        trailing_rules.push(agent_deny_exec_rule().into());
+
+        Self {
+            writable_roots,
+            deny_read: Vec::new(),
+            network: NetworkPolicy::None,
+            // Not services: nobody answers to these names. A process that may
+            // look one up runs under this profile, whoever its parent is now.
+            mach_services: Some(access.marks.to_vec()),
+            trailing_rules,
         }
     }
 

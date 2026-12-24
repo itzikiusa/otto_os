@@ -1,0 +1,50 @@
+{
+ "GET /api/v1/boats/": {
+  "query": {
+   "limit": 1,
+   "tag": "red"
+  }
+ },
+ "POST /api/v1/boats/": {
+  "json": {
+   "name": "Tern",
+   "length": 3.5
+  }
+ },
+ "PATCH /api/v1/boats/{id}": {
+  "json": {
+   "name": "Tern"
+  }
+ },
+ "PUT /api/v1/boats/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "POST /api/v1/boats/{id}/bookings": {
+  "json": {
+   "guest": "Kim"
+  }
+ },
+ "POST /api/v1/boats/{id}/waiting-list": {
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "GET /api/v1/boats/{id}/crew/": {
+  "query": {
+   "role": "cook"
+  }
+ },
+ "GET /admin/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ }
+}

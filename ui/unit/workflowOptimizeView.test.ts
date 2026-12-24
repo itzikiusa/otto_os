@@ -23,15 +23,15 @@ test('the first selection is the server\'s; the lens hold starts unticked; Apply
 });
 
 test('saving and estimate words', () => {
-  assert.equal(savingText(282_000), '−4.7m');
-  assert.equal(savingText(40_000), '−40s');
+  assert.equal(savingText(282_000), '−4.7 min');
+  assert.equal(savingText(40_000), '−40 s');
   assert.equal(savingText(undefined), '');
   const few = estimateLines({ runs: 2 });
   assert.equal(few.none, 'Not enough runs yet to estimate time (2 so far). The changes below are still checked.');
   assert.equal(few.typical, undefined);
   const e = estimateLines({ runs: 25, typical_before_ms: 17 * 60_000, typical_after_ms: 12 * 60_000, slow_before_ms: 29 * 60_000, slow_after_ms: 24 * 60_000 });
-  assert.equal(e.typical, 'about 17m → 12m (typical)');
-  assert.equal(e.slow, 'slow runs 29m → 24m');
+  assert.equal(e.typical, 'about 17 min → 12 min (typical)');
+  assert.equal(e.slow, 'slow runs 29 min → 24 min');
   assert.equal(e.basis, 'from 25 runs');
 });
 
@@ -46,7 +46,7 @@ test('a slower "after" is never the expected result, a saving under a second is 
 
   assert.equal(savingText(400), '');
   assert.equal(savingText(999), '');
-  assert.equal(savingText(1000), '−1s');
+  assert.equal(savingText(1000), '−1 s');
   assert.equal(savingText(0), '');
 
   assert.equal(listingRemovedText(['step3-gather-context.md', 'step4-run-the-pr-gates.md']), 'No longer listed: step3-gather-context.md, step4-run-the-pr-gates.md');

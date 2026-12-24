@@ -10,8 +10,9 @@
   /** The API client's home workspace: stable across workspace switches. */
   const homeWs = $derived(apiClient.wsId());
   import { plural } from '../../lib/plural';
+  import { repoLinks } from './repo/repoLinks.svelte';
 
-  type Mode = 'curl' | 'file' | 'postman';
+  type Mode = 'curl' | 'file' | 'postman' | 'repo';
   interface Props {
     initial?: Mode;
     onclose: () => void;
@@ -28,6 +29,7 @@
     { id: 'curl', label: 'curl command' },
     { id: 'file', label: 'File' },
     { id: 'postman', label: 'Postman account' },
+    { id: 'repo', label: 'Repository' },
   ];
 
   let curl = $state('');
@@ -93,6 +95,12 @@
       <input bind:this={fileInput} type="file" accept=".json,.har,.yaml,.yml" hidden disabled={!canEdit} onchange={(e) => void importFile(e.currentTarget as HTMLInputElement)} />
       <button type="button" class="btn pick" disabled={!canEdit} onclick={() => fileInput?.click()}>
         <Icon name="file" size={13} />Choose file…
+      </button>
+      {#if !canEdit}<p class="hint">You have viewer access, so you can’t add collections.</p>{/if}
+    {:else if mode === 'repo'}
+      <p class="lead">Read the code of a repository and get a collection with its folders, parameters, logins and example bodies, plus the full OpenAPI document. No request is sent.</p>
+      <button type="button" class="btn pick" disabled={!canEdit} onclick={() => { onclose(); repoLinks.open(); }}>
+        <Icon name="branch" size={13} />Choose a repository…
       </button>
       {#if !canEdit}<p class="hint">You have viewer access, so you can’t add collections.</p>{/if}
     {:else}

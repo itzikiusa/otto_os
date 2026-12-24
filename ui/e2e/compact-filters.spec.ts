@@ -31,7 +31,18 @@ test('Git Focus and Workflow filters keep their labels inside their touch target
 
   await page.goto('/#/workflows/runs');
   await expectTouchLabels(page.getByRole('tablist', { name: 'Workflows view' }).getByRole('tab'), 2);
-  await expectTouchLabels(page.getByRole('group', { name: 'Filter by run status' }).getByRole('button'), 5);
+  // The statuses are in the one filter menu; the picked one is a removable chip.
+  const filter = page.getByTestId('wf-runs-filter');
+  const box = (await filter.boundingBox())!;
+  expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
+  // iOS zooms into a field whose text is under 16px.
+  const search = page.getByTestId('wf-runs-search');
+  await expect(search).toHaveCSS('font-size', '16px');
+  expect((await search.locator('xpath=..').boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await filter.tap();
+  await expectTouchLabels(page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: /^(Any status|Failed|Running|Finished|Canceled)$/ }), 5);
+  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Failed', exact: true }).tap();
+  await expectTouchLabels(page.getByTestId('wf-runs-filter-status'), 1);
   await expectNoHorizontalOverflow(page);
 });
 

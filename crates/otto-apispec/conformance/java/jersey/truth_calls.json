@@ -1,0 +1,53 @@
+{
+ "GET /reef/corals": {
+  "query": {
+   "species": "x",
+   "limit": 3
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /reef/corals": {
+  "json": {
+   "id": 1,
+   "species": "x",
+   "depth": 1.5,
+   "sightings": [
+    {
+     "diver": "A",
+     "count": 1
+    }
+   ]
+  }
+ },
+ "PUT /reef/corals/{id}": {
+  "json": {
+   "id": 1,
+   "species": "x",
+   "depth": 1.5,
+   "sightings": [
+    {
+     "diver": "A",
+     "count": 1
+    }
+   ]
+  }
+ },
+ "PATCH /reef/corals/{id}/depth": {
+  "form": {
+   "depth": 2.5
+  }
+ },
+ "POST /reef/corals/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "n"
+  }
+ }
+}

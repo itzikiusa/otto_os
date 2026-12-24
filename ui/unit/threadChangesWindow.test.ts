@@ -1,10 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { windowHunks } from '../src/modules/threads/changesHelpers.ts';
+import { kindLabel, kindLetter, windowHunks } from '../src/modules/threads/changesHelpers.ts';
 import type { DiffLine, Hunk } from '../src/lib/api/types';
 
 const line = (origin: DiffLine['origin'], n: number): DiffLine => ({ origin, content: 'l' + n, old_line: n, new_line: n }) as DiffLine;
 const hunk = (n: number): Hunk => ({ header: '@@', lines: Array.from({ length: n }, (_, i) => line(i % 3 === 0 ? 'del' : i % 3 === 1 ? 'add' : 'context', i)) });
+
+test('a new file reads A whether or not git knows it yet, and the word tells the two apart', () => {
+  assert.deepEqual(['added', 'untracked', 'modified', 'deleted', 'renamed', 'conflicted'].map(kindLetter), ['A', 'A', 'M', 'D', 'R', '!']);
+  assert.deepEqual([kindLabel('added'), kindLabel('untracked')], ['Added', 'Untracked']);
+});
 
 test('windowHunks renders a bounded prefix of a long diff and counts the rest', () => {
   const hunks = [hunk(600), hunk(600), hunk(600)];

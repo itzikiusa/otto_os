@@ -551,15 +551,16 @@
     {/if}
   {/if}
   <div class="ide-workbench-shell" class:is-hidden={showingSecurity} aria-hidden={showingSecurity || undefined}>
-  <!-- One toolbar row (G13). A phone: the explorer is the page (its views are
-       the header) and a file is pushed with "‹ Files"; a phone on its side
-       keeps the open files inline in the row. Wide, the optional project tabs
-       (Settings › Appearance) take the tabs slot. -->
+  <!-- One toolbar row (G13), led by the project (the page name is for assistive tech). A phone: the
+       explorer is the page and a file is pushed with "‹ Files"; on its side it keeps the open files
+       in the row. Wide, the optional project tabs (Settings › Appearance) take the tabs slot. -->
   {#snippet phoneFiles()}<LazyMount lazy={IdePhoneTabRowLazy} what="file switcher" quiet props={{ inHeader: true }} />{/snippet}
   {#snippet projectTabs()}<IdeWorkspaceSwitcher mode="tabs" onpickfolder={(m) => (folderPickerMode = m)} />{/snippet}
   <!-- A phone: the project switcher is the Files list's footer (its name heads the tree). -->
   {#snippet projectFooter()}<IdeWorkspaceSwitcher onpickfolder={(m) => (folderPickerMode = m)} />{/snippet}
+  {#snippet pageName()}<span class="ide-page-name">IDE</span>{/snippet}
   <PageHeader
+    class={stack ? '' : 'ide-head'} titleContent={stack || ide.collabIsGuest ? undefined : pageName}
     title={stack ? (ide.activePath && pane === 'editor' ? ideBasename(ide.activePath) : 'IDE') : 'IDE'}
     tabs={stack ? (ide.hasTarget && phone.fileRowInHeader && pane === 'editor' ? phoneFiles : undefined) : projectTabsOn ? projectTabs : undefined}
   >
@@ -576,11 +577,10 @@
         onShowPane={showPane}
         onOpenScratches={() => void openScratches()}
         {onOpenSecurity}
-        onToggleAgentDock={toggleAgentDock}
+        onToggleAgentDock={toggleAgentDock} compactSearch={projectTabsOn}
       />{/if}
     {/snippet}
   </PageHeader>
-
 
   {#if ide.collabRoom}
     <div class="ide-collab-banner" role="region" aria-label="Live collaboration session">
@@ -670,7 +670,6 @@
         <div class="ide-center-col" class:tools-only={stack && pane === 'tools'}>
           <LazyMount lazy={IdeEditorAreaLazy} what="editor" variant="panel" />
           <LazyMount lazy={IdeBottomDockLazy} what="bottom tool dock" quiet props={{ stack, stackShowing: stack && pane === 'tools' }} />
-          {#if !stack}<LazyMount lazy={IdeStatusStripLazy} what="status bar" quiet />{/if}
         </div>
         {#snippet detail()}
           {#if ide.buildToolOpen && !ide.collabIsGuest}
@@ -681,6 +680,7 @@
           {/if}
         {/snippet}
       </ListDetail>
+      {#if !stack}<LazyMount lazy={IdeStatusStripLazy} what="tool panels row" quiet />{/if}
     {/if}
   </PageBody>
   </div>
@@ -785,6 +785,7 @@
   .collab-count { color: var(--text-dim); }
   .collab-peers { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
   .collab-actions { display: flex; align-items: center; gap: 4px; margin-inline-start: auto; }
+  .ide-page-name { display: inline-block; inline-size: 1px; overflow: hidden; opacity: 0; }
   .ide-center-col { flex: 1; min-inline-size: 0; min-block-size: 0; display: flex; flex-direction: column; }
   /* A phone's Tools: the dock fills the content (the editor stays mounted). */
   .ide-center-col.tools-only :global(.ide-editor-area) { display: none; }

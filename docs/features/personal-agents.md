@@ -9,35 +9,44 @@ delivery, chat-anytime, and fully user-visible inter-agent rooms.
 
 ## 0. The home — one conversation per agent
 
-`#/personal-agents` opens the **main agent's conversation** in the Focus layout
-(`PersonalAgentsPage.svelte`). An explicit agent link selects that agent instead.
+`#/personal-agents` shows your agents, the **main agent's conversation**, and a
+panel about that agent (`PersonalAgentsPage.svelte`). An explicit agent link
+selects that agent instead. The header's tabs are **Agents**, **Schedule** (agent
+routines and scheduled tasks together, [Scheduled Tasks](./scheduled-tasks.md))
+and **Channels**.
 
-- **Agent switcher** — click the agent's name in the single toolbar to switch.
-  The main agent comes first; live working, approval and paused states appear
-  beside agent names. **New agent…** starts with name and purpose; tone, avatar
-  and templates are optional details. Scheduled tasks and Agent channels stay
-  available in the toolbar's **More** menu.
+- **Agent list** — the main agent comes first. Each row says what the agent is
+  doing now: *Ready*, *Working: Morning brief*, *Needs you* or *Paused*
+  (with what it still works on). A long task takes a second line. A
+  right-click, or the row's ⋯, has the agent's actions. **New agent** starts with
+  name and purpose; tone, avatar and templates are optional details. On a phone
+  the list is the page until you pick an agent.
 - **Conversation** (`AgentConversation.svelte`) — one continuous chat per agent.
   Before the first message, an intro and ready composer explain how to start.
   The latest completed result appears here when available, with its author,
-  time and report link. Suggested prompts only fill the composer; Send starts the work. Live hand-offs
-  show who is working and link to their thread. A paused agent explains that
+  time and report link. Suggested prompts (behind **Suggestions** beside Send once there is work to
+  show) only fill the composer; Send starts the work. Live hand-offs
+  link to their thread and say what is being done and for how long (*Reading the
+  build log, 2 min*; *Working, 2 min* until the page has seen a step). A paused agent explains that
   routines will not run and offers Resume; chat remains available.
-- **Routines** — a labelled toolbar button opens a shared sheet containing the
+- **The panel** (⌥⌘B, or **Agent panel** in the page's ⋯) sits beside the chat with four
+  tabs: Routines, Runs, Memory and Setup. It stays as you left it; on a phone it
+  opens as a sheet.
+- **Routines** — the
   existing routines, their next run and timezone, pause/edit/run controls, live
-  work, and pending instruction proposals. Add routine keeps the current
+  work the conversation does not show, and pending instruction proposals. Add routine keeps the current
   permission and delivery review. Saving follows the existing routine form's
-  resume semantics; opening the sheet never resumes an agent.
-- **History** — a labelled toolbar button opens the complete run history, with
-  results, reports, failures, Stop and retry/run actions. It remains one click
-  away even while the routines sheet is closed.
-- **Settings** — the gear opens settings over the conversation. About, Runs and
-  Memory retain personality, provider/model, working folder, delivery, autonomy,
-  owner restrictions, memory and background documents. Existing deep links
-  (`#/personal-agents/<id>/<tab>`) open the matching sheet; routines/schedules
-  open Routines, runs/history/activity open History, and other settings aliases
-  keep their existing section mapping. Escape closes a sheet and returns focus;
-  opening or closing it preserves the conversation and unsent chat draft.
+  resume semantics; opening the panel never resumes an agent.
+- **Runs** — the complete run history, with
+  results, reports, failures, Stop and retry/run actions.
+- **Memory** and **Setup** — memory and background documents; personality,
+  provider/model, working folder, delivery, autonomy and owner restrictions.
+  Routines, History and Settings are also in the header's ⋯, and *Customize view*
+  pins the first two. Existing deep links
+  (`#/personal-agents/<id>/<tab>`) open the matching tab: routines/schedules
+  open Routines, runs/history/activity open Runs, and other settings aliases
+  keep their existing section mapping. Opening, closing or changing the panel
+  preserves the conversation and unsent chat draft.
 
 Avatars are in-repo character art (`ui/src/lib/assets/agents`, one per
 personality; stored as `avatar: "char:<id>"`; a glyph or initials still work)
@@ -214,7 +223,7 @@ me in my Slack workspace, then run it":
   `otto.list_personal_agents`, `otto.get_personal_agent` (config, schedules,
   autonomy incl. `slack_as_me_teams`, latest runs),
   `otto.list_personal_agent_runs`, `otto.get_personal_agent_report`;
-- writes (off by default — MCP → Otto server → **Agent admin** → All):
+- writes (off by default — MCP → Access → **Agent admin** → Turn on all):
   `otto.create_personal_agent` (from a `template`, with `schedules`,
   `timezone`, `primary` in ONE call), `update_personal_agent` (`enabled`
   pauses / resumes), `delete_personal_agent`, `add_` / `update_` /
@@ -370,7 +379,7 @@ passes through this gate).
 
 **Activity tab**: *Now* (the running run, its mode, read-only lock, session
 state, **Watch session**), *Waiting for you* (approvals the agent's calls filed,
-with Sensitive / Agent-rule labels and a link to MCP → Activity), and a
+with Sensitive / Agent-rule labels and a link to MCP → Requests), and a
 timeline merging its tool calls (called / blocked / needs approval) with its
 runs. Live over the `personal_agent_activity` WS event; each event fetches only
 the entries after the tab's cursor (`?after_seq=`), run history is re-read only
@@ -443,10 +452,9 @@ skill-eval settings.
 
 ## 7. UI
 
-Sidebar → **Personal Agents**: the home (§0) → *All settings* opens the agent
-page tabs **Overview / Activity / Autonomy / Schedules / Runs / Chat /
-Memory / Context**, plus a module-level **Rooms** view (live feed, membership
-editor, user post box).
+Sidebar → **Personal Agents**: the home (§0), whose panel has the tabs
+**Routines / Runs / Memory / Setup**, plus the **Channels** tab (live feed,
+membership editor, user post box).
 
 **In Threads** an agent's threads are grouped under the agent's **name** (from
 the thread meta `personal_agent_name`, or the daemon-given "Chat: X" / "Agent:

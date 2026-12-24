@@ -40,10 +40,12 @@ import { ApiStorageGauge } from './apiClient/storage.svelte';
 import { ApiCollectionsSync, type PostmanSyncSummary } from './apiClient/collectionsSync';
 import { importCurl, toCurl } from './apiClient/curl';
 import { ApiHome } from './apiClient/home.svelte';
+import { savedAccess } from './apiClient/savedAccess.svelte';
+import type { WholeRequest } from '../api/savedParts';
 import { countOr0, RELOAD_FRESH_MS, summaryItems, type ApiCookie, type ApiDraft, type TabResponse } from './apiClient/model';
 
 export type { PostmanSyncSummary } from './apiClient/collectionsSync';
-export { confirmNewHost, defaultSettings, draftSecrets, draftToExtras, extrasToDraft, historyResponse, HTTP_METHODS, MAX_TAB_RESPONSES, requestItem } from './apiClient/model';
+export { confirmNewHost, defaultSettings, draftSecrets, draftToExtras, extrasToDraft, historyResponse, HTTP_METHODS, MAX_TAB_RESPONSES, requestItem, withMessage } from './apiClient/model';
 export type { ApiCookie, ApiDraft, ApiRequestKind, ApiSettings, NewHostContext, TabResponse } from './apiClient/model';
 
 export class ApiClientStore {
@@ -460,6 +462,9 @@ export class ApiClientStore {
 
   /** A row changed in ANY workspace (the lists hold them all). */
   noteClientChanged(ev: { workspace_id: Id; kind: string; id: Id | null; deleted: boolean }): void {
+    // Saved parts are listed across workspaces, with how many requests use them.
+    if (ev.kind === 'saved_part' || ev.kind === 'request') savedAccess.changed();
+    if (ev.kind === 'saved_part') return;
     const wid = this.wsId();
     if (ev.kind === 'request' && ev.id) this.saves.noteHeard(ev.id);
     if (!wid || this.loadedAt?.wid !== wid) {
@@ -667,8 +672,9 @@ export class ApiClientStore {
   removeRuntimeVar(key: string): void { this.exec.removeRuntimeVar(key); }
   replayIssue(draft: ApiDraft = this.draft): string | null { return this.exec.replayIssue(draft); }
   openHistorySavedRequest(): Promise<void> { return this.exec.openHistorySavedRequest(); }
-  execute(draft: ApiDraft = this.draft): Promise<ApiResponse | null> { return this.exec.execute(draft); }
+  execute(draft: ApiDraft = this.draft, whole?: WholeRequest | null): Promise<ApiResponse | null> { return this.exec.execute(draft, whole); }
   executeGrpc(draft: ApiDraft = this.draft): Promise<ApiResponse | null> { return this.exec.executeGrpc(draft); }
+  executeMessage(draft: ApiDraft = this.draft): Promise<ApiResponse | null> { return this.exec.executeMessage(draft); }
   /** Introspected GraphQL schema (types + fields), or null. */
   get graphqlSchema(): { name: string; kind: string; fields: string[] }[] | null { return this.exec.graphqlSchema; }
   get graphqlIntrospecting(): boolean { return this.exec.graphqlIntrospecting; }

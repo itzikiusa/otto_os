@@ -67,7 +67,7 @@ test('four sentences, one link each, in words', () => {
     'Every call that can change things asks a person first.',
     '2 calls denied in the last 7 days.',
   ]);
-  assert.deepEqual(s.map((x) => x.to), ['mcp/servers', 'mcp/otto', 'mcp/otto', 'mcp/activity']);
+  assert.deepEqual(s.map((x) => x.to), ['mcp/servers', 'mcp/access', 'mcp/access', 'mcp/audit']);
 });
 
 test('what is still loading is left out; rules and an approvals-off switch read plainly', () => {

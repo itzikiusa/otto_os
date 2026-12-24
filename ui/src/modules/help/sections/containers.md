@@ -12,7 +12,7 @@ For pods in a cluster, open [Kubernetes](#/walkthroughs/kubernetes).
 
 ## Getting started
 
-1. In the sidebar, open **Containers**. Look under **More** if needed. Check the active context under the title. A context selects the container engine Otto reads and controls.
+1. In the sidebar, open **Containers** under **Infrastructure**. Look under **More** there if needed. Check the active context under the title. A context selects the container engine Otto reads and controls.
 2. Choose **Containers**. Filter by name, image or port. Select **Running** or **Stopped** to narrow the list.
 3. Pick a container. **Overview** shows its configuration. **Logs** shows its output. **Stats** shows resource use. On a phone, go back to **Containers** to return to the list.
 

@@ -12,17 +12,18 @@ page.
 
 ## What changed in this release
 
-- **The sidebar is an inbox.** One list across projects, worded rows
-  (Approval · Question · Failed · Done · Working 18s), Working and History
-  folds, Undo instead of confirm. Any pending request — a provider's, an MCP
-  server's or a subagent's — lifts the thread out of Working.
+- **One list, the same as Agents.** Threads sit under their workspace, newest
+  first, and keep their place while agents start, stop or ask; the status
+  line changes (Needs you · Working · Failed · Done · Idle). Counts
+  above the list filter it. Undo instead of confirm.
 - **One vocabulary.** Subagents (threads a thread started) are Working · Needs
   you · Done · Failed · Stopped; compared models are "N compared"; every
   approval is **Allow once · Always allow · Deny · Always deny**; **Move to
   History** (was Settle), **Changes** (was Diff), **Reopen** a closed thread
   vs **Revive** a stopped agent.
-- **Thread details card** with one git action for the checkout's state (it
-  hides when there is nothing to do), the changes count and the subagents.
+- **One side panel**: Changes, Files, Browser and More, with the folder,
+  context and subagents at its foot. The git action for the checkout's state
+  is in the header.
 - **Composer**: one primary button (Send · Stop · Queue · Steer), **Delegate
   to…**, the agent's own slash commands, ↑ prompt history, drop files,
   recoverable drafts, **Continue with another provider**.
@@ -35,9 +36,14 @@ page.
 
 ## Inbox
 
-- One search row with **filter by project** (several at once; a "Showing …
-  · Clear" line appears while a filter is on), **Add project** (a folder that
-  shows in the rail before its first thread) and **New thread**.
+- The list starts with one row: search, the **filter menu** and **New
+  thread**. The menu filters by project (several at once; a "Showing … ·
+  Clear" line appears while a filter is on) and ends with the list's own
+  actions: **Select threads**, **Add project…** (a folder that shows in the
+  list before its first thread), **Pull requests**, **Threads settings…**,
+  **Usage…**, expand / collapse all subagents, **Refresh threads and git
+  status** and **Hide Threads** (`⌘B`). A phone has them in the page
+  header's ⋯.
 - When projects share a folder name, the filter and grouped inbox show
   enough of each path to distinguish them, such as `client/api` and
   `server/api`. Focus a row and press Home or End to jump to the first or
@@ -49,23 +55,31 @@ page.
   Enter opens one. Opening a closed conversation leaves its agent stopped.
   The search and your place on the page are remembered for this workspace
   while the window stays open.
-- **An inbox, not a status board** (`threadInbox.ts`). One list across
-  projects: threads that need you first (**Approval**, **Question**), then
-  **Failed**, then finished-unread (**Done**), then by the time the thread
-  last came back to you, newest first. Each row is one button with three
-  lines: the project's badge and name … the status word (else the
-  relative time); the title (bold while it needs you or is Done); the
-  branch (worktree icon in a worktree, the folder's name when no branch is
-  known) … the agent's glyph. Pin / Open beside / ⋯ appear on hover and
-  focus; on touch they are in the row's long-press menu.
-- **Words, not dots.** Approval · Question · Failed · Done · Working 18s.
-  Question vs Approval comes from the thread's pending requests (live
+- **Rows keep their place** (`threadInbox.ts`). Threads are grouped under
+  their workspace, newest started first, and an agent that starts, stops or
+  asks changes its icon and second line, never its position. Each row is one
+  button: the title (bold while it needs you or is Done), and under it the
+  status word with what it is about, or **Idle** with the time. The icon says
+  conversation or terminal, and is a bell while the thread waits for you.
+  Pin / Open beside / ⋯ appear on hover and focus; on touch they are in the
+  row's long-press menu. Press a workspace heading to fold it; the thread in
+  front of you stays visible.
+- **Counts above the list**: **N needs you** and **N working** show only
+  those threads, and pressing one again shows everything. Rows do not move.
+  A thread that waits for you is counted under **needs you**, not twice.
+- **Words, not dots.** Needs you · Working · Failed · Limited · Done · Idle.
+  After the word comes what it is about, when the agent told Otto: "Needs you:
+  wants to run npm run migrate", "Needs you: which queue library?", "Working:
+  editing files, 4 min", "Idle: finished 2 min ago". The branch follows when it
+  fits whole; the tooltip always has it. Agents and Home use the same sentence
+  (`ui/src/lib/sessionRow.ts` `sessionWants`).
+  What it asks for comes from the thread's pending requests (live
   `runtime_request.updated` events; after a reload, one compact read of
   the thread's newest turn — `threadInbox.svelte.ts`), as does the
-  working time. A terminal thread waiting on you reads Approval. Any
+  working time. Any
   pending request — a runtime approval, an MCP server's ask (`mcpAsks`), a
-  subagent's approval — makes the row Approval / Question and lifts it out
-  of Working, even while the provider still reports the turn as working
+  subagent's approval — makes the row say Needs you and counts it as
+  needing you, even while the provider still reports the turn as working
   (`inboxClass` with the live request count).
 - **Done** is "the last turn ended after you last had the thread in front
   of you", on every device: the thread's `meta.thread_seen_at` (written
@@ -89,10 +103,10 @@ page.
   they are two-line rows with Working · Needs you · Done · Failed ·
   Stopped (**Quiet** instead of Done for a terminal agent that can't report
   that it finished). The focused thread's family opens itself.
-- **Pinned** sits on top when there are pins; **Working N** (running
-  threads not waiting on you, open by default) and **History N** (moved to
-  History + closed, folded) sit below the list. The focused thread stays
-  visible inside a folded section.
+- **Pinned** sits on top when there are pins; **History N** (moved to
+  History + closed, folded) sits at the bottom. A thread you moved to History
+  stays there while it works. The focused thread stays visible inside a folded
+  section.
 - **Reading from History** leaves the result in History. A closed legacy
   thread opens its saved transcript read-only. Choose **Reopen thread**
   to resume the agent. Use **Move back to Active** for a live thread you
@@ -116,19 +130,18 @@ page.
   (`provider_session.updated` `thread` / `session_meta_updated`). A change
   shows at once; a refused write rolls back with the error toast. This
   browser's old local lists move onto the threads once. A shared / guest
-  link cannot change them. The inbox's recency is when a thread's last
-  turn ended, so a pin or a look never reorders it.
-- Footer: Settings, Git, a **usage meter** in the Usage slot — the focused
-  thread's agent's tightest plan window ("5h 62%" used; warning from 80 %,
+  link cannot change them. The list sorts by when a thread was
+  started, so a turn, a pin or a look never reorders it.
+- Footer: a **usage meter** — the focused thread's agent's tightest plan window ("5h 62%" used; warning from 80 %,
   danger from 95 %; every window and its reset in the tooltip; click opens
-  Usage) when Usage has fresh numbers for that agent (Codex, Claude, agy,
-  Grok, Muse logins), else the plain icon — and Refresh. The meter reads
+  Usage). It shows when Usage has fresh numbers for that agent (Codex, Claude,
+  agy, Grok, Muse logins); there is no footer otherwise. The meter reads
   the Usage page's own `GET /usage/limits` poller
   (`lib/stores/usageLimits.svelte.ts`, 60 s while visible).
 - **⌘K opens on your threads** (`lib/paletteThreads.svelte.ts`,
   `threadSwitcher.ts`, `threadSwitcherSource.svelte.ts`): in Threads the
   first group of the ⌘K bar (and of the phone's command sheet, More ›
-  Commands) is **Threads**, ordered and worded by the sidebar's inbox
+  Commands) is **Threads**, with one status word per row
   (`threadInbox.ts`): what needs you (**Approval** / **Question**, read
   once per waiting thread when the bar opens), **Failed**, finished unread
   (**Done**), then **Working**, then the rest, in the sidebar's order inside
@@ -141,8 +154,9 @@ page.
 
 ## Thread
 
-The **top bar** has the sidebar toggle, a `project / thread` breadcrumb
-(click or F2 to rename), **Thread details** and ⋯. On desktop, **⋯ → Open…**
+The **top bar** has the sidebar toggle, the thread's title (double-click or
+F2 to rename) with its folder and branch beside it, the next git step
+(**Commit…**, **Push**, **Create PR**), ⋯ and the side panel button. On desktop, **⋯ → Open…**
 groups starting another thread in the folder, opening the IDE and continuing
 on a phone when all three are available. On touch screens, available
 destinations appear directly in ⋯. Use **View → Customize view** for toolbar
@@ -186,7 +200,7 @@ and shows the error.
 Use **Thread actions → Open in Terminal** to return to Agents. This action is
 available for existing coding-agent PTYs, including nested coding agents; it
 does not convert a structured runtime thread or a plain shell into a new agent.
-Structured threads retain their existing project terminal drawer.
+Structured threads keep their own shell under **⋯ → Terminal**.
 
 On compact screens the sidebar and the right panel open on demand. File links,
 `/files`, `/diff` and `/btw` open the matching right-panel section, and Escape or the
@@ -205,7 +219,7 @@ carry into another conversation.
   time and **Copy** appear on hover / focus (always on touch; always in the
   accessibility tree).
 - **Work fold.** A finished stretch of steps is one dim line with a hairline
-  under it: "Worked for 2m 13s · ran 4 commands and edited 3 files"
+  under it: "Worked for 2 min 13 s · ran 4 commands and edited 3 files"
   (`runtime/workLog.ts` `foldLine`, T3's `summarizeToolGroup` sentence).
   While a turn runs, the finished steps before the live one fold to "N earlier
   steps" (`earlierSteps`); a failure, an approval or a question — and what
@@ -315,7 +329,7 @@ carry into another conversation.
   used in this workspace, else a repo of a recent thread, else the workspace's
   repo or root, else **Home** — shown, never silent (`newThreadDefaults.ts`).
   The access chip starts from Settings › Providers › *Skip permission
-  prompts* (on = Full access, off = Supervised) and the first turn is sent
+  prompts* (on = Full access, off = Asks before acting) and the first turn is sent
   with exactly what the chip shows (`threadAccessDefault.svelte.ts`).
 
 **In a thread** (every provider unless a line says otherwise):
@@ -325,7 +339,7 @@ carry into another conversation.
   PDF, mention a file or agent, **Insert emoji…**, **Plan mode**, **Access: …**), **Delegate to…** (the people icon), then only non-default state — the Plan chip while
   Plan is on, the access chip when the thread is not on your default access
   (Settings › Providers › *Skip permission prompts*: on = Full access, off =
-  Supervised), a compared model's thread (always read-only), or an embed that fixes the access — then
+  Asks before acting), a compared model's thread (always read-only), or an embed that fixes the access — then
   the model chip (`RuntimeModelControl.svelte`) and one primary button.
 - **One primary button** (`runtime/composerSend.ts`): **Send** when idle;
   **Stop** while the agent works and nothing is typed; with a draft, **Queue**
@@ -385,7 +399,7 @@ carry into another conversation.
   the switch. Model, effort and access track the live session. Your own
   changes to a draft take precedence until the message is accepted.
 - **Terminal selection → Add to chat** (`TerminalAddToChat.svelte`): select
-  text in the thread's terminal drawer or the Threads terminal dock and a
+  text in the **Terminal** under the conversation and a
   small **Add to chat** button attaches it to the focused structured
   thread's draft as a "Terminal · N lines" chip (sent as "Terminal output"
   context). Nothing is sent and the draft stays.
@@ -403,14 +417,14 @@ carry into another conversation.
   (`--warning`) and turns `--danger` at 95 %. Its menu names the tokens and,
   when the agent publishes a `compact` command, offers **Compact the
   conversation** (types `/compact` into the composer; nothing is sent). The
-  details card has the same **Context** row. Providers that report a window:
+  side panel's foot has the same **Context** row. Providers that report a window:
   Claude Code (the result frame's `modelUsage[model].contextWindow`), Codex
   (`thread/tokenUsage/updated` `modelContextWindow`), ACP agents (agy,
   Grok, opencode, Muse) when they send `usage_update`, pi
   (`context_window`). Until one does, there is no meter.
 - **Usage limit as a state** (`usageLimit.ts`, `RuntimeUsageLimit.svelte`,
   `runtime/usage_hook/resume_at.rs`): a turn that failed on the provider's
-  usage limit reads **Limited** (sidebar, ⌘K switcher, details card; it ranks
+  usage limit reads **Limited** (sidebar, ⌘K switcher, side panel; ⌘K ranks it
   with Failed) and the composer has ONE line, *"Codex limit reached · resets
   14:00"*, with **Resume at reset** and **Continue with <other provider>**
   (arms the provider switch). The reset time comes from the provider's own
@@ -522,7 +536,7 @@ previous provider identity is restored for resume, and the draft stays armed.
   answer comes back to the thread's agent (or to you with **Answer to me
   only**). A turn's subagents are one timeline row ("3 subagents · 2
   working"), the line under the timeline reads "Waiting on 2 subagents ·
-  **Stop**", and the details card lists them. Stop stops the thread and all
+  **Stop**", and the side panel's foot lists them. Stop stops the thread and all
   of its subagents. Their status words are always Working · Needs you · Done
   · Failed · Stopped. **Open** puts one in the right panel's **Subagent** tab
   (⌘-click: the main view; Settings › Threads changes the default). See
@@ -557,7 +571,7 @@ previous provider identity is restored for resume, and the draft stays armed.
   added, the thread stays on the provider it ran (its conversation resumes), the
   draft stays armed and the reason shows above the composer. MCP servers,
   access mode, model defaults, sandbox and usage are set up for the new provider
-  as for a new thread. The chip, the title glyph and the details card show the
+  as for a new thread. The chip and the title glyph show the
   provider the thread runs on now. Switching back is another handoff: a fresh
   conversation on that provider, never a resume of the old one.
 - **Compare models.** In the new-thread stage turn on **Compare models**
@@ -613,7 +627,8 @@ a run opens still are threads you can read and write to, so they stay in the
 list, out of the way:
 
 - **One group.** A run's lead thread and its workers fold into **Factory
-  runs**, closed by default, never in Working or History. A run that waits for
+  runs**, closed by default, never among your own threads or in History. Runs
+  keep their place, newest started first. A run that waits for
   you says **Needs you** on its lead thread, opens the group and stays in the
   **Needs you** filter; a failed one says **Failed**. Folded, the group says
   how many runs need you, else how many failed.
@@ -683,18 +698,20 @@ masked). A request raised or answered while this window had no connection
 shows, or goes, when it is back. The agent CLI's own transcript on disk still records the tool
 result, as it does for any tool. Threads only (T3 Code #15907, #30257).
 
-## Details card and git
+## Side panel and git
 
-- **Thread details** (`ThreadDetailsCard`): one card for the thread's
-  facts — the folder with **Open in ▾** (Files, Git, a terminal thread, copy
-  path, and the folder's **project scripts**: run one, add one, remove
-  one), the branch ▾, **one git action** for the checkout's state
-  (**Commit** → **Push** / **Publish branch** → **Create PR** → **PR #N**;
-  the chevron beside it holds all three; push asks where it goes first and
-  Create PR uses the Git sheet that names the destination; the row hides
-  when there is nothing to do — no changes, nothing to push, no PR to
-  create), **Changes +N −M** ("No changes" at zero;
-  opens Changes; "N files" when the changes carry no line counts), then **Subagents** ("Subagents · 1 needs you · 1 working"): the thread it works under
+- **One git action** (`ThreadGitSteps`) sits in the header and follows the
+  checkout's state (**Commit…** → **Push** / **Publish branch** → **Create
+  PR** → **PR #N**; the chevron beside it holds all three; push asks where
+  it goes first and Create PR uses the Git sheet that names the destination;
+  it hides when there is nothing to do — no changes, nothing to push, no PR
+  to create).
+- **Thread details** (`ThreadDetailsCard`) are the rows at the foot of the
+  side panel: the **Folder** with **Open in ▾** (Files, Git, a terminal
+  thread, copy path, and the folder's **project scripts**: run one, add one,
+  remove one), **Context** and **Subagents** ("None" when there are none). On
+  a phone, a tablet or a short window the branch, the git action and
+  **Changes +N −M** are listed there too. **Subagents** ("Subagents · 1 needs you · 1 working"): the thread it works under
   first ("↑ parent") when it is itself a subagent, each running subagent
   with its agent's glyph, status word (Working · Needs you · Done · Failed ·
   Stopped), elapsed time and **Stop**, and the rest under **Previous · N**. A
@@ -702,14 +719,9 @@ result, as it does for any tool. Threads only (T3 Code #15907, #30257).
   a turn's own subagent opens its row. Background commands and
   timers stay in the right panel's Background tasks. It works the same for
   terminal threads (folder, git, their subagents).
-- It **floats top-right** of the conversation while the right panel is
-  closed and one conversation (or the New thread stage) has a whole
-  reading column left beside it; the conversation moves over
-  (`--thread-card-reserve` on the stage), so the card never covers a
-  message. Anywhere else (a split, a narrower window, the right panel open,
-  a phone or tablet) the same card heads the right panel / details drawer.
-  Its **×** hides the floating card on this device; ⋯ › View › **Thread
-  details** brings it back.
+- ⋯ › View › **Thread details** folds the foot to one line and opens it
+  again, on this device; it opens the panel first when that is closed. The
+  **Files** tab leaves the foot out, so a file has the full height.
 - **Ready-to-work worktree** (`otto-git/src/worktree_ready.rs`,
   `worktreeReady.ts`): a `.worktreeinclude` at the repo root names, in
   gitignore patterns, the untracked or ignored files a new worktree gets.
@@ -738,7 +750,10 @@ result, as it does for any tool. Threads only (T3 Code #15907, #30257).
   setup**; the message is never lost. It runs before any provider starts, so
   it is the same for every agent.
 
-**The right panel** opens with the Side panel button or ⌘J. A filled right
+**The side panel** has four tabs: **Changes**, **Files**, **Browser** and
+**More**. More lists Side chat, Pull request, Flow Monitor, Background tasks,
+Connections and MCP servers; each opens in place, with a back button to the
+list. The panel opens with the Side panel button or ⌘J. A filled right
 edge on the button means the panel is open. Follow a file link, close the
 panel and use the same button or shortcut to return to the file. The folder
 appears beside Files and the selected tab shows the filename. Use the folder
@@ -748,7 +763,7 @@ For the workspace tools shared with other pages, choose **⋯ → View → Works
 tools**. The Side panel button now controls those tools. Choose **⋯ → View →
 Thread panel** or follow another file link to switch back.
 
-When the thread panel has no tabs, press the letter beside a section to open it.
+While the **More** list has focus, press the letter beside a row (or F, C, B) to open it.
 
 - **Background tasks** (structured threads, hidden when there are none):
   the thread's commands and timers — running first with their elapsed
@@ -761,7 +776,7 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   background tasks"); tapping it opens this section.
 - **Subagent** tab: a subagent opened from its row while the parent stays
   put (⌘-click: the main view instead).
-- **Files** (key **F** in the launcher). A file link opens the document
+- **Files** (key **F** in More). A file link opens the document
   directly. **Browse files** shows the project tree. Use Up and Down to
   move, Right to expand, Left to collapse and Enter to open. The tree's
   **Folder actions** menu lets you choose a folder or type a path. Selecting
@@ -786,10 +801,14 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   **File actions → Insert @file into composer** adds the reference at your
   cursor. A structured thread also gets a removable path context item.
 - **Changes** (key **C**; was "Diff"): Working-tree staged/unstaged status + Unified/Split git diff
-  viewer. When the branch is ahead of its upstream, an **Uncommitted ·
+  viewer. When the branch is ahead of its upstream, a **Not committed ·
   Unpushed N** switch reviews the local commits a push or Create PR would
   send — all of them as one range (`range:<upstream>...HEAD`) or one commit
-  at a time (`commit:<sha>`), newest 50. **Add file diff to chat**, **Add
+  at a time (`commit:<sha>`), newest 50. The panel's one row
+  has the counts and Refresh; side by side, Wrap lines, next file and hunk and
+  **Add file diff to chat** join it while the pointer or the keyboard focus is
+  in the panel (always on touch). Each part is named by its lines ("Lines 3 to
+  10"). **Add file diff to chat**, **Add
   hunk to chat**, or a line-number button attaches exactly that selection
   to the focused runtime thread's draft, with old/new line numbers.
   A nested checkout is verified from the thread's folder. Switching split
@@ -816,7 +835,7 @@ When the thread panel has no tabs, press the letter beside a section to open it.
 - Session-to-session messages, broadcasts, opening a related thread beside
   and **Start a room** live in ⋯ › **Send to another thread…**
   (`POST /sessions/{id}/message` with `from_session_id` for a terminal
-  thread); the thread's subagents are listed in the details card.
+  thread); the thread's subagents are listed at the foot of the side panel.
 
 ## Review notes
 
@@ -923,7 +942,7 @@ keyboard up, upright and on its side.
   - Open a subagent in: side panel / main view (`threadPrefs.subagentIn`,
     read by the subagent views).
   - Group the sidebar by project.
-  - Show the thread details card.
+  - Show the thread's details in the side panel.
 
   The toolbar ⋯ › View switches the same prefs.
 

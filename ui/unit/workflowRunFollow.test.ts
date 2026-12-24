@@ -21,7 +21,7 @@ test('quiet only after a minute without progress or words', () => {
   assert.equal(quietMs(act({ last_progress_at: at(8) }), NOW), 4 * 60_000);
   assert.equal(quietMs(act({ last_progress_at: at(8), live: live({ last_activity_at: at(11.9) }) }), NOW), null);
   assert.equal(quietMs(act(), NOW), null);
-  assert.equal(quietWords(4 * 60_000), 'Quiet for 4m');
+  assert.equal(quietWords(4 * 60_000), 'Quiet for 4 min');
 });
 
 test('the activity line prefers the daemon activity, then its words, then the phase', () => {
@@ -30,13 +30,13 @@ test('the activity line prefers the daemon activity, then its words, then the ph
   assert.equal(liveActivity(act()), 'Working');
 });
 
-test('tokens and cost join the progress figure; a step limit reads "4m of 10m"', () => {
+test('tokens and cost join the progress figure; a step limit reads "4 min of 10 min"', () => {
   assert.equal(tokenWords({ input_tokens: 150_000, output_tokens: 34_000 }), '184k tokens');
   assert.equal(tokenWords({ input_tokens: 0, output_tokens: 0 }), '');
   assert.equal(costWords(1.2), '$1.20');
   const ov = { steps_done: 6, steps_total: 15, usage: { input_tokens: 184_000, output_tokens: 0, cost_usd: 1.2 } } as unknown as RunOverview;
-  assert.equal(runMetrics({ started_at: at(0), finished_at: null, nodes: [], overview: ov }, T0 + 14_200), '6/15 steps · 14.2s · 184k tokens · $1.20');
-  assert.equal(stepRowTiming(node('a', 'running', 8, null), NOW, 600), '4m of 10m');
+  assert.equal(runMetrics({ started_at: at(0), finished_at: null, nodes: [], overview: ov }, T0 + 14_200), '6/15 steps · 14 s · 184k tokens · $1.20');
+  assert.equal(stepRowTiming(node('a', 'running', 8, null), NOW, 600), '4 min of 10 min');
 });
 
 test('Now lists every working agent: steps, their threads and sub-agents', () => {
@@ -91,7 +91,7 @@ test('a pause names the steps the daemon says restart, else every step at work',
 });
 
 test('a running step reads against its usual time when it has no limit', () => {
-  assert.equal(stepRowTiming(node('a', 'running', 8, null), NOW, null, 10 * 60_000), '4m of ~10m');
-  assert.equal(stepRowTiming(node('a', 'running', 8, null), NOW, 600, 20 * 60_000), '4m of 10m');
-  assert.equal(stepRowTiming(node('a', 'success', 8, 5000), NOW, null, 10 * 60_000), '5.0s');
+  assert.equal(stepRowTiming(node('a', 'running', 8, null), NOW, null, 10 * 60_000), '4 min of ~10 min');
+  assert.equal(stepRowTiming(node('a', 'running', 8, null), NOW, 600, 20 * 60_000), '4 min of 10 min');
+  assert.equal(stepRowTiming(node('a', 'success', 8, 5000), NOW, null, 10 * 60_000), '5 s');
 });

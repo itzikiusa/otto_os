@@ -81,6 +81,30 @@ test('approvalTriageAction ignores key repeats and unrelated queue controls when
   assert.deepEqual(approvalTriageAction({ key: 'a' }, pending, 'p1', { activeCardId: 'p2' }), { kind: 'approve', id: 'p2' });
 });
 
+test('A and D reach only the card that has the keyboard focus, also after a link to a request that is gone', async () => {
+  const { approvalTriageAction } = await import('../src/modules/mcp/approvalKeys.ts');
+  const press = (key: string, activeElement: object, inQueue = true) => {
+    const decided: [string, boolean][] = [];
+    const tab = componentFunctions(new URL('../src/modules/mcp/ApprovalsTab.svelte', import.meta.url), ['onTriageKey'], {
+      approvalTriageAction, queueEl: { contains: () => inQueue }, document: { activeElement },
+      // The link named a request that is gone: the queue holds two others and marks the first.
+      approvals: [{ id: 'newer' }, { id: 'other' }], pendingIds: ['newer', 'other'], focusedId: 'newer',
+      allowFor: null, busy: {}, canDecide: () => true,
+      decide: (row: { id: string }, approved: boolean) => decided.push([row.id, approved]),
+    });
+    tab.onTriageKey({ key, target: activeElement, preventDefault() {} });
+    return decided;
+  };
+  const outside = { closest: () => null };
+  const card = (id: string) => ({ closest: (selector: string) => (selector === '[data-approval-id]' ? { dataset: { approvalId: id } } : null) });
+  for (const key of ['a', 'd']) {
+    assert.deepEqual(press(key, outside, false), [], 'focus stayed outside the queue');
+    assert.deepEqual(press(key, outside), [], 'on the queue or its toolbar, not on a card');
+    assert.deepEqual(press(key, card('gone')), [], 'on a card that no longer waits');
+    assert.deepEqual(press(key, card('other')), [['other', key === 'a']], 'its own card, not the marked one');
+  }
+});
+
 test('an in-flight tool stats read cannot overwrite a newer MCP refresh', async () => {
   const { deferred } = await import('./sourceHarness.ts');
   for (const outcome of ['success', 'failure']) {

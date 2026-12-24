@@ -1669,3 +1669,25 @@ test('automation deletion reports failures and only removes the row on success',
   assert.equal(await v.deleteAutomation('a'),true);
   assert.equal(v.automations.length,0);
 });
+
+test('the scripts of a request run apart and in order, and its saved login goes by id', async () => {
+  const ran: string[] = []; let body: any;
+  const {v} = setup({post: async (_url: string, b: any) => { body = b; return {status:200,status_text:'',headers:[],body:''}; }}, async (input: any) => {
+    ran.push(input.kind + ':' + input.code);
+    const run = {logs: [], tests: input.kind === 'post' ? [{name: input.code, passed: true}] : [], writes: {}, error: input.code === 'bad' ? 'boom' : undefined};
+    return {run, request: input.request && {...input.request, body: input.request.body + input.code}, vars: input.vars};
+  });
+  v.draft = {...v.draft, url: 'https://a.test', body_mode: 'raw', body: '', saved: {auth: 'l', pre: ['a']}};
+  const whole = {draft: {...v.draft, auth: {type: 'bearer', token: {$secret: 'k'}}}, savedAuth: 'l',
+    pre: [{name: 'A', code: 'a'}, {name: null, code: 'own'}], post: [{name: 'P', code: 'bad'}, {name: null, code: 'mine'}]};
+  await v.execute(v.draft, whole);
+  assert.deepEqual(ran, ['pre:a', 'pre:own', 'post:bad', 'post:mine']);
+  assert.equal(body.body, 'aown', 'each script gets what the one before it left');
+  assert.equal(body.saved_auth, 'l'); assert.deepEqual({...body.auth}, {type: 'none'});
+  assert.deepEqual([...v.testResults].map((t: any) => [t.name, t.passed]), [['bad', true], ['Preset “P”', false], ['mine', true]]);
+
+  body = undefined;
+  await v.execute(v.draft, {...whole, pre: [{name: 'Sign it', code: 'bad'}, {name: null, code: 'own'}]});
+  assert.equal(body, undefined, 'a script that fails stops the send');
+  assert.match(v.lastError, /Preset “Sign it” failed: boom/);
+});

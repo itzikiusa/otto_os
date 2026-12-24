@@ -1,0 +1,66 @@
+{
+ "GET /api/loaves": {
+  "query": {
+   "kind": "x",
+   "page": 2
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/loaves": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "oven_no": 2,
+   "layers": [
+    {
+     "flour": "rye",
+     "grams": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /api/loaves/{loafId}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "oven_no": 2,
+   "layers": [
+    {
+     "flour": "rye",
+     "grams": 2.5
+    }
+   ]
+  }
+ },
+ "PATCH /api/loaves/{loafId}/name": {
+  "form": {
+   "name": "Al"
+  }
+ },
+ "POST /api/loaves/{loafId}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ },
+ "GET /contract/sacks/{flour}": {
+  "query": {
+   "limit": 3
+  }
+ },
+ "POST /contract/sacks": {
+  "json": {
+   "flour": "rye",
+   "kilos": 2.5
+  }
+ }
+}

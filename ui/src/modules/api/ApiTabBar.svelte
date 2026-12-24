@@ -2,15 +2,17 @@
   // Request tab bar for ApiPage: renders open request tabs (with dirty badge,
   // send status, and live stream indicator dot), special views (Environments /
   // Automation), right-click context menu, middle-click close, new-tab button,
-  // and the horizontal/vertical split layout toggle.
+  // the horizontal/vertical split layout toggle and, at the end, where the open
+  // request is saved with its Save and ⋯ (RequestActions).
   import { tick } from 'svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import Icon from '../../lib/components/Icon.svelte';
   import MethodTag, { methodWord } from './MethodTag.svelte';
+  import RequestActions from './RequestActions.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { apiStream } from '../../lib/stores/apiStream.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { copyTabCurl } from './requestActions';
+  import { copyTabCurl, renameOpenRequest } from './requestActions';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { requestAddress, requestLabels } from '../../lib/stores/apiClient/tabLabels';
   import { scrollBehavior } from '../../lib/motion';
@@ -19,7 +21,8 @@
 
   interface Props {
     viewKind: ApiPageView['kind'];
-    automationName: string;
+    /** What an automation or a collection beside its code is called. */
+    viewName: string;
     horizontalSplit: boolean;
     onswitch: (i: number) => void;
     onclose: (i: number) => void;
@@ -29,7 +32,7 @@
   }
   let {
     viewKind,
-    automationName,
+    viewName,
     horizontalSplit,
     onswitch,
     onclose,
@@ -49,8 +52,9 @@
       { label: 'Close to the right', disabled: !hasRight, action: () => void apiClient.closeTabsToRight(i) },
       { label: 'Close all', icon: 'x', action: () => void apiClient.closeAllTabs() },
       { separator: true },
+      { label: 'Rename…', icon: 'edit', action: () => void renameOpenRequest(t.tabId) },
       { label: 'Duplicate', icon: 'copy', action: () => { apiClient.duplicateDraft(t); onshowrequest(); } },
-      { label: 'Copy as cURL', icon: 'terminal', action: () => void copyTabCurl(t) },
+      ...(t.kind === 'message' ? [] : [{ label: 'Copy as cURL', icon: 'terminal', action: () => void copyTabCurl(t) }]),
     ]);
   }
 
@@ -111,10 +115,11 @@
           aria-label={`${tabName}${dirty ? ', unsaved changes' : ''}${streamLive ? ', live stream active' : ''}${st === 'ok' ? ', last send succeeded' : st === 'fail' ? ', last send failed' : st === 'sending' ? ', sending' : ''}`}
           aria-current={active ? 'true' : undefined}
           onclick={() => onswitch(i)}
+          ondblclick={() => void renameOpenRequest(t.tabId)}
           oncontextmenu={(e) => { e.stopPropagation(); reqTabMenu(e, i); }}
           title={dirty ? `${label} (unsaved changes)` : label}
         >
-          <MethodTag {method} />
+          <MethodTag {method} plain />
           <span class="req-tab-label" dir="auto">{requestName || path}</span>
           {#if destination}<small class="req-tab-host" dir="ltr">{destination}</small>{/if}
           {#if streamLive}<span class="req-tab-stream" class:connecting={streamSt === 'connecting'} title={streamSt === 'open' ? 'Live stream connected' : 'Stream connecting…'} aria-hidden="true"></span>{/if}
@@ -129,10 +134,10 @@
     {#if viewKind !== 'request'}
       <div class="req-tab active special">
         <span class="req-tab-main" aria-current="true">
-          <Icon name={viewKind === 'environments' ? 'globe' : 'zap'} size={12} />
-          <span class="req-tab-label">{viewKind === 'environments' ? 'Environments' : automationName || 'Automations'}</span>
+          <Icon name={viewKind === 'environments' ? 'globe' : viewKind === 'repo' ? 'branch' : 'zap'} size={12} />
+          <span class="req-tab-label" dir="auto" title={viewName || undefined}>{viewKind === 'environments' ? 'Environments' : viewName || (viewKind === 'repo' ? 'Repository' : 'Automations')}</span>
         </span>
-        <button class="req-tab-close icon-btn" title="Close" aria-label="Close {viewKind === 'environments' ? 'environments' : 'automation'}" onclick={onshowrequest}><Icon name="x" size={12} /></button>
+        <button class="req-tab-close icon-btn" title="Close" aria-label="Close {viewKind === 'environments' ? 'environments' : viewKind === 'repo' ? 'repository' : 'automation'}" onclick={onshowrequest}><Icon name="x" size={12} /></button>
       </div>
     {/if}
   </div>
@@ -153,15 +158,17 @@
       <Icon name={horizontalSplit ? 'unified' : 'columns'} size={14} />
     </button>
   {/if}
+  {#if viewKind === 'request'}<RequestActions />{/if}
 </div>
 
 <style>
   .req-tabs {
     display: flex;
-    align-items: stretch;
+    align-items: center;
     gap: 2px;
-    padding: 6px 8px 0;
-    border-bottom: 1px solid var(--border);
+    min-block-size: 40px;
+    padding: 4px 12px;
+    border-block-end: 1px solid var(--separator);
     flex-shrink: 0;
     min-width: 0;
   }
@@ -171,15 +178,14 @@
     overflow-x: auto;
     min-width: 0;
   }
+  /* The open tab is the raised pill the lists use for their selected row. */
   .req-tab {
     display: flex;
     align-items: center;
     max-width: clamp(220px, 20vw, 310px);
     flex-shrink: 0;
     padding-inline-end: 2px;
-    border: 1px solid transparent;
-    border-bottom: none;
-    border-radius: var(--radius-s) var(--radius-s) 0 0;
+    border-radius: var(--radius-m);
     color: var(--text-dim);
   }
   .req-tab:hover {
@@ -187,17 +193,15 @@
   }
   .req-tab.active {
     background: var(--sel-fill);
-    border-color: var(--separator);
+    box-shadow: var(--sel-edge);
     color: var(--text);
-    margin-bottom: -1px;
-    padding-bottom: 1px;
   }
   .req-tab-main {
     display: flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
-    height: 34px;
+    height: 30px;
     padding-block: 0;
     padding-inline: 10px 6px;
     border: none;
@@ -235,12 +239,6 @@
   .req-tab-status { display: inline-flex; flex-shrink: 0; }
   .req-tab-status.ok { color: var(--success); }
   .req-tab-status.fail { color: var(--danger); }
-  @media (pointer: coarse), (max-width: 640px) {
-    .req-tab-main { min-height: 44px; padding-inline: 4px; gap: 4px; }
-    .req-tab:not(.active) :is(.req-tab-close, .req-tab-more) { display: none; }
-    .req-tab-more, .req-tab-close { min-width: 44px; min-height: 44px; }
-    .req-tab-find, .req-tab-new { min-height: 44px; min-width: 44px; }
-  }
   .req-tab-more,
   .req-tab-close {
     width: 26px;
@@ -249,11 +247,24 @@
   .req-tab-find,
   .req-tab-new,
   .req-tab-split {
-    align-self: center;
     flex-shrink: 0;
   }
   .req-tab-split {
     margin-inline-start: auto;
   }
-  @container api-main (max-width: 619px) { .req-tab-split { display: none; } }
+  @media (pointer: coarse), (max-width: 640px) {
+    .req-tab-main { min-height: 44px; padding-inline: 4px; gap: 4px; }
+    .req-tab:not(.active) :is(.req-tab-close, .req-tab-more) { display: none; }
+    .req-tab-more, .req-tab-close { min-width: 44px; min-height: 44px; }
+    .req-tab-find, .req-tab-new { min-height: 44px; min-width: 44px; }
+  }
+  /* Narrow: the tabs keep the whole first row; where it is saved, Save and ⋯
+     take their own row under it. */
+  @container api-main (max-width: 640px) {
+    .req-tab-split { display: none; }
+    .req-tabs { flex-wrap: wrap; padding-inline: 8px; }
+    .req-tablist { max-inline-size: calc(100% - 48px); }
+    .req-tablist:has(+ .req-tab-find) { max-inline-size: calc(100% - 96px); }
+    .req-tabs > :global(.req-end) { flex: 1 0 100%; }
+  }
 </style>

@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { taskEvidence, taskTheme } from './task-evidence';
-import { expectFullyInViewport } from './helpers';
+import { expectFullyInViewport, openThreadPanel } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -83,11 +83,7 @@ async function fixture(page: Page, heldReply = 3) {
 async function openSheet(page: Page, id: string) {
   await page.goto('/#/threads/' + id);
   await expect(page.getByTestId('runtime-thread-' + id)).toBeVisible();
-  const details = page.getByTestId('details-mcp').first();
-  const toggle = page.getByTestId('open-side-panel');
-  await expect(details.or(toggle).first()).toBeVisible();
-  if (!await details.isVisible()) await toggle.click();
-  await details.click();
+  await (await openThreadPanel(page, 'more')).getByTestId('details-mcp').click();
   const sheet = page.getByRole('dialog', { name: 'MCP servers', exact: true });
   await expect(sheet.getByTestId('runtime-mcp-server')).toContainText('Helper unavailable for ' + id);
   return sheet;

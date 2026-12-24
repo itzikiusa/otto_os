@@ -1,0 +1,5189 @@
+{
+ "framework": "Django REST framework",
+ "version": "3.18.3",
+ "how_obtained": "the URL patterns of the running project (get_resolver()) with the actions that the routers bound to them; bodies of views with a serializer from the OpenAPI document that drf-spectacular 0.30.0 builds from the same classes; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/api/catalog/books/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Book"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     },
+     {}
+    ]
+   },
+   "operationId": "api_catalog_books_list",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/catalog/books/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "title": {
+          "type": "string"
+         },
+         "slug": {
+          "type": "string"
+         },
+         "kind": {
+          "type": "string"
+         },
+         "pages": {
+          "type": "integer"
+         },
+         "price": {
+          "type": "string"
+         },
+         "published": {
+          "type": "string"
+         },
+         "added_at": {
+          "type": "string"
+         },
+         "on_loan": {
+          "type": "boolean"
+         },
+         "author": {
+          "type": "integer"
+         },
+         "author_name": {
+          "type": "string"
+         },
+         "label": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/catalog/books/",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/BookRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/BookRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/BookRequest"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Book"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_catalog_books_create",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/catalog/books/",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "title": {
+         "type": "string"
+        },
+        "slug": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "pages": {
+         "type": "integer"
+        },
+        "price": {
+         "type": "string"
+        },
+        "published": {
+         "nullable": true
+        },
+        "added_at": {
+         "type": "string"
+        },
+        "on_loan": {
+         "type": "boolean"
+        },
+        "author": {
+         "type": "integer"
+        },
+        "author_name": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/catalog/books/{book_pk}/remove/",
+   "parameters": [
+    {
+     "name": "book_pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_catalog_books_remove_destroy",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/catalog/books/<int:book_pk>/remove/",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {},
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/catalog/books/{slug}/",
+   "parameters": [
+    {
+     "name": "slug",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Book"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_catalog_books_retrieve",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/catalog/books/<slug:slug>/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "title": {
+         "type": "string"
+        },
+        "slug": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "pages": {
+         "type": "integer"
+        },
+        "price": {
+         "type": "string"
+        },
+        "published": {
+         "type": "string"
+        },
+        "added_at": {
+         "type": "string"
+        },
+        "on_loan": {
+         "type": "boolean"
+        },
+        "author": {
+         "type": "integer"
+        },
+        "author_name": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/catalog/books/{slug}/",
+   "parameters": [
+    {
+     "name": "slug",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": false,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/PatchedBookRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/PatchedBookRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/PatchedBookRequest"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Book"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_catalog_books_partial_update",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/catalog/books/<slug:slug>/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "title": {
+         "type": "string"
+        },
+        "slug": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "pages": {
+         "type": "integer"
+        },
+        "price": {
+         "type": "string"
+        },
+        "published": {
+         "type": "string"
+        },
+        "added_at": {
+         "type": "string"
+        },
+        "on_loan": {
+         "type": "boolean"
+        },
+        "author": {
+         "type": "integer"
+        },
+        "author_name": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/catalog/books/{slug}/",
+   "parameters": [
+    {
+     "name": "slug",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/BookRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/BookRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/BookRequest"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Book"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_catalog_books_update",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/catalog/books/<slug:slug>/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "title": {
+         "type": "string"
+        },
+        "slug": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "pages": {
+         "type": "integer"
+        },
+        "price": {
+         "type": "string"
+        },
+        "published": {
+         "type": "string"
+        },
+        "added_at": {
+         "type": "string"
+        },
+        "on_loan": {
+         "type": "boolean"
+        },
+        "author": {
+         "type": "integer"
+        },
+        "author_name": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/documented/cards/",
+   "parameters": [
+    {
+     "name": "X-Desk",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "branch",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "enum": [
+       "north",
+       "south"
+      ]
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Card"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_documented_cards_list",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/documented/cards/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "branch",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "holder": {
+          "type": "string"
+         },
+         "valid_until": {
+          "type": "string"
+         },
+         "colour": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/documented/cards/",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/CardRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/CardRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/CardRequest"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Card"
+     }
+    },
+    "409": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_documented_cards_create",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/documented/cards/",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "holder": {
+         "type": "string"
+        },
+        "valid_until": {
+         "type": "string"
+        },
+        "colour": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/documented/cards/{pk}/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Card"
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_documented_cards_retrieve",
+   "tags": [
+    "api"
+   ],
+   "summary": "One card",
+   "raw_path": "/api/documented/cards/<pk>/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "holder": {
+         "type": "string"
+        },
+        "valid_until": {
+         "type": "string"
+        },
+        "colour": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/documented/cards/{pk}/note/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_documented_cards_note_destroy",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/documented/cards/<pk>/note/",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/documented/cards/{pk}/note/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/NoteRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/NoteRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/NoteRequest"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Note"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_documented_cards_note_update",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/documented/cards/<pk>/note/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "text": {
+         "type": "string"
+        },
+        "pinned": {
+         "type": "boolean"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/documented/scans/",
+   "raw_path": "/api/documented/scans/",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/documented/scans/",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/ScanRequest"
+     }
+    }
+   },
+   "responses": {
+    "202": {
+     "application/json": {
+      "$ref": "#/components/schemas/Scanned"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "scan_card",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/documented/scans/",
+   "status_without_login": 401,
+   "status_with_login": 202,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "202": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "bytes": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/documented/stamps/{code}/",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "additionalProperties": {}
+     },
+     "text/csv": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     },
+     {}
+    ]
+   },
+   "operationId": "api_documented_stamps_retrieve",
+   "tags": [
+    "api"
+   ],
+   "deprecated": true,
+   "raw_path": "/api/documented/stamps/<uuid:code>/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/lookup/members",
+   "parameters": [
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/PaginatedMemberList"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_lookup_members_list",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/lookup/members",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "count": {
+         "type": "integer"
+        },
+        "next": {
+         "nullable": true
+        },
+        "previous": {
+         "nullable": true
+        },
+        "results": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "id": {
+            "type": "integer"
+           },
+           "username": {
+            "type": "string"
+           },
+           "first_name": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/lookup/members/{username}",
+   "parameters": [
+    {
+     "name": "username",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "description": "Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Member"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_lookup_members_retrieve",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/lookup/members/<username>",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "username": {
+         "type": "string"
+        },
+        "first_name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/lookup/members/{username}/loans",
+   "raw_path": "/api/lookup/members/<username>/loans",
+   "parameters": [
+    {
+     "name": "username",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "username": {
+         "type": "string"
+        },
+        "loans": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/plain/shelves",
+   "raw_path": "/api/plain/shelves",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/plain/shelves/by-height/{height}",
+   "raw_path": "/api/plain/shelves/by-height/<int:height>",
+   "parameters": [
+    {
+     "name": "height",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "height": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/plain/shelves/{code}",
+   "raw_path": "/api/plain/shelves/<str:code>",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "pattern": "str",
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "string"
+        },
+        "partial": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PUT",
+   "path": "/api/plain/shelves/{code}",
+   "raw_path": "/api/plain/shelves/<str:code>",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "pattern": "str",
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "height": {}
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "string"
+        },
+        "height": {
+         "type": "number",
+         "echo": true
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/authors/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Author"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     },
+     {}
+    ]
+   },
+   "operationId": "api_v1_authors_list",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/authors/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "country": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/authors/{pk}/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Author"
+     }
+    }
+   },
+   "auth": {
+    "required": false,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     },
+     {}
+    ]
+   },
+   "operationId": "api_v1_authors_retrieve",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/authors/<pk>/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "country": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/books/",
+   "parameters": [
+    {
+     "name": "ordering",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer"
+     }
+    },
+    {
+     "name": "search",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/PaginatedBookList"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_list",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "count": {
+         "type": "integer"
+        },
+        "next": {
+         "nullable": true
+        },
+        "previous": {
+         "nullable": true
+        },
+        "results": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "id": {
+            "type": "integer"
+           },
+           "title": {
+            "type": "string"
+           },
+           "slug": {
+            "type": "string"
+           },
+           "kind": {
+            "type": "string"
+           },
+           "pages": {
+            "type": "integer"
+           },
+           "price": {
+            "type": "string"
+           },
+           "published": {
+            "type": "string"
+           },
+           "added_at": {
+            "type": "string"
+           },
+           "on_loan": {
+            "type": "boolean"
+           },
+           "author": {
+            "type": "integer"
+           },
+           "author_name": {
+            "type": "string"
+           },
+           "label": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/books/",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/BookRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/BookRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/BookRequest"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Book"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_create",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "title": {
+         "type": "string"
+        },
+        "slug": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "pages": {
+         "type": "integer"
+        },
+        "price": {
+         "type": "string"
+        },
+        "published": {
+         "nullable": true
+        },
+        "added_at": {
+         "type": "string"
+        },
+        "on_loan": {
+         "type": "boolean"
+        },
+        "author": {
+         "type": "integer"
+        },
+        "author_name": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/books/recent/",
+   "raw_path": "/api/v1/books/recent/",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "title": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/books/{book_id}/reviews/",
+   "parameters": [
+    {
+     "name": "book_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "pattern": "^\\d+$"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Review"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_reviews_list",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/<book_id>/reviews/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "stars": {
+          "type": "integer"
+         },
+         "text": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/books/{book_id}/reviews/",
+   "parameters": [
+    {
+     "name": "book_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "pattern": "^\\d+$"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/ReviewRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/ReviewRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/ReviewRequest"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Review"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_reviews_create",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/<book_id>/reviews/",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "stars": {
+         "type": "integer"
+        },
+        "text": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/books/{book_id}/reviews/{pk}/",
+   "parameters": [
+    {
+     "name": "book_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "pattern": "^\\d+$"
+     }
+    },
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_reviews_destroy",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/<book_id>/reviews/<pk>/",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {},
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/books/{pk}/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_destroy",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/<pk>/",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {},
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/books/{pk}/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/BookDetail"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_retrieve",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/<pk>/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "title": {
+         "type": "string"
+        },
+        "slug": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "pages": {
+         "type": "integer"
+        },
+        "price": {
+         "type": "string"
+        },
+        "published": {
+         "type": "string"
+        },
+        "added_at": {
+         "type": "string"
+        },
+        "on_loan": {
+         "type": "boolean"
+        },
+        "author": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "integer"
+          },
+          "name": {
+           "type": "string"
+          },
+          "country": {
+           "type": "string"
+          }
+         }
+        },
+        "author_name": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        },
+        "reviews": {
+         "type": "array",
+         "items": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/books/{pk}/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": false,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/PatchedBookRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/PatchedBookRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/PatchedBookRequest"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Book"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_partial_update",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/<pk>/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "title": {
+         "type": "string"
+        },
+        "slug": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "pages": {
+         "type": "integer"
+        },
+        "price": {
+         "type": "string"
+        },
+        "published": {
+         "type": "string"
+        },
+        "added_at": {
+         "type": "string"
+        },
+        "on_loan": {
+         "type": "boolean"
+        },
+        "author": {
+         "type": "integer"
+        },
+        "author_name": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/books/{pk}/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/BookRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/BookRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/BookRequest"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Book"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_update",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/<pk>/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "title": {
+         "type": "string"
+        },
+        "slug": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "pages": {
+         "type": "integer"
+        },
+        "price": {
+         "type": "string"
+        },
+        "published": {
+         "type": "string"
+        },
+        "added_at": {
+         "type": "string"
+        },
+        "on_loan": {
+         "type": "boolean"
+        },
+        "author": {
+         "type": "integer"
+        },
+        "author_name": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/books/{pk}/cover-image/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": false,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     },
+     {}
+    ]
+   },
+   "operationId": "api_v1_books_cover_image_destroy",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/<pk>/cover-image/",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/books/{pk}/cover-image/",
+   "raw_path": "/api/v1/books/<pk>/cover-image/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "cover": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/books/{pk}/lend/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/LendRequest"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/LendRequest"
+     },
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/LendRequest"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Lend"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "tokenAuth": {
+       "type": "http",
+       "scheme": "bearer"
+      }
+     }
+    ]
+   },
+   "operationId": "api_v1_books_lend_create",
+   "tags": [
+    "api"
+   ],
+   "raw_path": "/api/v1/books/<pk>/lend/",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "member": {
+         "type": "integer"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "note": {
+         "nullable": true
+        },
+        "condition": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/books/{pk}/pages/{number}/",
+   "raw_path": "/api/v1/books/<pk>/pages/<number>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "number",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "book": {
+         "type": "string"
+        },
+        "number": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/desks/",
+   "raw_path": "/api/v1/desks/",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "parameters": [
+     {
+      "name": "floor",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "floor": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/desks/",
+   "raw_path": "/api/v1/desks/",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "name": {}
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string",
+         "echo": true
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/desks/{pk}/",
+   "raw_path": "/api/v1/desks/<pk>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/desks/{pk}/",
+   "raw_path": "/api/v1/desks/<pk>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/desks/{pk}/seat/",
+   "raw_path": "/api/v1/desks/<pk>/seat/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "taken": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/desks/{pk}/seat/",
+   "raw_path": "/api/v1/desks/<pk>/seat/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "taken": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/{version}/hours/",
+   "raw_path": "/api/<version>/hours/",
+   "parameters": [
+    {
+     "name": "version",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "version": {
+         "type": "string"
+        },
+        "open": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/healthz",
+   "raw_path": "/healthz",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "status": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/snippets/",
+   "raw_path": "/snippets/",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/snippets/",
+   "raw_path": "/snippets/",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "request": {
+     "multipart/form-data": {
+      "type": "object",
+      "properties": {
+       "title": {
+        "type": "string"
+       },
+       "scan": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "415": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/snippets/{pk}/",
+   "raw_path": "/snippets/<int:pk>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "PUT",
+   "path": "/snippets/{pk}/",
+   "raw_path": "/snippets/<int:pk>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "code": {}
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "code": {
+         "type": "string",
+         "echo": true
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "detail": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "status_without_login": 202,
+   "status_with_login": 202,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "202": "unknown"
+   },
+   "file": "library/urls.py",
+   "line": 43
+  }
+ ],
+ "implicit": [
+  {
+   "method": "ANY",
+   "path": "/api-auth/login/",
+   "raw_path": "/api-auth/login/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api-auth/logout/",
+   "raw_path": "/api-auth/logout/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 405,
+   "status_with_login": 405,
+   "content_type": null,
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/catalog/books/",
+   "raw_path": "/api/catalog/books/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/catalog/books/",
+   "raw_path": "/api/catalog/books/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/catalog/books/{book_pk}/remove/",
+   "raw_path": "/api/catalog/books/<int:book_pk>/remove/",
+   "parameters": [
+    {
+     "name": "book_pk",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/catalog/books/{slug}/",
+   "raw_path": "/api/catalog/books/<slug:slug>/",
+   "parameters": [
+    {
+     "name": "slug",
+     "in": "path",
+     "required": true,
+     "pattern": "slug",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/catalog/books/{slug}/",
+   "raw_path": "/api/catalog/books/<slug:slug>/",
+   "parameters": [
+    {
+     "name": "slug",
+     "in": "path",
+     "required": true,
+     "pattern": "slug",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/documented/cards/",
+   "raw_path": "/api/documented/cards/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 400,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/documented/cards/{pk}/",
+   "raw_path": "/api/documented/cards/<pk>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/documented/scans/",
+   "raw_path": "/api/documented/scans/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/documented/stamps/{code}/",
+   "raw_path": "/api/documented/stamps/<uuid:code>/",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "pattern": "uuid",
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": null,
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/documented/stamps/{code}/",
+   "raw_path": "/api/documented/stamps/<uuid:code>/",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "pattern": "uuid",
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/lookup/members",
+   "raw_path": "/api/lookup/members",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/lookup/members/{username}",
+   "raw_path": "/api/lookup/members/<username>",
+   "parameters": [
+    {
+     "name": "username",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 404,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/lookup/members/{username}/loans",
+   "raw_path": "/api/lookup/members/<username>/loans",
+   "parameters": [
+    {
+     "name": "username",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/plain/shelves",
+   "raw_path": "/api/plain/shelves",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/plain/shelves/by-height/{height}",
+   "raw_path": "/api/plain/shelves/by-height/<int:height>",
+   "parameters": [
+    {
+     "name": "height",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api/schema/",
+   "raw_path": "/api/schema/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/vnd.oai.openapi; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/vnd.oai.openapi": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/",
+   "raw_path": "/api/v1/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/authors/",
+   "raw_path": "/api/v1/authors/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/authors/{pk}/",
+   "raw_path": "/api/v1/authors/<pk>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/authors/{pk}\\.{format}/",
+   "raw_path": "/api/v1/authors/<pk>\\.<format>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/authors\\.{format}/",
+   "raw_path": "/api/v1/authors\\.<format>/",
+   "parameters": [
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/books/",
+   "raw_path": "/api/v1/books/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/books/recent/",
+   "raw_path": "/api/v1/books/recent/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/books/recent\\.{format}/",
+   "raw_path": "/api/v1/books/recent\\.<format>/",
+   "parameters": [
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/books/{book_id}/reviews/",
+   "raw_path": "/api/v1/books/<book_id>/reviews/",
+   "parameters": [
+    {
+     "name": "book_id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/books/{book_id}/reviews/{pk}\\.{format}/",
+   "raw_path": "/api/v1/books/<book_id>/reviews/<pk>\\.<format>/",
+   "parameters": [
+    {
+     "name": "book_id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/books/{book_id}/reviews\\.{format}/",
+   "raw_path": "/api/v1/books/<book_id>/reviews\\.<format>/",
+   "parameters": [
+    {
+     "name": "book_id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/books/{pk}/",
+   "raw_path": "/api/v1/books/<pk>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/books/{pk}/cover-image/",
+   "raw_path": "/api/v1/books/<pk>/cover-image/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/books/{pk}/cover-image\\.{format}/",
+   "raw_path": "/api/v1/books/<pk>/cover-image\\.<format>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/books/{pk}/lend\\.{format}/",
+   "raw_path": "/api/v1/books/<pk>/lend\\.<format>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/books/{pk}/pages/{number}/",
+   "raw_path": "/api/v1/books/<pk>/pages/<number>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "number",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/books/{pk}/pages/{number}\\.{format}/",
+   "raw_path": "/api/v1/books/<pk>/pages/<number>\\.<format>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "number",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/books/{pk}\\.{format}/",
+   "raw_path": "/api/v1/books/<pk>\\.<format>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/books\\.{format}/",
+   "raw_path": "/api/v1/books\\.<format>/",
+   "parameters": [
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/desks/",
+   "raw_path": "/api/v1/desks/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/v1/desks/{pk}/",
+   "raw_path": "/api/v1/desks/<pk>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/desks/{pk}/seat\\.{format}/",
+   "raw_path": "/api/v1/desks/<pk>/seat\\.<format>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/desks/{pk}\\.{format}/",
+   "raw_path": "/api/v1/desks/<pk>\\.<format>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/desks\\.{format}/",
+   "raw_path": "/api/v1/desks\\.<format>/",
+   "parameters": [
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "ANY",
+   "path": "/api/v1/{format}",
+   "raw_path": "/api/v1/<drf_format_suffix:format>",
+   "parameters": [
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "pattern": "drf_format_suffix",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/{version}/hours/",
+   "raw_path": "/api/<version>/hours/",
+   "parameters": [
+    {
+     "name": "version",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": null,
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/{version}/hours/",
+   "raw_path": "/api/<version>/hours/",
+   "parameters": [
+    {
+     "name": "version",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/healthz",
+   "raw_path": "/healthz",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 405,
+   "status_with_login": 405,
+   "content_type": null,
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/healthz",
+   "raw_path": "/healthz",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/snippets/",
+   "raw_path": "/snippets/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 405,
+   "content_type": null,
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/snippets/",
+   "raw_path": "/snippets/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/snippets/{pk}/",
+   "raw_path": "/snippets/<int:pk>/",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/snippets/{pk}{format}",
+   "raw_path": "/snippets/<int:pk><drf_format_suffix:format>",
+   "parameters": [
+    {
+     "name": "pk",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    },
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "pattern": "drf_format_suffix",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 301,
+   "status_with_login": 301,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "301": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/snippets{format}",
+   "raw_path": "/snippets<drf_format_suffix:format>",
+   "parameters": [
+    {
+     "name": "format",
+     "in": "path",
+     "required": true,
+     "pattern": "drf_format_suffix",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  }
+ ],
+ "components": {
+  "Author": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "readOnly": true
+    },
+    "name": {
+     "type": "string",
+     "maxLength": 80
+    },
+    "country": {
+     "type": "string",
+     "maxLength": 2
+    }
+   },
+   "required": [
+    "id",
+    "name"
+   ]
+  },
+  "Book": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "readOnly": true
+    },
+    "title": {
+     "type": "string",
+     "description": "As printed on the cover",
+     "maxLength": 200
+    },
+    "slug": {
+     "type": "string",
+     "maxLength": 50,
+     "pattern": "^[-a-zA-Z0-9_]+$"
+    },
+    "kind": {
+     "$ref": "#/components/schemas/KindEnum"
+    },
+    "pages": {
+     "type": "integer",
+     "maximum": 9223372036854775807,
+     "minimum": 0,
+     "format": "int64"
+    },
+    "price": {
+     "type": "string",
+     "format": "decimal",
+     "pattern": "^-?\\d{0,4}(?:\\.\\d{0,2})?$"
+    },
+    "published": {
+     "type": "string",
+     "format": "date",
+     "nullable": true
+    },
+    "added_at": {
+     "type": "string",
+     "format": "date-time",
+     "readOnly": true
+    },
+    "on_loan": {
+     "type": "boolean",
+     "readOnly": true
+    },
+    "author": {
+     "type": "integer"
+    },
+    "author_name": {
+     "type": "string",
+     "readOnly": true
+    },
+    "label": {
+     "type": "string",
+     "readOnly": true
+    }
+   },
+   "required": [
+    "added_at",
+    "author",
+    "author_name",
+    "id",
+    "label",
+    "on_loan",
+    "pages",
+    "price",
+    "title"
+   ]
+  },
+  "BookDetail": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "readOnly": true
+    },
+    "title": {
+     "type": "string",
+     "description": "As printed on the cover",
+     "maxLength": 200
+    },
+    "slug": {
+     "type": "string",
+     "maxLength": 50,
+     "pattern": "^[-a-zA-Z0-9_]+$"
+    },
+    "kind": {
+     "$ref": "#/components/schemas/KindEnum"
+    },
+    "pages": {
+     "type": "integer",
+     "maximum": 9223372036854775807,
+     "minimum": 0,
+     "format": "int64"
+    },
+    "price": {
+     "type": "string",
+     "format": "decimal",
+     "pattern": "^-?\\d{0,4}(?:\\.\\d{0,2})?$"
+    },
+    "published": {
+     "type": "string",
+     "format": "date",
+     "nullable": true
+    },
+    "added_at": {
+     "type": "string",
+     "format": "date-time",
+     "readOnly": true
+    },
+    "on_loan": {
+     "type": "boolean",
+     "readOnly": true
+    },
+    "author": {
+     "allOf": [
+      {
+       "$ref": "#/components/schemas/Author"
+      }
+     ],
+     "readOnly": true
+    },
+    "author_name": {
+     "type": "string",
+     "readOnly": true
+    },
+    "label": {
+     "type": "string",
+     "readOnly": true
+    },
+    "reviews": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     }
+    }
+   },
+   "required": [
+    "added_at",
+    "author",
+    "author_name",
+    "id",
+    "label",
+    "on_loan",
+    "pages",
+    "price",
+    "reviews",
+    "title"
+   ]
+  },
+  "BookRequest": {
+   "type": "object",
+   "properties": {
+    "title": {
+     "type": "string",
+     "minLength": 1,
+     "description": "As printed on the cover",
+     "maxLength": 200
+    },
+    "slug": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 50,
+     "pattern": "^[-a-zA-Z0-9_]+$"
+    },
+    "kind": {
+     "$ref": "#/components/schemas/KindEnum"
+    },
+    "pages": {
+     "type": "integer",
+     "maximum": 9223372036854775807,
+     "minimum": 0,
+     "format": "int64"
+    },
+    "price": {
+     "type": "string",
+     "format": "decimal",
+     "pattern": "^-?\\d{0,4}(?:\\.\\d{0,2})?$"
+    },
+    "published": {
+     "type": "string",
+     "format": "date",
+     "nullable": true
+    },
+    "author": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "author",
+    "pages",
+    "price",
+    "title"
+   ]
+  },
+  "Card": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "readOnly": true
+    },
+    "holder": {
+     "type": "string",
+     "maxLength": 60
+    },
+    "valid_until": {
+     "type": "string",
+     "format": "date",
+     "nullable": true
+    },
+    "colour": {
+     "type": "string",
+     "readOnly": true
+    }
+   },
+   "required": [
+    "colour",
+    "holder",
+    "id"
+   ]
+  },
+  "CardRequest": {
+   "type": "object",
+   "properties": {
+    "holder": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 60
+    },
+    "valid_until": {
+     "type": "string",
+     "format": "date",
+     "nullable": true
+    }
+   },
+   "required": [
+    "holder"
+   ]
+  },
+  "ConditionEnum": {
+   "enum": [
+    "new",
+    "used"
+   ],
+   "type": "string",
+   "description": "* `new` - new\n* `used` - used"
+  },
+  "KindEnum": {
+   "enum": [
+    "novel",
+    "atlas"
+   ],
+   "type": "string",
+   "description": "* `novel` - Novel\n* `atlas` - Atlas"
+  },
+  "Lend": {
+   "type": "object",
+   "properties": {
+    "member": {
+     "type": "integer"
+    },
+    "days": {
+     "type": "integer",
+     "maximum": 60,
+     "minimum": 1,
+     "default": 14
+    },
+    "note": {
+     "type": "string",
+     "nullable": true
+    },
+    "condition": {
+     "$ref": "#/components/schemas/ConditionEnum"
+    },
+    "tags": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "condition",
+    "member"
+   ]
+  },
+  "LendRequest": {
+   "type": "object",
+   "properties": {
+    "member": {
+     "type": "integer"
+    },
+    "days": {
+     "type": "integer",
+     "maximum": 60,
+     "minimum": 1,
+     "default": 14
+    },
+    "note": {
+     "type": "string",
+     "nullable": true
+    },
+    "condition": {
+     "$ref": "#/components/schemas/ConditionEnum"
+    },
+    "tags": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "minLength": 1
+     }
+    },
+    "pin": {
+     "type": "string",
+     "writeOnly": true,
+     "minLength": 1
+    }
+   },
+   "required": [
+    "condition",
+    "member",
+    "pin"
+   ]
+  },
+  "Member": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "readOnly": true
+    },
+    "username": {
+     "type": "string",
+     "description": "Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only.",
+     "pattern": "^[\\w.@+-]+$",
+     "maxLength": 150
+    },
+    "first_name": {
+     "type": "string",
+     "maxLength": 150
+    }
+   },
+   "required": [
+    "id",
+    "username"
+   ]
+  },
+  "Note": {
+   "type": "object",
+   "properties": {
+    "text": {
+     "type": "string"
+    },
+    "pinned": {
+     "type": "boolean",
+     "default": false
+    }
+   },
+   "required": [
+    "text"
+   ]
+  },
+  "NoteRequest": {
+   "type": "object",
+   "properties": {
+    "text": {
+     "type": "string",
+     "minLength": 1
+    },
+    "pinned": {
+     "type": "boolean",
+     "default": false
+    }
+   },
+   "required": [
+    "text"
+   ]
+  },
+  "PaginatedBookList": {
+   "type": "object",
+   "required": [
+    "count",
+    "results"
+   ],
+   "properties": {
+    "count": {
+     "type": "integer",
+     "example": 123
+    },
+    "next": {
+     "type": "string",
+     "nullable": true,
+     "format": "uri",
+     "example": "http://api.example.org/accounts/?page=4"
+    },
+    "previous": {
+     "type": "string",
+     "nullable": true,
+     "format": "uri",
+     "example": "http://api.example.org/accounts/?page=2"
+    },
+    "results": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/Book"
+     }
+    }
+   }
+  },
+  "PaginatedMemberList": {
+   "type": "object",
+   "required": [
+    "count",
+    "results"
+   ],
+   "properties": {
+    "count": {
+     "type": "integer",
+     "example": 123
+    },
+    "next": {
+     "type": "string",
+     "nullable": true,
+     "format": "uri",
+     "example": "http://api.example.org/accounts/?page=4"
+    },
+    "previous": {
+     "type": "string",
+     "nullable": true,
+     "format": "uri",
+     "example": "http://api.example.org/accounts/?page=2"
+    },
+    "results": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/Member"
+     }
+    }
+   }
+  },
+  "PatchedBookRequest": {
+   "type": "object",
+   "properties": {
+    "title": {
+     "type": "string",
+     "minLength": 1,
+     "description": "As printed on the cover",
+     "maxLength": 200
+    },
+    "slug": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 50,
+     "pattern": "^[-a-zA-Z0-9_]+$"
+    },
+    "kind": {
+     "$ref": "#/components/schemas/KindEnum"
+    },
+    "pages": {
+     "type": "integer",
+     "maximum": 9223372036854775807,
+     "minimum": 0,
+     "format": "int64"
+    },
+    "price": {
+     "type": "string",
+     "format": "decimal",
+     "pattern": "^-?\\d{0,4}(?:\\.\\d{0,2})?$"
+    },
+    "published": {
+     "type": "string",
+     "format": "date",
+     "nullable": true
+    },
+    "author": {
+     "type": "integer"
+    }
+   }
+  },
+  "Problem": {
+   "type": "object",
+   "properties": {
+    "detail": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "detail"
+   ]
+  },
+  "Review": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "readOnly": true
+    },
+    "stars": {
+     "type": "integer",
+     "maximum": 9223372036854775807,
+     "minimum": -9223372036854775808,
+     "format": "int64"
+    },
+    "text": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "stars"
+   ]
+  },
+  "ReviewRequest": {
+   "type": "object",
+   "properties": {
+    "stars": {
+     "type": "integer",
+     "maximum": 9223372036854775807,
+     "minimum": -9223372036854775808,
+     "format": "int64"
+    },
+    "text": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "stars"
+   ]
+  },
+  "ScanRequest": {
+   "type": "object",
+   "properties": {
+    "image": {
+     "type": "string",
+     "format": "binary"
+    },
+    "side": {
+     "allOf": [
+      {
+       "$ref": "#/components/schemas/SideEnum"
+      }
+     ],
+     "default": "front"
+    }
+   },
+   "required": [
+    "image"
+   ]
+  },
+  "Scanned": {
+   "type": "object",
+   "properties": {
+    "bytes": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "bytes"
+   ]
+  },
+  "SideEnum": {
+   "enum": [
+    "front",
+    "back"
+   ],
+   "type": "string",
+   "description": "* `front` - front\n* `back` - back"
+  }
+ }
+}

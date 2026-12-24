@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
+import { selectSessions } from './helpers';
 import { useDefaultTerminalRenderer } from './perf';
 
 // A7b probe: six tiled shells streaming on the Agents page; the page-side
@@ -25,7 +26,7 @@ test('six tiled streaming terminals: frame delay on the Agents page', async ({ p
   }, wsId);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/#/agents');
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   for (let i = 0; i < 6; i++) await page.getByLabel(`Select Stream ${i}`).check();
   await page.getByTestId('agents-select-more').click();
   await page.getByRole('menuitem', { name: 'Tile' }).click();
@@ -86,7 +87,7 @@ test('a streaming chat pane beside six streaming terminals: frame delay', async 
   }, wsId);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/#/agents');
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   for (let i = 0; i < 6; i++) await page.getByLabel(`Select Stream ${i}`).check();
   await page.getByTestId('agents-select-more').click();
   await page.getByRole('menuitem', { name: 'Tile' }).click();

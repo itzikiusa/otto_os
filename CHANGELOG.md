@@ -7,6 +7,23 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.16
+
+- **Twelve pages and the sidebar redesigned.** Home, Agents, Threads, Personal agents, Workflows, Git, IDE, Vault, API, MCP, Connections and Usage put what you came for first and move the rest one click away. Everything they could do is still there, and old links still open the right place.
+- **Home answers first.** A headline counts what needs you. Under it is one list with **Now**, **Catch up** and **Timeline**, and beside it what is working, what is next and which plan limit is closest to running out.
+- **One list for every connection.** Databases, SSH and Kafka clusters are together in **Connections**, with what is open on top. The old Message Brokers page is part of it.
+- **The IDE points to the exact change.** A closed folder names the changed file or counts them. Click the mark and the tree opens down to the file, at its first changed line, across every repository of the project.
+- **Closing a session tab never stops the session.** The ×, ⌘W and Delete only close the tab, and ⌘⇧T brings it back. **End session** stops it.
+- **Hebrew and Arabic in the terminal can be selected.** With **Right-to-left text in the terminal** on, the highlight covers the words under the pointer, the line stays in place, and links in such a line open. Lines without right-to-left text keep their columns.
+- **File links that open.** In the terminal and in chat, a path an agent prints is now looked up in the folders the agent really works in, in repositories next to them and by the end of the path, so a bare `mod.rs:14` opens. When a name fits several files, Otto asks which one. The terminal marks a path only when it exists, and also marks folders, files without an ending, `src/{a,b}.rs`, "line 12", `file://` addresses, link labels and paths broken over two rows.
+- **A collection from your repository.** **API → Add a repository…** reads the code and builds a collection with an OpenAPI document. It knows the common web frameworks of Go, Java, Kotlin, JavaScript, TypeScript, Python, C#, PHP, Ruby, Rust, C++, Swift, Dart and Zig, and libraries of your own that add routes. It can miss routes: the page says so, lists what needs a look, and lets an agent fill the gaps. **Update** shows what changed and keeps your edits.
+- **Presets for logins, headers and scripts.** Save one once and use it in many requests or on a whole collection. The new login type **Signed token (JWT)** makes a fresh token before each send, with its key in the Keychain. Agents can make and apply presets over MCP, and never see the key.
+- **Scripts in six languages.** JavaScript, Python, Shell, Go, Java and Rust. Go, Java and Rust are compiled when you save, so a send does not wait. They use the tools installed on your Mac and run without network access. A script that you didn't write asks before it runs for the first time.
+- **Send messages from the API page.** SQS, Kafka, ActiveMQ and RabbitMQ, each with as many saved connections as you need.
+- **Requests into a Kubernetes cluster.** **Send through → Kubernetes** opens a port-forward for the request. A change on a production cluster asks you to type the target's name first.
+- **An agent can't redirect a secret.** A secret of an environment or a login goes only to hosts that a person allowed.
+- **Fixes across the app.** Switching IDE projects with Git changes open no longer risks an error page. Tabs keep their place when you choose one and are easier to tap on a phone.
+
 #### 0.8.6-rc.15
 
 - **Pick one repository, the plan finds the others.** A Factory item starts in the repository you choose. A first look names the others that have to change, each with its reason, and each gets its own branch and folder. An agent, or you with **⋯ → Add a repository…**, can add one later, also while the item is paused. Every repository gets its own pull request with its own preview, and nothing is opened without your click. **Customize… → Behavior** turns this off.

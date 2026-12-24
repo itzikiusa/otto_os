@@ -6,7 +6,7 @@ import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
 async function showLog(page: Page) {
-  await page.getByTestId('agents-inbox-more').click();
+  await page.getByRole('button', { name: 'Agents actions' }).click();
   await page.getByRole('menuitem', { name: 'Session overview…' }).click();
   const modal = page.getByRole('dialog', { name: 'Session overview' });
   await modal.getByRole('button', { name: 'Work log', exact: true }).press('Enter');

@@ -521,7 +521,7 @@ thumbnail's file path (a PNG in the blob store) so a multimodal agent can look
 at it. Agents should cite what they borrow as `otto://design/<id>@v<seq>`.
 
 Two write tools are governed and **approval-gated** (DANGEROUS, off by
-default; an operator may exempt one tool at a time in MCP → Otto server):
+default; an operator may exempt one tool at a time in MCP → Access):
 
 | governed (`otto.*`) | stdio (bridge only) | route |
 |---|---|---|

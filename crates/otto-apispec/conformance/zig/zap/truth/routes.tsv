@@ -1,0 +1,22 @@
+ANY	/
+ANY	/old
+ANY	/desk/hours
+ANY	/search
+ANY	/sides/east
+ANY	/sides/west
+ANY	/from-env/hook
+GET	/api/crates
+GET	/api/crates/*	implicit
+POST	/api/crates
+POST	/api/crates/*	implicit
+PUT	/api/crates
+PUT	/api/crates/*	implicit
+DELETE	/api/crates
+DELETE	/api/crates/*	implicit
+OPTIONS	/api/crates
+OPTIONS	/api/crates/*	implicit
+GET	/staff/rota
+DELETE	/staff/rota
+GET	/staff/rota/*	implicit
+DELETE	/staff/rota/*	implicit
+GET	/{file...}	implicit

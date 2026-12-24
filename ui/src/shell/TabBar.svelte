@@ -2,7 +2,8 @@
   import LazyMount from '../lib/components/LazyMount.svelte';
   import { ShareModalChunk } from './overlays.svelte';
   import { rowMenu } from '../lib/rowMenu';
-  // Session tabs: click activates, middle-click closes, ⌘W closes active,
+  // Session tabs: click activates; × and middle-click close the view and leave
+  // the session running, and so do ⌘W and Delete. "End session…" ends it.
   // ⌃Tab cycles (handled in keys.ts → workspace store).
   import Icon from '../lib/components/Icon.svelte';
   import { focusOnMount } from '../lib/focusOnMount';
@@ -22,10 +23,7 @@
   import { rightPanel } from '../lib/stores/rightPanel.svelte';
   import PaneControls from '../lib/components/PaneControls.svelte';
   import { ctxMenu } from '../lib/contextmenu.svelte';
-  import { layout, presetItems } from '../lib/stores/splitLayout.svelte';
-  import { applyTileOrder, sessionRef, threadRef } from '../lib/stores/splitLayout';
   import { popoutItems } from '../lib/popoutMenu';
-  import { confirmer } from '../lib/confirm.svelte';
   import type { MenuItem } from '../lib/contextmenu.svelte';
   import { onTabKey } from '../lib/tabKeys';
   import { tick } from 'svelte';
@@ -57,6 +55,7 @@
   $effect(() => {
     if (!rt && ws.threadPanes.length > 0) void import('../modules/threads/runtime/runtimeThreads.svelte').then((m) => (rt = m.runtimeThreads));
   });
+  const CLOSE_VIEW = 'Close this view (the session keeps running)';
   const notSession = (id: string): boolean => id === DB_PANE_ID || ws.threadPanes.includes(id);
 
   function title(id: string): string {
@@ -169,7 +168,7 @@
     }
     if ((e.key === 'Delete' || e.key === 'Backspace') && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      void ws.requestCloseTab(id);
+      closeMany([id]);
       return;
     }
     onTabKey(e);
@@ -187,8 +186,14 @@
     );
   }
 
-  /** Close several tabs (one confirm), then re-check what is still open. */
+  /** Close several views. Their sessions keep running. */
   function closeMany(ids: string[]): void {
+    for (const id of ids) ws.closeTab(id);
+    checkOpenTabs(true);
+  }
+
+  /** End several sessions (one confirm), then re-check what is still open. */
+  function endMany(ids: string[]): void {
     void ws.requestCloseTabs(ids).then(() => checkOpenTabs(true));
   }
 
@@ -220,7 +225,7 @@
           ]
         : []),
       { separator: true },
-      { label: 'Close tab', icon: 'x', action: () => void ws.requestCloseTab(id) },
+      { label: 'Close tab', icon: 'x', title: CLOSE_VIEW, action: () => ws.closeTab(id) },
       ...(ws.openTabs.length > 1
         ? [{
             label: 'Close others',
@@ -252,7 +257,7 @@
       { separator: true },
       { label: 'New session…', icon: 'plus', action: () => (ui.newSessionOpen = true) },
       {
-        label: ws.viewMode === 'tiled' ? 'Switch to tabbed view' : 'Switch to tiled view',
+        label: ws.viewMode === 'tiled' ? 'Show one at a time' : 'Show as tiles',
         icon: ws.viewMode === 'tiled' ? 'square' : 'grid',
         action: () => ws.setViewMode(ws.viewMode === 'tiled' ? 'tabs' : 'tiled'),
       },
@@ -362,6 +367,10 @@
       ...(s.kind === 'agent' && (st === 'running' || st === 'working')
         ? [{ label: 'Restart session', icon: 'refresh', action: () => void ws.requestRestart(id) } as MenuItem]
         : []),
+      { label: 'End session…', icon: 'stop', action: () => void ws.requestCloseTab(id) },
+      ...(ws.openTabs.some((t) => t !== id && !notSession(t))
+        ? [{ label: 'End other sessions…', icon: 'stop', action: () => endMany(ws.openTabs.filter((t) => t !== id && !notSession(t))) } as MenuItem]
+        : []),
       ...(!s.archived
         ? [{ label: 'Archive', icon: 'archive', action: () => void archiveTab(id) } as MenuItem]
         : []),
@@ -435,12 +444,6 @@
   );
   $effect(() => (barEl && tabletRow ? uiControl.claimBar(barEl) : undefined));
   const hostsBar = $derived(!!barEl && uiControl.barOwner === barEl);
-  /** Tiled → the free layout: the tiles in their current order as an equal grid. */
-  function freeLayout(): void {
-    const tiles = applyTileOrder([...ws.mainSessions, ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder);
-    layout.layoutSessions(tiles.map((s) => ('thread' in s ? threadRef : sessionRef)(s.id)), 'grid');
-    ws.setViewMode('tabs');
-  }
 </script>
 
 <!-- The bar's empty space is a pointer-only window-drag region (presentation);
@@ -458,6 +461,13 @@
        Sessions" at its start while the list pane is hidden; on a tablet the
        Side panel button at its end (the shell bar steps aside). -->
   <HeaderChrome part="lead" show={pageNav.show} />
+  <h1 class="tabbar-title">Agents</h1>
+  <div class="segmented view-toggle" role="group" aria-label="View mode">
+    <button type="button" aria-pressed={ws.viewMode === 'tabs'} data-testid="agents-view-one"
+      title="One session at a time, or the ones you split" onclick={() => ws.setViewMode('tabs')}>One</button>
+    <button type="button" aria-pressed={ws.viewMode === 'tiled'} data-testid="agents-view-tiles"
+      title="Every session side by side" onclick={() => ws.setViewMode('tiled')}>Tiles</button>
+  </div>
   <!-- The strip only with two or more tabs in the tabbed view (A3): one tab
        repeats the pane's own header, and the tiled grid shows every tab. -->
   <div class="tabs" class:fade-start={fadeStart} class:fade-end={fadeEnd} bind:this={tabsEl} onscroll={measureOverflow} onwheel={onTabsWheel} role="tablist" aria-label="Session tabs">
@@ -534,7 +544,7 @@
             onauxclick={(e) => {
               if (e.button === 1) {
                 e.preventDefault();
-                void ws.requestCloseTab(id);
+                ws.closeTab(id);
               }
             }}
             oncontextmenu={(e) => ctxMenu.show(e, tabMenu(id, tabIdx))}
@@ -560,9 +570,9 @@
         <button
           class="tab-close reveal-on-hover"
           tabindex={ws.activeSessionId === id ? 0 : -1}
-          onclick={() => void ws.requestCloseTab(id)}
+          onclick={() => ws.closeTab(id)}
           aria-label="Close {title(id)}"
-          title={ws.closeTabTitle(id)}
+          title={CLOSE_VIEW}
         >
           <Icon name="x" size={12} />
         </button>
@@ -581,44 +591,14 @@
       <Icon name="chevronDown" size={12} />
     </button>
   {/if}
-  <div class="view-toggle" role="group" aria-label="View mode">
-    <button
-      class:active={ws.viewMode === 'tabs'}
-      aria-pressed={ws.viewMode === 'tabs'}
-      onclick={() => ws.setViewMode('tabs')}
-      title="Tabbed view"
-      aria-label="Tabbed view"
-    >
-      <Icon name="stop" size={12} />
-    </button>
-    <button
-      class:active={ws.viewMode === 'tiled'}
-      aria-pressed={ws.viewMode === 'tiled'}
-      onclick={() => ws.setViewMode('tiled')}
-      title="Tiled view"
-      aria-label="Tiled view"
-    >
-      <Icon name="grid" size={12} />
-    </button>
-    <!-- The free layout's presets act on the whole canvas, so they live with its view control, not in a pane's ⋯. -->
-    {#if ws.viewMode === 'tabs' && layout.panes.length > 1}
-      <button aria-haspopup="menu" onclick={(e) => ctxMenu.showAt(e.currentTarget, presetItems())} title="Arrange the panes: columns, rows, grid…" aria-label="Arrange panes" data-testid="arrange-panes">
-        <Icon name="split" size={12} />
-      </button>
-    {:else if ws.viewMode === 'tiled' && ws.mainSessions.length + ws.threadPanes.length > 1}
-      <!-- Tiles → the split tree in their current order (every edge a gutter, panes nestable). -->
-      <button onclick={freeLayout} title="Free layout: every pane edge resizable, panes nestable, presets under Arrange panes" aria-label="Free layout" data-testid="tiled-free-layout">
-        <Icon name="split" size={12} />
-      </button>
-    {/if}
-  </div>
   <button
-    class="icon-btn new-tab"
+    type="button"
+    class="btn small new-tab"
     onclick={() => (ui.newSessionOpen = true)}
     title="New session" aria-keyshortcuts="Meta+T"
     aria-label="New session"
   >
-    <Icon name="plus" size={13} />
+    <Icon name="plus" size={13} /><span class="new-tab-label">New session</span>
   </button>
   {#if hostsPane}<PaneControls />{:else if hostsPrimaryPane}<PaneControls pane="primary" />{/if}
   {#if showSideToggle}<HeaderChrome part="trail" />{/if}
@@ -626,7 +606,7 @@
 {#if hostsBar}<AgentDrivingBar />{/if}
 
 <style>
-  .tabbar { display: flex; align-items: center; gap: 4px; block-size: var(--chrome-row-h); padding-inline: 8px; border-block-end: 1px solid var(--separator); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .tabbar { container: tabbar / inline-size; display: flex; align-items: center; gap: 4px; block-size: var(--chrome-row-h); padding-inline: 8px; border-block-end: 1px solid var(--separator); flex-shrink: 0; font-variant-numeric: tabular-nums; }
   .tabbar.desktop-pad { padding-inline-start: 84px; }
   .tabbar > :global(.icon-btn) { inline-size: var(--chrome-control-h); block-size: var(--chrome-control-h); }
   .tabs { display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; flex: 1; min-width: 0; height: 100%; padding: 4px 0; }
@@ -653,8 +633,8 @@
   @media (pointer: coarse) {
     .tab-close { position: relative; }
     .tab-close::after { content: ''; position: absolute; inset: -10px; }
-    .view-toggle button { position: relative; }
-    .view-toggle button::after { content: ''; position: absolute; inset-block: -7px; inset-inline: -5px; }
+    .view-toggle { padding-block: 0; }
+    .view-toggle > button { block-size: 44px; }
   }
   .tab-main { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; height: 100%; padding-block: 0; padding-inline: 10px 2px; border: none; border-radius: var(--radius-s); background: transparent; color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }
   .tab-main:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
@@ -672,10 +652,15 @@
   .tab-rename.has-error { border-color: var(--danger); }
   .tab-rename:focus { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
   .tab-rename.has-error:focus { border-color: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
-  .view-toggle { display: flex; flex-shrink: 0; block-size: var(--chrome-control-h); padding: 2px; gap: 2px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); }
-  .view-toggle button { display: grid; place-items: center; inline-size: 26px; border: 0; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
-  .view-toggle button:hover { background: var(--hover); color: var(--text); }
-  .view-toggle button.active { background: var(--sel-fill); box-shadow: var(--sel-edge); color: var(--text); }
+  .tabbar-title { flex: none; margin: 0; padding-inline: var(--sp-2); font-size: var(--fs-l); font-weight: 600; white-space: nowrap; }
+  .view-toggle { flex: none; }
+  /* A narrow row (a split window, a wide list) drops words before controls. */
+  @container tabbar (max-width: 640px) {
+    .new-tab-label { display: none; }
+  }
+  @container tabbar (max-width: 480px) {
+    .tabbar-title { display: none; }
+  }
 </style>
 
 {#if shareSessionId}

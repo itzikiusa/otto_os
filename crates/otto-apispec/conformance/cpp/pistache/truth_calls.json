@@ -1,0 +1,57 @@
+{
+ "GET /api/v1/ramps": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/ramps": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "spot_no": 2,
+   "rails": [
+    {
+     "colour": "x",
+     "length": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/v1/ramps/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "spot_no": 2,
+   "rails": [
+    {
+     "colour": "x",
+     "length": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/v1/ramps/{id}/name": {
+  "json": {
+   "name": "x"
+  }
+ },
+ "POST /skate-shop/boards/{size}": {
+  "json": {
+   "brand": "x"
+  },
+  "untyped": [
+   "brand"
+  ]
+ },
+ "GET /static/{file}": {
+  "path": {
+   "file": "logo.txt"
+  }
+ }
+}

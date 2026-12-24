@@ -61,10 +61,8 @@ async function openCluster(page: Page): Promise<void> {
     localStorage.setItem('otto_workspace', wsId as string);
     localStorage.setItem('otto_rail_expanded', '0');
   }, workspaceId);
-  await page.goto('/#/brokers');
+  await page.goto(`/#/brokers/${clusterId}`);
   await expect(page.locator('.brokers-page')).toBeVisible({ timeout: 30_000 });
-  await page.locator('.cluster .cn', { hasText: clusterName }).first().click();
-  await expect(page.locator('.cluster-head .ph-title')).toBeVisible({ timeout: 15_000 });
 }
 
 test('overview throughput reads "measuring…" until a rate exists, never 0', async ({ page }) => {
@@ -75,7 +73,7 @@ test('overview throughput reads "measuring…" until a rate exists, never 0', as
     return route.fulfill({ json: calls === 1 ? metrics(null, 1000) : metrics(42, 1200) });
   });
   await openCluster(page);
-  await page.locator('.tabs button', { hasText: 'Overview' }).first().click();
+  await page.locator('.brokers-page .otab', { hasText: 'Overview' }).first().click();
 
   const card = page.locator('.card', { hasText: 'Throughput' });
   await expect(card.locator('.v')).toHaveText('measuring…', { timeout: 15_000 });
@@ -104,7 +102,7 @@ test('consumer group list shows lag, "—" when unknown and "…" while computin
     route.fulfill({ status: 502, json: { error: 'upstream', message: 'no broker' } }),
   );
   await openCluster(page);
-  await page.locator('.tabs button', { hasText: 'Consumer groups' }).first().click();
+  await page.locator('.brokers-page .otab', { hasText: 'Consumer groups' }).first().click();
 
   const row = (id: string) => page.locator('.grow-row', { hasText: id }).locator('.lag');
   await expect(row('billing')).toHaveText(`${(1500).toLocaleString()} behind`, { timeout: 15_000 });

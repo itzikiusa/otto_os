@@ -299,6 +299,11 @@ test.describe('scheduled tasks API (route → policy → engine → report)', ()
 });
 
 test.describe('scheduled tasks UI', () => {
+  // The rows with Run now and their runs are the List view (the week: desktop-schedule-week).
+  test.beforeEach(async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('otto.schedule.view', 'list'));
+  });
+
   test('Fires next expands the upcoming schedules', async ({ page }) => {
     const { ctx } = await apiCtx();
     const workspace = await seedWorkspace(ctx, base);

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
+import { usageMore } from './usage-page-fixture';
 type BudgetFixture = { enforce: boolean; block_on_exceed: boolean; window_days: number; providers: { provider: string; monthly_usd: number }[]; workspaces: { workspace_id: string; monthly_usd: number }[] };
 test.use({ serviceWorkers: 'block', actionTimeout: 10_000 });
 test.describe.configure({ timeout: 60_000 });
@@ -37,7 +38,7 @@ test('Usage rejects an invalid window and guards a newer budget draft on navigat
     return r.fulfill({ json: [] });
   });
   await page.goto('/#/usage');
-  await page.getByRole('button', { name: 'Edit budgets', exact: true }).click();
+  await usageMore(page, 'Budgets…');
   const days = page.getByLabel('Compare spend over the last');
   await days.fill('-1');
   await days.blur();
@@ -115,7 +116,7 @@ test('Usage scope caps add remove and save with enforcement on RTL tablet', asyn
     return r.fulfill({ json: [] });
   });
   await page.goto('/#/usage');
-  await page.getByRole('button', { name: 'Edit budgets', exact: true }).click();
+  await usageMore(page, 'Budgets…');
   await page.getByRole('button', { name: 'Add provider cap' }).click();
   await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOption('codex');
   await page.getByLabel('Cap in US dollars').fill('25');

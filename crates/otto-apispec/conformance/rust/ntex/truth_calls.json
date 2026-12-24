@@ -1,0 +1,63 @@
+{
+ "GET /api/v1/keys": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/v1/keys": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "coil_no": 2,
+   "parts": [
+    {
+     "kind": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/v1/keys/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "coil_no": 2,
+   "parts": [
+    {
+     "kind": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/v1/keys/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/v1/keys/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ },
+ "GET /wires/{from}/to/{to}": {
+  "path": {
+   "from": "a",
+   "to": "b"
+  }
+ }
+}

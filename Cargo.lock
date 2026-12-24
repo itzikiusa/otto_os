@@ -122,6 +122,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "amqp_serde"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5f450f572a1ec4cdb4af7af09cbd0c7c3e1b9da2bfc7414c059a780993a8e16"
+dependencies = [
+ "bytes",
+ "serde",
+ "serde_bytes",
+]
+
+[[package]]
+name = "amqprs"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b768f791c4e8b038dc883cb0f1b533a498a9e59a7ddb352ed2ea9cb0a728dbf4"
+dependencies = [
+ "amqp_serde",
+ "async-trait",
+ "bytes",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_bytes",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4119,6 +4148,7 @@ name = "otto-apiclient"
 version = "0.7.0"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.23.1",
  "boa_engine",
  "chrono",
@@ -4131,6 +4161,7 @@ dependencies = [
  "libc",
  "otto-core",
  "otto-netguard",
+ "otto-sandbox",
  "otto-ssh",
  "otto-state",
  "prost",
@@ -4141,6 +4172,7 @@ dependencies = [
  "regex",
  "reqwest",
  "reqwest_cookie_store",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -4149,8 +4181,55 @@ dependencies = [
  "tempfile",
  "tokio",
  "tonic",
+ "tower",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "otto-apirepo"
+version = "0.7.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "hex",
+ "otto-agent-run",
+ "otto-apiclient",
+ "otto-apispec",
+ "otto-core",
+ "otto-git-cmd",
+ "otto-sandbox",
+ "otto-sessions",
+ "otto-state",
+ "otto-vault",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "otto-apispec"
+version = "0.7.0"
+dependencies = [
+ "ignore",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tree-sitter",
+ "tree-sitter-c-sharp",
+ "tree-sitter-go",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-kotlin-ng",
+ "tree-sitter-python",
+ "tree-sitter-typescript",
 ]
 
 [[package]]
@@ -4449,6 +4528,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4913,6 +4993,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "otto-messaging"
+version = "0.7.0"
+dependencies = [
+ "amqprs",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "otto-apiclient",
+ "otto-aws",
+ "otto-brokers",
+ "otto-core",
+ "otto-netguard",
+ "otto-ssh",
+ "otto-state",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "otto-netguard"
 version = "0.7.0"
 dependencies = [
@@ -5094,6 +5201,7 @@ dependencies = [
  "ignore",
  "libc",
  "memchr",
+ "otto-apispec",
  "otto-core",
  "otto-netguard",
  "otto-sandbox",
@@ -5141,6 +5249,7 @@ dependencies = [
  "otto-agent-protocol",
  "otto-agent-run",
  "otto-apiclient",
+ "otto-apirepo",
  "otto-argocd",
  "otto-assistant",
  "otto-automation",
@@ -5170,6 +5279,7 @@ dependencies = [
  "otto-mcp",
  "otto-media",
  "otto-memory",
+ "otto-messaging",
  "otto-netguard",
  "otto-orchestrator",
  "otto-phone",
@@ -5465,7 +5575,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.8.6-rc.15"
+version = "0.8.6-rc.16"
 dependencies = [
  "axum",
  "axum-server",
@@ -5473,12 +5583,14 @@ dependencies = [
  "futures-util",
  "libc",
  "otto-agent-protocol",
+ "otto-apirepo",
  "otto-core",
  "otto-jenkins",
  "otto-keychain",
  "otto-mcp",
  "otto-netguard",
  "otto-rbac",
+ "otto-security",
  "otto-server",
  "otto-sessions",
  "otto-state",
@@ -8138,6 +8250,16 @@ name = "tree-sitter-javascript"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68204f2abc0627a90bdf06e605f5c470aa26fdcb2081ea553a04bdad756693f5"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-kotlin-ng"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e800ebbda938acfbf224f4d2c34947a31994b1295ee6e819b65226c7b51b4450"
 dependencies = [
  "cc",
  "tree-sitter-language",

@@ -1,0 +1,56 @@
+{
+ "GET /api/concerts": {
+  "query": {
+   "limit": 1,
+   "tag": "classic"
+  }
+ },
+ "POST /api/concerts": {
+  "json": {
+   "title": "Brass",
+   "price": 3.5,
+   "hall": "small"
+  }
+ },
+ "PATCH /api/concerts/{id}": {
+  "json": {
+   "title": "Brass"
+  }
+ },
+ "PUT /api/concerts/{id}/poster": {
+  "files": {
+   "poster": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "GET /api/admin/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "POST /orders/quick": {
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "PUT /orders/quick": {
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "PATCH /orders/quick": {
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "DELETE /orders/quick": {
+  "form": {
+   "guest": "Kim"
+  }
+ }
+}

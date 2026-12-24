@@ -29,6 +29,9 @@ test('outline, a step sheet that saves on Done, nothing that edits the graph', a
   await expect(outline).toBeVisible({ timeout: 20_000 });
   await expect(page.getByRole('button', { name: /^Step$|Add step|Connect/ })).toHaveCount(0);
   await expect(page.getByTestId('wf-editor-canvas')).toHaveCount(0);
+  // Save is always on screen, in the header (never folded into ⋯).
+  const saveButton = page.getByTestId('page-header').first().getByRole('button', { name: 'Save', exact: true });
+  await expectFullyInViewport(page, saveButton, 'Save');
   // The ⋯ menu offers only what the phone can show: no problems bar (CR1-046);
   // Triggers / Instructions / Versions open the inspector sheet.
   await page.getByTestId('page-header').first().getByRole('button', { name: 'More actions' }).tap();

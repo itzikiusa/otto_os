@@ -259,9 +259,8 @@ test('WIP diff of a 40k-line rewrite: large-file gate, windowed rows, capped hun
   await expect(page.locator('.rv-tabs')).toBeVisible({ timeout: 15_000 });
   const wipRow = page.locator('.wip-row');
   // Open Changes from History.
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await expect(wipRow).toContainText('uncommitted file', { timeout: 15_000 });
   await wipRow.click();
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   const panel = page.locator('.wip-panel');
   // …beside its first (here only) file's diff.
   await expect(panel.locator('.wp-name', { hasText: 'big.ts' }).first()).toHaveAttribute('aria-expanded', 'true');

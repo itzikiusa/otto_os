@@ -2877,6 +2877,7 @@ mod replay_integrity_tests {
                         key_base64: false,
                         value_base64,
                         confirm: true,
+                        single_attempt: false,
                     },
                 )
                 .await

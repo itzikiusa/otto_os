@@ -75,7 +75,7 @@
   import { runCodeAction, type CodeActionHost } from './codeBlocks';
   import { splitLocation, renderQuotedPaths } from './chatMarkdown';
   import { resolvePath } from './format';
-  import { activatePathLink, resolvePathLinksBatch, showPathLinkMenu, PATH_LINK_CTX, type PathLinkTarget } from '../../../lib/pathLinks/open';
+  import { activatePathLink, linkPoint, pathLinkTitle, resolvePathLinksBatch, showPathLinkMenu, PATH_LINK_CTX, type PathLinkTarget } from '../../../lib/pathLinks/open';
   import Lightbox from '../../../lib/components/Lightbox.svelte';
   import { CONV_CTX, conversationLinkOptions, type ConvContext } from './context';
   import { ui } from '../../../lib/stores/ui.svelte';
@@ -253,10 +253,11 @@
         const raw = a.dataset.path ?? '';
         const res = map.get(raw);
         if (res?.exists && res.path) {
-          a.dataset.resolvedPath = res.path;
+          const several = res.matches && res.matches.length > 1; // the click asks which one
+          if (several) delete a.dataset.resolvedPath; else a.dataset.resolvedPath = res.path;
           a.dataset.isDir = res.is_dir ? '1' : '0';
           a.classList.remove('file-ref-missing');
-          a.title = `${res.path}${a.dataset.anchor ? `:${a.dataset.anchor}` : ''}`;
+          a.title = several ? pathLinkTitle(res.path, res.is_dir, res.matches) : `${res.path}${a.dataset.anchor ? `:${a.dataset.anchor}` : ''}`;
         } else {
           if (literalPaths) { // Keep the DOM node owned by Svelte, strip all interaction.
             for (const attr of a.getAttributeNames()) a.removeAttribute(attr);
@@ -293,9 +294,9 @@
   }
 
   /** A file reference, an issue chip or an external link — what it opens. */
-  function activate(a: HTMLAnchorElement, alt: boolean): boolean {
+  function activate(a: HTMLAnchorElement, e: MouseEvent | KeyboardEvent, alt = e.altKey): boolean {
     if (a.classList.contains('file-ref')) {
-      if (a.dataset.path) void activatePathLink(fileRef(a), linkTarget(), linkOpts());
+      if (a.dataset.path) void activatePathLink(fileRef(a), linkTarget(), { ...linkOpts(), at: linkPoint(e, a) });
       return true;
     }
     if (a.classList.contains('ref-chip') && a.dataset.raw) {
@@ -332,13 +333,13 @@
       return;
     }
     const a = e.target instanceof Element ? e.target.closest('a') : null;
-    if (a && activate(a, e.altKey)) e.preventDefault();
+    if (a && activate(a, e)) e.preventDefault();
   }
   function onKey(e: KeyboardEvent): void {
     if (e.isComposing || e.defaultPrevented || (e.key !== 'Enter' && e.key !== ' ')) return;
     // Anchors WITH an href already turn ⏎ into a click.
     const a = e.target instanceof HTMLAnchorElement && !e.target.hasAttribute('href') ? e.target : null;
-    if (a && activate(a, e.altKey)) e.preventDefault();
+    if (a && activate(a, e)) e.preventDefault();
   }
 
   function onContext(e: MouseEvent): void {

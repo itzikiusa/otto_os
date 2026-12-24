@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { HTMLAttributes } from 'svelte/elements';
   import { rowMenu } from '../../lib/rowMenu';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -6,24 +7,30 @@
   import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { engineGlyph } from '../../lib/database/engineGlyph';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import { rel } from '../../lib/stores/now.svelte';
-  import { KIND_LABEL, type ListItem, type RowWord } from './connectionRows';
+  import { nowMinute } from '../../lib/stores/now.svelte';
+  import { rowLine, targetText, type ListItem, type RowWord } from './connectionRows';
 
-  let { item, label, status, env, compact, pinned, section, selected, optionId, current, draft, opened,
-    lastUsed, tabbable, onselect, onstep, onactivate, ondetails, onwarm, onprewarm, onmenu, ontest }: {
+  let { item, label, status, env, compact, pinned, section, searching, selected, optionId, current, drafts, opened, since,
+    drag, tabbable, onselect, onstep, onactivate, ondetails, onwarm, onprewarm, onmenu, ontest }: {
     item: ListItem;
     label: string;
     status: RowWord | null;
     env: string;
     compact: boolean;
+    /** Marked on the name, except under the Pinned heading. */
     pinned: boolean;
+    /** The section's path. Written out in search results, else in the tooltip. */
     section: string;
+    searching: boolean;
     selected: boolean;
     optionId?: string;
     current: boolean;
-    draft: boolean;
+    drafts: number;
     opened: boolean;
-    lastUsed: string;
+    /** When its open terminal started, epoch ms. */
+    since: number | null;
+    /** Kafka clusters are dragged into a section (directoryDrag.svelte.ts). */
+    drag?: HTMLAttributes<HTMLDivElement>;
     tabbable: boolean;
     onselect(id: string): void;
     onstep(id: string, delta: 1 | -1): void;
@@ -36,12 +43,18 @@
   } = $props();
 
   const check = $derived(connectionList.checks[item.id]);
-  const word = $derived(status?.word ?? 'Testing…');
-  const unchecked = $derived(word === 'Not checked');
+  // Every database has the one database mark; the engine is in words beside it.
+  const glyph = $derived(['ssh', 'custom', 'kafka'].includes(item.kind) ? engineGlyph(item.kind) : 'db');
+  const line = $derived(rowLine(status, { opened, drafts, since, check, lastOpened: item.lastOpened }, nowMinute()));
+  const failed = $derived(line.tone === 'bad' ? item.conn : undefined);
   const target = $derived([item.host, item.database].filter(Boolean).join(' · '));
   const tabindex = $derived(tabbable ? 0 : -1);
   const tag = $derived(label.endsWith(' · ' + item.id.slice(-6)) || label.endsWith(' · ' + item.id) ? label.split(' · ').at(-1) : '');
-  const context = $derived([lastUsed, section].filter(Boolean).join(' · '));
+  // The address is written out where the name alone does not say which one it
+  // is: a search result, a repeated name, a tunnel. Else it is in the tooltip.
+  const named = $derived(item.kind !== 'kafka' && !item.database);
+  const route = $derived(!!item.via || ((searching || label !== item.name) && !named && !!item.destination));
+  const tip = $derived([`${opened ? 'Go to' : 'Open'} ${item.name}`, target, section, status?.tip ?? line.text, 'Space for details'].filter(Boolean).join(' · '));
   function keydown(e: KeyboardEvent) {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
@@ -53,115 +66,120 @@
   }
 </script>
 
-<div class="conn-row" class:compact class:selected data-connection-id={item.id}
-  id={optionId} role={optionId ? 'row' : undefined} aria-label={optionId ? [label, env, item.destination, item.database, item.via && 'via ' + item.via, word, draft && 'Draft'].filter(Boolean).join(', ') : undefined} aria-selected={optionId ? selected : undefined}>
-  <div class="line" role={optionId ? 'gridcell' : undefined}>
+<div class="conn-row" class:compact class:selected data-connection-id={item.id} {...drag}
+  id={optionId} role={optionId ? 'row' : undefined} aria-label={optionId ? [label, env, item.destination, item.database, item.via && 'via ' + item.via, line.text].filter(Boolean).join(', ') : undefined} aria-selected={optionId ? selected : undefined}>
+  <div class="line reveal-host" class:failed={!!failed} role={optionId ? 'gridcell' : undefined}>
     <button type="button" class="tr-main" aria-current={selected ? 'true' : undefined}
-      title={`Open ${item.name} · ${target} · ${status?.tip ?? word} · Space for details`}
+      title={tip}
       {tabindex} use:rowMenu onfocus={() => onselect(item.id)} onkeydown={keydown}
       onpointerdown={e => { if (e.button === 0 && !viewport.isMobile && item.kind !== 'ssh' && item.kind !== 'custom') onprewarm(); }}
       onclick={e => onactivate(e, item)} oncontextmenu={e => onmenu(e, item)}>
+      <span class="engine-mark"><Icon name={glyph} size={16} /></span>
       <span class="identity">
         <span class="tr-title ellipsis" dir="auto">{item.name}</span>
         {#if tag}<small>#{tag}</small>{/if}
+        {#if item.cluster?.color}<span class="accent-dot" style:background={item.cluster.color} aria-hidden="true"></span>{/if}
         {#if pinned}<span class="pin" title="Pinned"><Icon name="pin" size={13} /><span class="sr-only">Pinned</span></span>{/if}
-        {#if context}<span class="context ellipsis" title={context}>{context}</span>{/if}
       </span>
       <span class="conn-meta">
-        <span class="engine-mark"><Icon name={engineGlyph(item.kind)} size={16} /></span>
-        <span class="engine ellipsis">{KIND_LABEL[item.kind]}{#if viewport.isMobile && !item.via && item.host}{' · '}{item.host}{/if}{#if item.database}<span class="db ellipsis"><span class="separator">{' · '}</span>{item.database}</span>{/if}</span>
-      </span>
-      {#if !viewport.isMobile || item.via}
-        <span class="conn-route" dir="ltr">
-          <span class="ellipsis">{item.destination}</span>
-          {#if item.via}<span class="via ellipsis">via {item.via}</span>{/if}
+        <span class="engine ellipsis" dir="auto">{targetText(item)}</span>
+        <span class="more" class:sr-only={!route && !(searching && section)}>
+          <span class="conn-route ellipsis" class:sr-only={!route} dir="ltr">{item.destination}{#if item.via}<span class="via">{' via '}{item.via}</span>{/if}</span>
+          {#if searching && section}<span class="context ellipsis" dir="auto">{section}</span>{/if}
         </span>
-      {/if}
-      <span class="environment">{#if env}<EnvBadge env={item.environment} readOnly={item.readOnly} label={env} />{/if}</span>
-      <span class="tr-status" class:bad={!!status?.reason} title={status?.tip ?? word}>
-        {#if opened || !unchecked}
-          <span class:live={word === 'Connected' || word === 'Reachable'}>{unchecked ? 'Open' : word}{status?.latency && !opened ? ' · ' + status.latency : ''}</span>
-        {:else}<span class="sr-only">{word}</span>{/if}
-        {#if current || draft}<span class="activity">{[current && 'Current', draft && 'Draft'].filter(Boolean).join(' · ')}</span>{/if}
       </span>
-      {#if viewport.isMobile}<span class="row-open">Open</span>{/if}
+      <span class="facts">
+      <span class="tr-status {line.tone}" title={status?.tip ?? line.text}>
+        <span class="ellipsis" class:conn-check-msg={line.tone === 'bad'}>{line.text}</span>
+        {#if current}<span class="sr-only">Current</span>{/if}
+      </span>
+      <span class="environment">{#if env}<EnvBadge env={item.environment} readOnly={item.readOnly} label={env} />{/if}</span>
+      </span>
+      <span class="row-open">{opened ? 'Go to' : 'Open'}</span>
     </button>
     <div class="tr-actions">
-      <button type="button" class="icon-btn details" {tabindex} title="Show details (Space)" aria-label="Show details for {label}" aria-haspopup="dialog" onclick={() => ondetails(item)}><Icon name="info" size={16} /></button>
-      <button class="icon-btn row-menu" {tabindex} aria-label="Actions for {label}" title="Actions" onpointerenter={() => onwarm(item)} onfocus={() => onwarm(item)} onclick={e => onmenu(e, item)}><Icon name="more" size={16} /></button>
+      <span class="quick reveal-on-hover">
+        {#if failed}
+          {@const conn = failed}
+          <button type="button" class="icon-btn again" {tabindex} title="Test again" aria-label="Test again" onclick={() => ontest(conn)}><Icon name="refresh" size={14} /></button>
+        {/if}
+        <button type="button" class="icon-btn details" {tabindex} title="Show details (Space)" aria-label="Show details for {label}" aria-haspopup="dialog" onclick={() => ondetails(item)}><Icon name="info" size={16} /></button>
+      </span>
+      <button type="button" class="icon-btn row-menu" {tabindex} aria-label="Actions for {label}" title="Actions" onpointerenter={() => onwarm(item)} onfocus={() => onwarm(item)} onclick={e => onmenu(e, item)}><Icon name="more" size={16} /></button>
     </div>
   </div>
-  {#if status?.reason && item.conn}
-    {@const failedConn = item.conn}
-    <div class="conn-check-err" role={optionId ? 'gridcell' : undefined}>
-      <button class="conn-check-msg" title="View details" onclick={() => ondetails(item)}>{status.reason || 'Test couldn’t complete'}</button>
-      {#if check && !check.ok}<span>{rel(check.at)}</span>{/if}
-      <button type="button" class="btn small ghost" onclick={() => ontest(failedConn)}>Test again</button>
-    </div>
-  {/if}
 </div>
 
 <style>
-  .conn-row { min-inline-size: 0; background: var(--surface); border-block-end: 1px solid var(--separator); }
-  .conn-row:hover { background: var(--surface-2); }
-  .selected { background: var(--accent-soft); }
-  .line, .tr-actions, .conn-meta, .identity { display: flex; align-items: center; min-inline-size: 0; }
-  .line { min-block-size: 43px; }
+  .conn-row { min-inline-size: 0; border-block-end: 1px solid var(--separator); }
+  .conn-row:hover { background: var(--hover); }
+  .conn-row[role='row'].selected { background: var(--sel-fill); box-shadow: var(--sel-edge); }
+  .line, .tr-actions, .identity, .quick, .more { display: flex; align-items: center; min-inline-size: 0; }
+  .line { position: relative; min-block-size: 43px; }
   .compact .line { min-block-size: 33px; }
-  .tr-main, .conn-check-msg { border: 0; background: transparent; font: inherit; color: inherit; text-align: start; cursor: pointer; }
   .tr-main {
-    display: grid; flex: 1; min-inline-size: 0; align-items: center; align-content: center;
-    grid-template-columns: var(--directory-grid); align-self: stretch; padding: 0; padding-inline-start: var(--sp-4);
-    font-size: var(--fs-s); line-height: 15px;
+    display: grid; flex: 1; min-inline-size: 0; align-items: center; align-self: stretch; column-gap: var(--sp-5);
+    grid-template-columns: 18px minmax(0, 1.1fr) minmax(0, 1.25fr) minmax(0, 1.4fr) 148px 68px;
+    border: 0; padding: 0; background: transparent; color: inherit; font: inherit; font-size: var(--fs-s); line-height: 15px;
+    text-align: start; cursor: pointer;
   }
-  .tr-main > span { min-inline-size: 0; padding-inline-end: var(--sp-4); }
-  .identity { flex-wrap: wrap; column-gap: var(--sp-3); }
-  .tr-title { font-size: var(--fs-m); font-weight: 550; max-inline-size: 100%; flex: 1 1 0; }
-  .identity:has(.pin, small) .tr-title { flex: 0 1 auto; min-inline-size: 0; max-inline-size: calc(100% - 82px); }
-  .tr-main:focus-visible .tr-title, .pin, .row-open, .activity, .selected .tr-title { color: var(--accent-text); }
-  .pin, .engine-mark { display: flex; }
-  small, .db, .context, .via { font-size: var(--fs-xs); color: var(--text-dim); }
-  .context { flex-basis: 100%; }
-  .conn-meta { gap: var(--sp-3); }
-  .engine-mark { color: var(--text-dim); }
-  .conn-route, .tr-status, .db { display: grid; }
-  .separator { display: none; }
-  .tr-status { font-size: var(--fs-xs); color: var(--text-dim); }
+  .tr-main > span, .facts > span { min-inline-size: 0; }
+  /* Two columns of the row; on a phone one line that wraps. */
+  .facts { display: contents; }
+  .engine-mark { display: flex; color: var(--text-dim); }
+  .identity { gap: var(--sp-3); }
+  .tr-title { font-size: var(--fs-m); line-height: 18px; font-weight: 600; }
+  .accent-dot { flex: none; inline-size: 8px; block-size: 8px; border-radius: 50%; }
+  .pin { display: flex; flex: none; color: var(--text-dim); }
+  .tr-main:focus-visible .tr-title { color: var(--accent-text); }
+  .conn-meta { display: grid; color: var(--text-dim); }
+  .more { gap: var(--sp-3); }
+  small, .more { font-size: var(--fs-xs); color: var(--text-dim); }
+  .context { flex: 0 1 auto; }
+  .tr-status { display: flex; padding-inline-end: 36px; color: var(--text-dim); }
+  .failed .tr-status { padding-inline-end: 68px; }
   .live { color: var(--success); }
+  .bad { color: var(--danger); }
   .tr-main :global(.env-badge) { height: 19px; font-weight: 500; border: none; }
-  .tr-actions { inline-size: var(--directory-actions); justify-content: space-evenly; }
+  /* The whole row is the button; this only says what a click does. */
+  .row-open {
+    display: grid; place-items: center; block-size: 26px; padding-inline: var(--sp-3);
+    border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface);
+    font-weight: 500; white-space: nowrap;
+  }
+  .compact .row-open { block-size: 24px; }
+  .tr-main:hover .row-open { background: var(--surface-2); }
+  .tr-actions { flex: none; padding-inline-start: var(--sp-2); }
   .tr-actions button { min-inline-size: 32px; min-block-size: 32px; }
-  .conn-check-err { display: flex; align-items: center; gap: var(--sp-4); padding-inline: var(--sp-4); padding-block-end: var(--sp-2); font-size: var(--fs-s); color: var(--text-dim); }
-  .conn-check-msg { flex: 1; overflow-wrap: anywhere; padding: 0; }
-  .conn-check-msg:hover { text-decoration: underline; }
-  .conn-check-msg, .bad { color: var(--danger); }
+  /* In the free end of the status column, so Open and ⋯ keep their places. */
+  .quick { position: absolute; inset-inline-end: 276px; }
   @container directory (width < 780px) {
-    .tr-main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto; }
-    .identity { grid-area: 1 / 1; }
-    .context { flex: 1 1 0; }
-    .identity { flex-wrap: nowrap; }
-    .conn-meta { grid-area: 2 / 1; color: var(--text-dim); }
-    .conn-route { grid-area: 1 / 2 / 3; }
-    .environment { grid-area: 1 / 3 / 3; }
-    .tr-status { grid-area: 1 / 4 / 3; }
-    .separator, .db { display: inline; }
+    .tr-main { grid-template-columns: 18px minmax(0, 1.4fr) minmax(0, 1fr) auto auto; padding-block: var(--sp-2); }
+    .engine-mark { grid-area: 1 / 1 / 3; }
+    .identity { grid-area: 1 / 2; }
+    .conn-meta { grid-area: 2 / 2; }
+    .tr-status { grid-area: 1 / 3 / 3; }
+    .environment { grid-area: 1 / 4 / 3; }
+    .row-open { grid-area: 1 / 5 / 3; }
+    /* Its place is taken here, so it shows: an unseen button would read as a gap. */
+    .quick { position: static; opacity: 1; }
+    /* Here it would push Open out of line with the other rows; ⋯ has Test. */
+    .again { display: none; }
+    .tr-status, .failed .tr-status { padding-inline-end: 0; }
+  }
+  @container directory (width < 560px) {
+    /* Text on the left (the environment follows the status, or wraps under it), Open level with ⋯. */
+    .tr-main { grid-template-columns: 18px minmax(0, 1fr) 68px; column-gap: var(--sp-3); row-gap: var(--sp-1); padding-block: var(--sp-4); }
+    .engine-mark { grid-area: 1 / 1; }
+    .facts { grid-area: 3 / 2; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-3); }
+    .row-open { grid-area: 1 / 3 / 4; }
+    .tr-main .ellipsis { white-space: normal; overflow-wrap: anywhere; }
+    .more { flex-wrap: wrap; }
   }
   @media (max-width: 1024px), (pointer: coarse) {
-    .tr-actions button, .conn-check-err button { min-inline-size: 44px; min-block-size: 44px; }
-  }
-  @media (max-width: 1024px) {
-    .tr-main { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding-block: var(--sp-4); }
-    .tr-main > span { padding-inline-end: 0; }
-    .identity { flex: 1 1 100%; flex-wrap: wrap; }
-    .context { flex: 1 1 100%; }
-    .tr-main .ellipsis, .identity:has(.pin, small) .tr-title { white-space: normal; overflow-wrap: anywhere; max-inline-size: 100%; }
-    .context, .db, .separator { display: inline; }
-    .environment { order: 1; }
-    .conn-meta, .conn-route { order: 2; flex-basis: 100%; color: var(--text-dim); }
-    .tr-status { order: 3; display: flex; gap: var(--sp-2); }
-    .tr-status:has(> .sr-only:only-child) { position: absolute; }
-    .row-open { order: 1; margin-inline-start: auto; }
-    .conn-check-err { flex-wrap: wrap; }
-    .conn-check-msg { flex-basis: 100%; }
+    .quick { position: static; opacity: 1; }
+    .again { display: none; }
+    .tr-status, .failed .tr-status { padding-inline-end: 0; }
+    .tr-actions button { min-inline-size: 44px; min-block-size: 44px; }
   }
 </style>

@@ -71,6 +71,61 @@ function confirmations() {
   return { state, writes, asked };
 }
 
+/** The whole-agent actions the row, the panel and the page's ⋯ share. */
+function agentActionsFixture(over: { answer?: boolean; current?: object; schedules?: () => Promise<unknown> } = {}) {
+  const asked: string[] = [];
+  const writes: unknown[] = [];
+  const errors: string[] = [];
+  const confirmer = { ask: async (message: string) => { asked.push(message); return over.answer ?? false; } };
+  const outward = loadSource(new URL('../src/lib/confirmOutward.ts', import.meta.url), { './confirm.svelte': { confirmer } });
+  const delivery = loadSource(new URL('../src/modules/personal-agents/routineDelivery.ts', import.meta.url), { '../../lib/confirmOutward': outward });
+  const actions = loadSource(new URL('../src/modules/personal-agents/agentActions.svelte.ts', import.meta.url), {
+    '../../lib/api/personalAgents': { personalAgentsApi: { schedules: over.schedules ?? (async () => [{ ...schedule, enabled: true }]) } },
+    '../../lib/confirm.svelte': { confirmer },
+    '../../lib/confirmOutward': outward,
+    '../../lib/router.svelte': { router: {} },
+    '../../lib/stores/personalAgents.svelte': { personalAgents: {
+      agent: () => over.current ?? agent,
+      setEnabled: async (...args: unknown[]) => writes.push(args),
+    } },
+    '../../lib/stores/workspace.svelte': { ws: common.ws },
+    '../../lib/toast.svelte': { toasts: { error: (title: string) => errors.push(title), success() {} } },
+    './confirmDelete': {},
+    './routineDelivery': delivery,
+  });
+  return { actions, asked, writes, errors };
+}
+
+/** The agent's menu, with its actions recorded instead of loaded. */
+function agentMenuFixture(role: string, schedules: object[] = []) {
+  const ran: string[] = [];
+  const record = (name: string) => async (_: unknown, routine?: { id: string }) => { ran.push(routine ? `${name} ${routine.id}` : name); };
+  const menu = loadSource(new URL('../src/modules/personal-agents/agentMenu.ts', import.meta.url), {
+    './agentActions.svelte': { runAgent: record('run'), toggleAgent: record('toggle'), resetAgent: record('reset'), removeAgent: record('delete') },
+    '../../lib/router.svelte': { router: { go: (path: string) => ran.push(path) } },
+    '../../lib/staleChunk': { recoverFromChunkError: () => false },
+    '../../lib/stores/auth.svelte': { auth: { can: () => true, isRoot: false } },
+    '../../lib/stores/personalAgents.svelte': { personalAgents: { schedulesByAgent: { a: schedules } } },
+    '../../lib/stores/workspace.svelte': { ws: { workspaceById: new Map([['A', { my_role: role }]]) } },
+    '../../lib/toastError': { toastError: assert.fail },
+  });
+  return { items: menu.agentMenuItems({ id: 'a', name: 'Ada', workspace_id: 'A', enabled: true, chat_session_id: 'chat' }), ran };
+}
+
+test('the agent menu lists every action, and picking one loads and runs it', async () => {
+  const { items, ran } = agentMenuFixture('editor', [{ id: 'r1', directive: 'Brief' }, { id: 'r2', directive: 'Digest' }]);
+  assert.deepEqual(Array.from(items, (i: any) => i.label ?? '-'), ['Run a routine now…', 'Pause', 'Open chat in Threads', '-', 'Reset agent…', 'Delete…']);
+  items[0].children[1].action();
+  for (const at of [1, 2, 4, 5]) items[at].action();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([...ran].sort(), ['delete', 'reset', 'run r2', 'threads/chat', 'toggle']);
+});
+
+test('a viewer’s agent menu only opens the chat', () => {
+  const { items } = agentMenuFixture('viewer');
+  assert.deepEqual(Array.from(items, (i: any) => i.label), ['Open chat in Threads']);
+});
+
 test('resuming one paused routine asks about its own destination before enabling', async () => {
   const { state, writes, asked } = confirmations();
   const ctx = componentFunctions(side, ['toggleRoutine', 'routineCurrent'], { ...state, agent: { ...agent, enabled: true } });
@@ -80,11 +135,27 @@ test('resuming one paused routine asks about its own destination before enabling
 });
 
 test('settings Resume checks every active destination and honors cancellation', async () => {
-  const { state, writes, asked } = confirmations();
-  const ctx = componentFunctions(page, ['toggleAgent'], state);
-  await ctx.toggleAgent();
+  const { writes, asked, actions } = agentActionsFixture();
+  await actions.toggleAgent(agent);
   assert.equal(writes.length, 0);
   assert.match(asked[0], /Slack channel channel/);
+});
+
+test('Resume stops when the agent delivers elsewhere by the time you confirm', async () => {
+  const { writes, actions, errors } = agentActionsFixture({ answer: true, current: { ...agent, delivery: { type: 'slack', chat_id: 'changed' } } });
+  await actions.toggleAgent(agent);
+  assert.equal(writes.length, 0);
+  assert.deepEqual(errors, ['The agent changed']);
+});
+
+test('Resume writes once the current destinations are confirmed, and an unread routine list stops it', async () => {
+  const ok = agentActionsFixture({ answer: true });
+  await ok.actions.toggleAgent(agent);
+  assert.deepEqual(ok.writes, [['a', true]]);
+  const unread = agentActionsFixture({ answer: true, schedules: async () => { throw new Error('offline'); } });
+  await unread.actions.toggleAgent(agent);
+  assert.equal(unread.writes.length, 0);
+  assert.deepEqual(unread.errors, ['Couldn’t resume A']);
 });
 
 test('a routine run cannot target another agent or a changed destination after confirmation', async () => {

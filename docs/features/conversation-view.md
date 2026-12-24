@@ -111,7 +111,7 @@ it.
   `cursor`. At the bottom the view follows live turns; scrolled up, nothing
   moves and a pill says **N new messages** (or *Jump to latest*); `⌘↓` jumps.
 - **Tool work**: consecutive tool calls fold into one line that says what
-  happened ("Ran a command, edited retry.rs · 2m 7s · 3 steps", with a ✓, a
+  happened ("Ran a command, edited retry.rs · 2 min 7 s · 3 steps", with a ✓, a
   spinner or "N failed"). Open it for a timeline of one-line steps (verb ·
   command / file · status; a command's last output line under it). Open a step
   for the full command + output (scrolled to the end), an inline diff (edits),

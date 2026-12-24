@@ -45,8 +45,11 @@
     "otto_api_get_request",
     "otto_api_history",
     "otto_api_list",
+    "otto_api_list_presets",
     "otto_api_run_automation",
+    "otto_api_save_preset",
     "otto_api_upsert_request",
+    "otto_api_use_preset",
     "otto_approve_improvement_edit",
     "otto_argocd_action",
     "otto_argocd_get_app",
@@ -441,8 +444,11 @@
     "otto_api_get_request",
     "otto_api_history",
     "otto_api_list",
+    "otto_api_list_presets",
     "otto_api_run_automation",
+    "otto_api_save_preset",
     "otto_api_upsert_request",
+    "otto_api_use_preset",
     "otto_approve_improvement_edit",
     "otto_argocd_action",
     "otto_argocd_get_app",
@@ -2848,7 +2854,8 @@
             "all",
             "requests",
             "environments",
-            "automations"
+            "automations",
+            "presets"
           ]
         },
         "q": {
@@ -2942,8 +2949,11 @@
         "url"
       ],
       "properties": {
-        "extras": {
-          "type": "object"
+        "presets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "request_id": {
           "type": "string",
@@ -2978,6 +2988,105 @@
         },
         "auth": {
           "type": "object"
+        },
+        "extras": {
+          "type": "object"
+        }
+      }
+    },
+    "otto_api_list_presets": {
+      "type": "object",
+      "properties": {
+        "how": {
+          "type": "string",
+          "enum": [
+            "script",
+            "jwt"
+          ],
+          "description": "Instead: how to write one, with examples."
+        },
+        "preset": {
+          "type": "string",
+          "description": "Id or name (otto_api_list_presets)."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "auth",
+            "headers",
+            "script"
+          ]
+        }
+      }
+    },
+    "otto_api_save_preset": {
+      "type": "object",
+      "properties": {
+        "lang": {
+          "type": "string",
+          "enum": [
+            "js",
+            "python",
+            "shell",
+            "go",
+            "java",
+            "rust"
+          ]
+        },
+        "preset": {
+          "type": "string",
+          "description": "To update: its id or name."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "auth",
+            "headers",
+            "script"
+          ],
+          "description": "Required to create."
+        },
+        "name": {
+          "type": "string"
+        },
+        "data": {
+          "type": "object"
+        }
+      }
+    },
+    "otto_api_use_preset": {
+      "type": "object",
+      "required": [
+        "preset"
+      ],
+      "properties": {
+        "replace": {
+          "type": "boolean"
+        },
+        "preset": {
+          "type": "string",
+          "description": "Id or name (otto_api_list_presets)."
+        },
+        "request_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "collection_id": {
+          "type": "string",
+          "description": "Id or name."
+        },
+        "when": {
+          "type": "string",
+          "enum": [
+            "before",
+            "after"
+          ],
+          "description": "A script; default before."
+        },
+        "remove": {
+          "type": "boolean"
         }
       }
     },

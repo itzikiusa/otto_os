@@ -1,17 +1,15 @@
 import { safeJsonParse } from '../../lib/safeJson.ts';
 // Threads' page chrome beyond the thread store (kept apart so neither file
-// outgrows its line cap): the right panel's opened surfaces, the sheets over
+// outgrows its line cap): the sheets over
 // the page, the stage's alternate view, the bottom terminal drawer and the
-// floating project card. Per-viewer prefs in localStorage; sheets and the
+// panel's thread details. Per-viewer prefs in localStorage; sheets and the
 // stage view are never persisted.
 import { ui } from '../../lib/stores/ui.svelte';
-import type { ThreadsInspectorTab } from './threadsStore.svelte';
 import { threadPrefs } from './runtime/threadPrefs.svelte';
 
 const KEY = 'otto_threads_chrome_v1';
 
 interface Persisted {
-  surfaces?: ThreadsInspectorTab[];
   cardVisible?: boolean;
   reading?: boolean;
   terminalOpen?: boolean;
@@ -27,8 +25,6 @@ interface Persisted {
 
 const clampGridRatio = (pct: number): number => Math.max(25, Math.min(75, Math.round(pct)));
 
-const SURFACES: readonly ThreadsInspectorTab[] = ['files', 'changes', 'pr', 'side', 'connections', 'browser'];
-
 function read(): Persisted {
   try {
     const v: unknown = safeJsonParse<unknown>(localStorage.getItem(KEY), {});
@@ -39,8 +35,6 @@ function read(): Persisted {
 }
 
 class ThreadsChrome {
-  /** Surfaces open as tabs in the right panel; empty = the launcher. */
-  surfaces = $state.raw<ThreadsInspectorTab[]>([]);
   /** The right panel takes the whole content area. */
   maximized = $state(false);
   /** A sheet over the page (Settings / Usage). */
@@ -49,7 +43,7 @@ class ThreadsChrome {
   stageView = $state<'prs' | null>(null);
   /** Explicit sidebar navigation, separate from changes in pane focus. */
   threadReveal = $state.raw<{ id: string; filters: string } | null>(null);
-  /** Floating project card on the stage (top-bar toggle, remembered). */
+  /** The panel's foot shows the thread's details as rows, not one line (remembered). */
   private cardChoice = $state<boolean | undefined>();
   get cardVisible(): boolean {
     return this.cardChoice ?? !['paper', 'focus', 'grid', 'index'].includes(ui.look.id);
@@ -90,11 +84,16 @@ class ThreadsChrome {
   projectGroupingOverride = $state<boolean | null>(null);
   /** Sidebar quick filter: show only threads waiting on you (session-only). */
   onlyNeedsYou = $state(false);
+  /** …or only the working ones (session-only; the two never apply together). */
+  onlyWorking = $state(false);
+  setStatusFilter(next: 'needs' | 'working' | null): void {
+    this.onlyNeedsYou = next === 'needs';
+    this.onlyWorking = next === 'working';
+  }
 
   constructor() {
     const p = read();
     this.reading = p.reading === true;
-    if (Array.isArray(p.surfaces)) this.surfaces = p.surfaces.filter((s) => SURFACES.includes(s));
     if (typeof p.cardVisible === 'boolean') this.cardChoice = p.cardVisible;
     if (typeof p.terminalOpen === 'boolean') this.terminalOpen = p.terminalOpen;
     if (Array.isArray(p.terminalIds)) this.terminalIds = p.terminalIds.filter((x) => typeof x === 'string');
@@ -124,7 +123,6 @@ class ThreadsChrome {
   private save(): void {
     try {
       const v: Persisted = {
-        surfaces: this.surfaces,
         cardVisible: this.cardChoice,
         reading: this.reading,
         terminalOpen: this.terminalOpen,
@@ -160,36 +158,11 @@ class ThreadsChrome {
     this.save();
   }
 
-  closeOtherSurfaces(keep: ThreadsInspectorTab): void {
-    this.surfaces = this.surfaces.includes(keep) ? [keep] : [];
-    this.save();
-  }
-
-  closeAllSurfaces(): void {
-    this.surfaces = [];
-    this.save();
-  }
-
   rememberProject(wsKey: string, path: string | null): void {
     const p = (path ?? '').trim().replace(/\/+$/, '');
     if (!p || this.lastProjectByWs[wsKey] === p) return;
     this.lastProjectByWs = { ...this.lastProjectByWs, [wsKey]: p };
     this.save();
-  }
-
-  addSurface(tab: ThreadsInspectorTab): void {
-    if (!this.surfaces.includes(tab)) {
-      this.surfaces = [...this.surfaces, tab];
-      this.save();
-    }
-  }
-
-  /** Close a surface tab; returns the surface to show next (or null = launcher). */
-  closeSurface(tab: ThreadsInspectorTab): ThreadsInspectorTab | null {
-    const i = this.surfaces.indexOf(tab);
-    this.surfaces = this.surfaces.filter((s) => s !== tab);
-    this.save();
-    return this.surfaces[Math.min(Math.max(i, 0), this.surfaces.length - 1)] ?? null;
   }
 
   toggleCard(): void {

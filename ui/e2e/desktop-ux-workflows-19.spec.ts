@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { filterRuns } from './workflowsUi';
 
 let ws: string;
 let otherWorkspace: string;
@@ -41,12 +42,9 @@ for (const width of [375, 1360]) {
     await expect(page.getByTestId('pa-channel-row')).toContainText('Standup');
     await page.getByRole('tab', { name: 'Agents', exact: true }).click();
     await expect(page.getByRole('button', { name: 'New channel', exact: true })).toHaveCount(0);
-    if (width === 375) {
-      await page.getByRole('button', { name: 'More actions' }).click();
-      await page.getByRole('menuitem', { name: 'New agent' }).click();
-    } else await page.getByRole('button', { name: 'New agent', exact: true }).click();
+    await page.getByRole('button', { name: 'New agent', exact: true }).click();
     await page.getByRole('dialog', { name: 'New agent' }).getByRole('button', { name: 'Cancel' }).click();
-    await page.getByRole('tab', { name: 'Agent channels', exact: true }).click();
+    await page.getByRole('tab', { name: 'Channels', exact: true }).click();
     await page.getByRole('button', { name: 'New channel', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'New channel' });
     await dialog.getByRole('textbox').press('Enter');
@@ -136,15 +134,15 @@ test('a missing run retains the filtered queue, second page, focus and reading p
   });
   await page.route('**/api/v1/workflow-runs/run48', r => r.fulfill({ status: 404, json: {} }));
   await page.goto('/#/workflows/runs');
-  const failed = page.getByTestId('wf-runs-filter-failed');
-  await failed.click();
+  // The status that narrows the list is a removable chip under the search.
+  const failed = page.getByTestId('wf-runs-filter-status').filter({ hasText: 'Failed' });
+  await filterRuns(page, 'Failed');
   const search = page.getByTestId('wf-runs-search');
   const sent = page.waitForRequest(req => new URL(req.url()).searchParams.get('q') === 'file');
   await search.fill('file');
   await sent;
-  await page.getByTestId('wf-runs-filter-workflow').click();
   const filtered = page.waitForResponse(res => new URL(res.url()).searchParams.get('workflow_id') === 'wf1');
-  await page.getByRole('menuitemcheckbox', { name: 'Verify builds' }).click();
+  await filterRuns(page, 'Verify builds');
   await filtered;
   await page.getByRole('button', { name: 'Show more', exact: true }).click();
   const row = page.locator('[data-run-id="run48"] button.tr-main');
@@ -160,7 +158,7 @@ test('a missing run retains the filtered queue, second page, focus and reading p
     await expect(goBack).toBeVisible();
     if (method === 'link') await goBack.click();
     else await page.goBack();
-    await expect(failed).toHaveAttribute('aria-pressed', 'true');
+    await expect(failed).toBeVisible();
     await expect(search).toHaveValue('file');
     await expect(page.getByTestId('wf-runs-filter-workflow')).toContainText('Verify builds');
     await expect(row).toBeFocused();
@@ -169,9 +167,10 @@ test('a missing run retains the filtered queue, second page, focus and reading p
   await page.getByTestId('wf-tab-workflows').click();
   await expect(search).toHaveCount(0);
   await page.getByTestId('wf-tab-runs').click();
-  await expect(failed).toHaveAttribute('aria-pressed', 'true');
+  await expect(failed).toBeVisible();
   await expect(search).toHaveValue('file');
-  await expect(page.getByTestId('wf-runs-filter-workflow')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('wf-runs-filter-workflow')).toContainText('Verify builds');
+  await expect(page.getByTestId('wf-runs-filter')).toHaveAttribute('aria-pressed', 'true');
   await page.getByTestId('nav-ws-switcher').filter({ visible: true }).click();
   // The switcher mounts asynchronously. With more than twelve workspaces
   // the target can be outside the first page and requires the filter.
@@ -180,9 +179,10 @@ test('a missing run retains the filtered queue, second page, focus and reading p
   if (await filter.isVisible()) await filter.fill(otherWorkspace);
   await page.getByText(otherWorkspace, { exact: true }).click();
   await expect(page.getByTestId('nav-ws-switcher').filter({ visible: true })).toHaveAccessibleName(new RegExp(otherWorkspace));
-  await expect(page.getByTestId('wf-runs-filter-all')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('wf-runs-filter')).toHaveAttribute('aria-pressed', 'false');
+  await expect(failed).toHaveCount(0);
   await expect(search).toHaveValue('');
-  await expect(page.getByTestId('wf-runs-filter-workflow')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByTestId('wf-runs-filter-workflow')).toHaveCount(0);
   await expect(row).toHaveCount(0);
 });
 
@@ -192,11 +192,11 @@ test('mock Runs applies the same status and search on both sides of a tab switch
     localStorage.setItem('otto_firstrun_dismissed', '1');
   });
   await page.goto('/#/workflows/runs');
-  const failed = page.getByTestId('wf-runs-filter-failed');
+  const failed = page.getByTestId('wf-runs-filter-status').filter({ hasText: 'Failed' });
   const search = page.getByTestId('wf-runs-search');
   const rows = page.getByTestId('wf-run-row');
   await expect(page.locator('[data-testid="wf-run-row"][data-state="succeeded"]').first()).toBeVisible();
-  await failed.click();
+  await filterRuns(page, 'Failed');
   await expect(rows).toHaveCount(2);
   await expect(page.locator('[data-testid="wf-run-row"]:not([data-state="failed"])')).toHaveCount(0);
   await search.fill('digest');
@@ -205,7 +205,7 @@ test('mock Runs applies the same status and search on both sides of a tab switch
   await page.getByTestId('wf-tab-workflows').click();
   await expect(search).toHaveCount(0);
   await page.getByTestId('wf-tab-runs').click();
-  await expect(failed).toHaveAttribute('aria-pressed', 'true');
+  await expect(failed).toBeVisible();
   await expect(search).toHaveValue('digest');
   await expect(rows).toHaveAttribute('data-run-id', 'wf_digest_run1');
 });
@@ -267,7 +267,7 @@ test('the right-to-left dashboard keeps the traffic number before its unit', asy
   // A collapsing row must actually reduce Today but not move the active control.
   const section = page.locator('[data-card="running"]');
   const height = (await section.boundingBox())!.height;
-  await page.addStyleTag({ content: '[data-card="running"] .sec-row:last-child { display: none }' });
+  await page.addStyleTag({ content: '[data-card="running"] .home-row { display: none }' });
   await expect.poll(async () => (await section.boundingBox())!.height).toBeLessThan(height);
   expect(Math.abs((await week.boundingBox())!.y - before.y)).toBeLessThan(2);
   await expect(week).toBeFocused();

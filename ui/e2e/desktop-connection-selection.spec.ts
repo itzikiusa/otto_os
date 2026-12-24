@@ -125,24 +125,30 @@ test('Kafka waits on a missing saved cluster and a stale deep link', async ({ pa
   const f = await setup(page, info);
   await page.goto('/#/brokers');
   await expect(page.getByText('Cluster unavailable')).toBeVisible();
-  await expect(page.getByText('prod · Stream', { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/#\/connections$/);
+  await expect(page.locator('[data-connection-id="broker-prod"]')).toBeVisible();
   await f.capture('kafka');
   await page.goto('/#/brokers/removed');
-  await expect(page.getByText('Cluster unavailable')).toBeVisible();
+  await expect(page).toHaveURL(/#\/connections$/);
+  await expect(page.getByText('Cluster unavailable').first()).toBeVisible();
   expect(f.calls.filter(p => p.includes('/brokers/clusters/'))).toEqual([]);
-  await page.getByText('dev · Stream', { exact: true }).click();
-  await expect(page).toHaveURL(/#\/brokers\/broker-dev$/);
+  await page.locator('[data-connection-id="broker-dev"] .tr-main').click();
+  await expect(page).toHaveURL(/#\/database\/broker-dev$/);
   await expect.poll(() => f.calls.some(p => p.includes('/broker-dev/'))).toBe(true);
-  await page.goto('/#/brokers/unavailable');
-  await expect(page.getByText('Cluster unavailable')).toBeVisible();
-  await expect(page).toHaveURL(/#\/brokers\/unavailable$/);
-  await page.goto('/#/brokers/broker-dev');
+  // An old link to a cluster that is there opens it, also after a rename.
+  // (From a blank page: the running app would follow the link before the reload.)
   f.clusters[0].name = 'Events';
-  await page.reload();
-  await expect(page.getByText('Events', { exact: true }).first()).toBeVisible();
+  await page.goto('about:blank');
+  await page.goto('/#/brokers/broker-dev');
+  await expect(page).toHaveURL(/#\/database\/broker-dev$/);
+  await expect(page.getByRole('tab', { name: /Events/ }).first()).toBeVisible();
   f.clusters.shift();
+  // Reloading where it was open says so too, instead of a bare "Pick a tab".
   await page.reload();
-  await expect(page.getByText('Cluster unavailable')).toBeVisible();
+  await expect(page.getByText('Connection unavailable').first()).toBeVisible();
+  await page.goto('about:blank');
+  await page.goto('/#/brokers/broker-dev');
+  await expect(page.getByText('Cluster unavailable').first()).toBeVisible();
   expect(f.calls.some(p => p.includes('/broker-prod/'))).toBe(false);
 });
 
@@ -165,7 +171,7 @@ test('API distinguishes same-name environments and follows an active ID through 
   await page.reload();
   await current.press('Enter');
   await expect(page.getByRole('menuitem', { name: 'Testing', exact: true })).toBeVisible();
-  await expect(current).toContainText('None');
+  await expect(current).toContainText('No environment');
 });
 
 test('cloud scopes distinguish regions and contexts while retaining expired account actions', async ({ page }, info) => {
@@ -232,13 +238,13 @@ test('tunneled names stay stable across filters, sessions and narrow screens', a
     if (i === 0) await editor.fill('SELECT 42');
     await page.getByRole('button', { name: 'All connections', exact: true }).click();
   }
-  await expect(row(0)).toContainText('Draft');
+  await expect(row(0)).toContainText('1 draft');
   await page.getByTestId('conn-open-sessions').click();
   await expect(page.getByTestId('open-session-tab')).toHaveCount(2);
   await expect(page.locator('.open-strip')).toContainText('Draft');
   await page.keyboard.press('Escape');
-  await expect(row(2).locator('.conn-route')).toBeVisible();
-  expect((await row(2).locator('.conn-route').boundingBox())!.x).toBe((await row(5).locator('.conn-route').boundingBox())!.x);
+  await expect(row(2).locator('.conn-meta')).toBeVisible();
+  expect((await row(2).locator('.conn-meta').boundingBox())!.x).toBe((await row(5).locator('.conn-meta').boundingBox())!.x);
   await page.mouse.move(0, 0);
   await capture('directory');
   const search = page.getByRole('combobox', { name: 'Search connections' });
@@ -257,7 +263,7 @@ test('tunneled names stay stable across filters, sessions and narrow screens', a
   await expect(row(8)).toHaveCount(0);
   await expect(page.locator('.conn-row')).toHaveCount(3);
   await env.getByRole('radio', { name: 'Staging' }).press('Home');
-  await expect(env.getByRole('radio', { name: 'All' })).toBeChecked();
+  await expect(env.getByRole('radio', { name: 'Any' })).toBeChecked();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(row(2).locator('.tr-title')).toHaveText('AMS reporting');
   await expect(row(2)).toContainText('replica.ams.eu-west-1.example.com via gateway.eu.example.com', { useInnerText: true });
@@ -314,19 +320,29 @@ test('125 profiles, nested pins, 30 matches and twelve sessions with three draft
   expect(visible).toBeGreaterThanOrEqual(15);
   await expect(row(0)).toContainText('#000000');
   await expect(row(1)).toContainText('#000001');
-  await page.getByRole('button', { name: 'Sort by Session' }).click();
+  const sortBy = async (label: string) => {
+    await page.getByTestId('conn-filter').click();
+    await page.getByRole('menuitem', { name: 'Sort by', exact: true }).click();
+    await page.getByRole('menu', { name: 'Sort by', exact: true }).getByRole('menuitemcheckbox', { name: label }).click();
+    await expect(page.getByRole('menu')).toHaveCount(0);
+  };
+  const folder = page.getByRole('region', { name: 'Platform / Services' }).locator('.conn-row');
+  const openNow = page.getByRole('region', { name: 'Open now' }).locator('.conn-row');
+  await sortBy('Session');
   await expect(rows.first().locator('.tr-status')).toContainText('Open');
-  await page.getByRole('button', { name: 'Sort by Destination' }).click();
-  await expect(rows.first()).toContainText('billing.dev.dub.internal');
+  await sortBy('Destination');
+  await expect(folder.first()).toContainText('billing.dev.dub.internal');
   await page.getByRole('button', { name: 'Collapse Platform / Services' }).click();
-  await expect(rows).toHaveCount(0);
+  await expect(folder).toHaveCount(0);
+  // What is open leads the list, pinned or not, and is listed once.
+  await expect(openNow).toHaveCount(12);
   await page.getByRole('button', { name: 'Expand Platform / Services' }).click();
-  await page.getByRole('tab', { name: 'Pinned', exact: true }).click();
-  await expect(rows).toHaveCount(1);
-  await expect(row(2)).toContainText('Platform / Services');
+  await expect(folder).toHaveCount(113);
+  await expect(openNow.and(row(2)).locator('.pin')).toBeVisible();
   await row(2).locator('.tr-main').press('Space');
   const details = page.getByRole('dialog', { name: 'Connection details' });
   await expect(details).toContainText('Production');
+  await expect(details).toContainText('Platform / Services');
   await expect(details).toContainText('gateway.eu.example.com');
   await expect(details.getByText('Profile ID', { exact: true })).toHaveCount(1);
   await expect(details.locator('footer dt')).toHaveCount(0);
@@ -335,12 +351,14 @@ test('125 profiles, nested pins, 30 matches and twelve sessions with three draft
   await expect(row(2).locator('.tr-main')).toBeFocused();
   await row(2).locator('.details').click();
   await page.keyboard.press('Escape');
+  // One folder: every row in it, the open ones too.
+  await expect(folder).toHaveCount(125);
+  await expect(openNow).toHaveCount(0);
   await page.getByRole('button', { name: 'Clear the section filter' }).click();
   const body = page.locator('.conn-root .page-body');
-  await row(1).locator('.tr-main').focus();
-  await body.evaluate(el => el.scrollTop = 88);
-  await page.getByRole('tab', { name: 'Recent' }).click();
-  await expect(rows).toHaveCount(12);
+  await sortBy('Last used');
+  await expect(rows).toHaveCount(125);
+  await expect(rows.nth(12)).toContainText('Never used');
   await expect(rows.first()).toHaveAttribute('data-connection-id', profiles[0].id);
   expect(activity).toEqual([]);
   await row(0).locator('.tr-main').click();
@@ -368,14 +386,15 @@ test('125 profiles, nested pins, 30 matches and twelve sessions with three draft
   await expect(editor).toContainText('SELECT 200');
   const back = page.getByRole('button', { name: 'All connections', exact: true });
   await back.click();
-  await expect(page.getByRole('tab', { name: 'Recent' })).toHaveAttribute('aria-selected', 'true');
   await expect(rows.first()).toHaveAttribute('data-connection-id', profiles[0].id);
-  await page.getByRole('tab', { name: 'Library' }).click();
-  await expect(page.getByRole('button', { name: 'Sort by Destination, ascending' })).toBeVisible();
-  await expect(row(1).locator('.tr-main')).toHaveAttribute('aria-current', 'true');
+  await expect(row(0).locator('.tr-main')).toHaveAttribute('aria-current', 'true');
+  await body.evaluate(el => el.scrollTop = 88);
+  await page.getByTestId('conn-open-tab').filter({ visible: true }).click();
+  await expect(editor).toContainText('SELECT 200');
+  await back.click();
   await expect.poll(() => body.evaluate(el => el.scrollTop)).toBe(88);
   await body.evaluate(el => el.scrollTop = 0);
-  await page.getByRole('button', { name: 'Sort by Connection' }).click();
+  await sortBy('Connection');
   await page.mouse.move(0, 0);
   for (const colorScheme of ['light','dark'] as const) {
     await page.emulateMedia({ colorScheme });

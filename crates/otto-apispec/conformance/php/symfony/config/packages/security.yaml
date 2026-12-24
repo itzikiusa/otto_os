@@ -1,0 +1,14 @@
+security:
+    providers:
+        members:
+            memory: ~
+    firewalls:
+        main:
+            stateless: true
+            provider: members
+            access_token:
+                token_handler: App\Security\TokenHandler
+            custom_authenticators:
+                - App\Security\StaffKeyAuthenticator
+    access_control:
+        - { path: ^/staff, roles: ROLE_STAFF }

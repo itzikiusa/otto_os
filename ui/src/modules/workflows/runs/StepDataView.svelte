@@ -18,9 +18,9 @@
 <div class="data-wrap">
   <div class="data-bar">
     {#if !isString}
-      <div class="seg" role="group" aria-label="{label} format">
-        <button type="button" class="seg-btn" class:on={mode === 'tree'} aria-pressed={mode === 'tree'} onclick={() => (mode = 'tree')}>Tree</button>
-        <button type="button" class="seg-btn" class:on={mode === 'raw'} aria-pressed={mode === 'raw'} onclick={() => (mode = 'raw')}>Raw</button>
+      <div class="segmented" role="group" aria-label="{label} format">
+        <button type="button" aria-pressed={mode === 'tree'} onclick={() => (mode = 'tree')}>Tree</button>
+        <button type="button" aria-pressed={mode === 'raw'} onclick={() => (mode = 'raw')}>Raw</button>
       </div>
     {/if}
     <button type="button" class="btn small copy" onclick={() => void copyWithToast(rawText, label)}>
@@ -44,30 +44,6 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-  }
-  .seg {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .seg-btn {
-    padding: 2px 8px;
-    border: 0;
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .seg-btn:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .seg-btn.on {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    font-weight: 600;
   }
   .copy {
     margin-inline-start: auto;

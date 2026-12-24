@@ -6,6 +6,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { elapsed } from '../../../lib/statusWords';
+  import { roughSpan } from './runTime';
   import type { Criterion, RunState, WorkflowRun } from '../../../lib/api/types';
   import type { RunSync } from '../runSync.svelte';
   import { runOrigin } from '../runRoute';
@@ -48,7 +49,7 @@
   const text = $derived(runState === 'failed' ? (failed ? `Stopped at ${nodeName(failed)}` : 'Run failed') : headline({ overview: ov, state: runState, currentStep: null, error: run.error ?? null, durationMs: run.finished_at ? total : null }) || nodeName(run.nodes.find((n) => n.status === 'running')?.node_id ?? '') || word);
   const sub = $derived(
     staleSince != null ? `Last update ${ago(now - staleSince)}`
-    : runState === 'failed' && run.finished_at ? `Finished ${ago(now - Date.parse(run.finished_at))}${ov?.typical_ms ? ` · usually about ${elapsed(ov.typical_ms)}` : ''}`
+    : runState === 'failed' && run.finished_at ? `Finished ${ago(now - Date.parse(run.finished_at))}${ov?.typical_ms ? ` · usually about ${roughSpan(ov.typical_ms)}` : ''}`
     : ov
       ? subLine(ov, { startedAt: run.started_at, finishedAt: run.finished_at, now, waitingSteps: run.nodes.filter((n) => n.phase === 'waiting').length })
       : run.finished_at ? `Finished ${ago(now - Date.parse(run.finished_at))}` : `Started at ${clockTime(run.started_at)}`,

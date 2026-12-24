@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { expectNoHorizontalOverflow } from './helpers';
+import { usageMore } from './usage-page-fixture';
 test.use({ serviceWorkers: 'block', actionTimeout: 10_000 });
 test.describe.configure({ timeout: 60_000 });
 const report = { kind: 'daily', period_start: '2026-09-24', period_end: '2026-09-24', summary: '# Daily review\n\nOriginal headline. 64 sessions, 142 user turns, 31 tool errors and 78% achievement.\n\n## Action Plan\n\n1. **Reuse the review context** — repeated setup: 12 → 3 — effort S — new\n2. **Verify retry errors** — failures: 31 → 10 — effort M — improved\n\n## Notes\n\nThe synthetic review data covers two providers and a week of focused development. Review the measurements before changing your workflow.', html_path: '', created_at: '2026-09-25T08:00:00Z' };
@@ -71,7 +72,7 @@ test('Usage budget failed save preserves draft and delayed save preserves newer 
     return r.fulfill({ json: [] });
   });
   await page.goto('/#/usage');
-  await page.getByRole('button', { name: 'Edit budgets', exact: true }).click();
+  await usageMore(page, 'Budgets…');
   const days = page.getByLabel('Compare spend over the last');
   await days.fill('7');
   await page.getByRole('button', { name: 'Save budgets', exact: true }).click();
@@ -105,8 +106,7 @@ test('Usage ignores stale initial summary errors after changing window and scope
   await page.goto('/#/usage');
   await expect.poll(() => !!release).toBe(true);
   await page.getByRole('group', { name: 'Time window' }).getByRole('button', { name: '7d', exact: true }).click();
-  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
-  await page.getByRole('menuitemcheckbox', { name: 'Otto sessions only', exact: true }).click();
+  await page.getByRole('combobox', { name: 'Session scope' }).selectOption('all');
   release();
   await expect(page.getByText('Stale thirty-day failure', { exact: false })).toHaveCount(0);
   await expect(page.getByTestId('usage-where').getByText('Codex', { exact: true })).toBeVisible();

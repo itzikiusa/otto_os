@@ -10,6 +10,7 @@ test('Vault backlinks failure stays distinct from empty and Retry restores the s
   await page.addInitScript(({workspace, vaultId}) => {
     localStorage.setItem('otto_workspace', workspace);
     localStorage.setItem('otto_vault_last', String(vaultId));
+    localStorage.setItem('otto_vault_right_open', '1');
   }, {workspace, vaultId});
   let fail = true;
   const queries: string[] = [];

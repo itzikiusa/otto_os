@@ -1474,7 +1474,7 @@ coalesce before refetching.
 {
   "type": "api_client_changed",
   "workspace_id": "<Id>",
-  "kind": "request|collection|environment|automation",
+  "kind": "request|collection|environment|automation|saved_part",
   "id": "<Id>|null",
   "deleted": false
 }
@@ -1482,7 +1482,7 @@ coalesce before refetching.
 
 - Scope: `Workspace` (members with viewer+ on `workspace_id`).
 - TypeScript mirror: `{ type: 'api_client_changed'; workspace_id: Id;
-  kind: 'request' | 'collection' | 'environment' | 'automation';
+  kind: 'request' | 'collection' | 'environment' | 'automation' | 'saved_part';
   id: Id | null; deleted: boolean }`.
 
 ---
@@ -2253,7 +2253,10 @@ computer) shows in every other client without a reload.
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
   `db_dashboard` (dashboards and widgets), `db_history`, `db_schema`,
   `connection_check` (the actor's own test results), `api_cookie` (the actor's
-  cookie jar was cleared), `snip` (annotated or deleted), `network_profile`,
+  cookie jar was cleared), `message_connection` (a RabbitMQ or ActiveMQ
+  connection of the API client's messages), `api_repo` (a reading of a repository moved on, a
+  collection made or updated from one, its "Fill gaps" run; `id` is the job or
+  the collection), `snip` (annotated or deleted), `network_profile`,
   `name_theme`,
   `channel` (a workspace's Slack / Telegram / webhook setup), `slack_identity`
   (your "act as me" tokens and default workspace), `workspace_context` (also a

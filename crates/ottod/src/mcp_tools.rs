@@ -8,8 +8,10 @@
 //! `aws_sqs_send` (produces one SQS message) and `k8s_action` (a kubectl
 //! rollout/scale/delete/Argo verb, see `docs/design/aws-k8s-consoles.md` §4.6),
 //! and the API-client writers `otto_api_execute` (sends one saved request),
-//! `otto_api_upsert_request` (persists a saved request), and
-//! `otto_api_run_automation` (runs a human-authored automation)
+//! `otto_api_upsert_request` (persists a saved request),
+//! `otto_api_save_preset` / `otto_api_use_preset` (a login, headers or a script
+//! that saved requests share), and `otto_api_run_automation` (runs a
+//! human-authored automation)
 //! — which call the normal governed HTTP endpoints AS THE SESSION OWNER — the
 //! same workspace-role check (`Editor`) a human gets, no more. Canvas is meant
 //! to be agent-drawable, the vault is the agents' documentation home
@@ -69,7 +71,9 @@
 //!   (a receive bumps each message's receive count — it can dead-letter)/`k8s_action`, plus
 //!   `otto_api_execute` (ONE real HTTP request through a saved workspace request;
 //!   Editor-gated, SSRF-guarded, secrets resolved server-side and scrubbed from
-//!   the result), `otto_api_upsert_request` (persists a saved request), and
+//!   the result), `otto_api_upsert_request` (persists a saved request),
+//!   `otto_api_save_preset`/`otto_api_use_preset` (a login, headers or a script
+//!   many requests share), and
 //!   `otto_api_run_automation` (runs a human-authored automation), are the ONLY
 //!   tools that mutate persisted or remote state: they hit the
 //!   normal governed HTTP routes, which apply the same `WorkspaceRole::Editor`
@@ -714,7 +718,7 @@ impl Ctx {
         // and the repo caps long string values.
         let body = json!({
             "tool": tool,
-            "arguments": redact_json(args).value,
+            "arguments": otto_mcp::outward::api_presets::shown_args(tool, args),
             "ok": ok,
             "rows": rows,
         });
@@ -871,9 +875,11 @@ const VAULT_MUTATION_TOOLS: [&str; 4] = [
     "otto_vault_delete",
 ];
 
-const API_MUTATION_TOOLS: [&str; 3] = [
+const API_MUTATION_TOOLS: [&str; 5] = [
     "otto_api_execute",
     "otto_api_upsert_request",
+    "otto_api_save_preset",
+    "otto_api_use_preset",
     "otto_api_run_automation",
 ];
 
@@ -1100,7 +1106,7 @@ fn check_override_vars(vars: &Value) -> Result<(), String> {
 /// omitted `headers` to `[]` silently rewrote the request. `docs_md` merges
 /// into the stored `extras` instead of replacing its scripts/settings.
 fn merge_upsert(args: &Value, parsed_curl: Option<&Value>, stored: Option<&Value>) -> Value {
-    const STORED_FIELDS: [&str; 9] = [
+    const STORED_FIELDS: [&str; 10] = [
         "name",
         "method",
         "url",
@@ -1110,6 +1116,7 @@ fn merge_upsert(args: &Value, parsed_curl: Option<&Value>, stored: Option<&Value
         "body",
         "collection_id",
         "ssh_connection_id",
+        "k8s_route",
     ];
     const CURL_FIELDS: [&str; 7] = [
         "method",
@@ -1120,7 +1127,7 @@ fn merge_upsert(args: &Value, parsed_curl: Option<&Value>, stored: Option<&Value
         "body",
         "auth",
     ];
-    const EXPLICIT_FIELDS: [&str; 9] = [
+    const EXPLICIT_FIELDS: [&str; 10] = [
         "name",
         "method",
         "url",
@@ -1130,6 +1137,7 @@ fn merge_upsert(args: &Value, parsed_curl: Option<&Value>, stored: Option<&Value
         "body",
         "auth",
         "collection_id",
+        "presets",
     ];
 
     let mut merged = serde_json::Map::new();
@@ -2299,6 +2307,9 @@ mod tests {
             "otto_api_list",
             "otto_api_get_request",
             "otto_api_history",
+            "otto_api_list_presets",
+            "otto_api_save_preset",
+            "otto_api_use_preset",
             "otto_api_execute",
             "otto_api_upsert_request",
             "otto_api_run_automation",
@@ -4715,8 +4726,13 @@ mod tests {
     /// hidden from narrow sessions); 109_584 with the four production-change
     /// tools (otto_steer_production, otto_redraw_production_item,
     /// otto_revert_production, otto_rebuild_production_scene) and project_id on
-    /// otto_create_production (hidden from narrow sessions).
-    const TOOLS_LIST_BYTE_BUDGET: usize = 125_549; // +otto_gha_list_runs/get_run/run_outline/action (1,849 B), +otto_thread_answer, +otto_jenkins_*, +otto_update_pr, +9 thread_flow tools (~5.4 KB), +otto_security_run_cases (~0.3 KB), +otto_ci_environments (~0.3 KB), +otto_argocd_list_apps/get_app/action (~1.45 KB), +otto_jenkins_get_job/build_outline/wait_build/build/build_action (~1.8 KB)
+    /// otto_create_production (hidden from narrow sessions); 128_759 with the
+    /// three preset tools of the API client (otto_api_list_presets,
+    /// otto_api_save_preset, otto_api_use_preset: 3,210 B over the last budget
+    /// together with `presets` on otto_api_upsert_request; a login that signs a
+    /// token is spelled out, script examples are asked for with `how`; hidden
+    /// from narrow sessions).
+    const TOOLS_LIST_BYTE_BUDGET: usize = 128_759; // +otto_gha_list_runs/get_run/run_outline/action (1,849 B), +otto_thread_answer, +otto_jenkins_*, +otto_update_pr, +9 thread_flow tools (~5.4 KB), +otto_security_run_cases (~0.3 KB), +otto_ci_environments (~0.3 KB), +otto_argocd_list_apps/get_app/action (~1.45 KB), +otto_jenkins_get_job/build_outline/wait_build/build/build_action (~1.8 KB)
     /// A review-type session (R2 per-source scoping): 52_595 after slim-app cleanup.
     /// 56_895 with otto_request_secret (a thread's private secret card).
     const NARROW_TOOLS_LIST_BYTE_BUDGET: usize = 63_800; // +otto_thread_*, +otto_personal_agent_*, +otto_request_secret, +9 thread_flow tools (~5.6 KB), +otto_security_run_cases (~0.3 KB)

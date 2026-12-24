@@ -8,6 +8,13 @@ import { expectFullyInViewport } from './helpers';
 
 const recent = (page: Page) => page.locator('[data-card="recent"]');
 const row = (page: Page, text: string) => recent(page).locator('[data-state="recent"]').filter({ hasText: text }).getByRole('button');
+/** Recent is one folded line below the list; it stays open until a reload. */
+async function unfold(page: Page) {
+  const fold = recent(page).locator('details');
+  await expect(fold).toHaveCount(1);
+  if (!(await fold.evaluate(el => (el as HTMLDetailsElement).open))) await fold.locator('summary').click();
+  await expect(fold).toHaveAttribute('open', '');
+}
 const stored = (page: Page, kind = 'recent') => page.evaluate(kind => Object.keys(localStorage)
   .filter(k => k.startsWith('otto.' + kind + '.v1.')).map(k => localStorage.getItem(k)).join(''), kind);
 
@@ -49,6 +56,7 @@ test('Continue deduplicates a local file with its task, preserves designs and le
   await expect(page).toHaveURL(/#\/ide$/);
   await expect.poll(() => stored(page)).toContain(file);
   await page.goto('/#/home');
+  await unfold(page);
   await row(page, file).press('Enter');
   await expect(editor).toContainText(body);
   await expect(page).toHaveURL(/#\/ide\/task\/[\w-]+$/);
@@ -64,6 +72,7 @@ test('Continue deduplicates a local file with its task, preserves designs and le
   expect(original).toContain(task);
   await page.goto('/#/home');
   await page.reload();
+  await unfold(page);
   await expect(row(page, design.title)).toBeVisible();
   await expect(row(page, file)).toHaveCount(1);
   expect(await stored(page)).not.toContain(body);
@@ -73,12 +82,13 @@ test('Continue deduplicates a local file with its task, preserves designs and le
   await resume.press('Enter');
   await expect(editor).toContainText(body);
   await page.goto('/#/home');
+  await unfold(page);
   await recent(page).getByRole('button', { name: 'Remove ' + file + ' from Recent' }).press('Enter');
   await expect(row(page, file)).toHaveCount(0);
   await expect(row(page, design.title)).toBeVisible();
   await clear(page);
   await page.reload();
-  await expect(page.getByRole('heading', { name: 'Working' })).toBeVisible();
+  await expect(page.locator('.today .hello')).toHaveText(/^(Nothing needs you|\d+ things? needs? you)$/);
   await expect(recent(page)).toHaveCount(0);
   expect(await stored(page, 'tasks')).toEqual(original);
   expect(readFileSync(join(root, file), 'utf8')).toBe(body);
@@ -105,6 +115,7 @@ test('Recent opens a saved query without execution and a connection as details o
     await expect(editor).toContainText('SELECT 1 AS ' + title);
   }
   await page.goto('/#/home');
+  await unfold(page);
   await expect(row(page, name)).toBeVisible();
   await expect(row(page, 'Orders')).toHaveCount(1);
   expect(await stored(page)).not.toContain('SELECT');
@@ -114,6 +125,7 @@ test('Recent opens a saved query without execution and a connection as details o
   await page.goto('/#/home');
   await expect(recent(page).getByRole('button', { name: 'Continue Customers' })).toBeVisible();
   await page.reload();
+  await unfold(page);
   await expect(recent(page).getByText(/Select the original database connection/)).toHaveCount(2);
   await taskEvidence(page, 'inactive', true);
   const attempts: string[] = [];
@@ -155,6 +167,7 @@ test('Recent skips hidden and stale work, surfaces paused and completed sessions
   await expect(page.getByRole('tab', { name: 'Project focus' })).toBeVisible();
   const layout = () => page.evaluate(() => localStorage.getItem('otto_home_views'));
   const original = await layout();
+  await unfold(page);
   await expect(row(page, 'Final checks')).toContainText('Finished');
   await expect(row(page, 'Paused review')).toContainText('Paused');
   await expect(row(page, 'Archived')).toHaveCount(0);

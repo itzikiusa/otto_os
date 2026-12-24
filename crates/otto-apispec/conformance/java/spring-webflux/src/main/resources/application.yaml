@@ -1,0 +1,5 @@
+spring:
+  webflux:
+    static-path-pattern: "/assets/**"
+skydive:
+  feed: /feeds

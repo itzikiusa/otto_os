@@ -68,14 +68,14 @@ async function frameControls(page: Page, panel: Locator, state: string, width: n
   const edge = async (target: Locator, side: 'start' | 'end') => {
     await target.evaluate((el, block) => {
       el.scrollIntoView({ block, behavior: 'instant' });
-      el.closest('.page-body')!.scrollTop += block === 'start' ? -8 : 8;
+      el.closest('[data-mcp-scroll]')!.scrollTop += block === 'start' ? -8 : 8;
     }, side);
   };
   const clear = async (target: Locator) => {
     await expect(target).toBeInViewport({ ratio: 0.99 });
     await expect.poll(() => target.evaluate(el => {
       const r = el.getBoundingClientRect();
-      const body = el.closest('.page-body')!.getBoundingClientRect();
+      const body = el.closest('[data-mcp-scroll]')!.getBoundingClientRect();
       const header = document.querySelector('[data-testid="page-header"]')!.getBoundingClientRect();
       const bottom = document.querySelector('.bottomnav')?.getBoundingClientRect().top ?? innerHeight;
       const x = r.left + r.width / 2;
@@ -139,9 +139,8 @@ test('setup explains which Mac to check without probing the client or changing s
   page.on('request', req => {
     if (/\/api\/v1\/(settings|mcp\/otto-server)$/.test(req.url()) && req.method() !== 'GET') calls++;
   });
-  await page.goto('/#/mcp/otto');
-  await expect(page.getByPlaceholder('Search tools…')).toBeVisible({ timeout: 20_000 });
-  await page.getByTestId('mcp-expose-toggle').press('Enter');
+  await page.goto('/#/mcp/connections/clients');
+  await expect(page.getByTestId('mcp-expose-panel')).toBeVisible({ timeout: 20_000 });
   const help = page.getByTestId('mcp-connection-help');
   await help.locator('summary').press('Enter');
   const tip = help.locator('p[aria-live=polite]');
@@ -194,13 +193,10 @@ test('connection help keeps client symptoms separate from local catalog status t
   await page.route('**/api/v1/mcp/otto-server', route => failed
     ? route.fulfill({ status: 400, json: { error: 'example-private-detail' } })
     : route.continue());
-  await page.goto('/#/mcp/otto');
-  const expose = page.getByTestId('mcp-expose-toggle');
-  // The catalog and rules load independently above the disclosure. Wait for
-  // the loaded page and use the keyboard so layout shifts cannot move a click.
-  await expect(page.getByPlaceholder('Search tools…')).toBeVisible({ timeout: 20000 });
-  await expose.press('Enter');
-  await expect(expose).toHaveAttribute('aria-expanded', 'true');
+  await page.goto('/#/mcp/connections/clients');
+  // Wait for the loaded page and use the keyboard so layout shifts cannot
+  // move a click.
+  await expect(page.getByTestId('mcp-expose-panel')).toBeVisible({ timeout: 20000 });
   const help = page.getByTestId('mcp-connection-help');
   const summary = page.getByTestId('mcp-connection-summary');
   await help.locator('summary').press('Enter');
@@ -272,7 +268,7 @@ test('connection help keeps client symptoms separate from local catalog status t
   expect(writes).toBe(0);
 });
 
-test('initial catalog retry keeps the open client report without expanding setup', async ({ page }) => {
+test('initial catalog retry keeps the open client report and brings client setup back', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('otto_mock', '1');
     localStorage.setItem('otto_firstrun_dismissed', '1');
@@ -303,11 +299,11 @@ test('initial catalog retry keeps the open client report without expanding setup
       return !document.body.dataset.restored ? Response.json({ error: 'Catalog unavailable' }, { status: 503 })
         : Response.json({ enabled: false, tools: [], has_token: false });
     };
-    location.hash = '#/mcp/otto';
+    location.hash = '#/mcp/connections/clients';
   });
   const panel = page.getByTestId('mcp-connection-help');
   const report = page.getByTestId('mcp-connection-summary');
-  const setup = page.getByTestId('mcp-expose-toggle');
+  const setup = page.getByTestId('mcp-expose-panel');
   await panel.locator('summary').press('Enter');
   await panel.getByLabel('Client transport').selectOption('direct');
   await panel.getByLabel('Client symptom').selectOption('reconnecting');
@@ -317,8 +313,9 @@ test('initial catalog retry keeps the open client report without expanding setup
     document.body.dataset.restored = 'true';
     return Number(document.body.dataset.catalogReads);
   });
+  await expect(setup).toHaveCount(0);
   await page.getByTestId('mcp-outage').getByRole('button', { name: 'Retry' }).press('Enter');
-  await expect(setup).toHaveAttribute('aria-expanded', 'false');
+  await expect(setup).toBeVisible();
   await expect(report).toBeVisible();
   await expect(report).toBeInViewport();
   await expect(report).toContainText('Otto catalog read · Succeeded');
@@ -329,7 +326,6 @@ test('initial catalog retry keeps the open client report without expanding setup
   await panel.locator('summary').press('Enter');
   await expect(report).toBeHidden();
   await expect(panel.locator('summary')).toBeFocused();
-  await setup.press('Enter');
   await panel.locator('summary').press('Enter');
   await expect(report).toBeVisible();
   await expect(report).toContainText('Reported phase · Reconnect · 1900 ms');
@@ -355,11 +351,16 @@ test('two diagnostic views keep interruption reports separate through reload and
     return catalogAvailable ? route.continue()
       : route.fulfill({ status: 503, json: { error: 'Simulated catalog interruption' } });
   });
+  // The daemon is shared: another test's settings write would refresh this page
+  // too, and `reads` counts only what this page asks for itself.
+  await other.routeWebSocket(/\/ws\//, ws => {
+    const server = ws.connectToServer();
+    server.onMessage(message => { if (!String(message).includes('"resource_changed"')) ws.send(message); });
+  });
   const help = (p: Page) => p.getByTestId('mcp-connection-help');
   const open = async (p: Page, transport: string) => {
-    await p.goto('/#/mcp/otto');
-    await expect(p.getByPlaceholder('Search tools…')).toBeVisible({ timeout: 20_000 });
-    await p.getByTestId('mcp-expose-toggle').press('Enter');
+    await p.goto('/#/mcp/connections/clients');
+    await expect(p.getByTestId('mcp-expose-panel')).toBeVisible({ timeout: 20_000 });
     await help(p).locator('summary').press('Enter');
     await help(p).getByLabel('Client transport').selectOption(transport);
   };
@@ -383,10 +384,9 @@ test('two diagnostic views keep interruption reports separate through reload and
     // A reload is a local page restart only. The other client’s connection
     // is not probed and its observations must not be reloaded or discarded.
     await page.reload();
-    await expect(page.getByPlaceholder('Search tools…')).toBeVisible();
+    await expect(page.getByTestId('mcp-expose-panel')).toBeVisible();
     expect(await report.innerText()).toBe(original);
     expect(reads).toBe(initialReads);
-    await page.getByTestId('mcp-expose-toggle').press('Enter');
     await help(page).locator('summary').press('Enter');
     await expect(help(page).getByLabel('Client transport')).toHaveValue('unknown');
     await expect(help(page).getByLabel('Client symptom')).toHaveValue('unknown');

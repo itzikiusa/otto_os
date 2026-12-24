@@ -1,9 +1,11 @@
 <script lang="ts">
   import { projectSecurity } from '../security/projectSecurity.svelte';
-  // IDE status strip (22px, under the dock): one home for the editor's state, as text. Every
-  // item is a button that opens what it describes — the branch menu, Problems, Go to Line,
-  // the language's settings, the language server's health. What the store does not know
-  // (encoding) is left out rather than guessed. Not mounted in the stacked phone layout.
+  // The IDE's one bottom row, under the explorer and the editor: the tool panels (the dock's
+  // tabs, `ideDockModel`) and "+" for the rest, the open file's path and symbol crumbs
+  // (IdeEditorSubbar owns them), then its state as text. Every item
+  // is a button that opens what it describes: a panel, Go to Line, indentation, wrap and line
+  // endings, the language and its server. What the store does not know (encoding) is left out
+  // rather than guessed. Not mounted in the stacked phone layout.
   // While it is up it REPLACES the app's status bar (two stacked status rows read as noise),
   // so it also carries the two things a person must not lose there: agents working and
   // sessions that need them. The app bar still returns by itself while the daemon is
@@ -12,21 +14,23 @@
   import { IDE_LSP_LINK_EVENT, recentLspLinks, retryLspNow, type IdeLspLinkDetail } from '../../../lib/components/cm-ide-lsp-reconnect';
   import { IDE_PREFS_EVENT, readIdePreferences, writeIdePreferences } from '../../../lib/components/cm-ide-prefs';
   import Icon from '../../../lib/components/Icon.svelte';
+  import Tabs from '../../../lib/components/Tabs.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { router } from '../../../lib/router.svelte';
   import { agentRunsWorking } from '../../../lib/stores/agentRunsWorking.svelte';
   import { runtimeWorking } from '../../../lib/stores/runtimeWorking.svelte';
-  import { git } from '../../../lib/stores/git.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
-  import { ideGit } from '../git/ideGitController.svelte';
+  import { ideDockModel } from '../ideDockModel.svelte';
+  import { ideEditorChrome } from './ideEditorChrome.svelte';
   import { ide } from '../ideStore.svelte';
   import { isJenkinsProjectFile } from '../jenkins/jenkinsFile';
   import { openGoToLine } from '../search/ideQuickOpen.svelte';
+  import { ideShortcutLabel } from '../shell/ideShortcuts';
   import {
     applyIdeLspLink, ideEolLabel, ideLanguageLabel, ideLanguageSettingsSection, ideLspItem, ideLspLangFor,
-    ideLspRecordFor, ideLspTrustedAt, ideProblemCounts, type IdeLspRecord,
+    ideLspRecordFor, ideLspServerName, ideLspTrustedAt, ideProblemCounts, type IdeLspRecord,
   } from './ideStatusModel';
 
   let lspRecords = $state.raw<IdeLspRecord[]>(recentLspLinks().reduce(applyIdeLspLink, [] as IdeLspRecord[]));
@@ -52,17 +56,6 @@
   }
 
   const tab = $derived(ide.activeTab);
-  const repoStatus = $derived.by(() => {
-    const path = ide.activePath ?? ide.target.root;
-    if (!path) return null;
-    const repo = ideGit.findKnownRepoForPath(path);
-    return repo ? (git.statusById[repo.id] ?? null) : null;
-  });
-  const branch = $derived(repoStatus?.branch ?? null);
-  const gitDirtyCount = $derived(repoStatus?.changes?.length ?? 0);
-  const gitAhead = $derived(repoStatus?.ahead ?? 0);
-  const gitBehind = $derived(repoStatus?.behind ?? 0);
-
   const selectedChars = $derived.by(() => {
     const sels = ide.cursorInfo.selections ?? [];
     let total = 0;
@@ -99,7 +92,18 @@
     if (lsp?.tone !== 'ok' || !hasReportedLspDiagnostics(ide.target.root, tab.path)) return 'Awaiting diagnostics';
     return 'No problems';
   });
-  const reconnect = $derived(!counts.errors && !counts.warnings && diagnostics === 'Diagnostics unavailable');
+  const problemsTitle = $derived(
+    `${counts.errors || counts.warnings ? `${plural(counts.errors, 'error')}, ${plural(counts.warnings, 'warning')}` : diagnostics} — open Problems`,
+  );
+
+  // The panel tabs. With the dock closed none is selected and any of them opens it.
+  const dockOpen = $derived(ide.bottomDockOpen);
+  const dockTabs = $derived(ideDockModel.tabs.map((t) => ({
+    ...t,
+    ...(t.id === 'problems' ? { title: problemsTitle, signal: counts.errors > 0 ? ('error' as const) : undefined } : {}),
+  })));
+
+  const goToLineKey = $derived(ideShortcutLabel('goToLine', ide.keymapPreset));
 
   // "Jenkins: <controller> ▾" for a Jenkinsfile or shared-library Groovy file (ide/jenkins; the
   // editor area loads it, lints on save and syncs the step catalogue in every layout).
@@ -113,85 +117,82 @@
     if (jenkins && tab) void jenkins.ideJenkins.openMenu(e.currentTarget as HTMLElement, tab.path);
   }
 
-  function openBranches(e: MouseEvent): void {
-    const anchor = e.currentTarget as HTMLElement;
-    const path = ide.activePath ?? ide.target.root;
-    void import('../git/ideGitQuickMenu').then((m) => m.gitOpenBranchesMenu(path, anchor));
+  function setEol(next: '\n' | '\r\n'): void {
+    if (!tab || tab.readOnly || !ide.canEditCollab) return;
+    tab.eol = next;
+    tab.diskEols = undefined;
+    tab.dirty = true;
+    toasts.info(`Line endings set to ${next === '\r\n' ? 'CRLF' : 'LF'} (save to write)`);
   }
 
-  function openEolMenu(e: MouseEvent): void {
-    if (!tab) return;
-    const disabled = tab.readOnly || !ide.canEditCollab;
-    const setEol = (next: '\n' | '\r\n'): void => {
-      if (!tab || disabled) return;
-      tab.eol = next;
-      tab.diskEols = undefined;
-      tab.dirty = true;
-      toasts.info(`Line endings set to ${next === '\r\n' ? 'CRLF' : 'LF'} (save to write)`);
-    };
-    ctxMenu.showAt(
-      e.currentTarget as HTMLElement,
-      [
-        { label: 'LF (\\n)', checked: tab.eol === '\n' && !tab.diskEols?.length, disabled, action: () => setEol('\n') },
-        { label: 'CRLF (\\r\\n)', checked: tab.eol === '\r\n' && !tab.diskEols?.length, disabled, action: () => setEol('\r\n') },
-      ],
-      { align: 'end' },
-    );
-  }
-
-  function openIndentMenu(e: MouseEvent): void {
-    const sizes = [2, 4, 8];
-    const items: MenuItem[] = sizes.map((n) => ({
-      label: `Indent: ${n} spaces`,
-      checked: editorPrefs.tabSize === n,
-      action: () => {
-        writeIdePreferences({ tabSize: n });
-        editorPrefs = readIdePreferences();
-      },
-    }));
-    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
-  }
-
-  function toggleWrap(): void {
-    writeIdePreferences({ wordWrap: !editorPrefs.wordWrap });
+  function setPrefs(patch: Parameters<typeof writeIdePreferences>[0]): void {
+    writeIdePreferences(patch);
     editorPrefs = readIdePreferences();
   }
 
-  function onLsp(e: MouseEvent): void {
+  /** How the text is laid out and written: indentation, wrap, line endings. */
+  function openFormatMenu(e: MouseEvent): void {
+    const locked = !tab || tab.readOnly || !ide.canEditCollab;
+    const items: MenuItem[] = [
+      ...[2, 4, 8].map((n) => ({ label: `Indent: ${n} spaces`, checked: editorPrefs.tabSize === n, action: () => setPrefs({ tabSize: n }) })),
+      { separator: true },
+      { label: 'Soft wrap', checked: editorPrefs.wordWrap, action: () => setPrefs({ wordWrap: !editorPrefs.wordWrap }) },
+    ];
+    if (tab && eol) {
+      items.push(
+        { separator: true },
+        { label: 'LF (\\n)', checked: eol === 'LF', disabled: locked, action: () => setEol('\n') },
+        { label: 'CRLF (\\r\\n)', checked: eol === 'CRLF', disabled: locked, action: () => setEol('\r\n') },
+      );
+    }
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
+  }
+
+  /** The language and its server: state, restart, trust, settings. */
+  function openLanguageMenu(e: MouseEvent): void {
     const anchor = e.currentTarget as HTMLElement;
-    if (!tab || !lsp) {
-      ide.openSettings('plugins');
-      return;
-    }
-    const lang = ideLspLangFor(tab.path, tab.language) ?? '';
-    const rec = ideLspRecordFor(lspRecords, lang, tab.path);
-    const trusted = ideLspTrustedAt(ide.projectEnv?.env_vars, lang, rec, ide.target.root);
     const items: MenuItem[] = [];
-    if (rec) {
-      items.push({
-        label: `Restart ${lsp.label.replace(/\s+(restarting…|disconnected|unavailable|needs trust)$/, '')}`,
-        icon: 'refresh',
-        action: () => retryLspNow(rec.rootPath),
-      });
+    if (tab && lsp) {
+      const lang = ideLspLangFor(tab.path, tab.language) ?? '';
+      const rec = ideLspRecordFor(lspRecords, lang, tab.path);
+      const trusted = ideLspTrustedAt(ide.projectEnv?.env_vars, lang, rec, ide.target.root);
+      if (rec) {
+        items.push({ label: `Restart ${ideLspServerName(lang)}`, icon: 'refresh', action: () => retryLspNow(rec.rootPath) });
+      }
+      if (rec && (lsp.action === 'trust' || trusted === false)) {
+        items.push({
+          label: 'Trust project…',
+          icon: 'shield',
+          action: () => void import('./ideLspTrustAction.svelte').then((m) => m.ideLspTrust.trust(lang, rec.rootPath)),
+        });
+      }
+      if (items.length > 0) items.push({ separator: true });
     }
-    if (rec && (lsp.action === 'trust' || trusted === false)) {
-      items.push({
-        label: 'Trust project…',
-        icon: 'shield',
-        action: () => void import('./ideLspTrustAction.svelte').then((m) => m.ideLspTrust.trust(lang, rec.rootPath)),
-      });
-    }
-    if (items.length > 0) items.push({ separator: true });
-    items.push({
-      label: 'Plugins & Language Servers…',
-      icon: 'plug',
-      action: () => ide.openSettings('plugins'),
-    });
+    if (langSection) items.push({ label: `${langLabel} settings…`, icon: 'gear', action: () => ide.openSettings(langSection) });
+    items.push({ label: 'Plugins & Language Servers…', icon: 'plug', action: () => ide.openSettings('plugins') });
     ctxMenu.showAt(anchor, items, { align: 'end' });
   }
 </script>
 
-<footer class="ide-status" aria-label="Editor status" data-testid="ide-status-strip">
+<footer class="ide-status" aria-label="Tool panels and editor status" data-testid="ide-status-strip">
+  <div class="st-panels">
+    <Tabs
+      tabs={dockTabs}
+      value={dockOpen ? ideDockModel.active : null}
+      onchange={ideDockModel.select}
+      label="IDE tool panels"
+      idBase="ide-dock"
+      variant="pill"
+      activate={dockOpen ? 'focus' : 'manual'}
+      testid="ide-dock-tabs"
+    />
+    <button type="button" class="icon-btn st-more" aria-label="More panels" title="More panels" aria-haspopup="menu" onclick={ideDockModel.openMenu} data-testid="ide-dock-view-menu">
+      <Icon name="plus" size={12} />
+    </button>
+  </div>
+
+  {@render ideEditorChrome.crumbs?.()}
+
   <div class="st-group">
     {#if working > 0}
       <button type="button" class="st-item" title="Agents working — open Agents" onclick={() => router.go('agents')} data-testid="ide-status-working">
@@ -203,106 +204,66 @@
         {ws.needsYouCount} {ws.needsYouCount === 1 ? 'needs' : 'need'} you
       </button>
     {/if}
-    {#if branch}
-      <button type="button" class="st-item" title="Branches — check out or create" aria-haspopup="menu" onclick={openBranches} data-testid="ide-status-branch">
-        <Icon name="branch" size={12} />
-        <span class="st-text">{branch}</span>
-        {#if gitDirtyCount > 0}<span class="st-git-dirty" title={`${plural(gitDirtyCount, 'uncommitted change')}`}>*</span>{/if}
-        {#if gitAhead > 0 || gitBehind > 0}
-          <span class="st-git-sync mono" title={`${gitAhead} ahead, ${gitBehind} behind`}>
-            {#if gitAhead > 0}↑{gitAhead}{/if}{#if gitBehind > 0}↓{gitBehind}{/if}
-          </span>
-        {/if}
-      </button>
-    {/if}
-    <button
-      type="button"
-      class="st-item"
-      title={reconnect ? 'Language server options' : 'Open Problems'}
-      aria-label={counts.errors || counts.warnings ? `${plural(counts.errors, 'error')}, ${plural(counts.warnings, 'warning')} — open Problems` : diagnostics + (reconnect ? ' — language server options' : ' — open Problems')}
-      onclick={e => reconnect ? onLsp(e) : ide.openBottomTab('problems')}
-      data-testid="ide-status-problems"
-    >
-      {#if counts.errors || counts.warnings}
-        <span class="st-err" class:zero={!counts.errors}><Icon name="x" size={12} />{counts.errors}</span>
-        <span class="st-warn" class:zero={!counts.warnings}><Icon name="warning" size={12} />{counts.warnings}</span>
-      {:else}
-        {#if diagnostics === 'No problems'}<span class="st-ok"><Icon name="check" size={12} /></span>
-        {:else}<Icon name={reconnect ? 'warning' : 'info'} size={12} />{/if}<span class="st-text">{diagnostics}</span>
-      {/if}
-    </button>
-  </div>
-
-  {#if tab}
-    <div class="st-group end">
-      <button type="button" class="st-item mono" title="Go to line (⌘G)" onclick={() => openGoToLine()} data-testid="ide-status-cursor" dir="ltr">
-        Ln {ide.cursorInfo.line}, Col {ide.cursorInfo.col}{#if selectedChars > 0}<span class="st-dim"> ({selectedChars} selected)</span>{/if}{#if ide.cursorInfo.cursors > 1}<span class="st-dim">{' · '}{plural(ide.cursorInfo.cursors, 'cursor')}</span>{/if}
-      </button>
-      <button type="button" class="st-item" title="Indentation width — click to change" aria-haspopup="menu" onclick={openIndentMenu} data-testid="ide-status-indent">
-        Spaces: {editorPrefs.tabSize}
-      </button>
-      <button
-        type="button"
-        class="st-item st-wrap-pill"
-        class:is-on={editorPrefs.wordWrap}
-        aria-pressed={editorPrefs.wordWrap}
-        title={editorPrefs.wordWrap ? 'Soft wrap enabled — click to disable' : 'Soft wrap disabled — click to enable'}
-        onclick={toggleWrap}
-        data-testid="ide-status-wrap"
-      >Wrap</button>
-      {#if langSection}
-        <button type="button" class="st-item" title="Language settings" onclick={() => ide.openSettings(langSection)} data-testid="ide-status-language">{langLabel}</button>
-      {:else}
-        <span class="st-item static" data-testid="ide-status-language">{langLabel}</span>
-      {/if}
-      {#if eol}
-        <button type="button" class="st-item" title="Line endings — click to convert LF / CRLF" aria-haspopup="menu" onclick={openEolMenu} data-testid="ide-status-eol">{eol}</button>
-      {/if}
+    {#if tab}
       {#if jenkinsChip}
         <button type="button" class="st-item" title={jenkinsChip.title} aria-haspopup="menu" onclick={openJenkins} data-testid="ide-status-jenkins" data-tone={jenkinsChip.tone}>
           <span class="st-dot {jenkinsChip.tone}" aria-hidden="true"></span><span class="st-text">{jenkinsChip.label}</span><span aria-hidden="true">▾</span>
         </button>
       {/if}
-      {#if lsp}
-        <button type="button" class="st-item" title={lsp.title} aria-haspopup="menu" onclick={onLsp} data-testid="ide-status-lsp" data-tone={lsp.tone}>
+      <!-- A running server says so on the language; one that needs attention says it here. -->
+      {#if lsp && lsp.tone !== 'ok'}
+        <button type="button" class="st-item" title={lsp.title} aria-haspopup="menu" onclick={openLanguageMenu} data-testid="ide-status-lsp" data-tone={lsp.tone}>
           <span class="st-dot {lsp.tone}" aria-hidden="true"></span><span class="st-text">{lsp.label}</span>
         </button>
       {/if}
-    </div>
-  {/if}
+      <button type="button" class="st-item st-cursor" title={goToLineKey ? `Go to line (${goToLineKey})` : 'Go to line'} onclick={() => openGoToLine()} data-testid="ide-status-cursor" dir="ltr">
+        Ln {ide.cursorInfo.line}, Col {ide.cursorInfo.col}{#if selectedChars > 0}<span> ({selectedChars} selected)</span>{/if}{#if ide.cursorInfo.cursors > 1}<span>{' · '}{plural(ide.cursorInfo.cursors, 'cursor')}</span>{/if}
+      </button>
+      <button type="button" class="st-item" title="Indentation, wrap and line endings" aria-haspopup="menu" onclick={openFormatMenu} data-testid="ide-status-indent">
+        {editorPrefs.tabSize} spaces
+      </button>
+      {#if eol && eol !== 'LF'}
+        <button type="button" class="st-item" title="Line endings" aria-haspopup="menu" onclick={openFormatMenu} data-testid="ide-status-eol">{eol}</button>
+      {/if}
+      <button
+        type="button"
+        class="st-item"
+        title={lsp ? `${langLabel}: ${lsp.title.split(' — ')[0]}` : `${langLabel}: language options`}
+        aria-haspopup="menu"
+        onclick={openLanguageMenu}
+        data-testid="ide-status-language"
+      >{langLabel}</button>
+    {/if}
+  </div>
 </footer>
 
 <style>
   .ide-status {
-    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3);
-    block-size: 22px; flex-shrink: 0; padding-inline: var(--sp-2); min-inline-size: 0; overflow: hidden;
-    background: var(--surface); border-block-start: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-5);
+    block-size: 32px; flex-shrink: 0; padding-inline: var(--sp-4); min-inline-size: 0; overflow: hidden;
+    background: var(--bg-sidebar); border-block-start: 1px solid var(--border);
     font-size: var(--fs-xs); color: var(--text-dim);
   }
-  .st-group { display: flex; align-items: center; gap: var(--sp-1); min-inline-size: 0; }
-  .st-group.end { flex-shrink: 0; }
+  .st-panels { flex: 0 1 auto; display: flex; align-items: center; gap: var(--sp-1); min-inline-size: 0; }
+  .st-more { flex: none; inline-size: 24px; block-size: 24px; }
+  .st-group { margin-inline-start: auto; display: flex; align-items: center; gap: var(--sp-1); flex: 0 0 auto; }
   .st-item {
-    display: inline-flex; align-items: center; gap: var(--sp-2); block-size: 20px; padding-inline: var(--sp-3);
+    display: inline-flex; align-items: center; gap: var(--sp-2); block-size: 22px; padding-inline: var(--sp-3);
     background: transparent; border: none; border-radius: var(--radius-s); color: inherit; font-size: var(--fs-xs);
-    white-space: nowrap; min-inline-size: 0;
+    white-space: nowrap; min-inline-size: 0; cursor: pointer;
   }
-  button.st-item { cursor: pointer; }
-  button.st-item:hover { background: var(--hover); color: var(--text); }
-  .st-item.static { cursor: default; }
-  .st-item.mono { font-family: var(--font-mono); }
+  .st-item:hover { background: var(--hover); color: var(--text); }
+  .st-cursor { font-variant-numeric: tabular-nums; }
   .st-text { overflow: hidden; text-overflow: ellipsis; }
-  .st-dim { color: var(--text-dim); }
   .st-needs { color: var(--warning); font-weight: 600; }
-  .st-err, .st-warn, .st-ok { display: inline-flex; align-items: center; gap: var(--sp-1); }
-  .st-err { color: var(--danger); }
-  .st-warn { color: var(--warning); }
-  .st-err.zero, .st-warn.zero { color: var(--text-dim); }
-  .st-ok { color: var(--success); }
   .st-dot { inline-size: 7px; block-size: 7px; border-radius: 50%; flex-shrink: 0; background: var(--text-dim); }
   .st-dot.ok { background: var(--success); }
   .st-dot.busy { background: var(--warning); }
   .st-dot.bad { background: var(--danger); }
-  .st-git-dirty { color: var(--warning); font-weight: 600; }
-  .st-git-sync { color: var(--accent-text); font-size: var(--fs-xs); }
-  .st-wrap-pill.is-on { background: var(--accent-soft); color: var(--accent-text); }
+  /* A tablet: every item takes a finger. */
+  @media (pointer: coarse) {
+    .ide-status { block-size: 44px; }
+    .st-more, .st-item { block-size: var(--hit-min); }
+    .st-more { inline-size: var(--hit-min); }
+  }
 </style>

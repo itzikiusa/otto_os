@@ -1,4 +1,5 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { selectSessions } from './helpers';
 import { apiCtx, seedWorkspace } from './seed';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -51,9 +52,10 @@ async function openTab(page: Page, title: string) {
   return tab;
 }
 
-test('tab ×: Delete closes the tab and removes the session', async ({ page }) => {
+test('tab menu › End: Delete closes the tab and removes the session', async ({ page }) => {
   const tab = await openTab(page, 'Pirlo');
-  await tab.locator('.tab-close').click();
+  await tab.click({ button: 'right' });
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: /^End session…/ }).click();
   await page.getByRole('button', { name: 'Delete session' }).click();
   await expect(tab).toBeHidden({ timeout: 10_000 });
   await expect.poll(() => exists(idByTitle.Pirlo), { timeout: 15_000 }).toBe(false);
@@ -71,7 +73,7 @@ test('sidebar row menu: Delete… closes the open tab', async ({ page }) => {
 test('select mode: bulk delete closes every deleted session’s tab', async ({ page }) => {
   const baggio = await openTab(page, 'Baggio');
   const zola = await openTab(page, 'Zola');
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   const mine = page.locator(`.ai-row[data-workspace="${wsId}"]`);
   await mine.getByLabel('Select Baggio').check();
   await mine.getByLabel('Select Zola').check();

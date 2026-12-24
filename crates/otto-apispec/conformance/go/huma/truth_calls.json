@@ -1,0 +1,35 @@
+{
+ "POST /tanks/{tank-id}/feed": {
+  "json": {
+   "grams": 2.5,
+   "kind": "flakes"
+  }
+ },
+ "POST /v1/fish": {
+  "json": {
+   "name": "Bubbles",
+   "since": "2026-01-02T03:04:05Z",
+   "tags": [
+    "x"
+   ]
+  }
+ },
+ "PATCH /v1/fish/{id}": {
+  "json": {
+   "name": "Dot"
+  }
+ },
+ "PUT /tickets/{number}": {
+  "json": {
+   "Seats": 2
+  }
+ },
+ "POST /v1/fish/{id}/photo": {
+  "files": {
+   "photo": ["a.png", "image/png"]
+  },
+  "form": {
+   "caption": "x"
+  }
+ }
+}

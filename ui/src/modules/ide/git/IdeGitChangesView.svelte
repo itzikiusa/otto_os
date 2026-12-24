@@ -40,7 +40,7 @@
 
   let selectedPath = $state<string | null>(null);
   let selectedSection = $state<'staged' | 'unstaged'>('unstaged');
-  let diff = $state.raw<DiffResp | null>(null);
+  let loaded = $state.raw<{ owner: string; diff: DiffResp } | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffRetry = $state(0);
@@ -102,9 +102,11 @@
     return 'working';
   });
 
-  // A live refresh can keep the current diff visible. Switching file, repo or side
-  // must remove the previous file’s actionable hunks before the new request settles.
-  let diffOwner = '';
+  // A live refresh keeps the current diff visible. A diff belongs to one file, repo
+  // and side: after a switch the previous one is gone at once, with its actionable
+  // hunks, and no viewer is ever built with it for the new selection.
+  const diffOwner = $derived(JSON.stringify([repo.id, selectedPath, selTarget]));
+  const diff = $derived(loaded?.owner === diffOwner ? loaded.diff : null);
   $effect(() => loadSelectedDiff());
   function loadSelectedDiff(): (() => void) | undefined {
     const repoId = repo.id;
@@ -112,11 +114,9 @@
     const target = selTarget;
     void git.liveRev[repoId];
     void diffRetry;
-    const owner = JSON.stringify([repoId, path, target]);
-    if (owner !== diffOwner) diff = null;
-    diffOwner = owner;
+    const owner = diffOwner;
     if (!path) {
-      diff = null;
+      loaded = null;
       diffError = null;
       diffLoading = false;
       return;
@@ -130,11 +130,11 @@
         ctl.signal,
       )
       .then((res) => {
-        if (!ctl.signal.aborted) diff = res;
+        if (!ctl.signal.aborted) loaded = { owner, diff: res };
       })
       .catch((e) => {
         if (ctl.signal.aborted || isAbortError(e)) return;
-        diff = { files: [] };
+        loaded = { owner, diff: { files: [] } };
         diffError = loadErrorText(e);
       })
       .finally(() => {
@@ -146,7 +146,7 @@
   function appliedHunk(source: Repo, path: string, target: 'worktree' | 'staged', shown: DiffResp) {
     return (r: StageHunkResp): void => {
       ideGit.applyStatus(source.id, r.status);
-      if (repo.id === source.id && selectedPath === path && selTarget === target && shown === diff) diff = r.diff;
+      if (repo.id === source.id && selectedPath === path && selTarget === target && shown === diff) loaded = { owner: diffOwner, diff: r.diff };
       if (target === 'worktree' && ide.target.kind === 'local') {
         void ideGit.reloadIdeTabIfOpen(`${source.path.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`, { onlyIfChangedOnDisk: true });
       }
@@ -154,8 +154,7 @@
   }
 
   function badgeLetter(c: FileChange): string {
-    if (c.kind === 'untracked') return '?';
-    if (c.kind === 'added') return 'A';
+    if (c.kind === 'added' || c.kind === 'untracked') return 'A';
     if (c.kind === 'deleted') return 'D';
     if (c.kind === 'renamed') return 'R';
     if (c.kind === 'conflicted') return '!';
@@ -163,9 +162,8 @@
   }
 
   function badgeClass(c: FileChange): string {
-    if (c.kind === 'added') return 'is-add';
+    if (c.kind === 'added' || c.kind === 'untracked') return 'is-add';
     if (c.kind === 'deleted' || c.kind === 'conflicted') return 'is-del';
-    if (c.kind === 'untracked') return 'is-untracked';
     return 'is-mod';
   }
 
@@ -381,7 +379,7 @@
         {:else if diffLoading && !diff}
           <div class="gc-pad"><LoadState what="file diff" loading={true} variant="compact" rows={4} /></div>
         {:else if diff && diff.files.length > 0}
-          {#key JSON.stringify([repo.id, selectedPath, selTarget])}
+          {#key diffOwner}
             <DiffViewer
               {diff}
               repoId={repo.id}
@@ -409,10 +407,9 @@
   .gc-empty { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; font-size: var(--fs-xs); }
   .gc-mini-btn { block-size: 22px; padding-block: 0; }
   .gc-status { inline-size: 14px; text-align: center; font-size: var(--fs-xs); font-weight: 600; flex-shrink: 0; }
-  .is-mod { color: var(--info); }
+  .is-mod { color: var(--warning); }
   .is-add { color: var(--success); }
   .is-del { color: var(--danger); }
-  .is-untracked { color: var(--warning); }
   .gc-dir { margin-inline-start: 6px; font-size: var(--fs-xs); color: var(--text-dim); font-weight: 400; }
   .gc-composer { flex: 1; display: flex; flex-direction: column; gap: 6px; padding-block: 8px; }
   .gc-msg { font-size: var(--fs-xs); padding: 6px 8px; }

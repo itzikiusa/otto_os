@@ -3,7 +3,13 @@
 
 import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiCollection, ApiRequest, ApiRequestExtras } from './types';
 import { isSecretRef } from './types';
+import { routeLabel } from './k8sRoute';
+import { messageColumns, sanitizeMessage, withoutHeaderSecrets } from './messageShape';
+import type { ExportRequest } from './savedParts';
+import { langLabel, scriptLang, scriptText, storedScripts } from './scriptLangs';
 import { safeJsonParseResult } from '../safeJson.ts';
+
+type JwtAuth = Extract<ApiAuth, { type: 'jwt' }>;
 
 export interface ImportedRequest {
   folderPath: string[];
@@ -51,10 +57,6 @@ export function secretShapedName(key: string): boolean {
 
 export type ImportedDoc = ImportedCollection | ImportedEnvironment;
 
-export function isImportedEnvironment(d: ImportedDoc): d is ImportedEnvironment {
-  return d.format === 'postman-env';
-}
-
 const kv = (key: string, value: string): ApiKeyVal => ({ key, value, enabled: true });
 
 const NOT_A_DOCUMENT = 'File is not valid JSON or YAML';
@@ -73,12 +75,20 @@ async function parseText(text: string): Promise<unknown> {
   }
 }
 
-export async function detectAndParse(input: string | Record<string, unknown>, filename: string): Promise<ImportedDoc> {
+/** `readOpenApi` reads an OpenAPI / Swagger text (the daemon does: it follows
+ *  shared schemas and converts Swagger 2); without it the paths alone are read. */
+export async function detectAndParse(
+  input: string | Record<string, unknown>,
+  filename: string,
+  readOpenApi?: (text: string) => Promise<ImportedCollection>,
+): Promise<ImportedDoc> {
   const doc = typeof input === 'string' ? await parseText(input) : input;
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error(NOT_A_DOCUMENT);
   const json = doc as Record<string, unknown>;
   if (json.info && Array.isArray(json.item)) return parsePostman(json);
-  if (json.openapi || json.swagger) return parseOpenApi(json);
+  if (json.openapi || json.swagger) {
+    return readOpenApi && typeof input === 'string' ? readOpenApi(input) : parseOpenApi(json);
+  }
   if (json.log && (json.log as { entries?: unknown }).entries) return parseHar(json, filename);
   if (Array.isArray(json.values) && (json.name || json._postman_variable_scope)) {
     return parsePostmanEnvironment(json);
@@ -201,12 +211,14 @@ function pmRequest(item: Record<string, unknown>, path: string[]): ImportedReque
     }
   }
 
+  const extras = pmExtras(item, req, b);
   return {
     folderPath: path,
     name: String(item.name ?? `${method} ${url}`),
     method, url, headers, query, body_mode, body,
     auth: pmAuth(req.auth),
-    extras: pmExtras(item, req, b),
+    extras,
+    ...(extras?.message ? messageColumns(extras.message) : {}),
   };
 }
 
@@ -243,7 +255,25 @@ function pmExtras(
     };
     any = true;
   }
+  const scripts = ottoScripts((item._otto as { scripts?: unknown } | undefined)?.scripts);
+  if (scripts) { extras.scripts = scripts; any = true; }
+  const message = (item._otto as { message?: unknown } | undefined)?.message;
+  if (message) { extras.transport = 'message'; extras.message = sanitizeMessage(message); any = true; }
   return any ? extras : null;
+}
+
+/** Both scripts as Otto wrote them, when one isn't JavaScript: Postman's own
+ *  place then only says so. */
+function ottoScripts(raw: unknown): ApiRequestExtras['scripts'] {
+  const s = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
+  const text = (v: unknown): string => (typeof v === 'string' ? v : '');
+  return storedScripts(scriptText(text(s.pre), s.pre_lang), scriptText(text(s.post), s.post_lang));
+}
+
+/** A script as Postman runs it: JavaScript, or the line that says what it was. */
+function pmScript(code: string, lang: unknown): { type: string; exec: string[] } {
+  const exec = scriptLang(lang) ? [`// Left out: this script is in ${langLabel(scriptLang(lang))} and runs only in Otto.`] : code.split('\n');
+  return { type: 'text/javascript', exec };
 }
 
 function pmAuth(auth: unknown): ApiAuth {
@@ -253,9 +283,10 @@ function pmAuth(auth: unknown): ApiAuth {
     basic?: { key?: string; value?: string }[];
     apikey?: { key?: string; value?: string }[];
     oauth2?: { key?: string; value?: string }[];
+    jwt?: { key?: string; value?: unknown }[];
   } | undefined;
   if (!a?.type) return { type: 'none' };
-  const field = (list: { key?: string; value?: string }[] | undefined, k: string) =>
+  const field = (list: { key?: string; value?: unknown }[] | undefined, k: string) =>
     String((list ?? []).find((x) => x.key === k)?.value ?? '');
   if (a.type === 'bearer') {
     const token = (a.bearer ?? []).find((x) => x.key === 'token' || x.value)?.value ?? '';
@@ -267,6 +298,23 @@ function pmAuth(auth: unknown): ApiAuth {
   if (a.type === 'apikey') {
     const loc = field(a.apikey, 'in').toLowerCase() === 'query' ? 'query' : 'header';
     return { type: 'api_key', in: loc, key: field(a.apikey, 'key'), value: field(a.apikey, 'value') };
+  }
+  if (a.type === 'jwt') {
+    // `algorithm`, `secret`, `payload` and `headerPrefix` are Postman's own names.
+    const algorithm = field(a.jwt, 'algorithm') as JwtAuth['algorithm'], minutes = Number(field(a.jwt, 'expiresInMinutes'));
+    const encoding = field(a.jwt, 'keyEncoding') as JwtAuth['key_encoding'];
+    const prefix = (a.jwt ?? []).find((x) => x.key === 'headerPrefix')?.value;
+    return {
+      type: 'jwt',
+      algorithm: ['HS384', 'HS512', 'RS256', 'ES256'].includes(algorithm) ? algorithm : 'HS256',
+      signing_key: field(a.jwt, 'secret') || field(a.jwt, 'privateKey'),
+      key_encoding: encoding === 'base64' || encoding === 'base64-decoded' ? encoding : field(a.jwt, 'isSecretBase64Encoded') === 'true' ? 'base64-decoded' : 'text',
+      subject: field(a.jwt, 'subject'),
+      expires_in_minutes: minutes > 0 ? minutes : 5,
+      claims: field(a.jwt, 'payload'),
+      header: field(a.jwt, 'headerName'),
+      prefix: typeof prefix === 'string' ? prefix : 'Bearer',
+    };
   }
   if (a.type === 'oauth2') {
     const accessToken = field(a.oauth2, 'accessToken');
@@ -479,6 +527,23 @@ function pmItem(r: ApiRequest): Record<string, unknown> {
     if (auth.client_secret) fields.push({ key: 'clientSecret', value: authVal(auth.client_secret) });
     if (auth.access_token) fields.push({ key: 'accessToken', value: authVal(auth.access_token) });
     request.auth = { type: 'oauth2', oauth2: fields };
+  } else if (auth.type === 'jwt') {
+    request.auth = {
+      type: 'jwt',
+      jwt: [
+        { key: 'algorithm', value: auth.algorithm },
+        { key: 'secret', value: authVal(auth.signing_key) },
+        { key: 'isSecretBase64Encoded', value: auth.key_encoding === 'base64-decoded' },
+        { key: 'payload', value: auth.claims || '{}' },
+        { key: 'headerPrefix', value: auth.prefix },
+        { key: 'addTokenTo', value: 'header' },
+        // Not Postman's: read back by Otto.
+        { key: 'keyEncoding', value: auth.key_encoding },
+        { key: 'subject', value: auth.subject },
+        { key: 'expiresInMinutes', value: String(auth.expires_in_minutes) },
+        { key: 'headerName', value: auth.header },
+      ],
+    };
   }
 
   const item: Record<string, unknown> = { name: r.name, request };
@@ -493,8 +558,9 @@ function pmItem(r: ApiRequest): Record<string, unknown> {
       request.body = gb;
     }
     const events: unknown[] = [];
-    if (extras.scripts?.pre?.trim()) events.push({ listen: 'prerequest', script: { type: 'text/javascript', exec: extras.scripts.pre.split('\n') } });
-    if (extras.scripts?.post?.trim()) events.push({ listen: 'test', script: { type: 'text/javascript', exec: extras.scripts.post.split('\n') } });
+    const scripts = extras.scripts;
+    if (scripts?.pre?.trim()) events.push({ listen: 'prerequest', script: pmScript(scripts.pre, scripts.pre_lang) });
+    if (scripts?.post?.trim()) events.push({ listen: 'test', script: pmScript(scripts.post, scripts.post_lang) });
     if (events.length) item.event = events;
     if (extras.settings) {
       item.protocolProfileBehavior = {
@@ -503,6 +569,13 @@ function pmItem(r: ApiRequest): Record<string, unknown> {
       };
       if (extras.settings.timeout_ms != null) item._otto = { settings: { timeout_ms: extras.settings.timeout_ms } };
     }
+    if (scriptLang(scripts?.pre_lang) || scriptLang(scripts?.post_lang)) item._otto = { ...(item._otto as object | undefined), scripts };
+    const leftOut = (r as ExportRequest).left_out;
+    if (leftOut) item._otto = { ...(item._otto as object | undefined), scripts_left_out: leftOut };
+    if (extras.transport === 'message') item._otto = { ...(item._otto as object | undefined), message: withoutHeaderSecrets(sanitizeMessage(extras.message)) };
   }
+  // Postman can't port-forward: say how Otto sends it. Not read back, since the
+  // cluster belongs to this Otto.
+  if (r.k8s_route) item._otto = { ...(item._otto as object | undefined), sent_through: routeLabel(r.k8s_route) };
   return item;
 }

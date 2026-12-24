@@ -298,17 +298,21 @@ pub async fn review_job(
             "" => roots.first().cloned().unwrap_or_default(),
             path => path.into(),
         };
-        let routes = match scans
-            .discover_routes_cached(vec![repo.clone()], name.clone(), defaults.clone(), false)
-            .await
-        {
-            Ok(routes) => routes,
-            Err(e) => {
+        let discovery =
+            scans.discover_routes_cached(vec![repo.clone()], name.clone(), defaults.clone(), false);
+        let routes = match token.run_until_cancelled(discovery).await {
+            Some(Ok(routes)) => routes,
+            Some(Err(e)) => {
                 notes.push(format!("D2–D10 {name}: routes not discovered: {e}"));
+                continue;
+            }
+            None => {
+                notes.push(format!("D2–D10 {name}: the run was cancelled"));
                 continue;
             }
         };
         notes.push(format!("D2 {name}: {} routes", routes.endpoints.len()));
+        notes.extend(routes.notes.iter().map(|note| format!("D2 {name}: {note}")));
         let items: Vec<Value> = (routes.endpoints.iter())
             .map(|e| {
                 json!({"title": format!("{} {}", e.method, e.path), "file": e.file,

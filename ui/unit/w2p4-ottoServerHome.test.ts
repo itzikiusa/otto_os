@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { componentFunctions } from './componentFunctions.ts';
+import { everyTool } from './everyToolView.ts';
 import { attachView } from '../src/modules/mcp/sessionAttach.ts';
 
 const HOME = new URL('../src/modules/mcp/OttoServerHome.svelte', import.meta.url);
@@ -67,14 +68,22 @@ test('attachView covers every state', () => {
   assert.equal(attachView('w', { attached: false }, null), 'ready');
 });
 
-test('the template branches on attachView: LoadState while loading, the reported value when ready', () => {
-  const s = readFileSync(HOME, 'utf8');
-  const loading = s.indexOf("{:else if attachState === 'loading'}");
-  const ready = s.indexOf("{:else if attachState === 'ready' && attach}");
-  assert.ok(loading > 0 && ready > loading);
-  assert.match(s.slice(loading, ready), /<LoadState what="the session-attach setting" variant="compact" loading/);
-  assert.match(s.slice(ready, ready + 400), /checked=\{attach\.attached\}/);
-  assert.doesNotMatch(s, /attach\?\.attached \?\? true\}/, 'no guessed checkbox value');
+test('the row shows a placeholder while loading or failed, and the reported value when ready', () => {
+  const what = 'the session-attach setting';
+  const loading = everyTool({ attachState: 'loading' });
+  assert.equal(loading.placeholder(what), 'loading');
+  assert.equal(loading.attachTick, null, 'no guessed checkbox');
+
+  const failed = everyTool({ attachState: 'error', attachError: 'daemon unreachable' });
+  assert.equal(failed.placeholder(what), 'error');
+  assert.match(failed.text, /daemon unreachable/);
+  assert.equal(failed.attachTick, null);
+
+  for (const attached of [true, false]) {
+    const ready = everyTool({ attachState: 'ready', attach: { attached } });
+    assert.equal(ready.placeholder(what), null);
+    assert.equal(ready.attachTick, attached, 'ticked only as reported');
+  }
 });
 
 test('mcp field errors are plain text tied to their field, and the save edge announces', () => {

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
+import { pickSync } from './git-commit-card-fixture';
 import { taskEvidence, taskTheme } from './task-evidence';
 
 test.use({ serviceWorkers: 'block' });
@@ -72,7 +73,7 @@ async function openComposer(page: Page, phone: boolean, withRemote = false) {
   await expect(input).toBeVisible();
   if (phone) {
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.getByRole('dialog', { name: 'Changes' })).toBeVisible();
+    await expect(page.locator('.git-views').getByRole('tab', { name: /^Changes/ })).toHaveAttribute('aria-selected', 'true');
   }
   await input.fill('Keep my draft');
   if (withRemote) return { release, writes, input, refresh };
@@ -86,12 +87,11 @@ test('a failed refresh labels the last destination and keeps the displayed keybo
   const { input, writes, refresh } = await openComposer(page, false, true);
   const label = page.locator('.wc-destination');
   const shortcut = page.locator('.wc-shortcut');
-  const fetch = page.locator('.git-header [data-verb=fetch]');
   await expect(label).toHaveText('Push to origin/feature/notes');
   await expect(shortcut).toContainText('Commit and push');
   const reads = refresh.reads;
   refresh.fail = true;
-  await fetch.click();
+  await pickSync(page, 'Fetch');
   await expect(label).toHaveText('Last known destination origin/feature/notes');
   expect(refresh.reads).toBeGreaterThan(reads);
   await input.focus();
@@ -99,7 +99,7 @@ test('a failed refresh labels the last destination and keeps the displayed keybo
   await expect(shortcut).toContainText('Commit and push');
   await taskEvidence(page, 'last-known-push-destination');
   refresh.fail = false;
-  await fetch.click();
+  await pickSync(page, 'Fetch');
   await expect(label).toHaveText('Push to origin/feature/notes');
   await expect(input).toHaveValue('Keep my draft');
   expect(writes).toEqual([]);
@@ -111,7 +111,7 @@ test('the commit shortcut checks a stale destination again before pushing', asyn
   const label = page.locator('.wc-destination');
   await expect(label).toHaveText('Push to origin/feature/notes');
   refresh.fail = true;
-  await page.locator('.git-header [data-verb=fetch]').click();
+  await pickSync(page, 'Fetch');
   await expect(label).toHaveText('Last known destination origin/feature/notes');
   const before = refresh.reads;
   refresh.redirectAfterCommit = true;

@@ -183,12 +183,13 @@ affordances appear) plus the introspection each driver actually performs.
 
 ## 2. Connecting a database
 
-DB connections are created and managed **from inside the Database Explorer**
-(they're intentionally hidden from the general Connections page). In the left
-sidebar's **Connections** section, use **New connection** (plus icon) — pick one
-of `mysql`, `postgres`, `redis`, `mongodb`, `clickhouse`. Group profiles with **New
-section** (folder icon); sections nest into a tree and connections drag between
-them. The connection's section path (e.g. `PLATFORM / STG`) is shown on its tab
+DB connections are created and managed on the **Connections** page
+([guide](./connections-ssh-sftp.md)): **New connection → Database…**, then one of
+`mysql`, `postgres`, `redis`, `mongodb`, `clickhouse`. Group profiles with
+**New connection → New section…**; sections nest, and **⋯ → Move to section**
+moves a profile. Opening a row brings you here, under **Open**; **All** in the
+header returns to the list. The results panel appears with the first run; until
+then the editor has the whole height. The connection's section path (e.g. `PLATFORM / STG`) is shown on its tab
 so the target environment is unmistakable.
 
 A profile stores only **non-secret** parameters in SQLite (`Connection.params`,
@@ -1947,7 +1948,7 @@ parses (and which read fine as plain text in history rows and MCP results):
   environment other than Production* in the connection's settings, or run the write
   yourself here. On an access-enforced connection the read-only refusal and the
   production `review_required:` refusal name the same settings. See the
-  [MCP control plane guide](./mcp-control-plane.md).
+  [MCP guide](./mcp-control-plane.md).
 - **Multi-target runs ("Run on…") keep the guard per target.** Every run goes
   through the same `…/db/query` path (write-guard, access enforcement, history,
   audit). A multi-run with any write to a Read-only target is refused as a

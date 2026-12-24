@@ -153,7 +153,7 @@
   .att-list { display: flex; flex-direction: column; gap: 1px; max-block-size: 320px; min-block-size: 120px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-s); padding: 2px; }
   .att-proc { display: grid; grid-template-columns: 64px minmax(80px, 160px) 1fr; gap: 8px; align-items: center; padding-block: 4px; padding-inline: 8px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xs); text-align: start; cursor: pointer; min-inline-size: 0; }
   .att-proc:hover { background: var(--hover); }
-  .att-proc.selected { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+  .att-proc.selected { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .att-pid { color: var(--text-dim); }
   .att-name, .att-cmd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 0; }
   .att-cmd { color: var(--text-dim); }

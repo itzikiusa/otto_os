@@ -461,7 +461,7 @@ test('context meter: codex reports its window (fake: 7 of 1000 → 1 %); the det
   await expect(page.getByRole('menuitem', { name: /Compact/ })).toHaveCount(0);
   await page.keyboard.press('Escape');
   await page.getByTestId('open-side-panel').click();
-  await expect(page.getByTestId('thread-details-card').getByTestId('details-context')).toContainText('1 %');
+  await expect(page.getByTestId('thread-details-card').getByTestId('details-context')).toContainText('1% used');
 });
 
 test('context meter: muse (ACP usage_update) — percent of 1M; Compact inserts the agent’s /compact', async ({ page }) => {

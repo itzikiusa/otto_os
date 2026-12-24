@@ -142,7 +142,7 @@ test('copying a range replaces an identical-looking earlier single cell', () => 
   const grid = componentFunctions(new URL('../src/modules/database/GridView.svelte', import.meta.url), ['onGridKeydown'], {
     navTarget, rangeTsv, forgetCopy, mini: false, result: {}, flow: {}, focusCell: { r: 0, c: 1 },
     range: { r0: 0, r1: 0, c0: 0, c1: 1 }, viewRows: [{ row: ['A', 'B'] }], cols: [0, 1],
-    viewportH: 600, HEAD_H: 20, ROW_H: 18, cellStr: String, copyWithToast: (s: string) => { text = s; },
+    viewportH: 600, headH: () => 20, ROW_H: 18, cellStr: String, copyWithToast: (s: string) => { text = s; },
   });
   grid.onGridKeydown({ key: 'c', metaKey: true, preventDefault() {} });
   assert.deepEqual(clipboardBlock(text), [['A', 'B']]);

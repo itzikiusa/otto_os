@@ -117,4 +117,4 @@ Design Hall is where your team's visual work lives. Every design is an artifact 
 - [Product](#/walkthroughs/product)
 - [Vault](#/walkthroughs/vault)
 - [Agents](#/walkthroughs/agents)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)

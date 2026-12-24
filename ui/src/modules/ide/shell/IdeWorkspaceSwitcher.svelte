@@ -1,7 +1,5 @@
 <script lang="ts">
-  import { shortenHomePath } from '../../../lib/homePath';
   // macOS-style Named Multi-Repo Project & Workspace Switcher for the IDE header.
-  import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
@@ -12,9 +10,11 @@
   import { ide, ideBasename, type IdeNamedProject } from '../ideStore.svelte';
   import { projectTabs, scratchesMenuItems, type ProjectTab } from './ideProjectList';
   import { onScratches, openScratches } from './ideScratches.svelte';
+  import { ideLayout } from './ideLayout.svelte';
   import { ideFolderLabel } from './ideProjectRecents.svelte';
 
   const IdeWorkspacePopoverLazy = lazyComponent(() => import('./IdeWorkspacePopover.svelte'));
+  const IdeBranchButtonLazy = lazyComponent(() => import('./IdeBranchButton.svelte'));
 
   // `switcher`: one button opening the popover. `tabs` (Settings › Appearance ›
   // "Show projects as tabs", wide layouts only): every project is a tab in the
@@ -72,8 +72,6 @@
     if (proj) openProjectContextMenu(e, proj);
     else ctxMenu.show(e, scratchesMenuItems());
   }
-
-  const subtitlePath = $derived(ide.hasTarget ? shortenHomePath(ide.target.root) : '');
 
   function openProjectContextMenu(e: MouseEvent, proj: IdeNamedProject): void {
     e.preventDefault();
@@ -151,6 +149,10 @@
   }
 </script>
 
+{#snippet branch()}
+  {#if ide.hasTarget && !ideLayout.stack}<LazyMount lazy={IdeBranchButtonLazy} what="branch menu" quiet />{/if}
+{/snippet}
+
 {#if mode === 'tabs'}
   <div class="ws-tabs-cluster" data-testid="ide-project-tabs">
     <div bind:this={stripEl} class="ws-tabs-strip segmented" role="tablist" aria-label="IDE projects" tabindex="-1" onkeydown={tabKeys({ activate: 'click' })}>
@@ -190,6 +192,7 @@
       {/if}
       <Icon name="chevronDown" size={12} />
     </button>
+    {@render branch()}
   </div>
 {:else}
   <div class="ws-bar-cluster" role="group" aria-label="IDE project switcher">
@@ -199,24 +202,18 @@
       class="ws-switcher-btn"
       aria-haspopup="dialog"
       aria-expanded={menuOpen}
-      title={ide.hasTarget ? `${ide.target.kind === 'ssh' ? 'SSH' : 'Project'}: ${ide.target.root}` : 'Select workspace or project folder'}
+      title={ide.hasTarget ? `${ide.target.kind === 'ssh' ? 'SSH' : 'Project'}: ${ide.target.root}${ide.projectRoots.length > 1 ? ` (${ide.projectRoots.length} repos)` : ''}` : 'Select workspace or project folder'}
       onclick={() => (menuOpen = !menuOpen)}
       onpointerenter={() => IdeWorkspacePopoverLazy.prefetch()}
       data-testid="ide-target-switcher"
     >
-      <span class="ws-icon" aria-hidden="true">
-        <Icon name={ide.target.kind === 'ssh' ? 'server' : onScratches() ? 'workbench' : 'folder'} size={13} />
-      </span>
+      {#if ide.target.kind === 'ssh'}<span class="ws-icon" aria-hidden="true"><Icon name="server" size={13} /></span>{/if}
       <span class="ws-name" dir="ltr">{primaryLabel}</span>
-      {#if ide.projectRoots.length > 1}
-        <Badge tone="accent" variant="outline" label={`${ide.projectRoots.length} repos`} />
-      {:else if subtitlePath}
-        <span class="ws-path" dir="ltr">{subtitlePath}</span>
-      {/if}
+      {#if ide.projectRoots.length > 1}<span class="sr-only">, {ide.projectRoots.length} repos</span>{/if}
       <Icon name="chevronDown" size={12} />
     </button>
+    {@render branch()}
   </div>
-
 {/if}
 {#if menuOpen}
   <LazyMount
@@ -236,7 +233,7 @@
 <style>
   .ws-bar-cluster { display: inline-flex; align-items: center; gap: 6px; min-inline-size: 0; max-inline-size: 100%; block-size: 28px; }
   .ws-switcher-btn {
-    display: inline-flex; align-items: center; gap: 6px; max-inline-size: min(340px, 30vw); min-inline-size: 0;
+    display: inline-flex; align-items: center; gap: 6px; max-inline-size: min(260px, 24vw); min-inline-size: 0;
     block-size: 28px; padding-inline: 10px; background: var(--surface-2); color: var(--text);
     border: 1px solid var(--border); border-radius: var(--radius-s); font-size: var(--fs-s); cursor: pointer;
   }
@@ -251,7 +248,6 @@
   .ws-switcher-btn:hover { border-color: var(--border-strong); background: var(--hover); }
   .ws-icon { display: inline-flex; color: var(--accent-text); flex-shrink: 0; }
   .ws-name { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 0; }
-  .ws-path { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 140px; }
-  @media (max-width: 1024px) { .ws-path { display: none; } .ws-switcher-btn { max-inline-size: 220px; } }
-  @media (max-width: 640px) { .ws-switcher-btn :global(.badge) { display: none; } .ws-switcher-btn { max-inline-size: min(145px, 34vw); block-size: 26px; padding-inline: 8px; font-size: var(--fs-xs); } }
+  @media (max-width: 1024px) { .ws-switcher-btn { max-inline-size: 220px; } }
+  @media (max-width: 640px) { .ws-switcher-btn { max-inline-size: min(145px, 34vw); block-size: 26px; padding-inline: 8px; font-size: var(--fs-xs); } }
 </style>

@@ -56,8 +56,10 @@ test('X9/X10: opt-in boundary keeps default route intact, makes zero automatic c
   const forbiddenWrites: string[] = [];
   page.on('request', (req) => {
     const u = req.url();
-    // The app-wide "agents working" count is read on every page, not by the briefing.
-    if (new URL(u).pathname !== '/api/v1/personal-agents/runs/active' && u.includes('/api/v1/') && /\/(usage\/limits|k8s\/monitor\/overview|insights\/reports|jenkins\/pins|personal-agents)/.test(u)) {
+    // The app-wide "agents working" count and the plan limits (the sidebar's
+    // "8% left") are read on every page, not by the briefing. Its own usage read
+    // asks for the engine's status first.
+    if (new URL(u).pathname !== '/api/v1/personal-agents/runs/active' && u.includes('/api/v1/') && /\/(usage\/status|k8s\/monitor\/overview|insights\/reports|jenkins\/pins|personal-agents)/.test(u)) {
       briefingFetches.push(u);
     }
     if (u.includes('/api/v1/') && req.method() !== 'GET' && /\/(run|decide|claude-check|notifications\/send|chat-session|build)/.test(u)) {
@@ -106,7 +108,7 @@ test('X9/X10: opt-in boundary keeps default route intact, makes zero automatic c
   await expect(page.getByTestId('morning-briefing')).toHaveCount(0);
   expect(briefingFetches).toEqual([]);
 
-  // Opt in: open Morning briefing on demand
+  // Opt in: open Catch up on demand
   await page.getByTestId('home-briefing-toggle').click();
   const panel = page.getByTestId('morning-briefing');
   await expect(panel).toBeVisible();
@@ -143,11 +145,14 @@ test('X9/X10: missing usage and failed source never show clean slate, and source
     return r.fulfill({ json: { items: [{ number: 12, title: 'Harden webhook parser', state: 'open', draft: false, updated_at: nowIso }] } });
   });
   await page.route('**/api/v1/repos/repo-1/local-reviews', (r) => r.fulfill({ json: [] }));
-  await page.route('**/api/v1/usage/status', (r) => r.fulfill({
-    json: { available: usageStale, enabled: usageStale, binary: null, version: null, data_dir: '/tmp', retention_days: 30, metrics_interval_secs: 60, usage_rows: 0, metric_rows: 0, disk_bytes: 0 },
-  }));
-  await page.route('**/api/v1/usage/limits', (r) => {
+  // Counted on the engine's status: the sidebar reads the limits on its own.
+  await page.route('**/api/v1/usage/status', (r) => {
     usageHits++;
+    return r.fulfill({
+      json: { available: usageStale, enabled: usageStale, binary: null, version: null, data_dir: '/tmp', retention_days: 30, metrics_interval_secs: 60, usage_rows: 0, metric_rows: 0, disk_bytes: 0 },
+    });
+  });
+  await page.route('**/api/v1/usage/limits', (r) => {
     if (!usageStale) return r.fulfill({ json: { generated_at: nowIso, stale_after_secs: 3600, accounts: [] } });
     return r.fulfill({
       json: {
@@ -227,11 +232,13 @@ test('X10: double open avoids duplicates, snooze/dismiss manage focus, refresh c
   await toggle.click();
   const panel = page.getByTestId('morning-briefing');
   await expect(panel.locator('[data-briefing-item]')).toHaveCount(3);
-  await panel.getByRole('button', { name: 'Close morning briefing' }).click();
-  await expect(toggle).toBeFocused();
-  await toggle.press('Enter');
+  await page.getByTestId('home-now-tab').click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.getByTestId('home-now-tab')).toBeFocused();
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-selected', 'true');
   await expect(panel.locator('[data-briefing-item]')).toHaveCount(3);
-  await expectFullyInViewport(page, panel.getByRole('heading', { name: 'Morning briefing' }));
+  await expectFullyInViewport(page, panel.getByRole('heading', { name: /^Since / }));
   await taskEvidence(page, 'briefing-triage', true);
 
   // Narrow ↔ desktop viewport resize preserves the open briefing and stays within viewport
@@ -260,12 +267,15 @@ test('X10: double open avoids duplicates, snooze/dismiss manage focus, refresh c
   await expect(panel.locator('[data-briefing-item]')).toHaveCount(0);
 
   // Save timezone & quiet hours and confirm persistence across reload
-  await panel.getByText('Timezone & quiet hours').click();
-  await panel.getByLabel('Timezone (IANA)').fill('America/New_York');
-  await panel.getByLabel('Mark quiet hours').check();
-  await panel.getByLabel('Quiet start (HH:MM)').fill('00:00');
-  await panel.getByLabel('Quiet end (HH:MM)').fill('23:59');
-  await panel.getByRole('button', { name: 'Save preferences' }).click();
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
+  await page.getByRole('menuitem', { name: /Time zone and quiet hours/ }).click();
+  const times = page.getByRole('dialog', { name: 'Time zone and quiet hours' });
+  await times.getByLabel('Timezone (IANA)').fill('America/New_York');
+  await times.getByLabel('Mark quiet hours').check();
+  await times.getByLabel('Quiet start (HH:MM)').fill('00:00');
+  await times.getByLabel('Quiet end (HH:MM)').fill('23:59');
+  await times.getByRole('button', { name: 'Save preferences' }).click();
+  await expect(times).toBeHidden();
   await expect(panel).toContainText('Quiet hours');
   await expect(panel).toContainText('America/New_York');
 
@@ -276,9 +286,10 @@ test('X10: double open avoids duplicates, snooze/dismiss manage focus, refresh c
   await expect(reopened).toContainText('Quiet hours');
   await expectNoHorizontalOverflow(page);
 
-  // Close restores focus to toggle button
-  await reopened.getByRole('button', { name: 'Close morning briefing' }).click();
-  await expect(page.getByTestId('home-briefing-toggle')).toBeFocused();
+  // Now is the way out, and the focus stays on the tabs
+  await page.getByTestId('home-now-tab').click();
+  await expect(reopened).toHaveCount(0);
+  await expect(page.getByTestId('home-now-tab')).toBeFocused();
 });
 
 test('X9: 7+ repositories stay bounded initially, surface partial scope + truncated PRs without false clean slate, and Check all repos loads the 7th', async ({ page }) => {

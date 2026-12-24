@@ -159,7 +159,7 @@
     const ro = new ResizeObserver(() => {
       // Keep a visible cursor on shrink, but respect manual scrolling away from it.
       const row = el.clientHeight < viewportH && document.activeElement === el ? focusCell?.r : undefined;
-      const keep = row !== undefined && row * ROW_H < el.scrollTop + viewportH - HEAD_H;
+      const keep = row !== undefined && row * ROW_H < el.scrollTop + viewportH - headH();
       viewportH = el.clientHeight;
       viewportW = el.clientWidth;
       if (keep && row * ROW_H >= el.scrollTop) ensureRowVisible(row);
@@ -408,7 +408,7 @@
       },
       reveal: async (i) => {
         if (!scrollEl) return;
-        scrollEl.scrollTop = Math.max(0, i * ROW_H - (viewportH - HEAD_H) / 2);
+        scrollEl.scrollTop = Math.max(0, i * ROW_H - (viewportH - headH()) / 2);
         scrollTop = scrollEl.scrollTop;
         await tick();
       },
@@ -594,8 +594,8 @@
   const editableCols = $derived(result.columns.map((_c, ci) => flow.isEditableCell(ci)));
   /** Skip the per-cell pending lookups entirely while nothing is parked. */
   const anyPending = $derived(flow.pending.size > 0);
-  /** Sticky-header height the top of a row must clear to be visible. */
-  const HEAD_H = $derived(filterRow ? 70 : 40);
+  /** Sticky-header height a row must clear to be visible (measured: name over type is taller than the CSS minimum). */
+  const headH = (): number => scrollEl?.querySelector('thead')?.offsetHeight || (filterRow ? 70 : 40);
 
   // Roving keyboard focus is positional — a new result invalidates it.
   $effect(() => { void result; [focusCell, anchor] = [null, null]; });
@@ -773,8 +773,8 @@
     if (!scrollEl) return;
     const top = r * ROW_H;
     if (top < scrollEl.scrollTop) scrollEl.scrollTop = top;
-    else if (top + ROW_H > scrollEl.scrollTop + viewportH - HEAD_H)
-      scrollEl.scrollTop = top + ROW_H - viewportH + HEAD_H;
+    else if (top + ROW_H > scrollEl.scrollTop + viewportH - headH())
+      scrollEl.scrollTop = top + ROW_H - viewportH + headH();
   }
 
   /** Open the cell context menu for the focused cell, anchored to its element
@@ -804,7 +804,7 @@
     const nCols = cols.length; // display positions (hidden columns are not in `cols`)
     if (nRows === 0 || nCols === 0) return;
     const cur = focusCell ?? { r: 0, c: 0 };
-    const page = Math.max(1, Math.floor((viewportH - HEAD_H) / ROW_H) - 1);
+    const page = Math.max(1, Math.floor((viewportH - headH()) / ROW_H) - 1);
     const setFocus = (r: number, c: number): void => {
       anchor = e.shiftKey ? (anchor ?? cur) : null;
       focusCell = {

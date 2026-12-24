@@ -372,7 +372,7 @@ test('tiled view renders tiles with height and no overflow', async ({ page }) =>
   // A phone shows one session at a time (no tab strip, no tiled view).
   test.skip(await liveIsPhone(page), 'phones show one session at a time');
   // Switch to tiled via the toolbar (grid) button.
-  await page.locator('.view-toggle button[aria-label="Tiled view"]').click();
+  await page.getByTestId('agents-view-tiles').click();
 
   // Tiled grid mounts; at least one terminal host with real height is visible.
   await expect(page.locator('.term-host').first()).toBeVisible({ timeout: 30_000 });
@@ -382,7 +382,7 @@ test('tiled view renders tiles with height and no overflow', async ({ page }) =>
   await expectContentHasHeight(page);
 
   // Restore tabbed view so we don't leak the mode to other tests' state.
-  await page.locator('.view-toggle button[aria-label="Tabbed view"]').click();
+  await page.getByTestId('agents-view-one').click();
 });
 
 // ── 11. Phone-only: floating term controls + the one header row ─────────────

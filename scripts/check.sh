@@ -90,6 +90,8 @@ GUARD_INPUTS = {
     "ui/src/lib/sidebar.ts": ("otto-mcp",),
     "ui/src/lib/sidePane.ts": ("otto-mcp",),
     "ui/src/lib/uiCommands": ("otto-mcp",),
+    "ui/src/lib/api/scriptCryptoVectors.json": ("otto-apiclient",),
+    "ui/src/modules/api/saved/scriptExamples.ts": ("otto-apiclient",),
 }
 guarded = {p for pre, ps in GUARD_INPUTS.items() for c in changed_paths if c.startswith(pre) for p in ps if p in dirs}
 # reverse-dependency closure over workspace path dependencies

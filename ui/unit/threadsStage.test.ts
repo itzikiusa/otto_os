@@ -144,7 +144,7 @@ test('closing a parent: its open children (and theirs) are offered, closed ones 
   assert.deepEqual(openDescendants(rows, 'x'), []);
   const d = closeWithChildrenDialog('Fix the build', 2);
   assert.match(d.message, /2 threads opened from it keep running\./);
-  assert.deepEqual(d.options.map((o) => [o.label, o.value, o.kind]), [['Close only this', 'this', 'normal'], ['Close all 3', 'all', 'danger']]);
+  assert.deepEqual(d.options.map((o) => [o.label, o.value, o.kind]), [['End only this', 'this', 'normal'], ['End all 3', 'all', 'danger']]);
   assert.match(closeWithChildrenDialog('X', 1).message, /1 thread opened from it keeps running\./);
 });
 
@@ -153,8 +153,8 @@ const acts = { newThread: noop, related: noop, toggleCard: noop, layout: noop, t
 const labels = (items: { label?: string; separator?: boolean }[]) => items.map((i) => (i.separator ? '—' : i.label));
 const runtimeItems = [
   { label: 'Pin thread' }, { label: 'Open beside' }, { label: 'Open in IDE' }, { label: 'Rename…' },
-  { label: 'Terminal drawer', checked: false }, { label: 'Allow UI control', checked: false }, { label: 'Continue on phone…' },
-  { separator: true }, { label: 'Move to History' }, { label: 'Close thread…' }, { label: 'Delete thread…' },
+  { label: 'Terminal', checked: false }, { label: 'Allow UI control', checked: false }, { label: 'Continue on phone…' },
+  { separator: true }, { label: 'Move to History' }, { label: 'End thread…' }, { label: 'Delete thread…' },
 ];
 
 test('toolbar ⋯ on desktop: at most 9 entries, one terminal, layout in View', () => {
@@ -163,7 +163,7 @@ test('toolbar ⋯ on desktop: at most 9 entries, one terminal, layout in View', 
   assert.ok(rows.length <= 9, labels(items).join(', '));
   assert.equal(rows.filter((i) => /terminal/i.test(i.label ?? '')).length, 1);
   assert.deepEqual(labels(items), [
-    'Open in IDE', 'Rename…', 'Terminal drawer', 'Allow UI control', 'Continue on phone…', '—', 'Close thread…', 'Delete thread…', '—', RELATED_LABEL, 'View',
+    'Open in IDE', 'Rename…', 'Terminal', 'Allow UI control', 'Continue on phone…', '—', 'End thread…', 'Delete thread…', '—', RELATED_LABEL, 'View',
   ]);
   const view = items.find((i) => i.label === 'View');
   assert.deepEqual(labels(view?.children ?? []), ['Single thread', 'Split', 'Grid', '—', 'Thread details']);

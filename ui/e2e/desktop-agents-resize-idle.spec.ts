@@ -1,4 +1,5 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { selectSessions } from './helpers';
 import { apiCtx, seedWorkspace } from './seed';
 
 // Start-up: a new shell's banner and first prompt are not work either — the
@@ -53,7 +54,7 @@ test('a resize redraw is not work: tiled idle shells stay Idle', async ({ page }
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/#/agents');
   await expect(page.locator(`.ai-row[data-workspace="${wsId}"]`)).toHaveCount(4, { timeout: 30_000 });
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   for (const t of TITLES) await page.getByLabel(`Select ${t}`).check();
   await page.getByTestId('agents-select-more').click();
   await page.getByRole('menuitem', { name: 'Tile' }).click();
@@ -79,9 +80,9 @@ test('a resize redraw is not work: tiled idle shells stay Idle', async ({ page }
   await watch(3_000);
   // Tabs ⇄ tiled ⇄ free layout and a window resize: every pane changes
   // size, so every shell gets a SIGWINCH and redraws its prompt.
-  const views = ['Tabbed view', 'Tiled view', 'Tabbed view', 'Tiled view'];
+  const views = ['agents-view-one', 'agents-view-tiles', 'agents-view-one', 'agents-view-tiles'];
   for (const v of views) {
-    await page.locator(`button[aria-label="${v}"]`).click();
+    await page.getByTestId(v).click();
     await watch(1_200);
   }
   for (const [w, h] of [[1000, 700], [1440, 900]] as const) {

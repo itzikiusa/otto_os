@@ -28,6 +28,9 @@ async function scheme(page: Page, s: 'light' | 'dark'): Promise<void> {
 
 // ── API ──────────────────────────────────────────────────────────────────────
 let apiWs = '';
+// The lists span every workspace, so another worker's fixture shows too.
+const own = (label: string) => `${label} ${apiWs.slice(-8)}`;
+const ownRow = (label: string) => new RegExp(own(label));
 test.beforeAll(async () => {
   const s = await apiCtx();
   apiWs = await seedWorkspace(s.ctx, s.base);
@@ -39,13 +42,13 @@ test.beforeAll(async () => {
   };
   const req = (collection_id: string, name: string, method: string, url: string) =>
     post(`${base}/requests`, { collection_id, name, method, url, headers: [], query: [], body_mode: 'none', body: '', auth: { type: 'none' } });
-  const billing = await post(`${base}/collections`, { name: 'Billing' });
-  await req(billing.id, 'Get invoice', 'GET', '{{base_url}}/v1/invoices/{{invoice_id}}');
-  await req(billing.id, 'Create invoice', 'POST', '{{base_url}}/v1/invoices');
-  const users = await post(`${base}/collections`, { name: 'Users' });
-  await req(users.id, 'Get user', 'GET', '{{base_url}}/v1/users/me');
-  await post(`${base}/environments`, { name: 'Staging', variables: { base_url: 'https://staging.example.com' } });
-  await post(`${base}/environments`, { name: 'Production', variables: { base_url: 'https://api.example.com' } });
+  const billing = await post(`${base}/collections`, { name: own('Billing') });
+  await req(billing.id, own('Get invoice'), 'GET', '{{base_url}}/v1/invoices/{{invoice_id}}');
+  await req(billing.id, own('Create invoice'), 'POST', '{{base_url}}/v1/invoices');
+  const users = await post(`${base}/collections`, { name: own('Users') });
+  await req(users.id, own('Get user'), 'GET', '{{base_url}}/v1/users/me');
+  await post(`${base}/environments`, { name: own('Staging'), variables: { base_url: 'https://staging.example.com' } });
+  await post(`${base}/environments`, { name: own('Production'), variables: { base_url: 'https://api.example.com' } });
   await s.ctx.dispose().catch(() => {});
 });
 
@@ -64,21 +67,22 @@ for (const s of ['light', 'dark'] as const) {
       test.use({ viewport: DESKTOP, isMobile: false, hasTouch: false });
       test('list pane with views: header, Hide / Show under ⋯ and ⌘B, rows, environments', async ({ page }) => {
         await openApi(page, s);
-        const pane = page.getByRole('complementary', { name: 'Collections' });
+        const pane = page.getByRole('complementary', { name: 'Requests' });
         await expect(pane).toBeVisible({ timeout: 20_000 });
-        await expect(pane.getByRole('tab', { name: 'Collections' })).toHaveAttribute('aria-selected', 'true');
-        await pane.locator('.req-open', { hasText: 'Get invoice' }).click();
+        await expect(pane.getByRole('tab', { name: 'Requests' })).toHaveAttribute('aria-selected', 'true');
+        await pane.locator('.req-open', { hasText: own('Get invoice') }).click();
         await expect(page.getByLabel('Request URL')).toHaveValue('{{base_url}}/v1/invoices/{{invoice_id}}');
-        await expect(pane.getByRole('treeitem', { name: /Get invoice/ })).toHaveAttribute('aria-selected', 'true');
+        await expect(pane.getByRole('treeitem', { name: ownRow('Get invoice') })).toHaveAttribute('aria-selected', 'true');
         await shot(page, `api-desktop-${s}`);
-        // Keyboard: the shared walk over the tree.
-        await pane.getByRole('treeitem', { name: /Billing/ }).focus();
+        // Keyboard: the shared walk over the tree. A row's button takes the focus.
+        const walk = (label: string) => pane.getByRole('treeitem', { name: ownRow(label) }).locator('[data-side-row]');
+        await walk('Billing').focus();
         await page.keyboard.press('ArrowDown');
-        await expect(pane.getByRole('treeitem', { name: /Get invoice/ })).toBeFocused();
+        await expect(walk('Get invoice')).toBeFocused();
         await page.keyboard.press('ArrowLeft');
-        await expect(pane.getByRole('treeitem', { name: /Billing/ })).toBeFocused();
-        await pane.getByRole('button', { name: 'Collections actions' }).click();
-        await page.getByRole('menuitem', { name: /Hide Collections/ }).click();
+        await expect(walk('Billing')).toBeFocused();
+        await pane.getByRole('button', { name: 'Requests actions' }).click();
+        await page.getByRole('menuitem', { name: /Hide Requests/ }).click();
         await expect(pane).toBeHidden();
         await page.getByTestId('show-list-pane').click();
         await expect(pane).toBeVisible();
@@ -93,15 +97,15 @@ for (const s of ['light', 'dark'] as const) {
         await expect(hist.getByLabel('Search request history')).toBeVisible();
         await expect(hist.getByRole('button', { name: 'Show only agent runs' })).toBeVisible();
         await shot(page, `api-history-desktop-${s}`);
-        await hist.getByRole('tab', { name: 'Collections' }).click();
+        await hist.getByRole('tab', { name: 'Requests' }).click();
         // Environments: a list pane of its own inside the content.
         await page.getByRole('button', { name: /^Environment:/ }).click();
         await page.getByRole('menuitem', { name: 'Manage environments…' }).click();
         const envs = page.getByRole('complementary', { name: 'Environments' });
         await expect(envs).toBeVisible();
-        await expect(envs.getByTestId('api-env-row')).toHaveCount(2);
-        await envs.getByTestId('api-env-row').filter({ hasText: 'Production' }).click();
-        await expect(page.getByRole('region', { name: 'Variables in Production' })).toBeVisible();
+        await expect(envs.getByTestId('api-env-row').filter({ hasText: apiWs.slice(-8) })).toHaveCount(2);
+        await envs.getByTestId('api-env-row').filter({ hasText: own('Production') }).click();
+        await expect(page.getByRole('region', { name: `Variables in ${own('Production')}` })).toBeVisible();
         await shot(page, `api-environments-desktop-${s}`);
       });
     });
@@ -109,8 +113,8 @@ for (const s of ['light', 'dark'] as const) {
       test.use({ viewport: TABLET, isMobile: true, hasTouch: true });
       test('list pane beside the editor, one header row', async ({ page }) => {
         await openApi(page, s);
-        await expect(page.getByRole('complementary', { name: 'Collections' })).toBeVisible({ timeout: 20_000 });
-        await page.locator('.req-open', { hasText: 'Get user' }).tap();
+        await expect(page.getByRole('complementary', { name: 'Requests' })).toBeVisible({ timeout: 20_000 });
+        await page.locator('.req-open', { hasText: own('Get user') }).tap();
         await expect(page.getByLabel('Request URL')).toHaveValue('{{base_url}}/v1/users/me');
         await expectNoHorizontalOverflow(page);
         await shot(page, `api-tablet-${s}`);
@@ -126,15 +130,15 @@ for (const s of ['light', 'dark'] as const) {
         await expect(page.getByLabel('Request URL')).toBeHidden();
         await expectNoHorizontalOverflow(page);
         await shot(page, `api-phone-list-${s}`);
-        await rows.filter({ hasText: 'Create invoice' }).tap();
+        await rows.filter({ hasText: own('Create invoice') }).tap();
         await expect(page.getByLabel('Request URL')).toHaveValue('{{base_url}}/v1/invoices');
-        const back = page.getByRole('button', { name: 'Back to Collections', exact: true });
+        const back = page.getByRole('button', { name: 'Back to Requests', exact: true });
         await expect(back).toBeVisible();
         await expectNoHorizontalOverflow(page);
         await shot(page, `api-phone-content-${s}`);
         await back.tap();
-        await expect(page.getByRole('treeitem', { name: /Create invoice/ })).toHaveAttribute('aria-selected', 'true');
-        await rows.filter({ hasText: 'Get user' }).tap();
+        await expect(page.getByRole('treeitem', { name: ownRow('Create invoice') })).toHaveAttribute('aria-selected', 'true');
+        await rows.filter({ hasText: own('Get user') }).tap();
         await expect(page.getByLabel('Request URL')).toHaveValue('{{base_url}}/v1/users/me');
         await back.tap();
         // The page's own actions stay one tap away under ⋯ on the list page.
@@ -443,21 +447,16 @@ for (const s of ['light', 'dark'] as const) {
   test.describe(`MCP side surfaces (${s})`, () => {
     test.describe('desktop', () => {
       test.use({ viewport: DESKTOP, isMobile: false, hasTouch: false });
-      test('profiles list pane, Rules and the approval as Detail panes', async ({ page }) => {
+      test('the approval card, profiles list pane and the policies as a Detail pane', async ({ page }) => {
         test.setTimeout(90_000);
         const { ws, title } = await mcpWorkspace(true);
         await scheme(page, s);
         await page.addInitScript((id) => localStorage.setItem('otto_workspace', id as string), ws);
         await page.goto('/#/mcp');
-        const row = page.getByTestId('mcp-home-approval').filter({ hasText: title });
+        const row = page.getByTestId('mcp-approval').filter({ hasText: title });
         await expect(row).toBeVisible({ timeout: 30_000 });
-        await row.locator('.tr-main').click();
-        const approval = page.getByTestId('mcp-home-approval-detail');
-        await expect(approval).toBeVisible();
-        await expect(approval.getByText('Who asks')).toBeVisible();
+        await expect(row.getByText('requested by')).toBeVisible();
         await shot(page, `mcp-approval-desktop-${s}`);
-        await page.getByRole('button', { name: /^Close otto\.create_pr/ }).click();
-        await expect(approval).toBeHidden();
         await page.goto('/#/mcp/profiles');
         const pane = page.getByTestId('mcp-profiles').getByRole('complementary', { name: 'Profiles' });
         await expect(pane).toBeVisible({ timeout: 20_000 });
@@ -477,13 +476,13 @@ for (const s of ['light', 'dark'] as const) {
         const rules = page.getByTestId('mcp-rules-drawer');
         await expect(rules).toBeVisible();
         await shot(page, `mcp-rules-desktop-${s}`);
-        await page.getByRole('button', { name: 'Close Rules', exact: true }).click();
+        await page.getByRole('button', { name: 'Close Allowlists and policies', exact: true }).click();
         await expect(rules).toBeHidden();
       });
     });
     test.describe('tablet', () => {
       test.use({ viewport: TABLET, isMobile: true, hasTouch: true });
-      test('profiles pane beside the profile; Rules', async ({ page }) => {
+      test('profiles pane beside the profile; policies', async ({ page }) => {
         const { ws } = await mcpWorkspace(false);
         await scheme(page, s);
         await page.addInitScript((id) => localStorage.setItem('otto_workspace', id as string), ws);
@@ -499,13 +498,13 @@ for (const s of ['light', 'dark'] as const) {
     });
     test.describe('phone', () => {
       test.use({ viewport: PHONE, isMobile: true, hasTouch: true });
-      test('push: profiles → profile → Back → another; the approval sheet; ☰ and the Side panel', async ({ page }) => {
+      test('push: profiles → profile → Back → another; the approval card; ☰ and the Side panel', async ({ page }) => {
         test.setTimeout(90_000);
         const { ws, title } = await mcpWorkspace(true);
         await scheme(page, s);
         await page.addInitScript((id) => localStorage.setItem('otto_workspace', id as string), ws);
         await page.goto('/#/mcp/profiles');
-        const rows = page.getByRole('complementary', { name: 'Profiles' }).locator('.side-row');
+        const rows = page.getByRole('complementary', { name: 'Profiles' }).locator('.side-row').filter({ hasNotText: 'Back to tools' });
         await expect(rows.nth(1)).toBeVisible({ timeout: 20_000 });
         await expect(page.getByTestId('mcp-profile-config')).toBeHidden();
         await expectNoHorizontalOverflow(page);
@@ -522,12 +521,10 @@ for (const s of ['light', 'dark'] as const) {
         await expect(page.getByTestId('mcp-profile-config')).toBeVisible();
         await back.tap();
         await page.goto('/#/mcp');
-        const row = page.getByTestId('mcp-home-approval').filter({ hasText: title });
+        const row = page.getByTestId('mcp-approval').filter({ hasText: title });
         await expect(row).toBeVisible({ timeout: 30_000 });
-        await row.locator('.tr-main').tap();
-        await expect(page.getByRole('dialog', { name: 'otto.create_pr' })).toBeVisible();
+        await expect(row.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
         await shot(page, `mcp-phone-approval-${s}`);
-        await page.getByRole('button', { name: /^Close otto\.create_pr/ }).tap();
         await page.getByTestId('open-navigator').tap();
         await expect(page.getByRole('dialog', { name: 'Navigator' })).toBeVisible();
         await page.keyboard.press('Escape');

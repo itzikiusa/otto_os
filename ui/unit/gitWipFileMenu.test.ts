@@ -31,3 +31,23 @@ test('a renamed file shows the history and blame of the path HEAD has', () => {
   items.find((i: { label: string }) => i.label === 'Blame').action();
   assert.deepEqual(JSON.parse(JSON.stringify(opened.at(-1))), { kind: 'blame', repoId: 'r1', path: 'src/old.ts' });
 });
+
+test('the list-wide actions keep to what the filter shows and to the sides that have files', () => {
+  const calls: unknown[] = [];
+  const f = (path: string) => ({ ...ch('modified'), path });
+  const base = {
+    staged: [f('a')], unstaged: [f('b'), f('c')], untracked: [], filtered: false, treeView: false, folders: 2,
+    toggleView: () => calls.push('view'),
+    stage: (paths: string[], stage: boolean) => calls.push([paths, stage]),
+    discard: (paths: string[], label: string, section: string) => calls.push([paths, label, section]),
+  };
+  type Item = { label: string; disabled?: boolean; action: () => void };
+  const items: Item[] = m.wipFileActions(base);
+  assert.deepEqual(JSON.parse(JSON.stringify(items.map((i) => i.label))), ['Include all', 'Leave all out', 'Group by folder', 'Discard all included changes…', 'Discard all unstaged changes…']);
+  for (const i of items) i.action();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    [['b', 'c'], true], [['a'], false], 'view', [['a'], 'all 1 included files', 'staged'], [['b', 'c'], 'all 2 files', 'unstaged'],
+  ]);
+  const shown: Item[] = m.wipFileActions({ ...base, unstaged: [], filtered: true, folders: 1 });
+  assert.deepEqual(JSON.parse(JSON.stringify(shown.map((i) => [i.label, !!i.disabled]))), [['Include shown', true], ['Leave shown out', false], ['Discard shown included changes…', false]]);
+});

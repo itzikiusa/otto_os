@@ -1,0 +1,39 @@
+[package]
+name = "otto-apirepo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# API from a repository: reads a repository with `otto-apispec`, turns the spec
+# into one saved API-client collection, keeps the link to the repository so new
+# commits update it, and holds the optional agent "Fill gaps" step and the
+# GET-only "Try on an environment" step. The `/workspaces/{wid}/api-client/repo`
+# router lives here behind `ApiRepoCtx` (host glue in otto-server's
+# `modules/ctx_impls.rs`).
+
+[dependencies]
+otto-core.workspace = true
+otto-state.workspace = true
+otto-apispec.workspace = true
+otto-apiclient.workspace = true
+# The one shared agent turn (Fill gaps) and its sessions / scratch-dir trust.
+otto-agent-run.workspace = true
+otto-sessions.workspace = true
+# Branch, commit and "has uncommitted changes" of the folder.
+otto-git-cmd.workspace = true
+# `<repo>/api-openapi.yaml` of a Vault documentation bundle.
+otto-vault.workspace = true
+axum.workspace = true
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+otto-sandbox.workspace = true
+tempfile.workspace = true

@@ -278,8 +278,11 @@ test.describe('Desktop IDE — Perf, Virtualization, Retention & Parallel Load',
     // Wait for initial toolchain/symbol/gutter/session loads + 800ms debounce settle.
     await page.waitForLoadState('networkidle').catch(() => {});
     await sleep(800);
+    // The sidebar's facts are read once, 6 s after the start (shell/installShell.svelte.ts).
+    await sleep(Math.max(0, 9_000 - (await page.evaluate(() => performance.now()))));
 
-    const apiReqs = requestLog(page, /https?:\/\/[^/]+\/api\//);
+    // `/meta` is read again once when the providers' model lists have arrived.
+    const apiReqs = requestLog(page, /https?:\/\/[^/]+\/api\/(?!v1\/meta$)/);
     if (browserName === 'chromium') {
       await watchLongTasks(page);
     }
@@ -1086,6 +1089,7 @@ test.describe('Desktop IDE — Perf, Virtualization, Retention & Parallel Load',
         await expect(seModal).toBeHidden({ timeout: 8_000 });
 
         // Run Configurations modal + stacked SDK Toolchains modal open + close.
+        await page.getByTestId('ide-run-config-select').click();
         await page.getByTestId('ide-edit-configs-btn').click();
         const envModal = page.locator('.sheet[role="dialog"]').last();
         await expect(envModal).toBeVisible({ timeout: 8_000 });

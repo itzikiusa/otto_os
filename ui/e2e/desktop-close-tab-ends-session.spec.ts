@@ -1,9 +1,9 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
-import { expectFullyInViewport } from './helpers';
+import { expectFullyInViewport, selectSessions } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Closing a session tab ENDS the session (desktop-browser only).
+// End ends the session; a tab × only closes its view (desktop-browser only).
 //
 // Regression: the tab × used to offer "Close tab (keeps running)" and, worse,
 // skipped the dialog entirely when the client's cached `live` flag was stale —
@@ -85,9 +85,25 @@ async function openTab(page: import('@playwright/test').Page, title: string) {
   return tab;
 }
 
-test('tab ×: Cancel keeps the session; Archive ends it and closes the tab', async ({ page }) => {
+/** × only closes a view: End is in the tab's menu, the pane header and the row's menu. */
+async function endFromTab(page: import('@playwright/test').Page, tab: import('@playwright/test').Locator) {
+  await tab.click({ button: 'right' });
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: /^End session…/ }).click();
+}
+
+test('tab × only closes the view: nothing is asked and the session stays in the list', async ({ page }) => {
   const tab = await openTab(page, 'Kaka');
   await tab.locator('.tab-close').click();
+  await expect(tab).toBeHidden({ timeout: 10_000 });
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByTestId(`agents-row-${idByTitle.Kaka}`)).toBeVisible();
+  expect(await exists(idByTitle.Kaka)).toBe(true);
+  expect(await isArchived(idByTitle.Kaka)).toBe(false);
+});
+
+test('tab menu › End: Cancel keeps the session; Archive ends it and closes the tab', async ({ page }) => {
+  const tab = await openTab(page, 'Kaka');
+  await endFromTab(page, tab);
   const dialog = page.locator('.cf-msg');
   await expect(dialog).toContainText('stops “Kaka”');
   await page.getByRole('button', { name: 'Cancel' }).click();
@@ -95,7 +111,7 @@ test('tab ×: Cancel keeps the session; Archive ends it and closes the tab', asy
   await expect(tab).toBeVisible();
   expect(await isArchived(idByTitle.Kaka)).toBe(false);
 
-  await tab.locator('.tab-close').click();
+  await endFromTab(page, tab);
   await page.getByRole('button', { name: 'Archive session' }).click();
   await expect(tab).toBeHidden({ timeout: 10_000 });
   await expect.poll(() => isArchived(idByTitle.Kaka), { timeout: 15_000 }).toBe(true);
@@ -103,27 +119,27 @@ test('tab ×: Cancel keeps the session; Archive ends it and closes the tab', asy
   expect(await isArchived(idByTitle.Nesta)).toBe(false);
 });
 
-test('tab ×: Delete removes the session', async ({ page }) => {
+test('tab menu › End: Delete removes the session', async ({ page }) => {
   const tab = await openTab(page, 'Nesta');
-  await tab.locator('.tab-close').click();
+  await endFromTab(page, tab);
   await page.getByRole('button', { name: 'Delete session' }).click();
   await expect(tab).toBeHidden({ timeout: 10_000 });
   await expect.poll(() => exists(idByTitle.Nesta), { timeout: 15_000 }).toBe(false);
 });
 
-test('remembered choice applies to later closes without a dialog (tab × and sidebar ×)', async ({ page }) => {
+test('remembered choice applies to later ends without a dialog (tab and list row menus)', async ({ page }) => {
   const tab = await openTab(page, 'Maldini');
-  await tab.locator('.tab-close').click();
+  await endFromTab(page, tab);
   await page.locator('.cf-remember input[type=checkbox]').check();
   await page.getByRole('button', { name: 'Archive session' }).click();
   await expect(tab).toBeHidden({ timeout: 10_000 });
   await expect.poll(() => isArchived(idByTitle.Maldini), { timeout: 15_000 }).toBe(true);
   expect(await page.evaluate(() => localStorage.getItem('otto_close_tab_pref'))).toBe('archive');
 
-  // Sidebar × on another session: no dialog, archived straight away.
+  // The list row's End on another session: no dialog, archived straight away.
   const row = page.locator(`.ai-row[data-workspace="${wsId}"] .tr-main`, { hasText: 'Gattuso' }).first();
-  await row.hover();
-  await page.locator(`.ai-row[data-workspace="${wsId}"]`, { hasText: 'Gattuso' }).first().locator('button[aria-label="Close session"]').click();
+  await row.click({ button: 'right' });
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: /^End session…/ }).click();
   await expect(page.locator('.cf-msg')).toHaveCount(0);
   await expect.poll(() => isArchived(idByTitle.Gattuso), { timeout: 15_000 }).toBe(true);
 });
@@ -137,7 +153,7 @@ test('archived list: multi-select deletes the checked sessions in one confirm', 
   await page.reload();
   await expect(page.getByText('Maldini').first()).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('archived-toggle').click();
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   await page.getByLabel('Select Kaka').check();
   await page.getByLabel('Select Nesta').check();
   // The count sits beside select-all; Delete carries no "(N)".
@@ -160,11 +176,11 @@ test('archived list: multi-select deletes the checked sessions in one confirm', 
   expect(await exists(idByTitle.Maldini)).toBe(true);
 });
 
-test('"Always delete" pref: split-pane header × deletes without asking again', async ({ page }) => {
-  // Remember "Delete" through the tab × dialog (the beforeEach init script
+test('"Always delete" pref: split-pane header End deletes without asking again', async ({ page }) => {
+  // Remember "Delete" through the tab's End dialog (the beforeEach init script
   // clears the pref on every load, so it must be set in-page).
   const tab = await openTab(page, 'Kaka');
-  await tab.locator('.tab-close').click();
+  await endFromTab(page, tab);
   await page.locator('.cf-remember input[type=checkbox]').check();
   await page.getByRole('button', { name: 'Delete session' }).click();
   await expect(tab).toBeHidden({ timeout: 10_000 });
@@ -172,9 +188,9 @@ test('"Always delete" pref: split-pane header × deletes without asking again', 
 
   await openTab(page, 'Maldini');
   await openTab(page, 'Gattuso');
-  // ⌘D splits the focused session into a second pane → header × shows.
+  // ⌘D splits the focused session into a second pane → each header has End.
   await page.keyboard.press('Meta+d');
-  const hdrClose = page.locator('button[aria-label="Close session (⌘W) — deletes the session and transcript"]').first();
+  const hdrClose = page.getByRole('button', { name: 'End session — deletes the session and transcript' }).first();
   await expect(hdrClose).toBeVisible({ timeout: 10_000 });
   await hdrClose.click();
   // The remembered Delete applies directly — no second dialog.
@@ -185,11 +201,11 @@ test('"Always delete" pref: split-pane header × deletes without asking again', 
     .toBe(true);
 });
 
-test('"Always archive" pref: Close others still confirms once, naming the count', async ({ page }) => {
+test('"Always archive" pref: End other sessions still confirms once, naming the count', async ({ page }) => {
   for (const t of ['Kaka', 'Nesta', 'Maldini']) await openTab(page, t);
   // Remember "Archive" in-page (the init script clears it on every load).
   const first = page.locator('.tab', { hasText: 'Kaka' });
-  await first.locator('.tab-close').click();
+  await endFromTab(page, first);
   await page.locator('.cf-remember input[type=checkbox]').check();
   await page.getByRole('button', { name: 'Archive session' }).click();
   await expect(first).toBeHidden({ timeout: 10_000 });
@@ -197,7 +213,7 @@ test('"Always archive" pref: Close others still confirms once, naming the count'
   await openTab(page, 'Gattuso');
   const tab = page.locator('.tab', { hasText: 'Maldini' });
   await tab.click({ button: 'right' });
-  await page.locator('.ctx-item', { hasText: 'Close others' }).click();
+  await page.locator('.ctx-item', { hasText: 'End other sessions…' }).click();
   // Nesta, Gattuso and openTab's companion (Ancelotti, opened beside Kaka).
   await expect(page.locator('.cf-msg')).toContainText('archives 3 sessions');
   await page.getByRole('dialog').getByRole('button', { name: 'Archive 3 sessions' }).click();
@@ -207,7 +223,7 @@ test('"Always archive" pref: Close others still confirms once, naming the count'
 });
 
 test('agents list: select mode archives / deletes the checked sessions in bulk', async ({ page }) => {
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   await page.getByLabel('Select Kaka').check();
   await page.getByLabel('Select Nesta').check();
   await page.getByTestId('agents-archive-selected').click();
@@ -217,7 +233,7 @@ test('agents list: select mode archives / deletes the checked sessions in bulk',
   // Select mode exits after the batch.
   await expect(page.getByTestId('agents-select-tools')).toHaveCount(0);
 
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   await page.getByLabel('Select Maldini').check();
   await page.getByTestId('agents-select-more').click();
   await page.getByRole('menuitem', { name: 'Delete…' }).click();
@@ -240,7 +256,7 @@ test('archived list: bulk toolbar stays inside the sidebar with many long titles
   await page.reload();
   await expect(page.getByText('Kaka').first()).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('archived-toggle').click();
-  await page.getByTestId('agents-select-toggle').click();
+  await selectSessions(page);
   // Select the 30 archived rows (the live rows stay unchecked).
   for (const box of await page.getByTestId('agents-history-list').getByRole('checkbox').all()) await box.check();
   const count = page.getByTestId('agents-select-tools').locator('.sel-count');
@@ -359,7 +375,7 @@ test('"Always delete" set in Settings: working agents delete and close without c
   // Working (the tab strip carries no status dot; its inbox row says it).
   await expect(page.locator(`[data-testid="agents-row-${idByTitle.Nesta}"][data-state="working"]`)).toBeVisible();
   const tab = await openTab(page, 'Nesta');
-  await tab.locator('.tab-close').click();
+  await endFromTab(page, tab);
   await expect(tab).toBeHidden();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect.poll(() => isArchived(idByTitle.Nesta)).toBe(true);

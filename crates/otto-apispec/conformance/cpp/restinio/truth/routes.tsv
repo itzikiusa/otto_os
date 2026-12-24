@@ -1,0 +1,24 @@
+GET	/
+GET	/api/v1/comets
+POST	/api/v1/comets
+GET	/api/v1/comets/{id}
+PUT	/api/v1/comets/{id}
+DELETE	/api/v1/comets/{id}
+PATCH	/api/v1/comets/{id}/name
+GET	/nights/{}/{}
+GET	/domes/{name?}
+GET	/assets/{path...}
+GET	/staff/rota
+HEAD	/probe
+OPTIONS	/probe
+GET	/ping
+POST	/ping
+GET	/telescopes
+POST	/telescopes
+GET	/telescopes/{}
+GET	/telescopes/{}/lenses/{}
+DELETE	/telescopes/{}
+GET	/sides/east
+GET	/sides/west
+POST	/from-env/hook
+GET	/live	websocket

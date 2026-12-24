@@ -35,7 +35,7 @@
   // criteria.
   import Icon from '../../../lib/components/Icon.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
-  import { elapsed } from '../../../lib/statusWords';
+  import { roughSpan } from './runTime';
   import type { RunSync } from '../runSync.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { extendProblem, extendProposal } from '../goal/goalExtend';
@@ -64,7 +64,7 @@
     const parts = [
       g.criteria_total ? `Criteria ${g.criteria_met ?? 0} of ${g.criteria_total} met` : '',
       `Iteration ${g.iteration} of ${g.max_iterations}`,
-      `${elapsed(g.active_ms)}${g.max_active_ms ? ` of ${elapsed(g.max_active_ms)}` : ''} active`,
+      `${roughSpan(g.active_ms)}${g.max_active_ms ? ` of ${roughSpan(g.max_active_ms)}` : ''} active`,
     ];
     return parts.filter(Boolean).join(' · ');
   });
@@ -134,7 +134,7 @@
   <Modal title="Extend and resume" dismissable={actionBusy !== 'extend'} onclose={() => { if (actionBusy !== 'extend') extending = false; }} bottom>
     <label class="field">Iterations<input class="input" type="number" min={(run.overview?.goal?.iteration ?? 0) + 1} max="50" bind:value={iterations} /></label>
     <label class="field">Active time (minutes)<input class="input" type="number" min="15" max="480" bind:value={minutes} /></label>
-    <p class="meta">New totals for the loop that ran out{run.overview?.goal ? `: it used ${run.overview.goal.iteration} iterations and ${elapsed(run.overview.goal.active_ms)}` : ''}.</p>
+    <p class="meta">New totals for the loop that ran out{run.overview?.goal ? `: it used ${run.overview.goal.iteration} iterations and ${roughSpan(run.overview.goal.active_ms)}` : ''}.</p>
     {#if extendBlocked}<p class="meta warn" use:announceShown={{ text: extendBlocked, assertive: true }}>{extendBlocked}</p>{/if}
     {#snippet footer()}
       <button type="button" class="btn" disabled={actionBusy === 'extend'} onclick={() => (extending = false)}>Cancel</button>

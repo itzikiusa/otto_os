@@ -1,0 +1,22 @@
+[package]
+name = "trailhead"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros", "multipart"] }
+loco-rs = { version = "1.4.0", default-features = false, features = ["auth", "cli"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+ureq = { version = "3", default-features = false }
+
+[lib]
+name = "trailhead"
+path = "src/lib.rs"

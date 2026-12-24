@@ -122,7 +122,7 @@
   let cfgQueue: Promise<void> = Promise.resolve();
   let showStatusCard = $state(false);
 
-  const sessionObj = $derived(ws.getSession(sessionId));
+  const sessionObj = $derived(ws.getAnySession(sessionId));
   const threadCfg = $derived(resolveSessionThreadConfig(sessionObj, model));
   const accountId = $derived(provider === 'codex' && typeof sessionObj?.meta?.account_id === 'string' ? sessionObj.meta.account_id : undefined);
   const catalog = accountCatalog(() => accountId);
@@ -166,11 +166,11 @@
   const mentionedFiles = $derived(extractMentionedFiles(text));
 
   const st = $derived(
-    sessionState(ws.getSession(sessionId), status, ws.needsYou[sessionId] === true, { stale: events.state !== 'connected' }),
+    sessionState(ws.getAnySession(sessionId), status, ws.needsYou[sessionId] === true, { stale: events.state !== 'connected' }),
   );
   const exited = $derived(st.inactive);
   // A turn runs. While only the agents it started work, it takes a message now.
-  const busy = $derived(status === 'working' && !onlyAgentsWork(ws.getSession(sessionId), status));
+  const busy = $derived(status === 'working' && !onlyAgentsWork(ws.getAnySession(sessionId), status));
   const needsApproval = $derived(!exited && !busy && ((status as string) === 'approval' || waiting));
 
   let paneH = $state(0);

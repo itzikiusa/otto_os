@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import type { UnattendedStatus, UnattendedUpdate } from '../src/lib/api/types/usage';
 import { expectFullyInViewport } from './helpers';
 import { taskEvidence, taskTheme } from './task-evidence';
-import { routeUsage } from './usage-page-fixture';
+import { routeUsage, usageMore } from './usage-page-fixture';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -31,8 +31,8 @@ async function fixture(page: Page) {
     return route.fulfill({ json: response });
   });
   await page.goto('/#/usage');
-  const launch = page.getByRole('button', { name: 'Unattended work' });
-  await expect(launch).toBeVisible();
+  const launch = () => usageMore(page, 'Unattended work…');
+  await expect(page.getByTestId('usage-spend')).toBeVisible();
   expect(reads).toBe(0);
   const sheet = page.getByRole('dialog', { name: 'Unattended work' });
   return { writes, response, usage, launch, sheet, setFailure: (value: boolean) => { fail = value; } };
@@ -40,8 +40,7 @@ async function fixture(page: Page) {
 
 test('the budget is opt-in and checks the selected plan window independently of spend', async ({ page }) => {
   const { sheet, launch, writes, usage, response } = await fixture(page);
-  await launch.focus();
-  await page.keyboard.press('Enter');
+  await launch();
   await expect(sheet.getByText('Off', { exact: true })).toBeVisible();
   const save = sheet.getByRole('button', { name: 'Enable budget' });
   await expect(save).toBeDisabled();
@@ -86,7 +85,7 @@ test('the budget is opt-in and checks the selected plan window independently of 
 test('unavailable readings, retry and historical evidence never turn on a budget', async ({ page }) => {
   const { sheet, launch, writes, setFailure, response } = await fixture(page);
   setFailure(true);
-  await launch.click();
+  await launch();
   await expect(sheet.getByRole('button', { name: 'Retry' })).toBeVisible();
   setFailure(false);
   const [reading] = response.windows.splice(0);

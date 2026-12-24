@@ -47,7 +47,7 @@
   import { toasts } from '../../lib/toast.svelte';
 
   interface Props {
-    /** The pane's views (Collections | Automations | History), its header. */
+    /** The pane's views (Requests | Automations | History), its header; without them (a phone) the header names the page. */
     views?: Snippet;
     onopen?: () => void;
   }
@@ -319,7 +319,9 @@
 
 <ListPane
   {views}
+  name={views ? undefined : 'API'}
   {menu}
+  menuAt="search"
   searchRow={searchField}
   filterRow={filters}
   footer={retentionInfo}
@@ -449,7 +451,9 @@
   .hist-wrap {
     display: flex;
     flex-direction: column;
-    block-size: 100%;
+    /* Over the pane's 8 px end padding, as in CollectionsTree. */
+    block-size: calc(100% + 8px);
+    margin-block-end: -8px;
     min-height: 0;
     min-width: 0;
     gap: 8px;

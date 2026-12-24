@@ -1,0 +1,61 @@
+{
+ "GET /api/v1/flights/": {
+  "query": {
+   "limit": 1,
+   "region": "north"
+  }
+ },
+ "POST /api/v1/flights/": {
+  "json": {
+   "name": "Dusk",
+   "mass": 3.5
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "POST /api/v1/flights/{flight_id}/log": {
+  "files": {
+   "log": "a.txt"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "GET /api/v1/flights/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "POST /api/v1/stations/": {
+  "form": {
+   "code": "N2"
+  }
+ },
+ "PUT /api/v1/stations/{code}": {
+  "json": {
+   "height": 2.5
+  },
+  "untyped": [
+   "height"
+  ]
+ },
+ "GET /altitude/{metres}": {
+  "path": {
+   "metres": "2.5"
+  }
+ },
+ "GET /payloads/{payload_id}": {
+  "path": {
+   "payload_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "GET /days/{day}": {
+  "path": {
+   "day": "2026-01-02"
+  }
+ }
+}

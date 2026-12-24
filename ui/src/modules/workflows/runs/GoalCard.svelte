@@ -4,7 +4,7 @@
   // latest settled check's output), and the loop's budget. On the run page
   // when nothing more urgent has a card; in the Result's Criteria tab otherwise.
   // Reads revision-/generation-aware checkpoints shared through RunSync (ARCH-1).
-  import { elapsed } from '../../../lib/statusWords';
+  import { roughSpan } from './runTime';
   import type { Criterion, GoalProgress, WorkflowCheckpoint, WorkflowRun } from '../../../lib/api/types';
   import CriteriaTable from '../goal/CriteriaTable.svelte';
   import {
@@ -63,7 +63,7 @@
 </div>
 {#if rows.length}<CriteriaTable {rows} />{/if}
 <p class="meta" data-testid="wf-goal-budget">
-  Iteration {goal.iteration} of {goal.max_iterations} · {elapsed(activeTimeMs)}{goal.max_active_ms ? ` of ${elapsed(goal.max_active_ms)}` : ''} active
+  Iteration {goal.iteration} of {goal.max_iterations} · {roughSpan(activeTimeMs)}{goal.max_active_ms ? ` of ${roughSpan(goal.max_active_ms)}` : ''} active
 </p>
 {#if settled && kept}<p class="meta" data-testid="wf-goal-kept">{kept}</p>{/if}
 

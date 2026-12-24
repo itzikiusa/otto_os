@@ -1,0 +1,73 @@
+{
+ "GET /api/v1/crossings": {
+  "query": {
+   "limit": 1,
+   "pier": "South"
+  }
+ },
+ "POST /api/v1/crossings": {
+  "json": {
+   "pier": "South",
+   "minutes": 20
+  },
+  "untyped": [
+   "pier"
+  ]
+ },
+ "PATCH /api/v1/crossings/{crossing_id}": {
+  "json": {
+   "price": 5.5
+  },
+  "untyped": [
+   "price"
+  ]
+ },
+ "PUT /api/v1/crossings/{crossing_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "GET /schedule": {
+  "query": {
+   "day": "mon"
+  }
+ },
+ "POST /schedule": {
+  "form": {
+   "day": "mon"
+  }
+ },
+ "GET /boats": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "PUT /boats/{name}": {
+  "json": {
+   "name": "Bo"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "POST /tickets": {
+  "json": {
+   "seats": 2
+  },
+  "untyped": [
+   "seats"
+  ]
+ },
+ "GET /routes/{origin}-{target}": {
+  "path": {
+   "origin": "a",
+   "target": "b"
+  }
+ }
+}

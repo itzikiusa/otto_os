@@ -2,9 +2,9 @@
 // "Inbox rows, status words"): one vocabulary app-wide on top of lib/status.ts,
 // so a row never shows a bare dot or colour alone.
 //   Thread / session rows: Approval · Question (or Needs you) · Failed ·
-//     Limited · Working 18s · Done (Quiet) · Idle (Quiet) · Stopped.
-//   Resources (connections, accounts, clusters): Connected · Reachable ·
-//     Can’t connect · Needs sign-in · Not checked.
+//     Limited · Working 18 s · Done (Quiet) · Idle (Quiet) · Stopped.
+//   Resources (connections, accounts, clusters; resourceWords.ts): Connected ·
+//     Reachable · Can’t connect · Needs sign-in · Not checked.
 // Each word carries one tone (the semantic tokens --warning / --danger /
 // --success; '' is the calm --text-dim). Pure, import-free (unit/statusWords.test.ts).
 
@@ -53,13 +53,15 @@ export function subagentWord(key: string | null | undefined, opts?: { limited?: 
   return opts?.quiet ? 'Quiet' : 'Done';
 }
 
-/** "18s", "4m", "1h 5m" for a positive span. */
-export function elapsed(ms: number): string {
+/** "18s", "4m", "1h 5m" for a positive span. `long` (as in `rel`): "18 s",
+ *  "4 min", "1 h 5 min". */
+export function elapsed(ms: number, opts: { long?: boolean } = {}): string {
   const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  const [sec, min, hour] = opts.long ? [' s', ' min', ' h'] : ['s', 'm', 'h'];
+  if (s < 60) return `${s}${sec}`;
+  if (s < 3600) return `${Math.floor(s / 60)}${min}`;
   const m = Math.floor((s % 3600) / 60);
-  return `${Math.floor(s / 3600)}h${m ? ` ${m}m` : ''}`;
+  return `${Math.floor(s / 3600)}${hour}${m ? ` ${m}${min}` : ''}`;
 }
 
 /** The one status word a row shows, or null (it shows the relative time).
@@ -80,7 +82,7 @@ export function statusWord(
     case 'done':
       return opts.quiet ? 'Quiet' : 'Done';
     case 'working':
-      return opts.workingSince && opts.now ? `Working ${elapsed(opts.now - opts.workingSince)}` : 'Working';
+      return opts.workingSince && opts.now ? `Working ${elapsed(opts.now - opts.workingSince, { long: true })}` : 'Working';
     default:
       return null;
   }
@@ -90,7 +92,7 @@ const WARNING_WORDS = new Set(['Approval', 'Question', 'Needs you', 'Limited', '
 const DANGER_WORDS = new Set(['Failed', 'Can’t connect']);
 const SUCCESS_WORDS = new Set(['Done', 'Connected']);
 
-/** The one tone of a word of this vocabulary ("Working 18s" is calm). */
+/** The one tone of a word of this vocabulary ("Working 18 s" is calm). */
 export function wordTone(word: string | null | undefined): WordTone {
   if (!word) return '';
   if (WARNING_WORDS.has(word)) return 'warning';
@@ -126,40 +128,5 @@ export function sessionWord(
   if (cls === 'needs') word = opts.kinds?.length ? waitingWord(opts.kinds) : 'Needs you';
   else if (cls === 'rest') word = state.key === 'stopped' || state.key === 'ended' ? 'Stopped' : quiet ? 'Quiet' : 'Idle';
   else word = statusWord(cls, { workingSince: opts.workingSince, now: opts.now, limited, quiet }) ?? 'Idle';
-  return { word, tone: wordTone(word) };
-}
-
-/** A resource's health as its page knows it. */
-export type ResourceState = 'connected' | 'reachable' | 'error' | 'auth' | 'unknown';
-
-const RESOURCE_ALIASES: Record<string, ResourceState> = {
-  connected: 'connected',
-  ok: 'connected',
-  up: 'connected',
-  healthy: 'connected',
-  reachable: 'reachable',
-  error: 'error',
-  failed: 'error',
-  down: 'error',
-  unreachable: 'error',
-  auth: 'auth',
-  unauthorized: 'auth',
-  needs_auth: 'auth',
-  expired: 'auth',
-};
-
-const RESOURCE_WORD: Record<ResourceState, string> = {
-  connected: 'Connected',
-  reachable: 'Reachable',
-  error: 'Can’t connect',
-  auth: 'Needs sign-in',
-  unknown: 'Not checked',
-};
-
-/** Connected · Reachable · Can’t connect · Needs sign-in · Not checked
- *  (anything this vocabulary does not know — never "Unknown"). */
-export function resourceWord(raw: string | null | undefined): StatusWord {
-  const state = RESOURCE_ALIASES[(raw ?? '').trim().toLowerCase()] ?? 'unknown';
-  const word = RESOURCE_WORD[state];
   return { word, tone: wordTone(word) };
 }

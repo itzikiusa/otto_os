@@ -1022,11 +1022,18 @@ async fn discover_server(
     ctx.mcp().discover(&id).await.map(Json).map_err(ApiErr)
 }
 
+#[derive(Deserialize)]
+struct ToolsQuery {
+    /// Add what an agent's call of each tool leads to in this workspace.
+    workspace_id: Option<Id>,
+}
+
 async fn list_tools(
     Path(id): Path<Id>,
+    Query(q): Query<ToolsQuery>,
     State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
-) -> ApiResult<Json<Vec<otto_state::McpTool>>> {
+) -> ApiResult<Json<Vec<crate::service::effects::ToolRow>>> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
     let (policy, mut access) = require_resource_loaded(
         &ctx,
@@ -1037,8 +1044,25 @@ async fn list_tools(
         WorkspaceRole::Viewer,
     )
     .await?;
-    ctx.mcp()
+    let tools = ctx
+        .mcp()
         .visible_tools_with(&mut access, &policy, &server, &user)
+        .await
+        .map_err(ApiErr)?;
+    let Some(ws) = q.workspace_id.filter(|w| !w.is_empty()) else {
+        return Ok(Json(
+            tools
+                .into_iter()
+                .map(|tool| crate::service::effects::ToolRow {
+                    tool,
+                    when_called: None,
+                })
+                .collect(),
+        ));
+    };
+    require_ws(&*ctx, &user, &ws, WorkspaceRole::Viewer).await?;
+    ctx.mcp()
+        .tool_effects(&mut access, &policy, &server, &user, tools, &ws)
         .await
         .map(Json)
         .map_err(ApiErr)

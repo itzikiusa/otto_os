@@ -224,7 +224,7 @@
     hasPlan: Boolean(plan),
   }));
   const accessMode = $derived(accessModeOverride ?? draft.pickedMode ?? session?.access_mode ?? 'approval-required');
-  // The access chip hides only for a calm default (Supervised / Auto-accept edits); Full access always shows (threadAccessDefault).
+  // The access chip hides only for a calm default (Asks before acting / Auto-accept edits); Full access always shows (threadAccessDefault).
   const defaultAccess = $derived(threadAccessDefault.skipPermissions ? 'full-access' : 'approval-required');
   $effect(() => threadAccessDefault.ensure());
   const pickAccess = (m: RuntimeAccessMode): void => { draft.pickedMode = m; onaccessmodechange?.(m); };

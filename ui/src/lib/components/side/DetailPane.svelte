@@ -1,7 +1,7 @@
 <script lang="ts">
   // The ONE right-hand pane about the thing selected on this page (design.md
   // §3 "Detail pane"; grown from DockedDrawer): a 44 px header — the title, or
-  // the pane's views as underline tabs (`views`, a Tabs), at most ONE action,
+  // the pane's views as a switch (`views`, a Tabs), at most ONE action,
   // ⋯ when `menu` is given, Close — a scrolling body and an optional footer
   // (row navigation "‹ Previous · 3 of 50 · Next ›").
   //
@@ -276,9 +276,8 @@
     inline-size: 100%;
     border: 0;
   }
-  /* 44 px: a 15/600 title, or the views as underline tabs whose 2 px accent
-     line sits on the header's hairline (an inset shadow, so the tab paints
-     over it); then ⋯ and Close as 28 px icon buttons. */
+  /* 44 px: a 15/600 title, or the views as a switch (Tabs); then ⋯ and Close
+     as 28 px icon buttons. */
   .dp-head {
     flex: none;
     display: flex;
@@ -313,27 +312,15 @@
   }
   .dp-views :global(.otabs) {
     flex: 1;
-    align-self: stretch;
     padding-inline: 0;
-    border: 0;
+    min-block-size: 0;
   }
-  .dp-views :global(.otabs-list:not(:has(.otab-pair))) {
-    gap: 14px;
-  }
-  /* Beats Tabs' own .small .otab (its padding and 11 px). */
+  /* Beats Tabs' own .small .otab (its 11 px). */
   .dp-head .dp-views :global(.otabs-list > .otab) {
-    padding-block: 0;
-    padding-inline: 2px;
-    margin-block-end: 0;
-    font-size: var(--fs-m);
-    font-weight: 500;
-  }
-  .dp-head .dp-views :global(.otabs-list > .otab.on) {
-    font-weight: 600;
+    font-size: var(--fs-s);
   }
   .dp-head .dp-views :global(.otabs .otab-count) {
     font-size: var(--fs-xs);
-    font-weight: 500;
   }
   .dp-body {
     flex: 1;
@@ -375,6 +362,8 @@
   /* A phone sheet: the 52 px phone header row, finger-sized controls. */
   @media (max-width: 640px) {
     .dp-head {
+      /* Close's touch area is wider than the button; it must not let the sheet scroll sideways. */
+      overflow-x: clip;
       block-size: 52px;
       padding-inline-end: 4px;
     }

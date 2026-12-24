@@ -1,15 +1,14 @@
-// The Threads sidebar as an inbox (T3 Code's thread inbox, re-done in
-// Otto's idiom): what each row says in one word, which threads leave the
-// main list for the "Working" fold, and the order the main list keeps —
-// needs you (Approval, Question), then Failed, then finished-unread (Done),
-// then the time the thread last came back to you, newest first. A thread's
-// family (a lead and the threads opened from it) always moves together.
-// Pure (unit/threadsInbox.test.ts); states come in from lib/status.ts, the
-// words from lib/statusWords.ts.
+// The Threads sidebar as an inbox: what each row says in one word, the
+// workspace headings its rows keep their place under, and what the counts
+// above the list add up. A thread's family (a lead and the threads opened
+// from it) always stays together. Pure (unit/threadsInbox.test.ts); states
+// come in from lib/status.ts, the words from lib/statusWords.ts.
 import type { Session } from '../../lib/api/types';
-import { inboxOrder, type FamilyRow } from './threadFamilies.ts';
+import { placedRows, type FamilyRow } from './threadFamilies.ts';
 import { perfCount } from '../../lib/perfCount.ts';
+import { getCollator } from '../../lib/intlCache.ts';
 import type { InboxClass } from '../../lib/statusWords.ts';
+import { SCRATCH_ID } from '../../lib/stores/sessionBuckets.ts';
 // The words themselves live in the shared vocabulary (lib/statusWords.ts);
 // re-exported so the Threads call sites and specs keep one import.
 export { elapsed, inboxClass, statusWord, subagentWord, waitingWord, type InboxClass } from '../../lib/statusWords.ts';
@@ -21,48 +20,77 @@ export function threadInboxClass(cls: InboxClass, hasAgentWork: boolean): InboxC
   return hasAgentWork && cls !== 'needs' ? 'working' : cls;
 }
 
-/** The main list's sort key (lower first; ties go to the most recent). */
+/** The ⌘K switcher's sort key (lower first). The sidebar never sorts by it. */
 export function inboxScore(cls: InboxClass): number {
   return RANK[cls];
 }
 
-/** The main list and the Working fold, each in inbox order with families
- *  nested (threadFamilies.ts). A family goes to Working when one of its
- *  members works, including families with a waiting member. */
-export function inboxSections(
-  list: readonly Session[],
-  classOf: (s: Session) => InboxClass,
-  parentOf: (s: Session) => string | null,
-  folded: (id: string) => boolean = () => false,
-  /** When the thread last came back to the person (ISO, newest first). */
-  at?: (s: Session) => string,
-  // The sidebar rebuilds its main list after splitting off Pinned and History.
-  workingOnly = false,
-): { main: FamilyRow[]; working: FamilyRow[] } {
-  perfCount('inboxSections');
+/** The thread at the top of each one's family, within `list`. */
+function familyRoots(list: readonly Session[], parentOf: (s: Session) => string | null): (s: Session) => Session {
   const byId = new Map(list.map((s) => [s.id, s] as const));
-  const rootOf = (s: Session): string => {
+  return (s) => {
     let cur = s;
     const seen = new Set<string>();
     for (;;) {
       const p = parentOf(cur);
       const next = p && p !== cur.id && !seen.has(p) ? byId.get(p) : undefined;
-      if (!next) return cur.id;
+      if (!next) return cur;
       seen.add(cur.id);
       cur = next;
     }
   };
-  const cls = new Map(list.map((s) => [s.id, classOf(s)] as const));
-  const working = new Set(list.filter((s) => cls.get(s.id) === 'working').map(rootOf));
-  if (workingOnly && !working.size) return { main: [], working: [] };
-  const score = (s: Session): number => RANK[cls.get(s.id)!];
-  const mainList: Session[] = [];
-  const workList: Session[] = [];
-  for (const s of list) (working.has(rootOf(s)) ? workList : mainList).push(s);
-  return {
-    main: workingOnly ? [] : inboxOrder(mainList, score, parentOf, folded, at),
-    working: inboxOrder(workList, score, parentOf, folded, at),
-  };
+}
+
+export interface WorkspaceSection {
+  /** The workspace's id. */
+  key: string;
+  label: string;
+  count: number;
+  rows: FamilyRow[];
+}
+
+const noWorkspace = (key: string): boolean => key === '' || key === SCRATCH_ID;
+
+/** The list under its workspace headings: headings by name with "No
+ *  workspace" last, rows newest created first. Nothing about a thread's state
+ *  is read, so a row keeps its place when its agent starts, stops or asks. A
+ *  family sits in its lead's workspace. */
+export function workspaceSections(
+  list: readonly Session[],
+  parentOf: (s: Session) => string | null,
+  labelOf: (workspaceId: string) => string,
+  folded: (id: string) => boolean = () => false,
+): WorkspaceSection[] {
+  perfCount('workspaceSections');
+  const rootOf = familyRoots(list, parentOf);
+  const byWorkspace = new Map<string, Session[]>();
+  for (const s of list) {
+    const key = rootOf(s).workspace_id ?? '';
+    const rows = byWorkspace.get(key);
+    if (rows) rows.push(s);
+    else byWorkspace.set(key, [s]);
+  }
+  const { compare } = getCollator();
+  return [...byWorkspace]
+    .map(([key, items]) => ({ key, label: labelOf(key), count: items.length, rows: placedRows(items, parentOf, folded) }))
+    .sort((a, b) => Number(noWorkspace(a.key)) - Number(noWorkspace(b.key)) || compare(a.label, b.label) || compare(a.key, b.key));
+}
+
+/** How many families need you and how many work. A lead and its agents count once. */
+export function familyCounts(
+  list: readonly Session[],
+  parentOf: (s: Session) => string | null,
+  needs: (s: Session) => boolean,
+  works: (s: Session) => boolean,
+): { needs: number; working: number } {
+  const rootOf = familyRoots(list, parentOf);
+  const waiting = new Set<string>();
+  const working = new Set<string>();
+  for (const s of list) {
+    if (needs(s)) waiting.add(rootOf(s).id);
+    else if (works(s)) working.add(rootOf(s).id);
+  }
+  return { needs: waiting.size, working: working.size };
 }
 
 /** Keep an unpinned child with its pinned family. Explicitly pinned children

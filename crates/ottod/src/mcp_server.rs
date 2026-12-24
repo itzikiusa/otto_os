@@ -320,7 +320,7 @@ async fn handle(ctx: &Ctx, msg: Value) -> Option<Value> {
 fn local_client(profiles: Option<String>) -> Result<Ctx, String> {
     let token = std::env::var("OTTO_API_TOKEN").unwrap_or_default();
     if token.is_empty() {
-        return Err("OTTO_API_TOKEN not set (mint a restricted MCP token in the MCP Control Plane → Otto Server tab)".into());
+        return Err("OTTO_API_TOKEN not set (mint a restricted MCP token in the MCP → Connections → Connect a client)".into());
     }
     let base = std::env::var("OTTO_MCP_BASE")
         .ok()

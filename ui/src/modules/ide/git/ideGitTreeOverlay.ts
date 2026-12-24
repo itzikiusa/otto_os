@@ -128,6 +128,10 @@ export function ideTreeGitLetter(overlay: IdeTreeGitOverlay, absPath: string): I
   const key = gitTreeKey(absPath);
   const hit = overlay.files.get(key);
   if (hit) return hit;
+  // Git names a wholly untracked folder once, not the files in it.
+  for (let slash = key.lastIndexOf('/'); slash > 0; slash = key.lastIndexOf('/', slash - 1)) {
+    if (overlay.files.get(key.slice(0, slash)) === 'U') return 'U';
+  }
   return overlay.loadedRoots.some((r) => under(key, r)) ? null : undefined;
 }
 

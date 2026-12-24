@@ -33,7 +33,7 @@ test.beforeEach(async ({ page }, testInfo) => {
 });
 
 const urlInput = (page: Page) => page.getByLabel('Request URL');
-// exact: the tree's "Filter by HTTP method" chips also match a loose label.
+// exact: the list's "Filter by method" also matches a loose label.
 const methodSelect = (page: Page) => page.getByLabel('HTTP method', { exact: true });
 const tabs = (page: Page) => page.locator('.req-tab');
 
