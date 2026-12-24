@@ -17,7 +17,7 @@ export function claimUrlPress(term: Terminal, overUrl: () => boolean): () => voi
   return () => screen?.removeEventListener('mousedown', press);
 }
 
-export type VerifiedTerminalLink = TerminalLink & { resolvedPath?: string; isDir?: boolean };
+export type VerifiedTerminalLink = TerminalLink & { resolvedPath?: string; isDir?: boolean; matches?: string[] };
 
 interface LinkOwner {
   allowFiles(): boolean;

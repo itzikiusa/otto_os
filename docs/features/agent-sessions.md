@@ -562,17 +562,42 @@ slash (`marketing/videos/tour/`) is a link too: clicking it opens the side
 panel's Files tree at that folder. Version tags (`v0.2.2`), numbers and
 fractions (`1/2`) are never links.
 
-The printed text is relative to wherever the agent was standing, so Otto does
-not guess: on click (or hover) it asks the daemon (`GET /fs/stat`) about the
-path under each candidate folder **in order** and opens the first that exists —
-the session's working folder, its additional folders (`--add-dir`), the
-registered repository that holds that folder, the workspace's other
-repositories, then the workspace folder. Absolute and `~` paths are checked as
-printed. A path found nowhere opens nothing: a toast says it was not found,
-how many places were checked, and offers **Copy path**. Hover shows the
-resolved target. Otto does not track `cd` inside a running agent; a basename
-printed for a nested file is found only if it sits directly in one of those
-folders.
+These forms are links as well:
+
+| Printed | Opens |
+|---|---|
+| `[the plan](docs/plan.md)` | the target, from the label or the target |
+| `file:///tmp/a.md`, `vscode://file/work/b.ts:12` (also Cursor, Windsurf) | the file |
+| `$HOME/notes/a.md` | the file in your home folder |
+| `src/{lib,held}.rs` | one link per name in the braces |
+| `…/lib/Icon.svelte` | the file whose path ends that way |
+| `src/a.rs, line 12`, `File "a.py", line 12` | the file at that line |
+| `packages/ui`, `scripts/shared-cargo`, `app/[id]/page.tsx` | the folder or file, when it exists |
+
+**A path is a link when it exists.** When the pointer reaches a row, Otto asks
+the daemon (`POST /fs/resolve`) about every path in it, and leaves the ones
+that exist nowhere as plain text. While the answer is late (0.25 s), or output
+is still pouring in, what is certainly a path is marked without it; a click then
+looks it up, and a toast says when it was not found.
+
+The printed text is relative to wherever the agent was standing, so Otto looks
+in this order and stops at the first place that has it:
+
+1. the agent's own worktree of the repository, when it works in one;
+2. the session's working folder, its additional folders (`--add-dir`), the
+   workspace folder and the repository that holds the working folder;
+3. the other repositories the agent works in, read from the end of its
+   transcript;
+4. repositories next to those;
+5. any file or folder in those repositories whose path **ends** with the printed
+   one, so a bare `mod.rs:14` or `transcript/places.rs` is found deep down;
+6. other worktrees of those repositories, then the workspace's other
+   repositories.
+
+When a name fits several files, hover says how many and a click asks which one.
+Absolute and `~` paths are checked as printed; one that starts with `/` but is
+not on disk (`/crates/x/src`) is also tried inside the repositories. Files that
+git ignores are found only by their full path from one of the folders in 1 to 4.
 
 In the desktop app, URLs open through the opener plugin, whose `open_url` grant
 in `apps/desktop/src-tauri/capabilities/default.json` is scoped to `http://`,
@@ -591,7 +616,9 @@ Soft-wrapped paths remain clickable across rows. Explicit filesystem paths can
 include spaces, such as `/Users/me/Library/Application Support/report.md`.
 Provider-rendered paths may also span hard terminal rows: Otto recognizes bounded
 continuations of a single styled or delimited path, retaining the complete target
-when either fragment is clicked. Separate file references are not concatenated.
+when either fragment is clicked. A path that a program broke at the edge of the
+screen without any styling is joined only when the joined file exists. Separate
+file references are not concatenated.
 Quoted paths, Markdown destinations and OSC 8 hyperlinks make ambiguous filename
 boundaries explicit. Native OSC 8 destinations take
 precedence over their visible labels. Only HTTP(S) and local file destinations

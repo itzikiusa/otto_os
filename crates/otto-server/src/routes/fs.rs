@@ -468,6 +468,7 @@ pub use otto_core::path_resolve::{FsResolveRequest, FsResolveResponse, FsResolve
 
 /// `POST /api/v1/fs/resolve` — batched path verification for terminal/chat links.
 pub async fn resolve(
+    State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<FsResolveRequest>,
 ) -> ApiResult<Json<FsResolveResponse>> {
@@ -477,12 +478,24 @@ pub async fn resolve(
         )));
     }
     let restricted = !user.is_root;
+    let transcript = match req.session_id.as_ref().filter(|_| req.search) {
+        Some(id) => crate::transcript::places::transcript_for(&ctx, &user, id).await,
+        None => None,
+    };
     filesystem_work(
         stat_admission(),
         std::time::Duration::from_secs(5),
         move |_| {
-            Ok(otto_core::path_resolve::resolve_candidates_blocking(
-                req, restricted,
+            let places = transcript
+                .as_deref()
+                .and_then(crate::transcript::places::read_places);
+            let context = otto_core::path_resolve::ResolveContext {
+                work_dirs: places.as_ref().map_or_else(Vec::new, |p| p.repos.clone()),
+                recent: places.as_ref().map(|p| p.recent.clone()),
+                repo_files: Some(&otto_ide::target::complete::repo_files),
+            };
+            Ok(otto_core::path_resolve::resolve_candidates_with(
+                req, restricted, &context,
             ))
         },
     )
@@ -1780,7 +1793,7 @@ mod tests {
                     "lib/".into(),
                 ],
                 cwd: Some(repo.path().join("ui/src").to_string_lossy().into_owned()),
-                roots: vec![],
+                ..Default::default()
             },
             false,
         );

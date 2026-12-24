@@ -45,6 +45,7 @@ export type PathLinkRef = {
   path?: string;
   resolvedPath?: string;
   isDir?: boolean;
+  matches?: string[];
   line?: number;
   endLine?: number;
   col?: number;
@@ -56,6 +57,8 @@ export type PathLinkRef = {
 export interface PathLinkOpts {
   openFileLabel?: string;
   openFile?: (path: string, line?: number, col?: number) => void;
+  /** Where the click was: a name that fits several files asks which there. */
+  at?: { clientX: number; clientY: number };
 }
 
 // A paired editor can override where the conversation opens a file. Capture
@@ -163,93 +166,64 @@ async function batchResolveViaApi(req: FsResolveRequest): Promise<BatchResolveRe
   );
 }
 
+const isAbsolute = (path: string): boolean => path.startsWith('/') || path === '~' || path.startsWith('~/');
+
+// The workspace's other repositories, once a lookup has fetched them, so that
+// a cached answer from them is found again without waiting.
+const extraRoots = new WeakMap<object, string[]>();
+const NO_ROOTS: string[] = [];
+
+/** Ask for `paths`: the session's own folders first (with the daemon looking
+ *  names up in its repositories), then the workspace's other repositories. */
+async function lookUp(paths: readonly string[], target: PathLinkTarget, retryMiss = false): Promise<{ answers: Map<string, BatchResolveResult>; extra: string[] }> {
+  const { cwd, roots, more } = pathLinkRoots(target);
+  const scope = target.sessionId ?? '';
+  const ask = (candidates: readonly string[], rootSet: string[], from?: string) => batchCache.resolveBatch(candidates, {
+    retryMiss, cwd: from || undefined, roots: rootSet, scope,
+    batchResolve: (req) => batchResolveViaApi(scope ? { ...req, search: true, session_id: scope } : req),
+  });
+  const answers = await ask(paths, roots, cwd);
+  const missing = scope ? paths.filter((p) => !answers.get(p)?.exists && !isAbsolute(p)) : [];
+  if (!missing.length) return { answers, extra: NO_ROOTS };
+  const extra = await more().catch(() => NO_ROOTS);
+  extraRoots.set(roots, extra);
+  if (extra.length) for (const [path, hit] of await ask(missing, extra)) if (hit.exists) answers.set(path, hit);
+  return { answers, extra };
+}
+
 /** Synchronous cache lookup (0 ms) for hover/render hot paths. */
 export function getCachedPathLink(candidate: string, target: PathLinkTarget): BatchResolveResult | null {
   if (!candidate) return null;
   const { cwd, roots } = pathLinkRoots(target);
-  return batchCache.getCached(cwd, roots, candidate);
+  const scope = target.sessionId ?? '';
+  const own = batchCache.getCached(cwd, roots, candidate, scope);
+  if (!own || own.exists || !scope || isAbsolute(candidate)) return own;
+  const extra = extraRoots.get(roots);
+  if (!extra) return null;
+  return extra.length ? batchCache.getCached('', extra, candidate, scope) : own;
 }
 
-/** Verify a batch of candidate paths in ONE daemon call (with 512-entry LRU
- *  cache + in-flight dedupe). */
+/** Verify a batch of candidate paths (one daemon call, a second one for what
+ *  only another repository of the workspace may have), with an LRU cache and
+ *  in-flight dedupe. */
 export async function resolvePathLinksBatch(
   candidates: readonly string[],
   target: PathLinkTarget,
 ): Promise<Map<string, BatchResolveResult>> {
   const unique = Array.from(new Set(candidates.filter(Boolean)));
-  if (unique.length === 0) return new Map();
-  const { cwd, roots } = pathLinkRoots(target);
-  return batchCache.resolveBatch(unique, {
-    cwd: cwd || undefined,
-    roots,
-    batchResolve: batchResolveViaApi,
-  });
+  return unique.length ? (await lookUp(unique, target)).answers : new Map();
 }
 
 export async function resolvePathLink(link: PathLinkRef, target: PathLinkTarget, retryMiss = false): Promise<PathResolution> {
-  if (link.resolvedPath) {
-    return {
-      found: true,
-      path: link.resolvedPath,
-      dir: !!link.isDir,
-      line: link.line,
-      endLine: link.endLine,
-      col: link.col,
-      endCol: link.endCol,
-      verified: true,
-    };
-  }
-  const ref: PathRef = { path: link.path ?? '', line: link.line, endLine: link.endLine, col: link.col, endCol: link.endCol };
-  if (!ref.path) return { found: false, path: '', tried: [] };
-
-  const { cwd, roots, more } = pathLinkRoots(target);
-  const firstBatch = await batchCache.resolveBatch([ref.path], {
-    retryMiss,
-    cwd: cwd || undefined,
-    roots,
-    batchResolve: batchResolveViaApi,
-  });
-  const firstHit = firstBatch.get(ref.path);
-  if (firstHit?.exists && firstHit.path) {
-    return {
-      found: true,
-      path: firstHit.path,
-      dir: firstHit.is_dir,
-      line: ref.line,
-      endLine: ref.endLine,
-      col: ref.col,
-      endCol: ref.endCol,
-      verified: true,
-    };
-  }
-  // If relative path missed primary roots, try workspace's registered repos on demand.
-  const isAbs = ref.path.startsWith('/') || ref.path === '~' || ref.path.startsWith('~/');
-  if (!isAbs) {
-    const extra = await more().catch(() => [] as string[]);
-    if (extra.length > 0) {
-      const extraBatch = await batchCache.resolveBatch([ref.path], {
-        retryMiss,
-        cwd: undefined,
-        roots: extra,
-        batchResolve: batchResolveViaApi,
-      });
-      const extraHit = extraBatch.get(ref.path);
-      if (extraHit?.exists && extraHit.path) {
-        return {
-          found: true,
-          path: extraHit.path,
-          dir: extraHit.is_dir,
-          line: ref.line,
-          endLine: ref.endLine,
-          col: ref.col,
-          endCol: ref.endCol,
-          verified: true,
-        };
-      }
-      return { found: false, path: ref.path, tried: [...roots, ...extra].map((r) => `${r}/${ref.path}`) };
-    }
-  }
-  return { found: false, path: ref.path, tried: isAbs ? [ref.path] : roots.map((r) => `${r}/${ref.path}`) };
+  const at = { line: link.line, endLine: link.endLine, col: link.col, endCol: link.endCol };
+  if (link.resolvedPath) return { found: true, path: link.resolvedPath, dir: !!link.isDir, ...at, verified: true, matches: link.matches };
+  const path = link.path ?? '';
+  if (!path) return { found: false, path: '', tried: [] };
+  const { answers, extra } = await lookUp([path], target, retryMiss);
+  const hit = answers.get(path);
+  if (hit?.exists && hit.path) return { found: true, path: hit.path, dir: hit.is_dir, ...at, verified: true, matches: hit.matches };
+  const tried = isAbsolute(path) ? [path] : [...pathLinkRoots(target).roots, ...extra].map((r) => `${r}/${path}`);
+  return { found: false, path, tried };
 }
 
 /** Finder exists only in the desktop app talking to THIS Mac's daemon (paths
@@ -278,12 +252,42 @@ function notFound(res: { path: string; tried: string[] }): void {
   });
 }
 
-/** Show a resolved link: a file in the viewer, a folder in the side panel. */
+/** Hover text of a link the daemon has found. */
+export function pathLinkTitle(path: string, dir?: boolean, matches?: readonly string[]): string {
+  if (matches && matches.length > 1) return `${matches.length < 20 ? matches.length : 'Many'} ${dir ? 'folders' : 'files'} have this name — click to choose`;
+  return `${path}${dir ? ' (folder)' : ''} — right-click for more`;
+}
+
+/** One menu row per file a name fits, each named by the part that differs. */
+function matchItems(res: PathResolution & { found: true }, opts: PathLinkOpts): MenuItem[] {
+  const paths = res.matches ?? [];
+  const parts = paths.map((p) => p.split('/'));
+  let shared = 0;
+  while (parts.every((p) => p.length > shared + 1 && p[shared] === parts[0][shared])) shared++;
+  return paths.map((path, i) => ({
+    label: parts[i].slice(shared).join('/'), icon: res.dir ? 'folder' : 'file', title: path,
+    action: () => openResolved({ ...res, path, matches: undefined }, opts),
+  }));
+}
+
+/** Show a resolved link: a file in the viewer, a folder in the side panel, and
+ *  a name that fits several of them as a menu to choose from. */
 export function openResolved(res: PathResolution, opts: PathLinkOpts = {}): void {
   if (!res.found) notFound(res);
-  else if (res.dir) openFile.openDir(res.path);
+  else if (res.matches && res.matches.length > 1) {
+    const at = opts.at ?? { clientX: window.innerWidth / 2, clientY: window.innerHeight / 3 };
+    ctxMenu.show(new MouseEvent('contextmenu', { clientX: at.clientX, clientY: at.clientY }), matchItems(res, opts));
+  } else if (res.dir) openFile.openDir(res.path);
   else if (opts.openFile) opts.openFile(res.path, res.line, res.col);
   else openFile.open(res.path, res.line, res.col);
+}
+
+/** Where a chooser for this link opens: the click, or under the link for a
+ *  keyboard press. */
+export function linkPoint(e: Event, link: Element): { clientX: number; clientY: number } {
+  if (e instanceof MouseEvent && (e.clientX || e.clientY)) return { clientX: e.clientX, clientY: e.clientY };
+  const box = link.getBoundingClientRect();
+  return { clientX: box.left, clientY: box.bottom };
 }
 
 // A slow lookup must never win over the next click or a context switch.
@@ -296,6 +300,8 @@ function currentContext(): string {
 export async function activatePathLink(ref: PathLinkRef, target: PathLinkTarget, opts: PathLinkOpts = {}): Promise<void> {
   const ticket = ++activation;
   const owner = currentContext();
+  // The event's position is gone once its handlers have run.
+  if (opts.at) opts = { ...opts, at: { clientX: opts.at.clientX, clientY: opts.at.clientY } };
   const result = await resolvePathLink(ref, target, true);
   if (ticket === activation && owner === currentContext()) openResolved(result, opts);
 }
@@ -305,6 +311,9 @@ export function pathLinkMenuItems(res: PathResolution, opts: PathLinkOpts, finde
   const copy: MenuItem = { label: 'Copy path', icon: 'copy', action: () => void copyWithToast(res.path, 'the path') };
   if (!res.found) {
     return [{ label: `Not found · ${notFoundDetail(res)}`, icon: 'warning', disabled: true, title: res.tried.join('\n') }, copy];
+  }
+  if (res.matches && res.matches.length > 1) {
+    return matchItems(res, opts).map((row, i) => ({ ...row, action: undefined, children: pathLinkMenuItems({ ...res, path: res.matches![i], matches: undefined }, opts, finder) }));
   }
   const items: MenuItem[] = res.dir
     ? [{ label: 'Open in side panel', icon: 'folder', action: () => openFile.openDir(res.path) }]
@@ -337,11 +346,11 @@ export function showPathLinkMenu(e: MouseEvent, ref: PathLinkRef, target: PathLi
 export function hoverPathLink(ref: PathLinkRef, target: PathLinkTarget, apply: (title: string) => void): void {
   if (!ref.path) return;
   if (ref.resolvedPath) {
-    apply(`${ref.resolvedPath}${ref.isDir ? ' (folder)' : ''} — right-click for more`);
+    apply(pathLinkTitle(ref.resolvedPath, ref.isDir, ref.matches));
     return;
   }
   apply(ref.path);
   void resolvePathLink(ref, target).then((res) => {
-    apply(res.found ? `${res.path}${res.dir ? ' (folder)' : ''} — right-click for more` : `${ref.path} — not found`);
+    apply(res.found ? pathLinkTitle(res.path, res.dir, res.matches) : `${ref.path} — not found`);
   });
 }

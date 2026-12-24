@@ -17,7 +17,8 @@ test('relative paths, source basenames and locations from actual CLI output', ()
 
 test('quoted and markdown paths with spaces retain full destinations', () => {
   const hits = scanTerminalLinks('Read "/Users/me/Application Support/test.md:4" and [report](/tmp/my report.txt#L9).');
-  assert.deepEqual(hits.map(h => [h.path, h.line]), [['/Users/me/Application Support/test.md', 4], ['/tmp/my report.txt', 9]]);
+  // The label of the markdown link goes to the same place as its target.
+  assert.deepEqual(hits.map(h => [h.path, h.line]), [['/Users/me/Application Support/test.md', 4], ['/tmp/my report.txt', 9], ['/tmp/my report.txt', 9]]);
 });
 
 test('URL overlap, punctuation, task names, hosts and command schemes', () => {
@@ -328,4 +329,40 @@ test('repainting only an interior cell style invalidates a hard-wrapped link on 
     return line;
   };
   for (const row of [1, 2]) assert.ok(terminalLinksForRow(b, row, true).every(h => h.path !== '/tmp/a-v.ts'));
+});
+
+test('addresses of local files, home variables and markdown labels name the file', () => {
+  const paths = (text: string, weak = false) => scanTerminalLinks(text, true, weak).map((h) => [h.path ?? h.text, h.line]);
+  assert.deepEqual(paths('open file:///tmp/My%20App/a.md#L3, or vscode://file/work/b.ts:12:4.'), [['/tmp/My App/a.md', 3], ['/work/b.ts', 12]]);
+  assert.deepEqual(paths('file://studio.local/work/a.ts file://build.example.com/work/b.ts'), [['/work/a.ts', undefined]]);
+  assert.deepEqual(paths('$HOME/notes/a.md and ${HOME}/b.md'), [['~/notes/a.md', undefined], ['~/b.md', undefined]]);
+  const [label, target] = scanTerminalLinks('see [the plan](docs/plan.md:7) now');
+  assert.deepEqual([label.start, label.end, label.path, label.line], [5, 13, 'docs/plan.md', 7]);
+  assert.equal(target.path, 'docs/plan.md');
+  const site = scanTerminalLinks('[docs](https://example.com/a)');
+  assert.deepEqual(site.map((h) => [h.kind, h.text]), [['url', 'https://example.com/a'], ['url', 'https://example.com/a']]);
+});
+
+test('a list in braces is one link per name', () => {
+  const text = 'edit crates/core/src/{lib.rs, held.rs} and ui/App.{svelte,ts}';
+  const hits = scanTerminalLinks(text);
+  assert.deepEqual(hits.map((h) => [text.slice(h.start, h.end), h.path]), [
+    ['lib.rs', 'crates/core/src/lib.rs'], ['held.rs', 'crates/core/src/held.rs'], ['svelte', 'ui/App.svelte'], ['ts', 'ui/App.ts'],
+  ]);
+  assert.deepEqual(scanTerminalLinks('const {a, b} = x; fn() {return}', true, true), []);
+});
+
+test('words about lines count as the location', () => {
+  const at = (text: string) => scanTerminalLinks(text).map((h) => [h.path, h.line, h.endLine]);
+  assert.deepEqual(at('File "tools/run.py", line 12, in main'), [['tools/run.py', 12, undefined]]);
+  assert.deepEqual(at('src/a.rs (lines 3-9) and src/b.rs line 4'), [['src/a.rs', 3, 9], ['src/b.rs', 4, undefined]]);
+  assert.deepEqual(at('src/a.rs has 20 lines'), [['src/a.rs', undefined, undefined]]);
+});
+
+test('only what may be a path is returned as weak, and never without asking for it', () => {
+  const text = '/ Name.svelte, …/lib/Icon.svelte, app/[id]/page.tsx, /apps/cbo/src, .tool-versions, v1.2.3, 1/2, e.g. this';
+  assert.deepEqual(scanTerminalLinks(text).map((h) => h.path), ['Name.svelte']);
+  const weak = scanTerminalLinks(text, true, true).filter((h) => h.weak).map((h) => h.path);
+  assert.deepEqual(weak, ['…/lib/Icon.svelte', 'app/[id]/page.tsx', '/apps/cbo/src', '.tool-versions']);
+  assert.deepEqual(scanTerminalLinks('~/go/src/bitbucket.org/team/x/main.go and go.mod').map((h) => h.path), ['~/go/src/bitbucket.org/team/x/main.go', 'go.mod']);
 });

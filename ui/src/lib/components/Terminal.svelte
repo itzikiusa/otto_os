@@ -239,7 +239,8 @@
   import { bindLinkOwner, claimUrlPress, textLinkHandlers, type VerifiedTerminalLink } from './terminalLinkMouse';
   import { openExternal } from '../external';
   import { terminalLinksForRow, terminalLinkAt, type TerminalLink } from './terminalLinks';
-  import { activatePathLink, getCachedPathLink, hoverPathLink, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
+  import { createLinkProvider } from './terminalLinkProvider';
+  import { activatePathLink, getCachedPathLink, hoverPathLink, pathLinkTitle, resolvePathLinksBatch, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
   import { confirmer } from '../confirm.svelte';
   import { keyContext, registerFindOwner } from '../keys';
   import { parkFind, takeFind } from './termFindMemo';
@@ -1771,17 +1772,17 @@
     if (!line.isWrapped && !nextLine?.isWrapped && lineText.length < Math.max(16, (term?.cols ?? 80) - 4) && !/^[ \t]/.test(lineText) && !/^[ \t]/.test(nextText)) {
       const key = `${allowFiles ? 1 : 0}\0${lineText}`, cached = rowLinkCache.get(key);
       if (cached) return cached.map((h) => ({ ...h, range: { start: { x: h.startX, y: row }, end: { x: h.endX, y: row } } }));
-      const hits = terminalLinksForRow(buffer, row, allowFiles);
+      const hits = terminalLinksForRow(buffer, row, allowFiles, true);
       if (hits.every((h) => h.range.start.y === row && h.range.end.y === row)) rowLinkCache.set(key, hits.map((h) => ({ ...h, startX: h.range.start.x, endX: h.range.end.x })));
       return hits;
     }
-    return terminalLinksForRow(buffer, row, allowFiles);
+    return terminalLinksForRow(buffer, row, allowFiles, true);
   }
   function activateLink(event: MouseEvent, link: VerifiedTerminalLink): void {
     event.preventDefault();
     if (event.button !== 0) return;
     if (link.kind === 'url') { if (socketFactory) { void copyWithToast(link.text, 'the link'); return; } void openExternal(link.text); }
-    else if (!event.ctrlKey && localFileContext().allowed) void activatePathLink(link, localFileContext().target);
+    else if (!event.ctrlKey && localFileContext().allowed) void activatePathLink(link, localFileContext().target, { at: event });
   }
   function pasteTextWithGuard(
     pastedText: string,
@@ -1836,36 +1837,20 @@
     if (!hit) { cancelHoverProbe(); hoveredLink = null; term?.element?.removeAttribute('title'); return; }
     const { target } = localFileContext();
     hoveredLink = hit; cancelHoverProbe();
-    if (hit.resolvedPath) term?.element?.setAttribute('title', `${hit.resolvedPath}${hit.isDir ? ' (folder)' : ''} — right-click for more`);
+    if (hit.resolvedPath) term?.element?.setAttribute('title', pathLinkTitle(hit.resolvedPath, hit.isDir, hit.matches));
     else if (hit.path) {
       term?.element?.setAttribute('title', hit.path);
       hoverProbeTimer = setTimeout(() => { hoverProbeTimer = null; if (hoveredLink === hit && writes.backlog === 0) hoverPathLink(hit, target, (title) => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); }); }, 200);
     } else term?.element?.setAttribute('title', hit.text);
   }
 
-  function makeLinkProvider(engine: Terminal): LinkProvider {
-    const toXtermLink = (hit: VerifiedTerminalLink & { range: { start: { x: number; y: number }; end: { x: number; y: number } } }) => ({
-      text: hit.text, range: hit.range, decorations: { pointerCursor: true, underline: true },
-      ...textLinkHandlers(engine, hit),
-    });
-    return {
-      provideLinks(row, callback) {
-        const buffer = term?.buffer.active;
-        if (!buffer) return callback(undefined);
-        const context = localFileContext();
-        const hits = cachedLinksForRow(buffer, row, context.allowed);
-        // A negative first-pass lookup says nothing about other repository
-        // roots. Register recognized paths immediately. Only the hovered or
-        // clicked path needs a lookup, and the resolver verifies it before use.
-        callback(hits.length ? hits.map((hit) => {
-          const known = hit.path && getCachedPathLink(hit.path, context.target);
-          return toXtermLink(known && known.exists && known.path
-            ? { ...hit, resolvedPath: known.path, isDir: known.is_dir }
-            : hit);
-        }) : undefined);
-      },
-    };
-  }
+  const makeLinkProvider = (engine: Terminal): LinkProvider => createLinkProvider({
+    hits: (row) => (term ? cachedLinksForRow(term.buffer.active, row, localFileContext().allowed) : []),
+    known: (path) => getCachedPathLink(path, localFileContext().target),
+    verify: (paths) => resolvePathLinksBatch(paths, localFileContext().target),
+    busy: () => writes.backlog > 0,
+    handlers: (link) => textLinkHandlers(engine, link),
+  });
 
   // ── Engine lifecycle: build / bind / park / adopt ─────────────────────────
   // The ENGINE is the xterm (+ fit/search addons), its socket and that

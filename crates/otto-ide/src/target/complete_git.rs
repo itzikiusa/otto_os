@@ -158,6 +158,12 @@ fn load_or_query_git_ls_files(repo_root: &Path) -> Option<(PathBuf, Arc<Vec<Stri
     Some((canon_repo, arc_files))
 }
 
+/// Every tracked or new file of a repository, relative to its root, from the
+/// shared short-lived cache. Blocking; `None` when git has no answer.
+pub fn repo_files(repo_root: &Path) -> Option<Arc<Vec<String>>> {
+    load_or_query_git_ls_files(repo_root).map(|(_, files)| files)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_git_ls_files(
     repo_root: &Path,

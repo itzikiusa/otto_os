@@ -1324,8 +1324,7 @@ class WorkspaceStore {
 
   /**
    * End a session: the End button and "End session…" in a menu funnel here
-   * (an ×, ⌘W, Delete on a focused tab and the mobile bar only close the
-   * view, {@link closeTab}). The outcome is the same as Archive / Delete from its
+   * (an ×, ⌘W and Delete on a tab only close the view, {@link closeTab}). The outcome is the same as Archive / Delete from its
    * menu. The user picks
    * Archive (stop, history kept, resumable) or Delete (stop, history gone) in
    * a confirm dialog with a "remember my choice" checkbox (reset in Settings →
@@ -1511,9 +1510,8 @@ class WorkspaceStore {
   /** ⌘W / File ▸ Close Tab / the palette's "Close tab" / the mobile bar.
    *  Only while the Agents page is on screen: `activeSessionId` is the
    *  focused pane's session whatever module is showing, so ⌘W on Git / Vault
-   *  / Settings used to close a session the user wasn't looking at. Like the
-   *  tab's ×, it closes the view only: the session keeps running and ⌘⇧T
-   *  brings it back. Elsewhere
+   *  / Settings used to close a session the user wasn't looking at. Closes
+   *  the view only, like the tab's ×. Elsewhere
    *  it is a no-op (open dialogs already consume ⌘W via `modalKeyVerdict`;
    *  the side pane closes itself via `embeddedKeyTarget`). Returns whether a
    *  close was requested. */
