@@ -374,6 +374,36 @@ async fn a_conversation_that_is_gone_never_fails_the_run() {
     }
 }
 
+/// The blueprint goes on where the plan was made; when that conversation is
+/// lost, a new planner reads the plan.
+#[tokio::test]
+async fn a_blueprint_whose_planner_is_gone_is_told_the_plan() {
+    let mut executor = Sized::new(90_000, |t, _| {
+        if t.label.ends_with("· task-list") {
+            return build_review::plan(&["user.txt"]);
+        }
+        json!({"summary": "THEPLAN"})
+    });
+    executor.forgets = true;
+    let executor = Arc::new(executor);
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let steps = vec![
+        step("plan", StepKind::Plan),
+        step("tasks", StepKind::TaskList),
+    ];
+    let req = request(fs.path(), steps, json!({}));
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &run, RunStatus::Completed).await;
+    let calls = executor.of(AgentRole::Planner);
+    let threads: Vec<_> = calls.iter().map(|t| t.thread.as_deref()).collect();
+    assert_eq!(threads, [None, Some("worker-1"), None]);
+    let knows: Vec<_> = (calls.iter())
+        .map(|t| t.prompt.contains("THEPLAN"))
+        .collect();
+    assert_eq!(knows, [false, false, true]);
+    assert_eq!(end.tasks.len(), 1);
+}
+
 /// The lead answers in its earlier conversation when threads are reused. When
 /// that one is lost, a new one reads the question; nobody answers unread.
 #[tokio::test]

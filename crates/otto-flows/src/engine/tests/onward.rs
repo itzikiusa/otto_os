@@ -2,7 +2,7 @@
 //! are told.
 
 use super::*;
-use crate::engine::facts::SHEET;
+use crate::engine::facts::{FACTS_STEP, SHEET};
 
 /// A plan, its review and its blueprint; one fact when a turn asks for it.
 fn script(turn: &FlowTurn, _: usize) -> Value {
@@ -97,6 +97,79 @@ fn last<'a>(calls: &'a [FlowTurn], job: &str) -> &'a FlowTurn {
     (calls.iter().rev())
         .find(|t| t.label.ends_with(&job))
         .unwrap()
+}
+
+#[tokio::test]
+async fn the_blueprint_goes_on_in_the_planners_conversation_with_only_what_is_new() {
+    let mut steps = steps();
+    steps.insert(0, step(FACTS_STEP, StepKind::Scan));
+    // Questions, collector, plan; the plan review is stopped, and the sheet
+    // has one more fact when the run goes on.
+    let (end, calls) = ran_on(steps, json!({}), Some(4), |_, sheet| {
+        let facts = sheet["sections"][0]["answers"][0]["facts"]
+            .as_array_mut()
+            .unwrap();
+        let mut new = facts[0].clone();
+        new["fact"] = json!("NEWFACT nobody else writes it");
+        facts.push(new);
+    })
+    .await;
+    let (plan, blueprint) = (last(&calls, "planner-0"), last(&calls, "task-list"));
+    assert_eq!(blueprint.thread.as_deref(), Some("worker-3"));
+    let row = (end.agents.iter().rev()).find(|a| a.label.ends_with("· task-list"));
+    assert_eq!(row.unwrap().began, Some(AgentStart::Continued));
+    // The same first bytes, which a conversation that has them is not sent.
+    let (held, own) = blueprint.prompt.split_at(blueprint.shared_len);
+    assert_eq!(held, &plan.prompt[..plan.shared_len]);
+    assert!(held.contains("OLDFACT") && !held.contains("NEWFACT"));
+    for told in [
+        "Go on from your plan",
+        "THEREVIEW",
+        "NEWFACT",
+        "Where is it saved?",
+    ] {
+        assert!(own.contains(told), "{told}: {own}");
+    }
+    for known in ["THEPLAN", "OLDFACT", "You worked on this before"] {
+        assert!(!own.contains(known), "{known}: {own}");
+    }
+    assert_eq!(end.tasks.len(), 1);
+}
+
+#[tokio::test]
+async fn a_plan_of_several_planners_or_of_another_model_gets_a_fresh_blueprint() {
+    let two = json!({"extra_planners": [{"provider": "fake", "model": "second"}]});
+    let mut both = steps();
+    both[0].multi_model = true;
+    let (_, calls) = ran_on(both, two, None, |_, _| {}).await;
+    let blueprint = last(&calls, "task-list");
+    assert!(blueprint.thread.is_none());
+    assert!(blueprint.prompt.contains("THESYNTHESIS"));
+
+    let (_, calls) = ran_on(steps(), json!({}), Some(2), |snap, _| {
+        snap.run.config.roles.planner.model = Some("another".into());
+    })
+    .await;
+    let blueprint = last(&calls, "task-list");
+    assert!(blueprint.thread.is_none());
+    for told in ["THEPLAN", "THEREVIEW"] {
+        assert!(blueprint.prompt.contains(told), "{told}");
+    }
+}
+
+#[tokio::test]
+async fn a_blueprint_cut_off_in_the_planners_conversation_goes_on_there() {
+    let (end, calls) = ran_on(steps(), json!({}), Some(3), |_, _| {}).await;
+    let turns: Vec<_> = (calls.iter())
+        .filter(|t| t.label.ends_with("· task-list"))
+        .collect();
+    assert_eq!(turns.len(), 2);
+    for turn in &turns {
+        assert_eq!(turn.thread.as_deref(), Some("worker-1"));
+        assert!(!turn.prompt.contains("THEPLAN"), "{}", turn.prompt);
+    }
+    assert!(turns[1].prompt.contains("your turn was cut off"));
+    assert_eq!(end.tasks.len(), 1);
 }
 
 #[tokio::test]

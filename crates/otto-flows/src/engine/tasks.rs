@@ -144,8 +144,9 @@ impl Stage<'_> {
         }
         let mut previous = self.prior_summaries().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
-        previous.push_str(&super::discovery::inventory(&snap).await?);
-        previous.push_str(&super::plan_change::before_blueprint(&snap.run));
+        let mut since = super::discovery::inventory(&snap).await?;
+        since.push_str(&super::plan_change::before_blueprint(&snap.run));
+        previous.push_str(&since);
         let findings = snap
             .findings
             .iter()
@@ -270,6 +271,16 @@ impl Stage<'_> {
             "\nVerified findings: {}",
             clip(&json!(findings).to_string(), 10000)
         );
+        // Where the plan was made nothing of it is told again, only what came
+        // after it: its review, new facts and what was asked for since.
+        let mut onward = self.onward(&snap).await?;
+        if let Some(on) = &mut onward {
+            let later = self.summaries_but(on.said.as_ref()).await?;
+            on.prompt = format!(
+                "Go on from your plan, above in this conversation: what you read for it still counts, read again only what you are not sure of. What follows was said after it, and counts where it differs.\n{head}\n{later}{since}{found}{}",
+                on.prompt
+            );
+        }
         let base_prompt = format!("{head}\n{previous}{found}");
         let mut accepted = None;
         let mut planned = String::new();
@@ -297,7 +308,9 @@ impl Stage<'_> {
                     self.repair_prompt(draft, &why).await?
                 }
             };
-            let call = Call::new(AgentRole::Planner, call_key, &prompt).continue_thread(session);
+            let call = Call::new(AgentRole::Planner, call_key, &prompt)
+                .continue_thread(session)
+                .onward(onward.as_ref().filter(|_| rejected.is_none()));
             let Some(receipt) = self.call(call).await? else {
                 return Ok(None);
             };

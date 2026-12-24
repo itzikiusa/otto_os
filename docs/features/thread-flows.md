@@ -102,7 +102,7 @@ Understand with [Collect Facts](#collect-facts).
 | Stage | What happens |
 |---|---|
 | Understand | A plan, a measured baseline, a reproduction, a scope or an audit, depending on the preset. Scans read and run commands without changing your files. Feature, bug-fix and refactor flows also challenge the plan here. Refactor, port and performance flows then record what the code does now (see [Record and replay](#record-and-replay)). |
-| Blueprint | The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
+| Blueprint | The planner goes on in its own conversation. The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
 | Build | One task for each repository, with its tests. A repository is split only when the parts have nothing in common; a mockup is a task of its own. Tasks run in worktrees and are merged into your folder by the files each task owns. |
 | Verify | Every open check is verified with evidence. Failing checks go back to agents to fix, a few rounds at most, then to you. |
 | Review | Reviewers look at the change through the lenses that fit it, a second agent confirms each finding, and fixers fix the confirmed ones (notes stay for you). Then the checklist is verified again. |
@@ -999,6 +999,9 @@ again. A run saves them where the result stays the same:
   judges nothing. The others start as copies of that conversation. Only Claude
   Code does this: a copy on Codex cannot use the cache of the conversation it
   came from and costs more than a fresh start, and the other CLIs cannot copy.
+- The blueprint goes on in the conversation its plan was made in, and is sent
+  only what came after the plan. With several planners, or another model for
+  the blueprint, it starts fresh with the whole plan.
 - A conversation is compacted at 200,000 tokens, or 250,000 for a role that
   writes code. On a Claude model with a window of a million tokens it is
   600,000, or 400,000 for a role that writes code.

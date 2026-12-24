@@ -8,6 +8,7 @@ use otto_core::{Error, Id, Result, cancel_signal::CancelSignal, new_id};
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use super::onward::Onward;
 use super::reuse::{self, Origin};
 use super::waits::{self, Ended, Look, Sight};
 use super::{QuestionDraft, Receipt, Report, Stage, parse_report, permission};
@@ -18,6 +19,7 @@ use crate::token_opt::clip;
 use crate::types::*;
 use crate::watchdog;
 
+#[derive(Clone)]
 pub(super) struct Call<'a> {
     role: AgentRole,
     key: &'a str,
@@ -38,6 +40,9 @@ pub(super) struct Call<'a> {
     /// This turn takes up earlier work on its task: it goes on in that
     /// conversation, or gets this text when it starts without it.
     handoff: Option<&'a str>,
+    /// This turn goes on in that conversation, with that shorter prompt; its
+    /// own prompt counts when the conversation does not come up.
+    onward: Option<&'a Onward>,
     /// A read-only turn that may read through Otto's governed tools.
     otto_tools: bool,
 }
@@ -110,6 +115,7 @@ impl<'a> Call<'a> {
             thread: None,
             readers: 0,
             handoff: None,
+            onward: None,
             otto_tools: false,
         }
     }
@@ -148,6 +154,12 @@ impl<'a> Call<'a> {
     /// has to start without the earlier conversation what was done.
     pub(super) fn takes_up(mut self, handoff: &'a str) -> Self {
         self.handoff = Some(handoff);
+        self
+    }
+
+    /// Go on in the conversation `onward` names, when there is one.
+    pub(super) fn onward(mut self, onward: Option<&'a Onward>) -> Self {
+        self.onward = onward;
         self
     }
 
@@ -232,6 +244,9 @@ impl Stage<'_> {
         snap: &FlowRunSnapshot,
         prompt: &Prompt,
     ) -> Result<Origin> {
+        if let Some(onward) = job.onward {
+            return Ok(Origin::Thread(onward.thread.clone()));
+        }
         let assignment = self.assigned(job);
         if let (Some(_), Some(task)) = (job.handoff, job.task) {
             let cache = CacheLifetime::of_turn(job.write);
@@ -297,9 +312,21 @@ impl Stage<'_> {
                 None if transient > 0 => Origin::Anew,
                 None => otto_core::heap(|| self.origin(&job, &snap, &prompt)).await?,
             };
+            // In that conversation only what it does not hold is said.
+            let onward = (job.onward).filter(|on| {
+                thread.is_none() && matches!(&origin, Origin::Thread(id) if *id == on.thread)
+            });
+            if let Some(on) = onward {
+                let shorter = Call {
+                    prompt: &on.prompt,
+                    ..job.clone()
+                };
+                prompt = self.turn_prompt(&shorter, &snap, &on.facts, follow_up.as_ref(), false);
+            }
             if thread.is_none() {
                 prompt.push(match &origin {
                     _ if was_cut_off => CUT_OFF,
+                    _ if onward.is_some() => "",
                     Origin::Thread(_) => GOES_ON,
                     _ => job.handoff.unwrap_or_default(),
                 });
@@ -1094,7 +1121,7 @@ impl Stage<'_> {
     }
 
     /// Who takes `job`, with the effort its role gets when nobody chose one.
-    fn assigned(&self, job: &Call<'_>) -> FlowRoleAssignment {
+    pub(super) fn assigned(&self, job: &Call<'_>) -> FlowRoleAssignment {
         let mut assignment = job
             .assignment
             .clone()

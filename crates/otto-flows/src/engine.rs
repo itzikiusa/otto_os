@@ -23,6 +23,7 @@ mod gaps;
 mod governor;
 mod moonshot;
 mod old_errors;
+mod onward;
 pub(crate) mod outcome;
 mod pentest;
 mod permission;
@@ -1370,6 +1371,7 @@ impl Stage<'_> {
                 self.spec.title,
             )).await;
         }
+        self.keep_sheet().await?;
         // Refill a slot whenever any planner settles, even when the
         // first one is waiting for approval. Restore order on handoff.
         use futures_util::{StreamExt, stream};
@@ -1514,13 +1516,18 @@ impl Stage<'_> {
     /// first phase (usually the plan) anchors the rest, so it keeps at least
     /// a third of the budget; the others share what remains evenly.
     async fn prior_summaries(&self) -> Result<String> {
+        self.summaries_but(None).await
+    }
+
+    /// [`Self::prior_summaries`] without the one of step `known`.
+    async fn summaries_but(&self, known: Option<&Id>) -> Result<String> {
         const BUDGET: usize = 60_000;
         let snap = self.service.store.snapshot(&self.run.id).await?;
         let items: Vec<(&str, &str)> = snap
             .steps
             .iter()
             // The fact sheet goes to the roles that read it by itself.
-            .filter(|s| s.step_key != FACTS_STEP)
+            .filter(|s| s.step_key != FACTS_STEP && Some(&s.id) != known)
             .filter_map(|s| {
                 s.output_summary
                     .as_deref()
