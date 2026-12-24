@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use otto_agent_protocol::{
     AgentRuntime, OpenWork,
     runtime::Asked,
-    step_runner::{DaemonStepHost, ThreadStepRunner},
+    step_runner::{DaemonStepHost, RESUME_FAILED, ThreadStepRunner},
 };
 use otto_agent_run::step::{StepError, StepErrorClass, StepEvent, StepRunner, StepTurn};
 use otto_core::{
@@ -774,7 +774,11 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         if let Some(text) = limit {
             outcome.error = Some(StepError::new(StepErrorClass::UsageLimit, text));
         }
-        let error = outcome.error.filter(|_| native_question.is_none());
+        let mut error = outcome.error.filter(|_| native_question.is_none());
+        // Its conversation is gone: only a fresh start helps, not a retry in it.
+        if let Some(e) = error.as_mut().filter(|e| e.message == RESUME_FAILED) {
+            e.class = StepErrorClass::Spawn;
+        }
         Ok(AgentOutput {
             told: None,
             session_id: settled,

@@ -27,11 +27,16 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::runtime::RESUME_REFUSED;
 use crate::{AgentRuntime, Ended, SettledTurn, TurnOpts};
 
+/// The error of a step whose provider refused to go on in its conversation.
+pub const RESUME_FAILED: &str = "could not resume the conversation of the earlier step";
+
 fn step_turn_opts(turn: &StepTurn, cancel: &CancelSignal) -> TurnOpts {
     let mut opts = TurnOpts::new(cancel.clone());
     if turn.meta.get("source").and_then(Value::as_str) == Some("thread_flow") {
-        // Thread Flows look after what runs long themselves.
+        // Thread Flows look after what runs long themselves, and start a fresh
+        // agent with the whole request when a conversation is gone.
         opts.background_ask = None;
+        opts.exact_resume = true;
     }
     opts
 }
@@ -454,10 +459,7 @@ impl ThreadStepRunner {
         self.watched(id, ev, run).await.map_err(|e| {
             let m = e.to_string();
             if m.contains(RESUME_REFUSED) {
-                StepError::new(
-                    StepErrorClass::Provider,
-                    "could not resume the conversation of the earlier step",
-                )
+                StepError::new(StepErrorClass::Provider, RESUME_FAILED)
             } else {
                 StepError::new(StepErrorClass::Spawn, m)
             }

@@ -27,12 +27,20 @@ pub const AUTO_TURN_GRACE: Duration = Duration::from_secs(10);
 /// An engine thread's provider could not resume its conversation: the step
 /// fails rather than going on with an agent that remembers nothing.
 pub const RESUME_REFUSED: &str = "the agent could not resume its earlier conversation";
+tokio::task_local! {
+    /// [`TurnOpts::exact_resume`] of the prompt being sent.
+    static EXACT_RESUME: bool;
+}
 /// Only background work ran for this long: the agent is asked whether it still
 /// needs it, then again after twice the time, and so on. It decides.
 pub const BACKGROUND_ASK: Duration = Duration::from_secs(45 * 60);
 /// How that question ends. The turn it starts is not the step's answer.
 const BACKGROUND_QUESTION: &str =
     "If you need its result, end your turn and you are woken when it ends. If not, stop it now.";
+
+pub(super) fn exact_resume() -> bool {
+    EXACT_RESUME.try_with(|exact| *exact).unwrap_or(false)
+}
 
 /// The turn `item` started by asking [`BACKGROUND_QUESTION`].
 pub(super) fn background_question(item: &TurnItem) -> Option<&Id> {
@@ -73,6 +81,9 @@ pub struct TurnOpts {
     /// A pre-admitted machine place for the spawn this turn may need (a
     /// dormant or closed thread respawning); claimed by the spawn.
     pub permit: Option<String>,
+    /// The prompt is for an agent that remembers: refuse it, as for an engine
+    /// thread, when the provider lost the conversation.
+    pub exact_resume: bool,
 }
 
 impl TurnOpts {
@@ -83,6 +94,7 @@ impl TurnOpts {
             no_progress: None,
             background_ask: Some(BACKGROUND_ASK),
             permit: None,
+            exact_resume: false,
         }
     }
 }
@@ -350,7 +362,8 @@ impl AgentRuntime {
             }
             st.proj.next_turn_ordinal
         };
-        otto_core::heap(|| self.prompt_with(id, req)).await?;
+        let sent = otto_core::heap(|| self.prompt_with(id, req));
+        EXACT_RESUME.scope(opts.exact_resume, sent).await?;
         otto_core::heap(|| self.settle(id, since, opts, on, true)).await
     }
 

@@ -273,7 +273,7 @@ impl Stage<'_> {
             let origin = match &thread {
                 Some(id) => Origin::Thread(id.clone()),
                 // What it was to start from did not come up.
-                None if transient > 0 => Origin::Fresh,
+                None if transient > 0 => Origin::Anew,
                 None => self.origin(&job, &snap, &prompt).await?,
             };
             if thread.is_none() {
@@ -1181,7 +1181,7 @@ impl Stage<'_> {
                     agent.began = Some(from.began());
                     // A copy gets a thread of its own once it runs.
                     let copy = match from {
-                        Origin::Fresh => None,
+                        Origin::Fresh | Origin::Anew => None,
                         Origin::Thread(id) => {
                             agent.session_id = Some(id);
                             None

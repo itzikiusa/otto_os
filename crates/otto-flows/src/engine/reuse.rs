@@ -27,6 +27,9 @@ pub(super) enum Origin {
     Thread(Id),
     /// It starts as a copy of this thread.
     Copy(Id),
+    /// What it was to start from did not come up: no thread of the run is
+    /// taken again, or it would meet the same one.
+    Anew,
 }
 
 impl From<Option<Id>> for Origin {
@@ -38,7 +41,7 @@ impl From<Option<Id>> for Origin {
 impl Origin {
     pub(super) fn began(&self) -> AgentStart {
         match self {
-            Self::Fresh => AgentStart::Fresh,
+            Self::Fresh | Self::Anew => AgentStart::Fresh,
             Self::Thread(_) => AgentStart::Continued,
             Self::Copy(_) => AgentStart::Forked,
         }
@@ -54,7 +57,7 @@ impl Origin {
             history.iter().filter(theirs).collect::<Vec<_>>()
         };
         let ok = match &self {
-            Self::Fresh => true,
+            Self::Fresh | Self::Anew => true,
             Self::Thread(id) => {
                 (made_by(id).iter()).all(|a| may_share(a.role, role) && neutral(a) == neutral(who))
             }

@@ -10,6 +10,8 @@ struct Sized {
     peak: u64,
     /// A turn that starts as a copy does not come up.
     refuses: bool,
+    /// Nor does one that goes on in a thread.
+    forgets: bool,
     mine: &'static str,
 }
 
@@ -19,6 +21,7 @@ impl Sized {
             inner: MockFlowExecutor::new(script),
             peak,
             refuses: false,
+            forgets: false,
             mine: "work",
         }
     }
@@ -64,9 +67,10 @@ impl FlowAgentExecutor for Sized {
         cancel: CancelSignal,
     ) -> Result<AgentOutput> {
         let copy = turn.copy_of.is_some();
+        let went_on = turn.thread.is_some();
         let mut out = self.inner.execute(turn, progress, cancel).await?;
         out.usage.peak_context_tokens = Some(self.peak);
-        if copy && self.refuses {
+        if (copy && self.refuses) || (went_on && self.forgets) {
             out.error = Some("no such conversation".into());
             out.error_class = Some("spawn".into());
             out.session_id = None;
@@ -212,7 +216,15 @@ async fn a_copy_that_does_not_come_up_starts_fresh_with_the_whole_prompt() {
 
 /// One task whose review asks for a change once.
 async fn fixed(peak: u64) -> (Vec<FlowTurn>, FlowRunSnapshot) {
-    let executor = Arc::new(Sized::new(peak, |t, n| match t.role {
+    fixed_on(peak, json!({}), |_| {}).await
+}
+
+async fn fixed_on(
+    peak: u64,
+    patch: Value,
+    set: impl Fn(&mut Sized),
+) -> (Vec<FlowTurn>, FlowRunSnapshot) {
+    let mut executor = Sized::new(peak, |t, n| match t.role {
         AgentRole::Planner => build_review::plan(&["user.txt"]),
         AgentRole::Implementer | AgentRole::Fixer => {
             std::fs::write(t.cwd.join("user.txt"), format!("one\ntwo {n}\n")).unwrap();
@@ -222,11 +234,13 @@ async fn fixed(peak: u64) -> (Vec<FlowTurn>, FlowRunSnapshot) {
             json!({"summary": "name it", "approved": t.label.ends_with("-1")})
         }
         _ => json!({"summary": "done"}),
-    }));
+    });
+    set(&mut executor);
+    let executor = Arc::new(executor);
     let (svc, _, fs) = setup(executor.clone()).await;
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
-    let req = request(&repo, build_review::steps(), json!({}));
+    let req = request(&repo, build_review::steps(), patch);
     let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     let end = until(&svc, &run, RunStatus::Completed).await;
     let mut calls = executor.calls();
@@ -270,6 +284,32 @@ async fn a_conversation_that_grew_too_large_hands_over_what_it_did() {
         assert!(fix.prompt.contains(told), "{told}: {}", fix.prompt);
     }
     assert_eq!(end.tasks[0].status, TaskStatus::Done);
+}
+
+/// The provider lost the worker's conversation: the work goes on with a new
+/// worker who is told what the first one did.
+#[tokio::test]
+async fn a_conversation_that_is_gone_never_fails_the_run() {
+    for mode in ["new", "reuse"] {
+        let patch = json!({"session_mode": mode});
+        let (calls, end) = fixed_on(90_000, patch, |e| e.forgets = true).await;
+        let fixers: Vec<_> = (calls.iter())
+            .filter(|t| t.role == AgentRole::Fixer)
+            .collect();
+        assert_eq!(fixers.len(), 2, "{mode}");
+        assert_eq!(fixers[0].thread.as_deref(), Some("worker-3"));
+        assert!(fixers[1].thread.is_none(), "{mode}");
+        let prompt = &fixers[1].prompt;
+        for told in [
+            "What the worker before you did",
+            "I changed the greeting",
+            "name it",
+        ] {
+            assert!(prompt.contains(told), "{told}: {prompt}");
+        }
+        assert!(!prompt.contains("You worked on this before"));
+        assert_eq!(end.tasks[0].status, TaskStatus::Done);
+    }
 }
 
 #[tokio::test]
