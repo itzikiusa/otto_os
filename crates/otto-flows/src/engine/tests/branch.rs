@@ -99,6 +99,48 @@ async fn two_tasks_integrate_as_commits_on_the_runs_branch() {
     );
 }
 
+/// A repository can test how its commits are named: the worker, who reads its
+/// history, names the commit. Without that it is the task's title.
+#[tokio::test]
+async fn a_worker_names_its_commit_as_the_repository_does() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => json!({"checklist":[{"title":"Tests pass"}],"tasks":[
+            {"title":"A","description":"update A","owned_files":["a.txt"]},
+            {"title":"B","description":"update B","owned_files":["b.txt"]}
+        ]}),
+        AgentRole::Implementer => {
+            assert!(turn.prompt.contains(super::super::tasks::COMMIT_RULE));
+            if turn.prompt.contains("update A") {
+                std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
+                json!({"summary":"done","commit":" 📝 docs(a): say how\n\nA body nobody asked for"})
+            } else {
+                std::fs::write(turn.cwd.join("b.txt"), "worker change\n").unwrap();
+                json!({"summary":"done","commit":" "})
+            }
+        }
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let steps = vec![
+        step("list", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+    ];
+    let req = request(&repo, steps, json!({}));
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let range = format!(
+        "{}..{}",
+        done.run.base_sha.unwrap(),
+        done.run.branch.unwrap()
+    );
+    let log = sh(&repo, &["log", "--format=%B", &range]).await;
+    let mut lines: Vec<&str> = log.lines().filter(|l| !l.is_empty()).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["B", "📝 docs(a): say how"], "{log}");
+}
+
 #[tokio::test]
 async fn apply_refuses_a_dirty_or_conflicting_checkout_and_merges_a_clean_one() {
     let (svc, done, _fs, repo) = finished().await;

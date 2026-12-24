@@ -38,6 +38,8 @@ const OLD_ERRORS_RULE: &str = " When a check fails, run the one command that sho
 pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).
 pub(super) const MAX_CHECKS: usize = 200;
+/// How a worker names the commit Otto makes of its change.
+pub(crate) const COMMIT_RULE: &str = " Return commit: the subject line for the commit Otto makes of your change, written as this repository writes them. Look at git log --format=%s -20 and at a commit rule it has (commitlint, a hook, AGENTS.md): emoji, type, scope, case and length. One line, about the change itself, with no mention of an AI or of Otto.";
 /// The one form of a check's command that Otto takes.
 pub(crate) const ONE_COMMAND: &str = "one command whose exit code is the verdict, in the form `cd <folder> && env NAME=value program args` (cd and env only when it needs them; one with export, a pipe, ;, ||, a newline or a second && is refused)";
 /// How the blueprint asks for a mockup, and for a real screen.
@@ -1212,6 +1214,7 @@ impl Stage<'_> {
             );
         }
         prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
+        prompt.push_str(COMMIT_RULE);
         if !task.required_skills.is_empty() {
             prompt.push_str(OLD_ERRORS_RULE);
         }

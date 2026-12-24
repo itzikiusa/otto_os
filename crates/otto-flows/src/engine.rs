@@ -79,6 +79,8 @@ pub(crate) struct Report {
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) comparison: Vec<ComparisonMetric>,
     pub(crate) answer: Option<String>,
+    /// A worker's subject line for the commit of its change (`COMMIT_RULE`).
+    pub(crate) commit: Option<Value>,
     /// Blueprint fields (`task_list` steps).
     pub(crate) goal: Option<String>,
     #[serde(deserialize_with = "null_as_default")]
@@ -1980,7 +1982,15 @@ impl Stage<'_> {
     }
 
     /// The commit message of integration `key` on the run's branch.
+    /// The worker names it, as the repository's own commits are named; without
+    /// that it is the task's title.
     async fn integration_message(&self, key: &str) -> Result<String> {
+        if let Some(receipt) = self.kept(key).await? {
+            let named = receipt["report"]["commit"].as_str().unwrap_or_default();
+            if let Some(subject) = named.trim().lines().next() {
+                return Ok(clip(subject.trim_end(), 200).to_string());
+            }
+        }
         let task = key
             .strip_prefix("task-")
             .and_then(|rest| rest.rsplit_once('-'));
