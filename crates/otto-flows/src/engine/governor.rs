@@ -217,7 +217,8 @@ fn what_first(
         .filter(|t| t.status == TaskStatus::Pending)
         .map(|t| format!("{}. {}", t.seq, t.title))
         .collect();
-    if !open.is_empty() && plan_change::allowed(&s.run.config) {
+    // One task has no order.
+    if open.len() > 1 && plan_change::allowed(&s.run.config) {
         let reason = format!("{reason} and not every task was started");
         let mut change = repos::asked(reason, Vec::new());
         change.wants = vec![format!(

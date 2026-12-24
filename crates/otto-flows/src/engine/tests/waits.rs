@@ -35,7 +35,7 @@ fn says(decision: &str, reason: &str) -> Value {
 
 /// One task and check for each of `commands`, on a file of its own.
 fn plan(commands: &[&str]) -> Value {
-    let files = ["a.txt", "b.txt"];
+    let files = ["a.txt", "b.txt", "c.txt"];
     let tasks: Vec<_> = (0..commands.len())
         .map(|i| json!({"title": format!("Change {}", files[i]), "description": "do it", "owned_files": [files[i]], "checks": [i]}))
         .collect();
@@ -65,7 +65,7 @@ fn scripted(
         Turn::Reply(match turn.role {
             AgentRole::Planner => plan.clone(),
             AgentRole::Implementer | AgentRole::Fixer => {
-                for file in ["a.txt", "b.txt"] {
+                for file in ["a.txt", "b.txt", "c.txt"] {
                     if turn.prompt.contains(&format!("Change {file}")) {
                         std::fs::write(turn.cwd.join(file), "work\n").unwrap();
                     }
@@ -483,8 +483,8 @@ async fn a_command_a_worker_waits_for_is_stopped_and_the_worker_told() {
     assert_eq!(wait.answers[0].last_line, "ok pkg/b");
 }
 
-/// Near the end of the run's budget the lead is asked once what comes first;
-/// at it the run pauses, and Resume gives it as much again.
+/// Near the end of its budget the run says so once; at it the run pauses, and
+/// Resume gives it as much again.
 #[tokio::test]
 async fn near_its_budget_the_run_says_so_and_at_it_pauses_with_everything_saved() {
     let (exec, _) = scripted(plan(&["sleep 5", "true"]), |_, _| {
@@ -511,9 +511,10 @@ async fn near_its_budget_the_run_says_so_and_at_it_pauses_with_everything_saved(
         parked.run.error_message
     );
     assert_eq!(near(&exec.notes), 1);
-    if parked.tasks.iter().any(|t| t.status == TaskStatus::Pending) {
-        assert_eq!(parked.run.plan_changes[0].asked_by, ["Otto"]);
-    }
+    assert!(
+        parked.run.plan_changes.is_empty(),
+        "one task that has not started has no order"
+    );
     r.control(ControlAction::Resume).await;
     // The five seconds of the check fit into what one Resume gives, or a second.
     let mut end = settled(&r.svc, &r.id, &ENDS).await;
@@ -530,6 +531,29 @@ async fn near_its_budget_the_run_says_so_and_at_it_pauses_with_everything_saved(
         end.run.error_message
     );
     assert!(end.checks.iter().all(|c| c.status == CheckStatus::Passed));
+}
+
+#[tokio::test]
+async fn near_its_budget_the_lead_orders_the_tasks_that_have_not_started() {
+    let (exec, _) = scripted(plan(&["sleep 5", "true", "true"]), |_, _| {
+        Turn::Reply(says("wait", "fine"))
+    });
+    let r = run(
+        exec,
+        json!({"run_budget_secs": 5, "max_worktrees": 1, "max_parallel_agents": 1}),
+    )
+    .await;
+    let parked = settled(&r.svc, &r.id, &ENDS).await;
+    assert_eq!(parked.run.status, RunStatus::Paused);
+    if parked
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Pending)
+        .count()
+        > 1
+    {
+        assert_eq!(parked.run.plan_changes[0].asked_by, ["Otto"]);
+    }
 }
 
 /// Nobody set a budget: past the time its depth lets expect the run says so
