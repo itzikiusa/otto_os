@@ -103,6 +103,38 @@ test('the stage names the repo and shows the access before the first send; the s
   expect(body).toMatchObject({ provider: 'claude', cwd: '/Users/dev/otto', access_mode: 'approval-required' });
 });
 
+test('typed text follows a folder that settles by itself and stays with one a person leaves', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('otto_workspace', 'wsp_casino'));
+  await boot(page);
+  await page.evaluate(() => { location.hash = '#/threads/new'; });
+  const stage = page.getByTestId('new-thread-stage');
+  const input = stage.getByTestId('new-thread-input');
+  const folder = stage.getByTestId('new-thread-project');
+  await expect(folder).toHaveText('casino-platform', { timeout: 15_000 });
+  await input.fill('Rank exact matches first');
+
+  // The threads arrive, and the last one worked in a repository of this
+  // workspace: the stage opens on it. Nobody chose that.
+  await page.evaluate(() => {
+    const m = (window as unknown as { __mockRuntime: Hooks }).__mockRuntime;
+    m.seed({ id: 'rt_wallet', workspace_id: 'wsp_casino', title: 'Round amounts', provider: 'claude', cwd: '/Users/dev/casino/go-wallet' });
+    m.say('rt_wallet', ['Done.']);
+  });
+  await expect(folder).toHaveText('go-wallet');
+  await expect(input).toHaveValue('Rank exact matches first');
+
+  // A folder the person picks has its own text; the first one is kept.
+  const pick = async (name: RegExp): Promise<void> => {
+    await folder.click();
+    await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name }).click();
+  };
+  await pick(/^casino-platform/);
+  await expect(folder).toHaveText('casino-platform');
+  await expect(input).toHaveValue('');
+  await pick(/^go-wallet/);
+  await expect(input).toHaveValue('Rank exact matches first');
+});
+
 test('the toolbar ⋯ holds at most 9 entries and one terminal entry', async ({ page }) => {
   await boot(page, [{ id: 'rt_menu', title: 'Fix invoice rounding', provider: 'claude', last_active_at: '2026-11-12T10:09:00Z' }]);
   await page.evaluate(() => { location.hash = '#/threads/rt_menu'; });

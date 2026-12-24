@@ -15,6 +15,9 @@ export interface RuntimeStartComposerProps {
   pickerStart?: string;
   /** The unsent text survives a reload under this key. */
   draftKey: string;
+  /** What the person chose the text's place by. While it stays the same, a new
+   *  `draftKey` is the page settling, and what they typed goes along. */
+  draftChoice?: string;
   /** A narrow column (an embed): denser, chips shrink to icons. */
   compact?: boolean;
   /** Only agents that run a structured thread and are installed (embeds). */

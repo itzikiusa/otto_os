@@ -111,6 +111,8 @@
   const cwd = $derived(pickedCwd ?? fallback.path);
   const cleanCwd = $derived(cwd.trim().replace(/\/+$/, ''));
   const stageDraftKey = $derived(`threads-stage:${targetWs}:${cleanCwd}`);
+  // A folder nobody picked still moves while the page loads (last project, threads, repos).
+  const draftChoice = $derived(useScratch ? `scratch:${pickedCwd ?? ''}` : `${ws.currentId ?? ''}:${pickedCwd ?? ''}`);
   const onWorktree = $derived(worktree !== null && worktree.path.replace(/\/+$/, '') === cleanCwd);
   const repo = $derived(onWorktree ? worktree!.repo : threadRepos.repoFor(cleanCwd, targetWs));
   const branch = $derived(onWorktree ? worktree!.branch : repo ? (git.statusById[repo.id]?.branch ?? null) : null);
@@ -199,9 +201,9 @@
   async function suggestWorktree(): Promise<void> {
     const r = repo;
     if (!r) return;
-    const key = stageDraftKey;
+    const choice = draftChoice;
     const base = await worktreeBase(r);
-    if (stageDraftKey === key && repo?.id === r.id && !newWt) chooseNewWorktree(r, base);
+    if (draftChoice === choice && repo?.id === r.id && !newWt) chooseNewWorktree(r, base);
   }
 
   function chooseNewWorktree(r: Repo, base: string | null): void {
@@ -503,6 +505,7 @@
       cwd={cleanCwd}
       pickerStart={homePath}
       draftKey={stageDraftKey}
+      {draftChoice}
       rememberScope="threads:{targetWs}"
       error={cwdError}
       {accessMode}
@@ -519,6 +522,7 @@
         <NewThreadMetaRow
           {repo}
           {cleanCwd}
+          choice={draftChoice}
           {onWorktree}
           {folderName}
           {isHome}
