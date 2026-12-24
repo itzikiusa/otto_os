@@ -5548,7 +5548,8 @@ async fn active_swarm_members_keep_an_unattended_turn_open_until_killed() {
     rt.prompt(&s.id, "swarm-start").await.unwrap();
     host.wait(is_terminal).await;
     assert!(rt.turn_has_active_work(&s.id).await.unwrap());
-    let opts = TurnOpts::new(CancelSignal::new()).with_background_limit(None);
+    let mut opts = TurnOpts::new(CancelSignal::new());
+    opts.background_ask = None;
     assert!(tokio::time::timeout(
         Duration::from_millis(100),
         rt.await_settled(&s.id, 0, opts, |_| {})

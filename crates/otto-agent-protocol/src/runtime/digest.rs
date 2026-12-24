@@ -122,6 +122,10 @@ impl AgentRuntime {
             ended_at: st.proj.turns.values().filter_map(|t| t.completed_at).max(),
             ..TranscriptDigest::default()
         };
+        let asked: Vec<&Id> = items
+            .iter()
+            .filter_map(|i| unattended::background_question(i))
+            .collect();
         for i in &items {
             match &i.kind {
                 TurnItemKind::CommandExecution { .. }
@@ -136,7 +140,9 @@ impl AgentRuntime {
                 }
                 TurnItemKind::Error { failure } => d.errors.push(clip(&failure.message, 300)),
                 TurnItemKind::AssistantMessage { text, .. }
-                    if i.parent_item_id.is_none() && !text.trim().is_empty() =>
+                    if i.parent_item_id.is_none()
+                        && !text.trim().is_empty()
+                        && !i.turn_id.as_ref().is_some_and(|t| asked.contains(&t)) =>
                 {
                     d.last_answer_excerpt = clip(text.trim(), ANSWER_MAX);
                 }

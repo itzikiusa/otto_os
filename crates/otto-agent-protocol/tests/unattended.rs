@@ -18,7 +18,7 @@ use otto_agent_run::step::StepEvent;
 use otto_core::agent_runtime::{
     ApprovalDecision, Attention, AttentionKind, CreateRuntimeSessionReq, OpenPeerReq,
     ProviderTurnStatus, QuestionAnswer, RuntimeEvent, RuntimeEventBody, RuntimePromptReq,
-    RuntimeProvider, RuntimeRequestStatus, RuntimeSession,
+    RuntimeProvider, RuntimeRequestStatus, RuntimeSession, TurnItemKind,
 };
 use otto_core::cancel_signal::CancelSignal;
 use otto_core::domain::Workspace;
@@ -370,6 +370,73 @@ async fn background_work_and_the_agents_own_turn_belong_to_the_step() {
         );
         rig.rt.shutdown().await;
     }
+}
+
+/// Work left running in the background is the agent's to judge: it is asked
+/// again and again, ever less often; nothing is stopped, and what it says to
+/// that is not the step's answer. What it says once woken is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_is_asked_about_background_work_and_its_answer_stays() {
+    for (label, p) in [
+        ("claude", RuntimeProvider::Claude),
+        ("codex", RuntimeProvider::Codex),
+    ] {
+        let rig = Rig::new(true).await;
+        let id = rig.thread(p).await;
+        let mut o = opts();
+        o.background_ask = Some(Duration::from_millis(300));
+        let started = Instant::now();
+        let verbs = ["reply started", "background 2500", "reply the result is 7"];
+        let out = rig.rt.run_turn(&id, &script(&verbs), o, |_| {}).await;
+        let out = out.unwrap();
+        assert_eq!(out.ended, Ended::Settled, "{label}");
+        assert!(started.elapsed() >= Duration::from_millis(2500), "{label}");
+        assert!(
+            out.answer.contains("result is 7"),
+            "{label}: {}",
+            out.answer
+        );
+        assert!(!out.person_turn, "{label}: Otto asked, not a person");
+        let asked = questions(&rig);
+        assert_eq!(asked.len(), 3, "{label}: after 0.3, 0.6 and 1.2 s more");
+        assert!((asked[1] - asked[0]).num_milliseconds() >= 600, "{label}");
+        assert!((asked[2] - asked[1]).num_milliseconds() >= 1200, "{label}");
+
+        // Still running when the time a person set is up: the answer from
+        // before the questions.
+        let mut o = opts();
+        o.background_ask = Some(Duration::from_millis(300));
+        o.deadline = Some(Duration::from_millis(1800));
+        let verbs = ["reply the result is 8", "background 60000"];
+        let out = rig.rt.run_turn(&id, &script(&verbs), o, |_| {}).await;
+        let out = out.unwrap();
+        assert_eq!(out.ended, Ended::Deadline, "{label}");
+        assert!(questions(&rig).len() > 3, "{label}");
+        assert!(
+            out.answer.contains("result is 8"),
+            "{label}: {}",
+            out.answer
+        );
+        let kept = rig.rt.digest(&id).await.unwrap().last_answer_excerpt;
+        assert!(!kept.is_empty() && !kept.contains("still runs"), "{kept}");
+        rig.rt.shutdown().await;
+    }
+}
+
+/// When the agent was asked about its background work.
+fn questions(rig: &Rig) -> Vec<chrono::DateTime<Utc>> {
+    let mut asked: Vec<(Id, chrono::DateTime<Utc>)> = Vec::new();
+    for e in rig.host.events.lock().unwrap().iter() {
+        let RuntimeEventBody::TurnItemUpdated { turn_item } = &e.body else {
+            continue;
+        };
+        if let TurnItemKind::UserMessage { text, .. } = &turn_item.kind {
+            if text.contains("still runs since") && !asked.iter().any(|(i, _)| *i == turn_item.id) {
+                asked.push((turn_item.id.clone(), e.ts));
+            }
+        }
+    }
+    asked.into_iter().map(|(_, at)| at).collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1195,10 +1195,11 @@ and the old spawn's credentials are retired before the new spawn mints its
 own.
 
 **Stall watchdog.** A turn that emits nothing for **15 min** (`RuntimeConfig
-.stall_after`; 45 min while one of its tools is still running) is
-interrupted as stalled: `turn.terminal` `interrupted` with `reason:
-"stalled"` and a `system_notice`. Waiting on a person (a pending approval)
-or on background work never counts as a stall.
+.stall_after`) with no tool running is interrupted as stalled:
+`turn.terminal` `interrupted` with `reason: "stalled"` and a
+`system_notice`. Waiting on a person (a pending approval) or on background
+work never counts as a stall, and a running tool is never stopped: after
+45 min without output the thread says so once.
 
 **Fresh context in the same thread.** A person may send `fresh_context: true`
 on the prompt endpoint. This keeps the Otto session ID, owner, workspace, folder,

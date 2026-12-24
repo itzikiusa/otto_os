@@ -247,9 +247,7 @@ fn report(
         Ended::Settled => {}
         Ended::Cancelled => return Err("stopped".into()),
         Ended::ServerRestart => return Err("exited: Otto restarted during the run".into()),
-        Ended::Deadline | Ended::NoProgress | Ended::BackgroundLimit | Ended::LoopGuard => {
-            return Err("stuck".into())
-        }
+        Ended::Deadline | Ended::NoProgress | Ended::LoopGuard => return Err("stuck".into()),
     }
     if status != Some(otto_core::agent_runtime::ProviderTurnStatus::Completed) {
         return Err(format!(

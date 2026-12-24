@@ -1359,8 +1359,11 @@ nothing queued or announced for the queue (a sub-thread's answer is noted on
 its parent before the child looks idle), no pending request, no busy
 agent-opened sub-thread at any depth, and at most 10 s after background work
 ends for the agent's own follow-up turn. It is event-driven (every `emit`
-wakes it); deadline, no progress, the 45-minute background limit, cancel, the
-loop guard and a restart that cut the turn end it with their own reason.
+wakes it); deadline, no progress, cancel, the loop guard and a restart that cut
+the turn end it with their own reason. Background work alone never does: after
+45 minutes the agent is asked whether it still needs it (`BACKGROUND_ASK`),
+then again after twice the time, and so on. Otto stops none of it, and the
+reply to that question is not the turn's answer.
 Requests waiting on a person come out as `NeedsYou` / `Resumed` events
 (a sub-thread's question only once its opener's agent left it pending).
 

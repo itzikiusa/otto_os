@@ -28,13 +28,12 @@ use crate::runtime::RESUME_REFUSED;
 use crate::{AgentRuntime, Ended, SettledTurn, TurnOpts};
 
 fn step_turn_opts(turn: &StepTurn, cancel: &CancelSignal) -> TurnOpts {
-    let opts = TurnOpts::new(cancel.clone());
+    let mut opts = TurnOpts::new(cancel.clone());
     if turn.meta.get("source").and_then(Value::as_str) == Some("thread_flow") {
-        // Thread Flows enforce their own active-time budget in the monitor.
-        opts.with_background_limit(None)
-    } else {
-        opts
+        // Thread Flows look after what runs long themselves.
+        opts.background_ask = None;
     }
+    opts
 }
 
 /// What the runner needs from the daemon around a thread.
@@ -497,10 +496,6 @@ impl ThreadStepRunner {
                 },
             )),
             Ended::NoProgress => Some((StepErrorClass::Stalled, "no progress".into())),
-            Ended::BackgroundLimit => Some((
-                StepErrorClass::Stalled,
-                "background work was still running at the limit".into(),
-            )),
             Ended::LoopGuard => Some((
                 StepErrorClass::Stalled,
                 "the sub-thread reply loop guard held a reply — a person must send it".into(),

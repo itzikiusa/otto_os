@@ -71,8 +71,7 @@ pub use selection::check_effort;
 use silence::{has_running_tool, mark_stalled};
 pub use task_stop::{TaskStopAllResp, TaskStopEntry, TaskStopOutcome, TaskStopResp};
 pub use unattended::{
-    Asked, Ended, OpenWork, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_LIMIT,
-    RESUME_REFUSED,
+    Asked, Ended, OpenWork, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_ASK, RESUME_REFUSED,
 };
 
 use std::collections::HashMap;

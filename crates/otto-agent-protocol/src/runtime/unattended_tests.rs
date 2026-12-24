@@ -243,9 +243,9 @@ async fn a_held_reply_waits_for_an_announced_wake_and_the_auto_turn_grace() {
 }
 
 /// CR1-030: a sub-thread's background work pauses no-progress as the
-/// step's own does, and counts toward the background limit.
+/// step's own does, and the step's agent is asked about it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sub_threads_background_work_pauses_no_progress_and_meets_the_limit() {
+async fn a_sub_threads_background_work_pauses_no_progress_and_is_asked_about() {
     let dir = tempfile::tempdir().unwrap();
     let (rt, step, sub) = family(&dir).await;
     let b = rt.live(&sub).await.unwrap();
@@ -263,9 +263,20 @@ async fn a_sub_threads_background_work_pauses_no_progress_and_meets_the_limit() 
     o.no_progress = Some(Duration::from_millis(100));
     o.deadline = Some(Duration::from_millis(600));
     assert_eq!(settle(&rt, &step, o).await, Ended::Deadline);
+    // Nobody stops it: the wait goes on until the time a person set.
     let mut o = opts();
-    o.background_limit = Duration::from_millis(200);
-    assert_eq!(settle(&rt, &step, o).await, Ended::BackgroundLimit);
+    o.background_ask = Some(Duration::from_millis(200));
+    o.deadline = Some(Duration::from_millis(900));
+    let out = rt.await_settled(&step, 0, o, |_| {}).await.unwrap();
+    assert_eq!(out.ended, Ended::Deadline);
+    assert_eq!((out.turns, out.answer.as_str()), (2, ""), "asked twice");
+    let root = rt.live(&step).await.unwrap();
+    let said = serde_json::to_string(&root.lock().proj.items.values().collect::<Vec<_>>()).unwrap();
+    assert!(
+        said.contains("`npm run dev` still runs since 0 min."),
+        "{said}"
+    );
+    assert_eq!(b.lock().session.background_tasks.len(), 1, "not stopped");
     rt.shutdown().await;
 }
 

@@ -68,7 +68,7 @@ pub use http::drafts::validate_attachment_bytes;
 pub use runtime::{
     answer_secret_request, pending_secret_requests, settle_archived_entity_json, Adopted,
     AgentRuntime, Ended, OpenWork, RuntimeConfig, SettledTurn, TurnOpts, AUTO_TURN_GRACE,
-    BACKGROUND_LIMIT,
+    BACKGROUND_ASK,
 };
 
 /// The daemon surface the `/runtime-sessions` router runs against
