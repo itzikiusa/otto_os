@@ -11,6 +11,8 @@ from this file (`packaging/release-manifest.py notes`).
 
 - **Git actions are one click again.** The repositories have the top row. The row under it has the branch, the views and a button for each action: **Fetch**, **Pull** and **Push** with their counts, **New branch**, **Stash** and **Pop**. The arrow beside **Pull** has merge, rebase and fast-forward only. **More actions → Customize view** chooses which buttons stay.
 - **Local changes open on the graph.** Choose the first row of History, such as **3 uncommitted files**, to see the files, their diffs and the commit card beside the graph. **Open in Changes** shows them full width, and the **Changes** tab is still there.
+- **Working stays Working after Claude's `/resume`.** When you opened an earlier conversation inside a Claude session, Otto kept watching the first one, so the session read Idle while its agents worked. Otto now follows Claude to the conversation it is in, also for a Claude provider of your own.
+- **A quick commit shows at once.** A commit made in the first seconds after opening a repository could be missing from History until the next refresh.
 - **Tiles show one workspace.** **Tiles** in Agents hold the sessions of the current workspace, also when the list shows all of them. **Agents actions → Tiles from all workspaces** adds the others, and Otto remembers the choice.
 
 #### 0.8.6-rc.16

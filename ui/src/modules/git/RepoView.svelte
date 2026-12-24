@@ -23,7 +23,7 @@
   import { remoteHost } from './gitUiHelpers';
   import { removeRepo } from './repoMenu';
   import { recentOverview } from '../../lib/api/gitOverview';
-  import { prefetchFirstPage } from './graph/graphData.svelte';
+  import { dropFirstPage, prefetchFirstPage } from './graph/graphData.svelte';
   import { untrack } from 'svelte';
   import { latestOnly } from '../../lib/latest';
 
@@ -81,6 +81,7 @@
   let committed: string | null = null;
   function onCommitted(sha: string): void {
     committed = sha;
+    dropFirstPage(repo.id);
     onTab('graph');
   }
   function takeCommitted(): string | null {

@@ -50,11 +50,10 @@ export const FIRST_PAGE = 200;
 /** What one scroll to the end adds. */
 export const SCROLL_PAGE = 1000;
 
-/** A cold mount's first page, asked for while the repo's overview (which the
- *  graph waits on to mount) is still in flight: log and overview in parallel,
- *  not one after the other. Taken once, within 3 s; a failed read is dropped,
- *  one nobody took is aborted. `moved`: refs were bumped (a fetch, a commit)
- *  since it was asked for, so the graph re-checks its refs right after. */
+/** A cold mount's first page, asked for beside the repo's overview (which the
+ *  graph waits on to mount). Taken once, within 3 s; a failed read is dropped,
+ *  one nobody took is aborted. One read before the refs moved is not used: the
+ *  overview names the new tips, so no refs check would re-read the history. */
 const FIRST_PAGE_TTL_MS = 3000;
 const firstPages = new Map<string, { p: Promise<CommitInfo[]>; at: number; rev: number }>();
 export function prefetchFirstPage(repoId: string): void {
@@ -67,11 +66,13 @@ export function prefetchFirstPage(repoId: string): void {
   p.catch(drop);
   setTimeout(() => drop() && ctl.abort(), FIRST_PAGE_TTL_MS);
 }
-export function takeFirstPage(repoId: string): { page: Promise<CommitInfo[]>; moved: boolean } | null {
+export function takeFirstPage(repoId: string): Promise<CommitInfo[]> | null {
   const hit = firstPages.get(repoId);
   firstPages.delete(repoId);
-  return hit && Date.now() - hit.at < FIRST_PAGE_TTL_MS ? { page: hit.p, moved: hit.rev !== (git.refsRev[repoId] ?? 0) } : null;
+  return hit && Date.now() - hit.at < FIRST_PAGE_TTL_MS && hit.rev === (git.refsRev[repoId] ?? 0) ? hit.p : null;
 }
+/** A commit was just made here: a page read before it lacks it. */
+export const dropFirstPage = (repoId: string): void => void firstPages.delete(repoId);
 
 export interface GraphFetch {
   gen: number;
@@ -282,8 +283,7 @@ export function createGraphData(h: GraphDataHost) {
       // Only a sha is a valid target (the daemon 400s anything else).
       const to = until && /^[0-9a-f]{4,64}$/i.test(until) ? `&until=${until}` : '';
       const pre = skipCursor === 0 && !to && limit === FIRST_PAGE ? takeFirstPage(h.repoId) : null;
-      const page = await (pre?.page ?? api.get<CommitInfo[]>(`/repos/${encodeURIComponent(h.repoId)}/log?${scopeParam(h.repoId)}&limit=${limit}&skip=${skipCursor}${to}`));
-      if (pre?.moved) void sync.resyncRefs().catch(noteBackgroundRead);
+      const page = await (pre ?? api.get<CommitInfo[]>(`/repos/${encodeURIComponent(h.repoId)}/log?${scopeParam(h.repoId)}&limit=${limit}&skip=${skipCursor}${to}`));
       // Repo changed, or a reload moved the cursor (G-165): drop it.
       if (gen !== loadGen || at !== skipCursor) {
         pageMiss = 'superseded';

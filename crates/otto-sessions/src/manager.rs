@@ -6040,6 +6040,8 @@ mod background_archive;
 mod child_agents;
 #[path = "manager/child_usage.rs"]
 mod child_usage;
+#[path = "manager/claude_record.rs"]
+mod claude_record;
 #[path = "manager/cli_flags.rs"]
 mod cli_flags;
 #[path = "manager/codex_instructions.rs"]

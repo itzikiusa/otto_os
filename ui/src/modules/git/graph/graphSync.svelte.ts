@@ -209,5 +209,5 @@ export function createGraphSync(h: GraphSyncHost) {
     bgTimer = null;
   });
 
-  return { adoptRefsRev, flushResync, flushPendingRefs, pendingRefsFor, resyncRefs, backgroundReload };
+  return { adoptRefsRev, flushResync, flushPendingRefs, pendingRefsFor, backgroundReload };
 }

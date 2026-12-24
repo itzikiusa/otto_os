@@ -36,7 +36,7 @@ test('a failed prefetch is dropped: the next open asks again', async () => {
   await flush();
   mod.prefetchFirstPage('A');
   assert.equal(calls.length, 2);
-  assert.equal(mod.takeFirstPage('A').page, calls[1].d.promise);
+  assert.equal(mod.takeFirstPage('A'), calls[1].d.promise);
 });
 
 test('a page nobody took (switched away) is aborted and dropped, so a later open prefetches again', () => {
@@ -49,12 +49,15 @@ test('a page nobody took (switched away) is aborted and dropped, so a later open
   assert.equal(calls.length, 2);
 });
 
-test('a refs bump after the prefetch flags the page: the graph re-checks its refs after using it', () => {
-  const { mod, git } = load();
+test('a page read before the refs moved or a commit is not used: the graph reads its own', () => {
+  const { mod, git, calls } = load();
   mod.prefetchFirstPage('A');
-  assert.equal(mod.takeFirstPage('A').moved, false);
+  assert.equal(mod.takeFirstPage('A'), calls[0].d.promise);
+  assert.equal(mod.takeFirstPage('A'), null, 'taken once');
   mod.prefetchFirstPage('A');
   git.refsRev.A = 1;
-  assert.equal(mod.takeFirstPage('A').moved, true);
-  assert.equal(mod.takeFirstPage('A'), null, 'taken once');
+  assert.equal(mod.takeFirstPage('A'), null, 'the refs moved');
+  mod.prefetchFirstPage('A');
+  mod.dropFirstPage('A');
+  assert.equal(mod.takeFirstPage('A'), null, 'a commit was made');
 });

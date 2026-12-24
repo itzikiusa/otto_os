@@ -237,13 +237,17 @@
   const fetchItem = (): MenuItem => ({ label: 'Fetch', icon: 'fetch', disabled: remoteBusy || noRemote, title: noRemote ? NO_REMOTE : undefined, action: () => void doFetch() });
   const pullItem = (): MenuItem => ({ label: 'Pull', icon: 'gitPull', disabled: remoteBusy || localBusy || !!syncWhy, title: syncWhy, action: () => void doPull() });
   const pushItem = (): MenuItem => ({ label: status.upstream ? 'Push' : 'Publish', icon: 'gitPush', disabled: pushBusy || nothingToPush || !!syncWhy, title: pushTitle, action: () => void doPush() });
-  export function pullMenu(e: MouseEvent): void {
+  export async function pullMenu(e: MouseEvent): Promise<void> {
     if (noRemote) return;
-    ctxMenu.showAt(e.currentTarget as HTMLElement, pullModeItems());
+    const el = e.currentTarget as HTMLElement;
+    const owner = repoId;
+    await loadPullMode(owner);
+    if (el.isConnected && owner === repoId) ctxMenu.showAt(el, pullModeItems());
   }
-  // The caret marks the repo's default mode: read it with the repo.
+  // These menus mark the repo's default mode. The caret reads it when it opens;
+  // a ⋯ menu that has the modes needs it before.
   $effect(() => {
-    if (variant !== 'sync') void loadPullMode(repoId);
+    if (variant !== 'sync' && (!header || !pinnedActions.includes('pull'))) void loadPullMode(repoId);
   });
 
   // ⌘K: the open repo's verbs (gitCommands.ts); Git's chords run them too.
