@@ -22,7 +22,7 @@ const FACTS: Step = (
     crate::engine::FACTS_STEP,
     "Collect Facts",
     Scan,
-    "Look up what the code, its history, the production settings, database, logs and tickets say, with proof for each fact.",
+    "Look up what the code does not say: its history, the production settings, the database, logs and tickets, with proof for each fact.",
 );
 const PLAN_REVIEW: Step = (
     "plan_review",

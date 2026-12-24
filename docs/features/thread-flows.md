@@ -121,10 +121,16 @@ you to review the checklist. Edit, add or drop checks, then answer
 
 ### Collect Facts
 
-A plan is only as good as what it knows. Before anybody plans, the lead writes
-down what the plan depends on (at most 12 questions), and read-only collectors
-look the answers up: the files, Git history, logs and traces, the production
-settings, the database and the tickets.
+A plan is only as good as what it knows. The lead writes down what the plan
+depends on and nobody can read in the code, and read-only collectors look the
+answers up: Git history, logs and traces, the production settings, the database
+and the tickets.
+
+Planning does not wait for them. The plan starts at once, is told which
+questions are still open, and says what to do for either answer. Each answer
+goes on the fact sheet as soon as it is there, and the agents that start after
+it get it. Verify waits for the last one. A step that measures or scans waits
+for all facts, and so does the plan in a run of one agent at a time.
 
 - **Every fact has its proof**: a line of a file, a commit, or the query with
   its result. Otto opens each cited line and commit itself and drops a fact
@@ -137,9 +143,10 @@ settings, the database and the tickets.
 - **No access is no error.** A source the person cannot read is named as not
   available, and the run goes on. Only Claude gets these tools: with another
   provider's collector the enabled Claude does it, or the facts are missing.
-- The **fact sheet** goes to the scanners, the planner, the plan reviewer and
-  the skeptics. What the planner still does not know is looked up once more.
-  What stays unknown is an **open risk** in the plan and the summary; a default
+- The **fact sheet** goes to the agents that scan, plan, build, review and fix.
+  A long one is shortened in the prompt, and the complete one is a file beside
+  it. What the planner still does not know is looked up once more beside the
+  build; the plan is not changed for it. What stays unknown is an **open risk** in the plan and the summary; a default
   in the code never stands in for the production value.
 - When the sheet has the production settings, measurements run with them beside
   the code's defaults. The summary always says what the test setup cannot show:
