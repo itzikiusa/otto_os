@@ -167,3 +167,12 @@ async fn a_conversation_that_cannot_be_resumed_asks_for_a_fresh_start() {
     assert!(said.contains("could not resume the conversation"), "{said}");
     rig.runtime.shutdown().await;
 }
+
+/// A deleted thread: a fresh one started quietly would not know that it is new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_that_is_gone_asks_for_a_fresh_start() {
+    let rig = Rig::new().await;
+    rig.runtime.delete(&rig.thread).await.unwrap();
+    needs_a_fresh_start(&rig.turn(Some(&rig.thread), None).await);
+    rig.runtime.shutdown().await;
+}

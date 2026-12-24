@@ -103,11 +103,12 @@ fn context(agent: &ThreadFlowAgent) -> Option<u64> {
 }
 
 /// The last conversation about this task that `role` may go on in, when that
-/// is cheaper than a fresh one.
+/// is cheaper than a fresh one. It works in `cwd`: elsewhere it could not go on.
 pub(super) fn earlier(
     role: AgentRole,
     task: &Id,
     assignment: &FlowRoleAssignment,
+    cwd: Option<&Path>,
     history: &[ThreadFlowAgent],
     cache: CacheLifetime,
 ) -> Option<Id> {
@@ -116,6 +117,7 @@ pub(super) fn earlier(
     let idle = Utc::now() - last.finished_at?;
     // The row of a provider's default model names the model it turned out to be.
     let same = last.status == AgentStatus::Done
+        && last.worktree_path.as_deref().map(Path::new) == cwd
         && last.provider == assignment.provider.as_deref().unwrap_or("claude")
         && (assignment.model.is_none() || last.model == assignment.model);
     let busy = history
@@ -258,6 +260,7 @@ mod tests {
         .unwrap();
         row.session_id = Some("s".into());
         row.task_id = Some("t".into());
+        row.worktree_path = Some("/w".into());
         row.finished_at = Some(Utc::now());
         row.usage = Some(otto_core::agent_runtime::TurnTokenUsage {
             peak_context_tokens: Some(90_000),
@@ -268,7 +271,8 @@ mod tests {
 
     fn before(role: AgentRole, history: &[ThreadFlowAgent]) -> Option<Id> {
         let who = FlowRoleAssignment::default();
-        earlier(role, &"t".into(), &who, history, CacheLifetime::Long)
+        let cwd = Some(Path::new("/w"));
+        earlier(role, &"t".into(), &who, cwd, history, CacheLifetime::Long)
     }
 
     #[test]
@@ -339,6 +343,11 @@ mod tests {
             Some("s".into())
         );
         assert_eq!(at(&|a| a.task_id = Some("u".into())), None);
+        assert_eq!(
+            at(&|a| a.worktree_path = Some("/elsewhere".into())),
+            None,
+            "its folder is another one"
+        );
         let cold = Utc::now() - chrono::Duration::hours(2);
         assert_eq!(
             at(&|a| a.finished_at = Some(cold)),

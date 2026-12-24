@@ -609,8 +609,14 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         let (prompt, shared_len) = shared.for_conversation(holds.as_deref());
         let reuse = reuse.map(|session| session.id);
         let copied = copied.map(|session| session.id);
+        // Not a fresh one in its place: `t.prompt` was written for an agent
+        // that remembers. The engine starts one with all it has to know.
         if t.thread.is_some() && reuse.is_none() {
-            tracing::warn!(run_id = %t.run.id, "Thread Flow worker thread changed; starting a fresh one");
+            return Ok(AgentOutput {
+                error: Some("the thread of the earlier turn cannot go on with this one".into()),
+                error_class: Some(StepErrorClass::Spawn.as_str().into()),
+                ..AgentOutput::default()
+            });
         }
         // A fresh thread gets the request's attachments with its brief; a
         // reused or copied one already has them.

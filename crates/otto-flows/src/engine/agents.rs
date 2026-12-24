@@ -218,7 +218,7 @@ impl Stage<'_> {
         let assignment = self.assigned(job);
         if let (Some(_), Some(task)) = (job.handoff, job.task) {
             let cache = CacheLifetime::of_turn(job.write);
-            let earlier = reuse::earlier(job.role, task, &assignment, &snap.agents, cache);
+            let earlier = reuse::earlier(job.role, task, &assignment, job.cwd, &snap.agents, cache);
             return Ok(earlier.into());
         }
         let alone = job.write || job.cwd.is_some() || job.otto_tools || job.collects();
