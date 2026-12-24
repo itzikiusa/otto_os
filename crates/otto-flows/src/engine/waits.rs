@@ -215,7 +215,7 @@ impl Stage<'_> {
                 tokio::time::sleep(pace.tick).await;
                 let done = match look().await {
                     Some(sight) => {
-                        self.look_after(&mut held, sight, &owner, agent, &pace)
+                        otto_core::heap(|| self.look_after(&mut held, sight, &owner, agent, &pace))
                             .await
                     }
                     None => {
@@ -273,7 +273,7 @@ impl Stage<'_> {
         if held.as_ref().is_none_or(|h| h.key != sight.key) {
             *held = None;
             self.waited(owner).await;
-            *held = Some(self.look_from(&sight, owner, agent).await?);
+            *held = Some(otto_core::heap(|| self.look_from(&sight, owner, agent)).await?);
         }
         let Some(held) = held else { return Ok(None) };
         let quiet = match sight.kind {

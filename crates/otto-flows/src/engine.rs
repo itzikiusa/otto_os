@@ -685,8 +685,10 @@ pub(crate) async fn drive(
     let governor = governor::Governor::new(service, id, cancel);
     // The plan may first choose repositories, a turn the budgets hold for too.
     let steps = async {
-        match Box::pin(prepare(service, &initial, cancel)).await? {
-            Some(repo) => drive_steps(service, id, cancel, &initial, &repo).await,
+        match otto_core::heap(|| prepare(service, &initial, cancel)).await? {
+            Some(repo) => {
+                otto_core::heap(|| drive_steps(service, id, cancel, &initial, &repo)).await
+            }
             None => Ok(()),
         }
     };
@@ -730,8 +732,9 @@ async fn drive_steps(
     repo: &RepoCheckpoint,
 ) -> Result<()> {
     let mut recorder = record::Recorder::default();
-    let steps = steps_in_order(service, id, cancel, initial, repo, &mut recorder);
-    let result = Box::pin(steps).await;
+    let steps =
+        otto_core::heap(|| steps_in_order(service, id, cancel, initial, repo, &mut recorder));
+    let result = steps.await;
     // Nothing goes on recording for a run that stopped here.
     recorder.stop().await;
     result
@@ -783,7 +786,7 @@ async fn steps_in_order(
             cancel,
             deciding: otto_core::keyed_lock::KeyedLocks::new(),
         };
-        Box::pin(recorder.start_beside(&stage)).await?;
+        otto_core::heap(|| recorder.start_beside(&stage)).await?;
         if stage.spec.key == RECORD_STEP {
             // What it recorded beside the scan is this step's result.
             recorder.finished().await;
@@ -800,10 +803,10 @@ async fn steps_in_order(
             })
             .cloned()
             .collect::<Vec<_>>();
-        if !pending.is_empty() && !stage.answer_delegated(pending).await? {
+        if !pending.is_empty() && !otto_core::heap(|| stage.answer_delegated(pending)).await? {
             return Ok(());
         }
-        if !Box::pin(stage.plan_changes()).await? {
+        if !otto_core::heap(|| stage.plan_changes()).await? {
             return Ok(());
         }
         if stage.spec.kind == StepKind::TaskList {
@@ -813,7 +816,7 @@ async fn steps_in_order(
         let one_step = crate::presets::one_step_plan(&snap.run.config);
         let ran = match one_step {
             Some((plan, _)) if plan == index => Some(depth::ONE_STEP.to_string()),
-            _ => stage.run().await?,
+            _ => otto_core::heap(|| stage.run()).await?,
         };
         let Some(summary) = ran else {
             return Ok(());
@@ -944,7 +947,7 @@ async fn prepare(
     // A run that writes works on its own branch; a read-only one reads the
     // checkout as it is, uncommitted edits included.
     if !run.config.read_only && !roots.is_empty() {
-        return Box::pin(own_branches(service, run, &cwd, roots, None, cancel))
+        return otto_core::heap(|| own_branches(service, run, &cwd, roots, None, cancel))
             .await
             .map(Some);
     }
@@ -1221,25 +1224,25 @@ impl Stage<'_> {
     async fn run(&self) -> Result<Option<String>> {
         use StepKind::*;
         match self.spec.kind {
-            Scan if self.spec.key == FACTS_STEP => Box::pin(self.collect_facts()).await,
-            Scan if self.spec.key == RECORD_STEP => Box::pin(self.record()).await,
+            Scan if self.spec.key == FACTS_STEP => otto_core::heap(|| self.collect_facts()).await,
+            Scan if self.spec.key == RECORD_STEP => otto_core::heap(|| self.record()).await,
             Scan if self.spec.key == "perf_scan"
                 && (self.run.config.finding_target > 0 || self.run.config.discovery_passes > 1) =>
-                Box::pin(self.discover()).await,
-            Scan if self.spec.key == crate::security::PENTEST_STEP => Box::pin(self.pentest()).await,
+                otto_core::heap(|| self.discover()).await,
+            Scan if self.spec.key == crate::security::PENTEST_STEP => otto_core::heap(|| self.pentest()).await,
             Scan if self.spec.key == "security_scan" && self.run.config.security.is_some() => {
-                Box::pin(self.security_scan()).await
+                otto_core::heap(|| self.security_scan()).await
             }
-            Plan | Scan => self.plan_or_scan().await,
-            PlanReview => self.one(AgentRole::PlanReviewer, "review-plan",
-                "Review the plan or diagnosis against the actual repository. Give a corrected plan and evidence.").await,
-            // Boxed: their nested task futures are deep enough to overflow
-            // a test thread's stack inline.
-            TaskList => Box::pin(self.make_tasks()).await,
-            Implement => Box::pin(self.implement()).await,
-            TaskReview => Box::pin(self.review_tasks()).await,
-            Summary => self.one(AgentRole::Summarizer, "summary",
-                "Summarize the implemented changes, validations, risks, and pending items.").await,
+            Plan | Scan => otto_core::heap(|| self.plan_or_scan()).await,
+            PlanReview => otto_core::heap(|| self.one(AgentRole::PlanReviewer, "review-plan",
+                "Review the plan or diagnosis against the actual repository. Give a corrected plan and evidence.")).await,
+            // On the heap: their nested task futures are deep enough to
+            // overflow a thread's stack inline.
+            TaskList => otto_core::heap(|| self.make_tasks()).await,
+            Implement => otto_core::heap(|| self.implement()).await,
+            TaskReview => otto_core::heap(|| self.review_tasks()).await,
+            Summary => otto_core::heap(|| self.one(AgentRole::Summarizer, "summary",
+                "Summarize the implemented changes, validations, risks, and pending items.")).await,
             FullReview => {
                 let round = if let Some(prior) = self.kept("full-review-round").await? {
                     serde_json::from_value(prior)?
@@ -1250,7 +1253,7 @@ impl Stage<'_> {
                     round
                 };
                 let snap = self.service.store.snapshot(&self.run.id).await?;
-                if !self.review_round(round, self.need_gate(&snap)).await? {
+                if !otto_core::heap(|| self.review_round(round, self.need_gate(&snap))).await? {
                     return Ok(None);
                 }
                 let has_skeptic_step = self.run.config.steps.iter().skip(self.step.step_order + 1)
@@ -1264,18 +1267,18 @@ impl Stage<'_> {
             VerifyFindings => {
                 let round = self.service.store.run(&self.run.id).await?.current_iteration.max(1);
                 if self.run.config.security.is_some() {
-                    return Box::pin(self.security_triage(round)).await;
+                    return otto_core::heap(|| self.security_triage(round)).await;
                 }
                 Ok(self.verify(round, &format!("verify-{round}")).await?.then(|| format!("Review round {round} verified.")))
             }
-            FixLoop => Box::pin(self.fix_loop()).await,
+            FixLoop => otto_core::heap(|| self.fix_loop()).await,
             FinalSummary => {
-                if !Box::pin(self.checklist_settled()).await? {
+                if !otto_core::heap(|| self.checklist_settled()).await? {
                     return Ok(None);
                 }
-                self.final_summary().await
+                otto_core::heap(|| self.final_summary()).await
             }
-            VerifyGate => Box::pin(self.verify_gate()).await,
+            VerifyGate => otto_core::heap(|| self.verify_gate()).await,
         }
     }
 
@@ -1289,7 +1292,7 @@ impl Stage<'_> {
             .checks
             .is_empty()
         {
-            return Box::pin(self.verify_checks(false)).await;
+            return otto_core::heap(|| self.verify_checks(false)).await;
         }
         match self.gate("gate").await? {
             review::GateOutcome::Passed => Ok(Some("Build/test gate passed.".into())),

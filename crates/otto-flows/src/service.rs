@@ -831,7 +831,8 @@ impl FlowsService {
 
     async fn supervise(self: Arc<Self>, id: Id, mut signal: CancelSignal) {
         loop {
-            let driven = std::panic::AssertUnwindSafe(crate::engine::drive(&self, &id, &signal))
+            let drive = otto_core::heap(|| crate::engine::drive(&self, &id, &signal));
+            let driven = std::panic::AssertUnwindSafe(drive)
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err(Error::Internal("Thread Flow worker panicked".into())));

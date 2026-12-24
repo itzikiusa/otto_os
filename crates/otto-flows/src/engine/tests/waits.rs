@@ -145,6 +145,30 @@ fn check<'a>(snap: &'a FlowRunSnapshot, title: &str) -> &'a ThreadFlowCheck {
     snap.checks.iter().find(|c| c.title == title).unwrap()
 }
 
+/// The deepest path of a run: a task's own check, run by Otto and looked
+/// after while it runs, saved from the bottom of it. A stack overflow aborts
+/// the whole daemon, so this gets less than tokio's default worker stack of
+/// 2 MiB, which it once filled: unoptimized frames grow with every feature.
+#[test]
+fn a_watched_task_check_fits_a_small_worker_stack() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(1536 * 1024)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (exec, _) = scripted(plan(&["sleep 1", "sleep 1"]), |_, _| {
+                Turn::Reply(says("wait", "It works"))
+            });
+            let end = run(exec, json!({})).await.end().await;
+            assert!(!end.run.waits.is_empty(), "Otto looked after them");
+            for title in ["Check 0", "Check 1"] {
+                assert_eq!(check(&end, title).status, CheckStatus::Passed);
+            }
+        });
+}
+
 #[tokio::test]
 async fn a_hanging_check_is_asked_about_and_stopped_while_other_tasks_go_on() {
     // The lead answers only once the other task is done.

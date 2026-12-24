@@ -265,7 +265,7 @@ impl Stage<'_> {
                 .cloned()
                 .collect();
             if !delegated.is_empty() {
-                self.answer_delegated(delegated).await?;
+                otto_core::heap(|| self.answer_delegated(delegated)).await?;
                 continue;
             }
             let mut prompt =
@@ -274,7 +274,7 @@ impl Stage<'_> {
                 Some(id) => Origin::Thread(id.clone()),
                 // What it was to start from did not come up.
                 None if transient > 0 => Origin::Anew,
-                None => self.origin(&job, &snap, &prompt).await?,
+                None => otto_core::heap(|| self.origin(&job, &snap, &prompt)).await?,
             };
             if thread.is_none() {
                 prompt.push(match &origin {
@@ -282,7 +282,9 @@ impl Stage<'_> {
                     _ => job.handoff.unwrap_or_default(),
                 });
             }
-            let Some(mut output) = self.execute(&job, prompt, snap, origin).await? else {
+            let Some(mut output) =
+                otto_core::heap(|| self.execute(&job, prompt, snap, origin)).await?
+            else {
                 return Ok(None);
             };
             prior_commands.append(&mut output.commands);
@@ -1281,7 +1283,7 @@ impl Stage<'_> {
             git_dirs,
         };
         let initial_wait = lease.as_ref().map_or(0, |l| l.wait_secs);
-        let result = self.monitor(turn, &agent, initial_wait).await;
+        let result = otto_core::heap(|| self.monitor(turn, &agent, initial_wait)).await;
         // Ends the engine's own lease (it has no expiry) and any lease the
         // worker acquired through the HTTP route.
         self.service.lock.remove_agent(&agent.id);

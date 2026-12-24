@@ -1008,7 +1008,7 @@ impl Stage<'_> {
         if reviewed {
             self.all_settled().await?;
         }
-        if !bets.is_empty() && !Box::pin(self.run_bets(bets)).await? {
+        if !bets.is_empty() && !otto_core::heap(|| self.run_bets(bets)).await? {
             return Ok(None);
         }
         Ok(Some("Implementation tasks settled.".into()))
@@ -1111,9 +1111,9 @@ impl Stage<'_> {
         let concurrent = self.linked_parallel_agents().await.min(worktrees.max(1));
         let pending = tasks.into_iter().map(|task| async move {
             if review || (reviewed && under_review(&task)) {
-                return Box::pin(self.review_task(&task.id)).await;
+                return otto_core::heap(|| self.review_task(&task.id)).await;
             }
-            if !Box::pin(self.run_task(&task.id, false, reviewed)).await? {
+            if !otto_core::heap(|| self.run_task(&task.id, false, reviewed)).await? {
                 return Ok(false);
             }
             if !reviewed {
@@ -1124,7 +1124,7 @@ impl Stage<'_> {
             if row.is_none_or(|t| t.status != TaskStatus::ReadyForReview) {
                 return Ok(true);
             }
-            Box::pin(self.review_task(&task.id)).await
+            otto_core::heap(|| self.review_task(&task.id)).await
         });
         super::scheduling::run(pending, concurrent).await
     }
@@ -1215,7 +1215,7 @@ impl Stage<'_> {
         if fix {
             work = work.takes_up(&handoff);
         }
-        let built = self.call(work).await;
+        let built = otto_core::heap(|| self.call(work)).await;
         if !matches!(built, Ok(Some(_)))
             && let (Some(worker), Some(base)) = (worker.as_deref(), baseline.as_deref())
         {
@@ -1344,15 +1344,17 @@ impl Stage<'_> {
         let review_later = if !own_checks {
             review_later
         } else {
-            let verified = self.task_checks(
-                &task,
-                &key,
-                role,
-                worktree.as_deref(),
-                baseline.as_deref(),
-                receipt.session.clone(),
-            );
-            match Box::pin(verified).await? {
+            let verified = otto_core::heap(|| {
+                self.task_checks(
+                    &task,
+                    &key,
+                    role,
+                    worktree.as_deref(),
+                    baseline.as_deref(),
+                    receipt.session.clone(),
+                )
+            });
+            match verified.await? {
                 None => return Ok(false),
                 Some(passed) => review_later && passed,
             }
@@ -1372,7 +1374,7 @@ impl Stage<'_> {
                     );
                     self.edit_task(id, |row| row.review_notes = Some(note))
                         .await?;
-                    return Box::pin(self.run_task(id, fix, review_later)).await;
+                    return otto_core::heap(|| self.run_task(id, fix, review_later)).await;
                 }
             }
         }
@@ -1638,7 +1640,7 @@ impl Stage<'_> {
                 id
             }
         };
-        let Some(snap) = Box::pin(self.when_runnable_for(Some(&task.id))).await? else {
+        let Some(snap) = otto_core::heap(|| self.when_runnable_for(Some(&task.id))).await? else {
             return Ok(None);
         };
         self.edit_task(&task.id, |row| {

@@ -806,9 +806,10 @@ impl Stage<'_> {
                 }
             };
             if more || (serious && finished < iterations) || (!serious && iterations > 0) {
-                let Some(next) =
-                    Box::pin(self.fix_round(round, unverified, need_gate, checked, serious))
-                        .await?
+                let Some(next) = otto_core::heap(|| {
+                    self.fix_round(round, unverified, need_gate, checked, serious)
+                })
+                .await?
                 else {
                     return Ok(None);
                 };
@@ -830,7 +831,7 @@ impl Stage<'_> {
                     "no confirmed blocker or major findings"
                 };
             }
-            match Box::pin(self.leftovers(round, unverified)).await? {
+            match otto_core::heap(|| self.leftovers(round, unverified)).await? {
                 None => return Ok(None),
                 Some(true) => more = true,
                 Some(false) => {
@@ -842,8 +843,10 @@ impl Stage<'_> {
         // again, reviewing each fix it needs on its own.
         if checked
             && (round > start || minor_fixed)
-            && !Box::pin(self.recheck("closing-verify", |c| c.kind != CheckKind::Human, true))
-                .await?
+            && !otto_core::heap(|| {
+                self.recheck("closing-verify", |c| c.kind != CheckKind::Human, true)
+            })
+            .await?
         {
             return Ok(None);
         }
@@ -879,7 +882,9 @@ impl Stage<'_> {
             .into_iter()
             .filter(|t| tasks.contains(&t.id))
             .collect();
-        if !Box::pin(self.fix_batch(tasks, false)).await? || !self.record_fixed(round).await? {
+        if !otto_core::heap(|| self.fix_batch(tasks, false)).await?
+            || !self.record_fixed(round).await?
+        {
             return Ok(None);
         }
         // The lead decides what a fixer asked for before the next review.
@@ -891,17 +896,14 @@ impl Stage<'_> {
             return Ok(Some(Some(round)));
         }
         let next = round + 1;
+        let (recheck, verify) = (format!("recheck-{next}"), format!("verify-{next}"));
         // A fix that breaks a command check goes to the verify fix path
         // before the delta review sees it.
         if (checked
-            && !Box::pin(self.recheck(
-                &format!("recheck-{next}"),
-                |c| c.kind == CheckKind::Command,
-                false,
-            ))
-            .await?)
-            || !Box::pin(self.review_round(next, need_gate)).await?
-            || !Box::pin(self.verify(next, &format!("verify-{next}"))).await?
+            && !otto_core::heap(|| self.recheck(&recheck, |c| c.kind == CheckKind::Command, false))
+                .await?)
+            || !otto_core::heap(|| self.review_round(next, need_gate)).await?
+            || !otto_core::heap(|| self.verify(next, &verify)).await?
         {
             return Ok(None);
         }
@@ -938,7 +940,9 @@ impl Stage<'_> {
                 })
                 .await?;
         }
-        Ok(Box::pin(self.verify_checks(review)).await?.is_some())
+        Ok(otto_core::heap(|| self.verify_checks(review))
+            .await?
+            .is_some())
     }
 
     /// Ask the person about each blocker or major finding still standing
@@ -1020,7 +1024,7 @@ impl Stage<'_> {
         if asked.is_empty() {
             return Ok(Some(false));
         }
-        let Some(snap) = Box::pin(self.when_runnable()).await? else {
+        let Some(snap) = otto_core::heap(|| self.when_runnable()).await? else {
             return Ok(None);
         };
         let mut accepted_by: std::collections::HashMap<Id, Option<Id>> = Default::default();
@@ -1164,8 +1168,8 @@ impl Stage<'_> {
     /// before the next starts.
     pub(super) async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>, review: bool) -> Result<bool> {
         for task in tasks {
-            if !Box::pin(self.run_task(&task.id, true, review)).await?
-                || (review && !Box::pin(self.review_task(&task.id)).await?)
+            if !otto_core::heap(|| self.run_task(&task.id, true, review)).await?
+                || (review && !otto_core::heap(|| self.review_task(&task.id)).await?)
             {
                 return Ok(false);
             }

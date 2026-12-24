@@ -237,12 +237,7 @@ fn main() -> ExitCode {
                 .map(|n| n.get().clamp(4, 6))
                 .unwrap_or(4)
         });
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .max_blocking_threads(64)
-        .enable_all()
-        .build()
-    {
+    let runtime = match build_runtime(workers) {
         Ok(rt) => rt,
         Err(e) => {
             tracing::error!("tokio runtime: {e}");
@@ -261,6 +256,21 @@ fn main() -> ExitCode {
     // during one would hang past "ottod stopped" until launchd's SIGKILL.
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_CAP);
     code
+}
+
+/// Stack of each runtime thread. Tokio's default is 2 MiB, and the shipped
+/// build compiles most crates at `opt-level = 0`, whose async frames are
+/// large: a Thread Flow running a task's check was 100 calls and 2.1 MB deep,
+/// and an overflow aborts the daemon. Only touched pages take memory.
+const THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+fn build_runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(64)
+        .thread_stack_size(THREAD_STACK_BYTES)
+        .enable_all()
+        .build()
 }
 
 /// Daily `ottod.log.*` files kept (≈ a month).
@@ -1580,6 +1590,22 @@ mod shutdown_budget_tests {
         let (tx, rx) = watch::channel(None);
         drop(tx);
         assert_eq!(unless_stopped("t", &rx, async { 1 }).await, Some(1));
+    }
+
+    /// More than tokio's 2 MiB default, whose overflow aborted the daemon.
+    #[test]
+    fn a_runtime_thread_has_room_for_deep_calls() {
+        #[inline(never)]
+        fn deep(kib: usize) -> u8 {
+            let frame = std::hint::black_box([1u8; 1024]);
+            match kib {
+                0 => frame[0],
+                _ => std::hint::black_box(deep(kib - 1)).max(frame[1023]),
+            }
+        }
+        let runtime = build_runtime(1).unwrap();
+        let ran = runtime.block_on(async { tokio::spawn(async { deep(4 * 1024) }).await });
+        assert_eq!(ran.unwrap(), 1);
     }
 
     #[test]

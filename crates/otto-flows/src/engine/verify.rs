@@ -119,7 +119,8 @@ impl Stage<'_> {
                     .is_some()
                 {
                     round = self.next_round(round).await?;
-                } else if !Box::pin(self.verify_integrated(round, pending, &snap)).await? {
+                } else if !otto_core::heap(|| self.verify_integrated(round, pending, &snap)).await?
+                {
                     return Ok(None);
                 }
                 continue;
@@ -147,7 +148,7 @@ impl Stage<'_> {
                 }
             }
             if !stuck.is_empty() {
-                if !Box::pin(self.triage(round, stuck)).await? {
+                if !otto_core::heap(|| self.triage(round, stuck)).await? {
                     return Ok(None);
                 }
                 continue;
@@ -156,10 +157,10 @@ impl Stage<'_> {
                 // Other failures are fixed first; the target explores on its own.
                 let is_target = |c: &ThreadFlowCheck| explore.as_ref() == Some(&c.id);
                 let done = if fixable.len() == 1 && is_target(&fixable[0]) {
-                    Box::pin(self.explore(round, fixable.remove(0))).await?
+                    otto_core::heap(|| self.explore(round, fixable.remove(0))).await?
                 } else {
                     fixable.retain(|c| !is_target(c));
-                    Box::pin(self.fix_checks(round, fixable, review)).await?
+                    otto_core::heap(|| self.fix_checks(round, fixable, review)).await?
                 };
                 if !done {
                     return Ok(None);
@@ -175,7 +176,7 @@ impl Stage<'_> {
                 .iter()
                 .any(|c| c.status == CheckStatus::NeedsDecision)
             {
-                if !Box::pin(self.wait_for_decisions(&snap)).await? {
+                if !otto_core::heap(|| self.wait_for_decisions(&snap)).await? {
                     return Ok(None);
                 }
                 continue;
@@ -396,8 +397,10 @@ impl Stage<'_> {
         // verifier agent.
         let baseline = scope.round > 0 && !scope.revert && !untouched;
         let tree = stamp.as_deref();
-        let otto = self.otto_checks(&mut pending, &mut verdicts, &folder, tree, baseline, scope);
-        if !Box::pin(otto).await? {
+        let otto = otto_core::heap(|| {
+            self.otto_checks(&mut pending, &mut verdicts, &folder, tree, baseline, scope)
+        });
+        if !otto.await? {
             return Ok(false);
         }
         for (chunk, (shared, batch)) in batches(&pending, checkout.is_some()).iter().enumerate() {
@@ -671,7 +674,7 @@ impl Stage<'_> {
         }
         // Two checks may share a command: the later request counts for both.
         jobs.sort_by_key(|job| std::cmp::Reverse(job.since));
-        let ran = match self.run_commands(folder, stamp, jobs).await? {
+        let ran = match otto_core::heap(|| self.run_commands(folder, stamp, jobs)).await? {
             Pass::Off => return Ok(true),
             Pass::Stopped => return Ok(false),
             Pass::Ran(ran) => ran,
@@ -699,7 +702,7 @@ impl Stage<'_> {
                 let before = match base.get(&r.command) {
                     Some(before) => before,
                     None => {
-                        let before = Box::pin(self.on_base(&r.command, heavy(c))).await?;
+                        let before = otto_core::heap(|| self.on_base(&r.command, heavy(c))).await?;
                         base.entry(r.command.clone()).or_insert(before)
                     }
                 };
@@ -731,7 +734,8 @@ impl Stage<'_> {
                 && !r.timed_out
                 && r.lines.as_ref().is_some_and(|l| !l.is_empty())
             {
-                let before = Box::pin(self.on_tree(base, &on_base, &r.command, heavy(c))).await?;
+                let before =
+                    otto_core::heap(|| self.on_tree(base, &on_base, &r.command, heavy(c))).await?;
                 let mut errors = before.as_ref().and_then(|b| compare(r, b));
                 if let (Some(b), Some(true)) =
                     (&before, errors.as_ref().map(|e| e.elsewhere(owned)))
@@ -856,7 +860,9 @@ impl Stage<'_> {
                             },
                         };
                         let snap = self.service.store.snapshot(&self.run.id).await?;
-                        if !Box::pin(self.verify_round(&scope, sent.clone(), &snap)).await? {
+                        if !otto_core::heap(|| self.verify_round(&scope, sent.clone(), &snap))
+                            .await?
+                        {
                             return Ok(None);
                         }
                     }
@@ -876,9 +882,11 @@ impl Stage<'_> {
                     Some(base) => Some(self.stamp_with(rel, base.to_string()).await?),
                     None => None,
                 };
-                return Ok(Box::pin(self.revert_checks(&tag, &sent, base.as_deref()))
-                    .await?
-                    .then_some(true));
+                return Ok(
+                    otto_core::heap(|| self.revert_checks(&tag, &sent, base.as_deref()))
+                        .await?
+                        .then_some(true),
+                );
             }
             if n == MAX_TASK_FIXES {
                 break;
@@ -963,7 +971,7 @@ impl Stage<'_> {
             revert: true,
             base: None,
         };
-        Box::pin(self.verify_round(&scope, flagged, &snap)).await
+        otto_core::heap(|| self.verify_round(&scope, flagged, &snap)).await
     }
 
     /// Measure `check` with the verifier in `checkout`, a detached checkout
@@ -1245,7 +1253,7 @@ impl Stage<'_> {
             .into_iter()
             .filter(|t| tasks.contains(&t.id))
             .collect();
-        if !Box::pin(self.fix_batch(rows, review)).await? {
+        if !otto_core::heap(|| self.fix_batch(rows, review)).await? {
             return Ok(false);
         }
         let before = self.prior(&format!("{key}-tree")).await?;
@@ -1260,7 +1268,7 @@ impl Stage<'_> {
             .collect();
         if unchanged
             && !agent_checks.is_empty()
-            && !Box::pin(self.triage(round, agent_checks)).await?
+            && !otto_core::heap(|| self.triage(round, agent_checks)).await?
         {
             return Ok(false);
         }
@@ -1333,7 +1341,7 @@ impl Stage<'_> {
             let message = format!("{intro}\n{}", list.join("\n"));
             self.service.notify_root(self.run, &message).await;
         }
-        Ok(Box::pin(self.when_runnable()).await?.is_some())
+        Ok(otto_core::heap(|| self.when_runnable()).await?.is_some())
     }
 
     /// Summary's precondition: no check pending, and every human check
@@ -1344,7 +1352,10 @@ impl Stage<'_> {
             if snap.checks.is_empty() {
                 return Ok(true);
             }
-            if Box::pin(self.verify_checks(false)).await?.is_none() {
+            if otto_core::heap(|| self.verify_checks(false))
+                .await?
+                .is_none()
+            {
                 return Ok(false);
             }
             let titles = self

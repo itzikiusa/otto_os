@@ -211,7 +211,7 @@ impl Runner<'_> {
                 () = stop() => return (command, None),
             };
             let ran = async {
-                let mut ran = std::pin::pin!(self.one(&command, false, stop));
+                let mut ran = otto_core::heap(|| self.one(&command, false, stop));
                 let done = tokio::select! {
                     ran = &mut ran => Some(ran),
                     () = tokio::time::sleep(LIGHT_SLOT) => None,
@@ -228,7 +228,7 @@ impl Runner<'_> {
         let heavy = async {
             let mut out = Vec::new();
             for (command, _) in heavy {
-                let ran = self.one(&command, true, stop).await;
+                let ran = otto_core::heap(|| self.one(&command, true, stop)).await;
                 let stopped = ran.is_none();
                 out.push((command, ran));
                 if stopped {
@@ -319,11 +319,13 @@ impl Runner<'_> {
                     None => std::future::pending().await,
                 }
             };
-            let done = verify_command::execute(&spec, async {
-                tokio::select! {
-                    () = stop() => {}
-                    word = told => ended = Some(word),
-                }
+            let done = otto_core::heap(|| {
+                verify_command::execute(&spec, async {
+                    tokio::select! {
+                        () = stop() => {}
+                        word = told => ended = Some(word),
+                    }
+                })
             })
             .await;
             if let Some(watch) = self.watch {
@@ -604,7 +606,7 @@ impl Stage<'_> {
             lock: self.run.config.use_heavy_lock.then_some(&self.service.lock),
             watch: Some(self),
         };
-        let Some(ran) = runner.run(todo, || self.stopped()).await else {
+        let Some(ran) = otto_core::heap(|| runner.run(todo, || self.stopped())).await else {
             return Ok(Pass::Stopped);
         };
         if let Some(stamp) = stamp {
