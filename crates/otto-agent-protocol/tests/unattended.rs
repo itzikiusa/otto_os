@@ -1247,6 +1247,34 @@ async fn a_pending_mcp_approval_card_needs_you_until_it_is_decided() {
     rig.rt.shutdown().await;
 }
 
+/// A copy the CLI refuses has no conversation: not a passing error of the
+/// provider, after which the thread could be told to go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_copy_is_a_failed_start() {
+    for provider in ["claude", "codex"] {
+        let rig = Rig::new(true).await;
+        let runner = rig.runner();
+        let (first, _) = run(&runner, rig.turn(provider, &fake(&["reply one"]))).await;
+        assert_eq!(first.error, None, "{provider}");
+        rig.rt.shutdown().await;
+        sqlx::query("UPDATE agent_runtime_sessions SET native_thread_id = 'gone' WHERE id = ?")
+            .bind(&first.thread_id)
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+        let rt = rig.again();
+        let rig = Rig { rt, ..rig };
+        let runner = rig.runner();
+        let mut copy = rig.turn(provider, &fake(&["reply two"]));
+        copy.meta["fork_of"] = json!(first.thread_id);
+        let (out, _) = run(&runner, copy).await;
+        let e = out.error.unwrap();
+        assert_eq!(e.class, StepErrorClass::Spawn, "{provider}: {}", e.message);
+        assert!(!out.reply.contains("two"), "{provider}");
+        rig.rt.shutdown().await;
+    }
+}
+
 /// A continued step whose provider cannot resume the conversation fails as
 /// `provider` — never a fresh agent that remembers nothing; a person's
 /// thread keeps today's fresh start.

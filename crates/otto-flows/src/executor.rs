@@ -577,11 +577,13 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             .as_deref()
             .unwrap_or("claude")
             .to_string();
-        // Reuse a worker thread only while it still matches this turn; a
-        // deleted, moved or differently-confined thread gets a fresh one.
+        // Reuse a worker thread only while it still matches this turn and its
+        // provider holds a conversation; a deleted, moved or
+        // differently-confined thread cannot go on.
         let reuse = match &t.thread {
             Some(id) => self.runtime.get(id).await.ok().filter(|session| {
                 of_run(session, &t)
+                    && session.native_thread_id.is_some()
                     && session.meta_flag("read_only") == t.read_only
                     && session.meta_flag(OTTO_READS_META_KEY) == t.otto_tools
                     && session.meta_flag(FACT_COLLECTOR_META_KEY) == t.collects

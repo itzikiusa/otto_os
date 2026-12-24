@@ -586,7 +586,15 @@ impl ThreadStepRunner {
             };
             first = false;
             person_turn = settled.person_turn;
-            let error = Self::fold(&settled);
+            let mut error = Self::fold(&settled);
+            // The provider never opened a conversation, so there is none to go
+            // on in: the start failed, not the turn.
+            if let Some(e) = (error.as_mut()).filter(|e| e.class == StepErrorClass::Provider) {
+                let opened = self.rt.get(id).await.map(|s| s.native_thread_id.is_some());
+                if !opened.unwrap_or(true) {
+                    e.class = StepErrorClass::Spawn;
+                }
+            }
             match &error {
                 None => {
                     let missing = t.handoff.as_ref().filter(|h| !h.exists());

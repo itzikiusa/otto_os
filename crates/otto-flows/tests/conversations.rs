@@ -168,6 +168,18 @@ async fn a_conversation_that_cannot_be_resumed_asks_for_a_fresh_start() {
     rig.runtime.shutdown().await;
 }
 
+/// The copy never got the request, so it is not asked to go on either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_was_refused_is_never_asked_to_go_on() {
+    let rig = Rig::new().await;
+    rig.forget().await;
+    let refused = rig.turn(None, Some(&rig.thread)).await;
+    needs_a_fresh_start(&refused);
+    let empty = refused.session_id.expect("the copy's thread");
+    needs_a_fresh_start(&rig.turn(Some(&empty), None).await);
+    rig.runtime.shutdown().await;
+}
+
 /// A deleted thread: a fresh one started quietly would not know that it is new.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thread_that_is_gone_asks_for_a_fresh_start() {
