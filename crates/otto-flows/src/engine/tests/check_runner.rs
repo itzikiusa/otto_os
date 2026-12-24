@@ -630,3 +630,121 @@ async fn the_sandbox_allows_the_commands_own_temp_folder() {
     assert!(ran[own].passed, "{:?}", ran[own]);
     assert!(!ran[&other].passed, "{:?}", ran[&other]);
 }
+
+/// The run once `seen` holds.
+async fn when(
+    svc: &Arc<FlowsService>,
+    id: &Id,
+    what: &str,
+    seen: impl Fn(&FlowRunSnapshot) -> bool,
+) -> FlowRunSnapshot {
+    for _ in 0..1_000 {
+        let snap = svc.snapshot(id).await.unwrap();
+        if seen(&snap) {
+            return snap;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// A command that passes once `mark` is there, and fails after a while without.
+fn waits_for(mark: &Path) -> String {
+    let mark = mark.display();
+    format!(
+        "i=0; while [ ! -e '{mark}' ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i+1)); done; test -e '{mark}'"
+    )
+}
+
+#[tokio::test]
+async fn a_slow_command_holds_back_only_its_own_result() {
+    let marks = tempfile::tempdir().unwrap();
+    let mark = marks.path().join("go");
+    let checklist = json!([
+        {"title":"Quick","kind":"command","priority":"high","command":"grep -q work a.txt"},
+        {"title":"Slow","kind":"command","priority":"high","command":waits_for(&mark)},
+    ]);
+    let (svc, id, _fs) = start(no_verifier(checklist, false)).await;
+    let mid = when(&svc, &id, "the quick one is recorded", |s| {
+        s.checks
+            .first()
+            .is_some_and(|c| c.status == CheckStatus::Passed)
+    })
+    .await;
+    assert_eq!(mid.checks[1].status, CheckStatus::Pending);
+    assert!(mid.checks[1].evidence.is_empty());
+    std::fs::write(&mark, "").unwrap();
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    for check in &done.checks {
+        assert_eq!(rounds(check), [(1, true)], "{}", check.title);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_judges_its_checks_while_ottos_command_still_runs() {
+    let marks = tempfile::tempdir().unwrap();
+    let mark = marks.path().join("judged");
+    let checklist = json!([
+        {"title":"The suite","kind":"command","priority":"high","command":waits_for(&mark)},
+        {"title":"The names are clear","kind":"inspect","priority":"high"},
+    ]);
+    let executor = checklist_executor(
+        plan(checklist, false, json!({})),
+        Arc::new(move |turn, n, ids, _| {
+            std::fs::write(&mark, "").unwrap();
+            let rows = (ids.iter())
+                .map(|id| json!({"id":id,"passed":true,"evidence":"a.txt:1 holds it"}))
+                .collect();
+            verifier_output(turn, n, rows, Vec::new())
+        }),
+    );
+    let patch = json!({"checks_run_by_daemon":true,"max_worktrees":2,"max_parallel_agents":2});
+    let (svc, id, _fs) = start_with(executor.clone(), Some(pipeline()), patch).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    for check in &done.checks {
+        assert_eq!(rounds(check), [(1, true)], "{}", check.title);
+    }
+    assert_eq!(verifier_turns(&executor), 1);
+}
+
+/// [`TestHost`] with a folder of programs of its own before the others.
+struct Programs(PathBuf);
+
+#[async_trait]
+impl crate::engine::CheckHost for Programs {
+    async fn sandbox(&self, _: &str, _: &Path) -> Option<otto_sandbox::SandboxPolicy> {
+        None
+    }
+    fn login_path(&self) -> Option<String> {
+        Some(format!("{}:/usr/bin:/bin", self.0.display()))
+    }
+}
+
+/// The install passed in the first round: the next one has a new checkout,
+/// where only the suite is left to verify.
+#[tokio::test]
+async fn a_later_round_installs_before_the_suite_that_needs_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let programs = tempfile::tempdir().unwrap();
+    let npm = programs.path().join("npm");
+    let script = "#!/bin/sh\nif [ \"$1\" = ci ]; then touch installed; exit 0; fi\n\
+        test -f installed || { echo nothing is installed; exit 1; }\n\
+        test $(grep -c work a.txt) -ge 2 || { echo too short; exit 1; }\n";
+    std::fs::write(&npm, script).unwrap();
+    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let checklist = json!([
+        {"title":"It installs","kind":"command","priority":"high","command":"npm ci"},
+        {"title":"The suite passes","kind":"command","priority":"high","command":"npm test"},
+    ]);
+    let executor = no_verifier(checklist, false);
+    let (svc, _, fs) = setup(executor.clone()).await;
+    svc.set_check_host(Arc::new(Programs(programs.path().to_path_buf())));
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let req = request(&repo, pipeline(), json!({"checks_run_by_daemon":true}));
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(rounds(&done.checks[1]), [(1, false), (2, true)]);
+    let first = &done.checks[1].evidence[0];
+    assert_eq!(first.output_tail.trim(), "too short");
+}

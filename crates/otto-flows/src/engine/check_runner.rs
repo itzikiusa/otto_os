@@ -27,7 +27,7 @@ use futures_util::future::{BoxFuture, join_all};
 use otto_automation::verify_command::{self, End, Pulse, Spec};
 use otto_core::{Id, Result, new_id};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 
 use super::waits::Ended;
 use super::{RepoCheckpoint, Stage};
@@ -74,11 +74,18 @@ pub(super) fn check_cwd(cwd: &str, repo: &RepoCheckpoint) -> PathBuf {
 }
 
 /// A command Otto is asked to run.
+#[derive(Default)]
 pub(super) struct Job {
     pub(super) command: String,
     pub(super) heavy: bool,
     /// A person asked for it again then: an earlier run does not answer it.
     pub(super) since: Option<DateTime<Utc>>,
+    /// The part of the stamp its result depends on, when that is known: a pass
+    /// stands as long as this part is the same.
+    pub(super) on: Option<String>,
+    /// It only prepares the checkout for the other commands of its project:
+    /// it is run when one of them is, and nobody waits for its result.
+    pub(super) setup: bool,
 }
 
 /// One command's run by Otto.
@@ -180,13 +187,30 @@ pub(crate) struct Runner<'a> {
 }
 
 impl Runner<'_> {
-    /// Run each distinct command of `jobs` (`(command, heavy)`) once: light
-    /// ones `LIGHT_PARALLEL` at a time, heavy ones one by one through the
-    /// heavy lock. Keyed by the trimmed command; `None` when `stop` resolved.
+    /// [`Self::run_each`], for the results together.
+    #[cfg(test)]
     pub(crate) async fn run<S, F>(
         &self,
         jobs: impl IntoIterator<Item = (String, bool)>,
         stop: S,
+    ) -> Option<HashMap<String, Ran>>
+    where
+        S: Fn() -> F,
+        F: Future<Output = ()>,
+    {
+        self.run_each(jobs, stop, &|_| ()).await
+    }
+
+    /// Run each distinct command of `jobs` (`(command, heavy)`) once: light
+    /// ones `LIGHT_PARALLEL` at a time, heavy ones one by one through the
+    /// heavy lock. `ended` gets each run as soon as it ends, so that a slow one
+    /// holds back only its own result. Keyed by the trimmed command; `None`
+    /// when `stop` resolved.
+    pub(crate) async fn run_each<S, F>(
+        &self,
+        jobs: impl IntoIterator<Item = (String, bool)>,
+        stop: S,
+        ended: &(dyn Fn(&Ran) + Sync),
     ) -> Option<HashMap<String, Ran>>
     where
         S: Fn() -> F,
@@ -210,6 +234,7 @@ impl Runner<'_> {
             distinct.into_iter().partition(|(c, _)| installs(c));
         for (command, heavy) in first {
             let ran = otto_core::heap(|| self.one(&command, heavy, stop)).await?;
+            ended(&ran);
             out.insert(command, ran);
         }
         let (heavy, light): (Vec<_>, Vec<_>) = distinct.into_iter().partition(|(_, h)| *h);
@@ -231,6 +256,7 @@ impl Runner<'_> {
                 }
             };
             let ran = ran.await;
+            ran.iter().for_each(ended);
             (command, ran)
         }));
         let heavy = async {
@@ -238,6 +264,7 @@ impl Runner<'_> {
             for (command, _) in heavy {
                 let ran = otto_core::heap(|| self.one(&command, true, stop)).await;
                 let stopped = ran.is_none();
+                ran.iter().for_each(ended);
                 out.push((command, ran));
                 if stopped {
                     break;
@@ -471,7 +498,7 @@ pub(crate) fn blocked(code: i32, output: &str, sandboxed: bool) -> Option<String
 }
 
 /// Whether `command` only installs what a project's other commands need.
-fn installs(command: &str) -> bool {
+pub(super) fn installs(command: &str) -> bool {
     let Some((argv, _)) = super::review::resource_args(command) else {
         return false;
     };
@@ -491,13 +518,22 @@ fn installs(command: &str) -> bool {
     }
 }
 
+/// Whether `install` prepares the folder `command` runs in; one that does not
+/// say where counts for every folder.
+fn serves(install: &str, command: &str) -> bool {
+    let folder = super::review::command_folder;
+    folder(install).is_none_or(|home| {
+        folder(command).is_none_or(|there| is_owned(&there, std::slice::from_ref(&home)))
+    })
+}
+
 /// An install that passed on this tree left nothing in a new checkout of it:
-/// it runs again when another command still does.
+/// it runs again when another command of its project still does.
 fn install_again(out: &mut HashMap<String, Ran>, todo: &mut Vec<(String, bool)>) {
-    if todo.is_empty() {
-        return;
-    }
-    let again: Vec<String> = out.keys().filter(|c| installs(c)).cloned().collect();
+    let again: Vec<String> = (out.keys())
+        .filter(|c| installs(c) && todo.iter().any(|(other, _)| serves(c, other)))
+        .cloned()
+        .collect();
     for command in again {
         out.remove(&command);
         todo.push((command, false));
@@ -573,8 +609,10 @@ pub(super) fn ran_tree_key(check: &str) -> String {
 
 impl Stage<'_> {
     /// Run `jobs` in `cwd`; with `stamp` that is a checkout of Otto's own, of
-    /// that tree, and what already passed on it is not run again (whatever
-    /// step asked); a failure always is. Only its own runs count, never an agent's word. `Off` when
+    /// that tree, and what already passed on it, or on the part of it the job
+    /// depends on, is not run again (whatever step asked); a failure always is.
+    /// Only its own runs count, never an agent's word. `told` gets each result
+    /// as soon as it is there, a pass once it is kept. `Off` when
     /// the preset turned the runner off, the daemon wired no host, or a
     /// read-only run's verifier would get the forced read-only profile Otto
     /// cannot reproduce without a sandbox.
@@ -583,6 +621,7 @@ impl Stage<'_> {
         cwd: &Path,
         stamp: Option<&str>,
         jobs: Vec<Job>,
+        told: &(dyn Fn(Ran) + Sync),
     ) -> Result<Pass> {
         if !self.run.config.checks_run_by_daemon || jobs.is_empty() {
             return Ok(Pass::Off);
@@ -591,30 +630,51 @@ impl Stage<'_> {
             return Ok(Pass::Off);
         };
         let (mut out, mut todo) = (HashMap::new(), Vec::new());
+        let (mut parts, mut setup) = (HashMap::new(), Vec::new());
         for job in jobs {
             let command = job.command.trim();
-            if let Some(stamp) = stamp
-                && !out.contains_key(command)
-                && let Some(prior) = (self.service.store)
-                    .checkpoint(&self.run.id, &ran_key(stamp, command))
-                    .await?
-                && let Ok(ran) = serde_json::from_value::<Ran>(prior)
-                // A failure may be chance (a neighbour, a port): run it again.
-                && ran.passed
-                && job.since.is_none_or(|since| ran.at > since)
-            {
-                out.insert(
-                    command.to_string(),
-                    Ran {
-                        reused: true,
-                        ..ran
-                    },
-                );
+            if job.setup {
+                setup.push(command.to_string());
+                continue;
             }
-            todo.push((command.to_string(), job.heavy));
+            for on in [stamp, stamp.and(job.on.as_deref())].into_iter().flatten() {
+                if out.contains_key(command) {
+                    break;
+                }
+                let prior = (self.service.store)
+                    .checkpoint(&self.run.id, &ran_key(on, command))
+                    .await?;
+                if let Some(prior) = prior
+                    && let Ok(ran) = serde_json::from_value::<Ran>(prior)
+                    // A failure may be chance (a neighbour, a port): run it again.
+                    && ran.passed
+                    && job.since.is_none_or(|since| ran.at > since)
+                {
+                    out.insert(
+                        command.to_string(),
+                        Ran {
+                            reused: true,
+                            ..ran
+                        },
+                    );
+                }
+            }
+            let command = command.to_string();
+            if let Some(on) = job.on {
+                parts.insert(command.clone(), on);
+            }
+            todo.push((command, job.heavy));
         }
         todo.retain(|(command, _)| !out.contains_key(command));
         install_again(&mut out, &mut todo);
+        // A new checkout has nothing installed, whichever batch the install's
+        // own check is in.
+        for command in setup {
+            if todo.iter().any(|(other, _)| serves(&command, other)) {
+                todo.push((command, false));
+            }
+        }
+        out.values().cloned().for_each(told);
         if todo.is_empty() {
             return Ok(Pass::Ran(out));
         }
@@ -652,20 +712,35 @@ impl Stage<'_> {
             lock: self.run.config.use_heavy_lock.then_some(&self.service.lock),
             watch: Some(self),
         };
-        let Some(ran) = otto_core::heap(|| runner.run(todo, || self.stopped())).await else {
+        let (tx, mut ended) = mpsc::unbounded_channel::<Ran>();
+        let run = async move {
+            let each = |ran: &Ran| {
+                let _ = tx.send(ran.clone());
+            };
+            otto_core::heap(|| runner.run_each(todo, || self.stopped(), &each)).await
+        };
+        let keep = async {
+            let mut kept = Ok(());
+            while let Some(ran) = ended.recv().await {
+                if let Some(stamp) = stamp.filter(|_| ran.passed && kept.is_ok()) {
+                    let save = (self.service.store).change(&self.run.id, |_, out| {
+                        let part = parts.get(&ran.command).map(String::as_str);
+                        for on in std::iter::once(stamp).chain(part) {
+                            checkpoint(out, &ran_key(on, &ran.command), &ran);
+                        }
+                        Ok(())
+                    });
+                    kept = save.await;
+                }
+                told(ran);
+            }
+            kept
+        };
+        let (ran, kept) = tokio::join!(otto_core::heap(|| run), keep);
+        kept?;
+        let Some(ran) = ran else {
             return Ok(Pass::Stopped);
         };
-        if let Some(stamp) = stamp {
-            self.service
-                .store
-                .change(&self.run.id, |_, out| {
-                    for ran in ran.values().filter(|r| r.passed) {
-                        checkpoint(out, &ran_key(stamp, &ran.command), ran);
-                    }
-                    Ok(())
-                })
-                .await?;
-        }
         out.extend(ran);
         Ok(Pass::Ran(out))
     }
@@ -740,10 +815,12 @@ impl Stage<'_> {
         let job = Job {
             command: command.to_string(),
             heavy,
-            since: None,
+            ..Job::default()
         };
         let cwd = self.subdir(path);
-        let Pass::Ran(mut ran) = self.run_commands(&cwd, Some(stamp), vec![job]).await? else {
+        let told = |_: Ran| ();
+        let pass = self.run_commands(&cwd, Some(stamp), vec![job], &told);
+        let Pass::Ran(mut ran) = pass.await? else {
             return Ok(None);
         };
         Ok(ran.remove(command.trim()))
@@ -1151,6 +1228,27 @@ mod tests {
         install_again(&mut out, &mut todo);
         assert!(todo.contains(&("npm ci".to_string(), false)), "{todo:?}");
         assert!(!out.contains_key("npm ci") && out.contains_key("npm run lint"));
+    }
+
+    #[test]
+    fn an_install_is_for_the_commands_of_its_project() {
+        for (install, command, yes) in [
+            ("npm ci", "cd web && npm test", true),
+            ("cd web && npm ci", "cd web && npm test", true),
+            ("cd web && npm ci", "cd web/app && npm test", true),
+            ("cd web && npm ci", "cd api && go test ./...", false),
+        ] {
+            assert_eq!(serves(install, command), yes, "{install} for {command}");
+        }
+        let ran = Ran {
+            command: "cd web && npm ci".into(),
+            passed: true,
+            ..Ran::default()
+        };
+        let mut out = HashMap::from([(ran.command.clone(), ran)]);
+        let mut todo = vec![("cd api && go test ./...".to_string(), false)];
+        install_again(&mut out, &mut todo);
+        assert_eq!((out.len(), todo.len()), (1, 1), "web has nothing to run");
     }
 
     #[tokio::test]

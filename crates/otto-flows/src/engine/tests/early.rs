@@ -44,6 +44,11 @@ struct Run {
 /// a command that first logs the title, and the tasks it is linked to. A fixer
 /// writes "fixed" to every `a.txt` it finds.
 async fn run(checks: &[(&str, &str, &[usize])]) -> Run {
+    run_asking(checks, false).await
+}
+
+/// [`run`], whose first task asks for more in `web` when `asks`.
+async fn run_asking(checks: &[(&str, &str, &[usize])], asks: bool) -> Run {
     let paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let (known, log) = (paths.clone(), Arc::new(Mutex::new(PathBuf::new())));
     let at = log.clone();
@@ -54,6 +59,10 @@ async fn run(checks: &[(&str, &str, &[usize])]) -> Run {
         if turn.label.ends_with(ASKS) {
             let web = text(&known.lock().unwrap()[1]);
             return json!({"summary": "Both", "repos": [{"path": web, "reason": "It shows them"}]});
+        }
+        if turn.prompt.contains("PLAN CHANGE, DECIDE ONLY") {
+            return json!({"summary": "more there", "change": {"tasks": [
+                {"title": "Change web b.txt", "description": "do it", "repo": "web", "owned_files": ["web/b.txt"]}]}});
         }
         match turn.role {
             AgentRole::Planner => {
@@ -90,6 +99,11 @@ async fn run(checks: &[(&str, &str, &[usize])]) -> Run {
                             std::fs::write(turn.cwd.join(&repo).join(file), word).unwrap();
                         }
                     }
+                }
+                if asks && turn.prompt.contains("Change api a.txt") {
+                    let web = text(&known.lock().unwrap()[1]);
+                    return json!({"summary": "built", "plan_change": {"reason": "It has another list",
+                        "repos": [{"path": web, "reason": "r", "work": "the other list"}]}});
                 }
                 json!({"summary": "built"})
             }
@@ -234,4 +248,43 @@ async fn an_early_failure_shows_during_build_and_goes_straight_to_its_fix() {
     assert_eq!((shared.status, shared.attempts), (CheckStatus::Passed, 2));
     let fixes = (end.tasks.iter()).filter(|t| t.title.starts_with("Fix the failing checks"));
     assert_eq!(fixes.count(), 1);
+}
+
+#[tokio::test]
+async fn a_request_about_one_repository_does_not_hold_the_checks_of_another() {
+    let r = run_asking(
+        &[("shared", "cd api && grep -q worker b.txt", &[0, 1])],
+        true,
+    )
+    .await;
+    let mid = r
+        .when("api is verified", |s| {
+            check(s, "shared").status == CheckStatus::Passed
+        })
+        .await;
+    assert!(building(&mid), "web is still being built");
+    let change = mid.run.plan_changes.last().unwrap();
+    assert_eq!(change.status, PlanChangeStatus::Requested, "{change:?}");
+    let end = r.end().await;
+    assert_eq!(end.tasks.len(), 4);
+    assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
+    assert_eq!(r.ran("shared"), 1);
+}
+
+#[tokio::test]
+async fn a_fix_in_one_repository_does_not_run_the_suite_of_another_again() {
+    // What it prints tells its failure from the one on the starting tree.
+    let web = "cd web && grep -q fixed a.txt || { cat a.txt; exit 1; }";
+    let r = run(&[("suite", "cd api && true", &[]), ("web", web, &[])]).await;
+    let end = r.end().await;
+    for title in ["suite", "web"] {
+        assert_eq!(check(&end, title).status, CheckStatus::Passed, "{title}");
+    }
+    let fixes = (end.tasks.iter()).filter(|t| t.title.starts_with("Fix the failing checks"));
+    assert_eq!(fixes.count(), 1);
+    // The tree of the run is another one now, the one of api is not.
+    assert_eq!(r.ran("suite"), 1);
+    let last = check(&end, "suite").evidence.last().unwrap();
+    assert!(last.passed && last.round > 1, "{last:?}");
+    assert!(last.summary.contains("earlier"), "{}", last.summary);
 }

@@ -2,15 +2,16 @@
 //! the daemon observed, send failures to fixers, triage the checks that stay
 //! stuck and wait for the person's decision.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use otto_core::{Id, Result};
+use otto_core::{Id, Result, cancel_signal::CancelSignal};
 use serde_json::json;
+use tokio::sync::mpsc;
 
 use super::agents::{Call, wait_for_human};
-use super::check_runner::{Job, Pass, Ran, asked_again_key, check_cwd, ran_tree_key};
+use super::check_runner::{Job, Pass, Ran, asked_again_key, check_cwd, installs, ran_tree_key};
 use super::moonshot;
 use super::old_errors::{OLD_ERRORS, compare};
 use super::review::{command_folder, command_matches_any_evidence_in, fix_title};
@@ -66,6 +67,18 @@ struct Verdict {
     preexisting: bool,
     /// Every error was on the task's base, in files that are not the task's.
     not_the_tasks: bool,
+}
+
+/// A check as it was sent, what was found, its evidence files and who looked.
+type Found = (ThreadFlowCheck, Verdict, Vec<String>, Option<Id>);
+
+/// How what one verification finds is recorded.
+struct Records<'a> {
+    scope: &'a Scope,
+    /// The tree it looks at.
+    stamp: Option<&'a str>,
+    /// The run has not changed anything yet.
+    untouched: bool,
 }
 
 /// What Otto's own run of a check's command adds to its evidence.
@@ -225,7 +238,9 @@ impl Stage<'_> {
 
     /// Independent local batches can run in parallel. Every batch sees the
     /// same integrated tree and publishes evidence as soon as it finishes.
-    /// Shared commands then reuse one checkout without competing benchmarks.
+    /// Beside them Otto runs its commands in one checkout, and an agent the
+    /// shared ones, still one heavy command at a time. What is timed comes
+    /// last, with nothing beside it.
     /// Task checks already occupy a worker slot and never fan out again.
     async fn verify_integrated(
         &self,
@@ -238,25 +253,39 @@ impl Stage<'_> {
             .linked_parallel_agents()
             .await
             .min(self.run.config.max_worktrees);
-        if width <= 1 || self.repo.repos.is_empty() || pending.len() <= BATCH {
+        if width <= 1 || self.repo.repos.is_empty() {
             return self.verify_round(&scope, pending, snap).await;
         }
+        let runs = self.run.config.checks_run_by_daemon && self.service.check_host().is_some();
+        let (own, judged): (Vec<_>, Vec<_>) =
+            (pending.iter().cloned()).partition(|c| runs && otto_runs(c));
         let mut local = Vec::new();
         let mut shared = Vec::new();
-        for (heavy, group) in batches(&pending, true) {
+        for (heavy, group) in batches(&judged, true) {
             if heavy {
                 shared.extend(group);
             } else {
                 local.push(group);
             }
         }
-        if local.len() < 2 {
+        let timed = (shared.iter()).any(|c| c.kind == CheckKind::Metric || c.source == "record");
+        let (shared, last) = match timed {
+            true => (Vec::new(), shared),
+            false => (shared, Vec::new()),
+        };
+        // Without the lock nothing else keeps two heavy commands apart.
+        let apart = self.run.config.use_heavy_lock
+            || !own.iter().any(|c| super::scheduling::shared(c, true));
+        let otto = !own.is_empty();
+        let side = local.len() + usize::from(otto || !shared.is_empty());
+        if side < 2 && !(apart && otto && !shared.is_empty()) {
             return self.verify_round(&scope, pending, snap).await;
         }
         let Some(stamp) = self.stamp().await? else {
             return self.verify_round(&scope, pending, snap).await;
         };
-        let verify = |mut batch: Vec<ThreadFlowCheck>| {
+        // `name`: the only batch of its kind keeps its checkout over a restart.
+        let verify = |name: Option<&'static str>, mut batch: Vec<ThreadFlowCheck>| {
             let stamp = &stamp;
             async move {
                 let Some(latest) = self.when_runnable().await? else {
@@ -272,17 +301,34 @@ impl Stage<'_> {
                 if batch.is_empty() {
                     return Ok(true);
                 }
+                let name = match name {
+                    Some(name) => name.to_string(),
+                    None => digest(&batch)?,
+                };
                 let scope = Scope {
-                    tag: format!("{round}-{}-{}", super::stamp_tag(stamp), digest(&batch)?),
+                    tag: format!("{round}-{}-{name}", super::stamp_tag(stamp)),
                     stamp: Some(stamp.clone()),
                     ..Scope::round(round)
                 };
-                self.verify_round(&scope, batch, snap).await
+                otto_core::heap(|| self.verify_round(&scope, batch, snap)).await
             }
         };
-        if !super::scheduling::run(local.into_iter().map(verify), width).await?
-            || (!shared.is_empty() && !verify(shared).await?)
-        {
+        // The agent with the shared commands takes one of the places.
+        let readers = width - usize::from(!shared.is_empty());
+        let readers =
+            super::scheduling::run(local.into_iter().map(|b| verify(None, b)), readers.max(1));
+        let commands = async {
+            if apart {
+                let (own, shared) =
+                    tokio::join!(verify(Some("otto"), own), verify(Some("shared"), shared));
+                return Ok(own? && shared?);
+            }
+            Ok::<bool, otto_core::Error>(
+                verify(Some("otto"), own).await? && verify(Some("shared"), shared).await?,
+            )
+        };
+        let (readers, commands) = tokio::join!(readers, commands);
+        if !(readers? && commands? && verify(Some("timed"), last).await?) {
             return Ok(false);
         }
         self.mark(&format!("verify-{round}-recorded"), json!(true))
@@ -291,7 +337,8 @@ impl Stage<'_> {
     }
 
     /// One verification of `pending` in a detached checkout of the current
-    /// tree, recorded once: a result for a check edited meanwhile is dropped.
+    /// tree. Each check is recorded as soon as it is decided, once: a result
+    /// for a check edited meanwhile is dropped.
     pub(super) async fn verify_round(
         &self,
         scope: &Scope,
@@ -341,6 +388,12 @@ impl Stage<'_> {
         let folder = cwd
             .clone()
             .unwrap_or_else(|| check_cwd(&self.run.cwd, self.repo));
+        let tree = stamp.as_deref();
+        let records = Records {
+            scope,
+            stamp: tree,
+            untouched,
+        };
         let mut verdicts = Vec::new();
         let mut pending = pending;
         if scope.revert {
@@ -383,21 +436,15 @@ impl Stage<'_> {
         // Otto runs the command checks itself; only what it cannot decide
         // (no command, a judgement, a check it could not start) reaches the
         // verifier agent.
-        let baseline = scope.round > 0 && !scope.revert && !untouched;
-        let tree = stamp.as_deref();
-        let otto = otto_core::heap(|| {
-            self.otto_checks(&mut pending, &mut verdicts, &folder, tree, baseline, scope)
-        });
+        if !self.record_found(&records, verdicts).await? {
+            return Ok(false);
+        }
+        let otto = otto_core::heap(|| self.otto_checks(&mut pending, snap, &folder, &records));
         if !otto.await? {
             return Ok(false);
         }
         if scope.early {
             pending.clear();
-            // Verify asks the person, and tells an old failure from a new one.
-            verdicts.retain(|(_, v, ..)| {
-                let blocked = v.otto.as_ref().is_some_and(|o| o.blocked.is_some());
-                v.passed || !(blocked || v.preexisting || untouched)
-            });
         }
         for (chunk, (shared, batch)) in batches(&pending, checkout.is_some()).iter().enumerate() {
             // A long queue can outlive a person's edits. Leave changed rows
@@ -465,6 +512,7 @@ impl Stage<'_> {
                 .session
                 .as_ref()
                 .is_some_and(|s| builders.contains(s));
+            let mut verdicts = Vec::new();
             for check in batch {
                 let reply = receipt.report.checks.iter().find(|r| r.id == check.id);
                 let attempt = if scope.round == 0 {
@@ -516,6 +564,46 @@ impl Stage<'_> {
                 }
                 verdicts.push((check.clone(), verdict, files, receipt.session.clone()));
             }
+            if !self.record_found(&records, verdicts).await? {
+                return Ok(false);
+            }
+        }
+        let recorded = self
+            .service
+            .store
+            .change(&self.run.id, |snap, out| {
+                if self.live(snap) {
+                    checkpoint(out, &self.key(&format!("verify-{tag}-recorded")), true);
+                }
+                Ok(self.live(snap))
+            })
+            .await?;
+        if recorded && let Some(path) = checkout.as_deref() {
+            self.remove_workspace(path).await;
+        } else if recorded && checkout.is_none() {
+            // No checkout to remove: the verifier wrote into the flow folder.
+            let _ = tokio::fs::remove_dir_all(folder.join(EVIDENCE_DIR)).await;
+        }
+        Ok(recorded)
+    }
+
+    /// Record what was found about checks that are still as they were sent.
+    /// False when the run stopped.
+    async fn record_found(&self, to: &Records<'_>, mut verdicts: Vec<Found>) -> Result<bool> {
+        let Records {
+            scope,
+            stamp,
+            untouched,
+        } = *to;
+        if scope.early {
+            // Verify asks the person, and tells an old failure from a new one.
+            verdicts.retain(|(_, v, ..)| {
+                let blocked = v.otto.as_ref().is_some_and(|o| o.blocked.is_some());
+                v.passed || !(blocked || v.preexisting || untouched)
+            });
+        }
+        if verdicts.is_empty() {
+            return Ok(true);
         }
         // Evidence keeps only the last rounds: Otto's own passes are marked.
         let mut passed_before = HashSet::new();
@@ -524,9 +612,7 @@ impl Stage<'_> {
                 passed_before.insert(c.id.clone());
             }
         }
-        let recorded = self
-            .service
-            .store
+        (self.service.store)
             .change(&self.run.id, |snap, out| {
                 if !self.live(snap) {
                     return Ok(false);
@@ -570,12 +656,12 @@ impl Stage<'_> {
                     let blocked = verdict.otto.as_ref().and_then(|o| o.blocked.clone());
                     if verdict.passed
                         && verdict.otto.is_some()
-                        && let Some(stamp) = stamp.as_deref().filter(|_| self.tracks_runs())
+                        && let Some(stamp) = stamp.filter(|_| self.tracks_runs())
                     {
                         checkpoint(out, &self.key(&ran_tree_key(&c.id)), stamp);
                     }
                     if scope.early {
-                        checkpoint(out, &super::early::early_key(&c.id), &stamp);
+                        checkpoint(out, &super::early::early_key(&c.id), stamp);
                     }
                     let given_up = verdict.otto.as_ref().and_then(|o| o.given_up.clone());
                     c.status = if verdict.passed {
@@ -621,137 +707,238 @@ impl Stage<'_> {
                     }
                     record_evidence(c, e);
                 }
-                checkpoint(out, &self.key(&format!("verify-{tag}-recorded")), true);
                 Ok(true)
             })
-            .await?;
-        if recorded && let Some(path) = checkout.as_deref() {
-            self.remove_workspace(path).await;
-        } else if recorded && checkout.is_none() {
-            // No checkout to remove: the verifier wrote into the flow folder.
-            let _ = tokio::fs::remove_dir_all(folder.join(EVIDENCE_DIR)).await;
-        }
-        Ok(recorded)
+            .await
     }
 
-    /// Otto's own run of the command checks in `pending` in `folder` (with
-    /// `stamp`: a checkout of Otto's, of that tree). Each one it decided leaves
-    /// `pending` with its verdict; with `baseline` a failure is also run on
-    /// the starting tree once, so a failure from before the flow is not
-    /// charged to the change. False when the run stopped.
+    /// Otto's own run of the command checks in `pending` in `folder` (a
+    /// checkout of Otto's when `to` has its tree). Each one it decided leaves
+    /// `pending`, recorded as soon as its command ended: a slow or stuck
+    /// command holds back only its own checks. False when the run stopped.
     async fn otto_checks(
         &self,
         pending: &mut Vec<ThreadFlowCheck>,
-        verdicts: &mut Vec<(ThreadFlowCheck, Verdict, Vec<String>, Option<Id>)>,
+        snap: &FlowRunSnapshot,
         folder: &Path,
-        stamp: Option<&str>,
-        baseline: bool,
-        scope: &Scope,
+        to: &Records<'_>,
     ) -> Result<bool> {
-        let command =
-            |c: &ThreadFlowCheck| c.command.as_deref().unwrap_or_default().trim().to_string();
+        let (scope, stamp) = (to.scope, to.stamp);
         let heavy = |c: &ThreadFlowCheck| super::scheduling::shared(c, stamp.is_some());
-        let mut jobs = Vec::new();
-        for c in pending.iter().filter(|c| otto_runs(c)) {
+        let own: Vec<ThreadFlowCheck> =
+            (pending.iter()).filter(|c| otto_runs(c)).cloned().collect();
+        let mut jobs: Vec<Job> = Vec::new();
+        for c in &own {
             let asked = (self.service.store)
                 .checkpoint(&self.run.id, &asked_again_key(&c.id))
                 .await?;
+            let since = asked.and_then(|at| serde_json::from_value(at).ok());
+            let command = own_command(c);
+            // Two checks may share a command: the later request counts for both.
+            if let Some(job) = jobs.iter_mut().find(|job| job.command == command) {
+                job.heavy |= heavy(c);
+                job.since = job.since.max(since);
+                continue;
+            }
             jobs.push(Job {
-                command: command(c),
+                on: self.depends_on(command, &own, &snap.tasks, stamp),
+                command: command.to_string(),
                 heavy: heavy(c),
-                since: asked.and_then(|at| serde_json::from_value(at).ok()),
+                since,
+                setup: false,
             });
         }
-        // Two checks may share a command: the later request counts for both.
-        jobs.sort_by_key(|job| std::cmp::Reverse(job.since));
-        let ran = match otto_core::heap(|| self.run_commands(folder, stamp, jobs)).await? {
-            Pass::Off => return Ok(true),
-            Pass::Stopped => return Ok(false),
-            Pass::Ran(ran) => ran,
+        // What a new checkout lacks, also when the check of the install itself
+        // is in another batch or passed already.
+        for c in (snap.checks.iter()).filter(|c| {
+            stamp.is_some()
+                && matches!(c.status, CheckStatus::Pending | CheckStatus::Passed)
+                && otto_runs(c)
+                && installs(own_command(c))
+        }) {
+            let command = own_command(c);
+            // An agent that starts the project itself needs it, whatever ran.
+            let needed = (pending.iter())
+                .any(|p| !scope.early && !otto_runs(p) && uses(p, command, &snap.tasks));
+            let since = needed.then(Utc::now);
+            match jobs.iter_mut().find(|job| job.command == command) {
+                Some(job) => job.since = job.since.max(since),
+                None => jobs.push(Job {
+                    command: command.to_string(),
+                    since,
+                    setup: !needed,
+                    ..Job::default()
+                }),
+            }
+        }
+        let (tx, mut ran) = mpsc::unbounded_channel::<Ran>();
+        let (later, mut failed) = mpsc::unbounded_channel::<(ThreadFlowCheck, Ran)>();
+        let over = CancelSignal::new();
+        let run = async {
+            let told = |ran: Ran| {
+                let _ = tx.send(ran);
+            };
+            let pass = otto_core::heap(|| self.run_commands(folder, stamp, jobs, &told)).await;
+            drop(tx);
+            over.cancel();
+            pass
         };
-        use std::fmt::Write as _;
-        let mut base: BTreeMap<String, Option<Ran>> = BTreeMap::new();
+        let settle = async {
+            let mut decided = HashSet::new();
+            while let Some(r) = ran.recv().await {
+                let mut found: Vec<Found> = Vec::new();
+                for c in own.iter().filter(|c| own_command(c) == r.command) {
+                    if let Some(why) = &r.not_run {
+                        tracing::warn!(run_id = %self.run.id, check = %c.id, %why, "Otto could not run a check's command; its verifier will");
+                        continue;
+                    }
+                    if r.needs_setup {
+                        continue;
+                    }
+                    decided.insert(c.id.clone());
+                    if compares(&r, to) {
+                        let _ = later.send((c.clone(), r.clone()));
+                    } else {
+                        found.push((c.clone(), otto_verdict(&r), Vec::new(), None));
+                    }
+                }
+                if !self.record_found(to, found).await? {
+                    return Ok(None);
+                }
+            }
+            drop(later);
+            Ok::<Option<HashSet<Id>>, otto_core::Error>(Some(decided))
+        };
+        // One after the other: they share a checkout of the other tree.
         let on_base = (self.service.worktrees.join(&self.run.id))
             .join(format!("base-{}", folder_of(&scope.tag)));
-        let mut decided = HashSet::new();
-        for c in pending.iter().filter(|c| otto_runs(c)) {
-            let Some(r) = ran.get(&command(c)) else {
-                continue;
-            };
-            if let Some(why) = &r.not_run {
-                tracing::warn!(run_id = %self.run.id, check = %c.id, %why, "Otto could not run a check's command; its verifier will");
-                continue;
-            }
-            if r.needs_setup {
-                continue;
-            }
-            let mut verdict = otto_verdict(r);
-            if r.given_up.is_some() {
-                // It says nothing, so there is nothing to compare.
-            } else if baseline && !r.passed && r.blocked.is_none() && !r.timed_out {
-                let before = match base.get(&r.command) {
-                    Some(before) => before,
-                    None => {
-                        let before = otto_core::heap(|| self.on_base(&r.command, heavy(c))).await?;
-                        base.entry(r.command.clone()).or_insert(before)
-                    }
+        let compare = async {
+            let mut base = BTreeMap::new();
+            while let Some((c, r)) = failed.recv().await {
+                // Still one heavy command at a time.
+                if heavy(&c) && !self.run.config.use_heavy_lock {
+                    over.cancelled().await;
+                }
+                let verdict =
+                    otto_core::heap(|| self.compared_verdict(&c, &r, to, &on_base, &mut base));
+                let Some(verdict) = verdict.await? else {
+                    return Ok(false);
                 };
-                // A check of what a task adds fails without it too: only the
-                // same failure, in the command's own words, was there before.
-                verdict.preexisting = before.as_ref().is_some_and(|b| r.fails_like(b))
-                    && (c.task_ids.is_empty() || !r.output_tail.trim().is_empty());
-                let errors = match &before {
-                    // Only this one asks which are new.
-                    Some(b) if c.source == OLD_ERRORS => match self.compared(r, b).await? {
-                        Ok(errors) => errors,
-                        Err(()) => return Ok(false),
-                    },
-                    Some(b) => compare(r, b),
-                    None => None,
-                };
-                if let Some(errors) = errors {
-                    let _ = write!(
-                        verdict.summary,
-                        " Against the starting tree: {}.",
-                        errors.counts()
-                    );
-                    // This check asks for no new errors, not for none.
-                    verdict.passed = c.source == OLD_ERRORS && errors.new.is_empty();
-                }
-            } else if let Some((base, owned)) = &scope.base
-                && !r.passed
-                && r.blocked.is_none()
-                && !r.timed_out
-                && r.lines.as_ref().is_some_and(|l| !l.is_empty())
-            {
-                let before =
-                    otto_core::heap(|| self.on_tree(base, &on_base, &r.command, heavy(c))).await?;
-                let mut errors = before.as_ref().and_then(|b| compare(r, b));
-                if let (Some(b), Some(true)) =
-                    (&before, errors.as_ref().map(|e| e.elsewhere(owned)))
-                {
-                    errors = match self.compared(r, b).await? {
-                        Ok(errors) => errors,
-                        Err(()) => return Ok(false),
-                    };
-                }
-                if let Some(errors) = errors {
-                    let _ = write!(
-                        verdict.summary,
-                        " Against the task's base: {}.",
-                        errors.counts()
-                    );
-                    verdict.not_the_tasks = errors.new.is_empty() && errors.elsewhere(owned);
+                let found = vec![(c, verdict, Vec::new(), None)];
+                if !self.record_found(to, found).await? {
+                    return Ok(false);
                 }
             }
-            decided.insert(c.id.clone());
-            verdicts.push((c.clone(), verdict, Vec::new(), None));
-        }
+            Ok::<bool, otto_core::Error>(true)
+        };
+        let (pass, decided, compared) = tokio::join!(
+            otto_core::heap(|| run),
+            otto_core::heap(|| settle),
+            otto_core::heap(|| compare)
+        );
         if on_base.exists() {
             self.remove_workspace(&on_base).await;
         }
+        match pass? {
+            Pass::Off => return Ok(true),
+            Pass::Stopped => return Ok(false),
+            Pass::Ran(_) => {}
+        }
+        let (Some(decided), true) = (decided?, compared?) else {
+            return Ok(false);
+        };
         pending.retain(|c| !decided.contains(&c.id));
         Ok(true)
+    }
+
+    /// The part of `stamp` the result of `command` depends on: the
+    /// repositories of the checks in `own` that name it. `None` when that is
+    /// not known or there is only one.
+    fn depends_on(
+        &self,
+        command: &str,
+        own: &[ThreadFlowCheck],
+        tasks: &[ThreadFlowTask],
+        stamp: Option<&str>,
+    ) -> Option<String> {
+        if !self.repo.multi() || !self.tracks_runs() {
+            return None;
+        }
+        let trees = super::split_stamp(stamp?);
+        let mut on = BTreeSet::new();
+        for c in own.iter().filter(|c| own_command(c) == command) {
+            on.extend(self.check_repos(c, tasks)?);
+        }
+        let part: Option<Vec<(&str, &str)>> = (on.iter())
+            .map(|rel| Some((rel.as_str(), trees.get(rel)?.as_str())))
+            .collect();
+        Some(super::join_stamp(part?))
+    }
+
+    /// The verdict of `r`, a failure of check `c`, held against the same
+    /// command on the starting tree, once for each command (so a failure from
+    /// before the flow is not charged to the change), or on the task's base in
+    /// `on_base`. `None` when the run stopped.
+    async fn compared_verdict(
+        &self,
+        c: &ThreadFlowCheck,
+        r: &Ran,
+        to: &Records<'_>,
+        on_base: &Path,
+        base: &mut BTreeMap<String, Option<Ran>>,
+    ) -> Result<Option<Verdict>> {
+        use std::fmt::Write as _;
+        let heavy = super::scheduling::shared(c, to.stamp.is_some());
+        let mut verdict = otto_verdict(r);
+        if to.baseline() {
+            let before = match base.get(&r.command) {
+                Some(before) => before,
+                None => {
+                    let before = otto_core::heap(|| self.on_base(&r.command, heavy)).await?;
+                    base.entry(r.command.clone()).or_insert(before)
+                }
+            };
+            // A check of what a task adds fails without it too: only the
+            // same failure, in the command's own words, was there before.
+            verdict.preexisting = before.as_ref().is_some_and(|b| r.fails_like(b))
+                && (c.task_ids.is_empty() || !r.output_tail.trim().is_empty());
+            let errors = match before {
+                // Only this one asks which are new.
+                Some(b) if c.source == OLD_ERRORS => match self.compared(r, b).await? {
+                    Ok(errors) => errors,
+                    Err(()) => return Ok(None),
+                },
+                Some(b) => compare(r, b),
+                None => None,
+            };
+            if let Some(errors) = errors {
+                let _ = write!(
+                    verdict.summary,
+                    " Against the starting tree: {}.",
+                    errors.counts()
+                );
+                // This check asks for no new errors, not for none.
+                verdict.passed = c.source == OLD_ERRORS && errors.new.is_empty();
+            }
+        } else if let Some((base, owned)) = &to.scope.base {
+            let before = otto_core::heap(|| self.on_tree(base, on_base, &r.command, heavy)).await?;
+            let mut errors = before.as_ref().and_then(|b| compare(r, b));
+            if let (Some(b), Some(true)) = (&before, errors.as_ref().map(|e| e.elsewhere(owned))) {
+                errors = match self.compared(r, b).await? {
+                    Ok(errors) => errors,
+                    Err(()) => return Ok(None),
+                };
+            }
+            if let Some(errors) = errors {
+                let _ = write!(
+                    verdict.summary,
+                    " Against the task's base: {}.",
+                    errors.counts()
+                );
+                verdict.not_the_tasks = errors.new.is_empty() && errors.elsewhere(owned);
+            }
+        }
+        Ok(Some(verdict))
     }
 
     /// Verify the checks linked to this task alone in a scratch copy of its
@@ -1410,6 +1597,44 @@ pub(super) fn otto_runs(c: &ThreadFlowCheck) -> bool {
         && c.requests.is_empty()
         && !matches!(c.source.as_str(), "record" | BY_AGENT)
         && !c.command.as_deref().unwrap_or_default().trim().is_empty()
+}
+
+/// The command of `c` as Otto runs it.
+fn own_command(c: &ThreadFlowCheck) -> &str {
+    c.command.as_deref().unwrap_or_default().trim()
+}
+
+/// Whether who judges `c` may have to start the project `install` prepares.
+fn uses(c: &ThreadFlowCheck, install: &str, tasks: &[ThreadFlowTask]) -> bool {
+    if c.kind == CheckKind::Inspect {
+        return false;
+    }
+    let Some(home) = command_folder(install) else {
+        return true;
+    };
+    let home = std::slice::from_ref(&home);
+    let there = |f: &String| is_owned(f, home) || is_owned(&home[0], std::slice::from_ref(f));
+    let mut linked = tasks.iter().filter(|t| c.task_ids.contains(&t.id));
+    c.task_ids.is_empty()
+        || (c.command.as_deref().and_then(command_folder)).is_some_and(|f| there(&f))
+        || linked.any(|t| t.owned_files.iter().any(there))
+}
+
+impl Records<'_> {
+    /// Its failures are held against the tree the run started from.
+    fn baseline(&self) -> bool {
+        self.scope.round > 0 && !self.scope.revert && !self.untouched
+    }
+}
+
+/// Whether the failure `r` is held against another tree first. One that was
+/// given up, or could not run, says nothing to compare.
+fn compares(r: &Ran, to: &Records<'_>) -> bool {
+    if r.passed || r.given_up.is_some() || r.blocked.is_some() || r.timed_out {
+        return false;
+    }
+    let lines = r.lines.as_ref().is_some_and(|l| !l.is_empty());
+    to.baseline() || (to.scope.base.is_some() && lines)
 }
 
 /// The verdict of Otto's own run of a check's command.
