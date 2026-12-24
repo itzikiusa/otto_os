@@ -41,11 +41,12 @@ pub(super) const MAX_CHECKS: usize = 200;
 /// The one form of a check's command that Otto takes.
 pub(crate) const ONE_COMMAND: &str = "one command whose exit code is the verdict, in the form `cd <folder> && env NAME=value program args` (cd and env only when it needs them; one with export, a pipe, ;, ||, a newline or a second && is refused)";
 /// How the blueprint asks for a mockup, and for a real screen.
-pub(crate) const MOCKUPS: &str = "MOCKUPS: a mockup lets a person see how the feature will look, how it behaves and what its user goes through. It is there to understand the feature, not a first version of the screen, above all when the request builds only the backend. \
+pub(crate) const MOCKUPS: &str = "MOCKUPS: a mockup lets a person see how the feature will look, how it behaves and what its user goes through. It is there to understand the feature, not a first version of the screen. \
      Plan one self-contained HTML file for each product (a site, a back office), each a task of its own in a folder of its own, so that they are built at the same time. \
      It looks good and belongs to today's product: the description names the screen the feature lives on and how a person gets there, read_first names the few components, design tokens and pictures to borrow from, and when the product is in another repository, that repository. \
      It shows the whole page around the feature with real-looking content, the main path a user can click through and the few states that explain the feature, on desktop and phone. \
-     Leave out what only the real screen needs: input validation, rare cases, clean code, a pixel-exact copy. No scripts, tests, comparison pictures or documents beside it, unless the person asked for them. \
+     How deep it goes follows the request. Only the backend is built: the behaviour and its user's steps, nothing more. The screen itself is built too: a little deeper, with every state that screen will have, so that it can be built from the mockup. \
+     Either way it stays a small task, and leaves out what only the real screen needs: input validation, rare cases, clean code, a pixel-exact copy. No scripts, tests, comparison pictures or documents beside it, unless the person asked for them. \
      Give each mockup one check and no more, an inspect check: opened on desktop and phone, it looks like part of the product, and a newcomer understands the feature, its behaviour and its user's steps from it. A repository that changes only by a mockup gets no build, lint, type or test checks. \
      A task that builds a real screen starts from the current product in the same way, and covers all its states.";
 /// The answers to a file a task changed outside its list.

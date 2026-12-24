@@ -189,6 +189,8 @@ async fn every_agent_is_told_from_the_start_how_good_the_work_must_be() {
     // A mockup is there to understand the feature: no reviewer asks more of it.
     assert!(agents::QUALITY.contains("never a finding on a mockup"));
     assert!(tasks::MOCKUPS.contains("one check and no more"));
+    // It goes deeper only when the screen itself is built.
+    assert!(tasks::MOCKUPS.contains("How deep it goes follows the request"));
     // The tasks are cut with it in mind: a mockup starts from the product.
     let planned = executor.of(AgentRole::Planner);
     assert!(
