@@ -82,12 +82,13 @@ impl Stage<'_> {
     async fn early_round(&self, tried: &mut HashSet<Id>) -> Result<bool> {
         let ready: Vec<ThreadFlowCheck> = (self.service.store)
             .change(&self.run.id, |snap, _| {
-                if !self.live(snap)
-                    || snap.run.status != RunStatus::Running
-                    || super::plan_change::open(&snap.run)
-                {
+                if !self.live(snap) || snap.run.status != RunStatus::Running {
                     return Ok(Vec::new());
                 }
+                // What the lead may still change is not verified yet.
+                let Some(held) = self.repos_held(&snap.run) else {
+                    return Ok(Vec::new());
+                };
                 let mut busy = BTreeSet::new();
                 for task in snap.tasks.iter().filter(|t| !finished(t)) {
                     let Some((rel, _)) = self.repo.holding(&task.owned_files) else {
@@ -99,6 +100,7 @@ impl Stage<'_> {
                 if busy.is_empty() {
                     return Ok(Vec::new());
                 }
+                busy.extend(held);
                 let now = Utc::now();
                 let mut ready = Vec::new();
                 for c in &mut snap.checks {
@@ -132,7 +134,7 @@ impl Stage<'_> {
 
     /// The repositories the result of check `c` depends on: those of its
     /// tasks and those its command names. `None` when that is not known.
-    fn check_repos(
+    pub(super) fn check_repos(
         &self,
         c: &ThreadFlowCheck,
         tasks: &[ThreadFlowTask],

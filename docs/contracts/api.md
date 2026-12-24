@@ -9464,9 +9464,14 @@ the workspace's folder), and only `FlowBranch.reason` says why one was added.
 `run.plan_changes[]` (`FlowPlanChange`) lists every change to the plan, the
 planner's choice first: `{id, status, asked_by[], user, asked_at, reason,
 evidence, waiting[], repos[], wants[], decided_at, decision, agreed_by, added[],
-edited[], dropped[], checks_added[], checks_dropped[], notes[]}`. `status` is
-`requested` (decided at the next safe point), `waiting` (for the person),
-`applied` or `refused`; `repos[]` holds `{path, name, reason, work}`.
+edited[], dropped[], checks_added[], checks_dropped[], notes[], ahead?}`. `status` is
+`requested` (not applied yet), `waiting` (for the person),
+`applied` or `refused`; `repos[]` holds `{path, name, reason, work}`. Where several
+agents build at once the lead decides a request while they work, and it is applied
+once no task is at work: `ahead` holds `{batch, holds}` until then, `batch` the first
+of the requests decided together and `holds[]` the ids of the tasks that start only
+after it is applied (`*` for all; null until the lead decided). An undecided request
+holds back only the tasks and repositories it names, or everything when it names none.
 
 **Governed runs.** The run budget is the one limit. At four fifths of it the
 root thread is told and, when tasks have not started, the lead is asked which

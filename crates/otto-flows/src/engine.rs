@@ -1278,7 +1278,7 @@ impl Stage<'_> {
             // On the heap: their nested task futures are deep enough to
             // overflow a thread's stack inline.
             TaskList => otto_core::heap(|| self.make_tasks()).await,
-            Implement => otto_core::heap(|| self.implement()).await,
+            Implement => otto_core::heap(|| self.beside_changes(self.implement())).await,
             TaskReview => otto_core::heap(|| self.review_tasks()).await,
             Summary => otto_core::heap(|| self.one(AgentRole::Summarizer, "summary",
                 "Summarize the implemented changes, validations, risks, and pending items.")).await,

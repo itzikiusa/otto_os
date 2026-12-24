@@ -348,6 +348,7 @@ pub(crate) fn asked(reason: String, by: Vec<String>) -> FlowPlanChange {
         checks_added: Vec::new(),
         checks_dropped: Vec::new(),
         notes: Vec::new(),
+        ahead: None,
     }
 }
 

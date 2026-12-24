@@ -1210,11 +1210,19 @@ impl Stage<'_> {
             ended.notify_one();
             out
         });
-        otto_core::heap(|| self.beside_build(ended, super::scheduling::run(pending, concurrent)))
-            .await
+        otto_core::heap(|| {
+            self.beside_build(
+                ended,
+                super::scheduling::run_while(pending, concurrent, || self.goes_on()),
+            )
+        })
+        .await
     }
 
     pub(super) async fn run_task(&self, id: &Id, fix: bool, review_later: bool) -> Result<bool> {
+        if !fix {
+            self.until_decided(id).await?;
+        }
         // Claim the task only while the run is running, so siblings never
         // show as in progress behind a pause or an open question.
         let started = self
@@ -1225,7 +1233,7 @@ impl Stage<'_> {
                     return Ok(None);
                 }
                 // The lead first decides what the plan becomes.
-                if !fix && super::plan_change::open(&snap.run) {
+                if !fix && self.held(snap, id) {
                     return Ok(None);
                 }
                 let task = snap
