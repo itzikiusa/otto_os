@@ -86,7 +86,8 @@ pub(super) fn may_share(from: AgentRole, to: AgentRole) -> bool {
 
 /// The thread of a shared context: facts only, no judgement of any role.
 fn neutral(agent: &ThreadFlowAgent) -> bool {
-    agent.role == AgentRole::Conductor && agent.label.ends_with(&format!(" · {SHARED_CONTEXT}"))
+    let job = agent.label.rsplit(" · ").next().unwrap_or_default();
+    agent.role == AgentRole::Conductor && job.starts_with(SHARED_CONTEXT)
 }
 
 /// The context size a role's conversation is compacted at. What it wrote is in
@@ -165,6 +166,8 @@ impl Stage<'_> {
         let who = json!([assignment, stamp, shared.shared_id()]).to_string();
         let name = super::check_runner::short_hash(&who);
         let key = format!("{SHARED_CONTEXT}:{name}");
+        // Named after what it read, so a changed tree gets a reader of its own.
+        let job = format!("{SHARED_CONTEXT}-{name}");
         let _one = CONTEXTS.lock(&format!("{}:{key}", self.run.id)).await;
         if let Some(known) = self.service.store.checkpoint(&self.run.id, &key).await? {
             return Ok(known.as_str().map(Into::into));
@@ -177,10 +180,7 @@ impl Stage<'_> {
             economy::FORK_CONTEXT.end() / 1000 * 2 / 3
         );
         let read = self
-            .call(
-                Call::new(AgentRole::Conductor, SHARED_CONTEXT, &prompt)
-                    .assignment(assignment.clone()),
-            )
+            .call(Call::new(AgentRole::Conductor, &job, &prompt).assignment(assignment.clone()))
             .await;
         let session = match read {
             Ok(Some(receipt)) => receipt.session,

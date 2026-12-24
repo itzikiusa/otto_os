@@ -312,6 +312,70 @@ async fn a_conversation_that_is_gone_never_fails_the_run() {
     }
 }
 
+/// Every full round reads the code as it is now, not as it was before the fix.
+#[tokio::test]
+async fn a_shared_context_is_read_again_once_the_code_changed() {
+    let executor = Arc::new(Sized::new(90_000, |t, n| match t.role {
+        AgentRole::LensReviewer => json!({"score": 5, "findings": [{
+            "lens": "correctness", "severity": "major", "title": "Wrong state update",
+            "file_path": "a.txt", "line_start": 1, "claim": "Uses old value", "evidence": "a.txt line 1",
+        }]}),
+        AgentRole::Skeptic => {
+            let rows = t
+                .prompt
+                .split_once("Provide every id exactly once.\n")
+                .unwrap()
+                .1;
+            let rows: Vec<Value> = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+            let judged: Vec<_> = (rows.iter())
+                .map(|r| json!({"id": r["id"], "status": "verified", "note": "read a.txt line 1"}))
+                .collect();
+            json!({"verifications": judged})
+        }
+        AgentRole::Fixer => {
+            std::fs::write(t.cwd.join("a.txt"), format!("try {n}\n")).unwrap();
+            json!({"summary": "fixed"})
+        }
+        _ => json!({"summary": "read"}),
+    }));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let mut steps = review_steps();
+    steps.push(step("fix", StepKind::FixLoop));
+    let patch = json!({"review_lenses": ["correctness", "tests", "performance"],
+        "review_fix_iterations": 2, "delta_only_rereviews": false});
+    let run = svc
+        .start("w".into(), "u".into(), request(&repo, steps, patch))
+        .await
+        .unwrap()
+        .run
+        .id;
+    let rounds = || {
+        let calls = executor.calls();
+        (calls.iter().filter(|t| t.role == AgentRole::LensReviewer)).count() / 3
+    };
+    for _ in 0..400 {
+        let status = svc.snapshot(&run).await.unwrap().run.status;
+        if status != RunStatus::Running && status != RunStatus::Queued {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(rounds(), 3);
+    let mut newest = None;
+    let mut contexts = 0;
+    for (i, turn) in executor.calls().iter().enumerate() {
+        if turn.prompt.contains("SHARED CONTEXT. ") {
+            contexts += 1;
+            newest = Some(format!("worker-{}", i + 1));
+        } else if turn.role == AgentRole::LensReviewer {
+            assert_eq!(turn.copy_of, newest, "round of {}", turn.label);
+        }
+    }
+    assert_eq!(contexts, 3, "one per state of the code");
+}
+
 #[tokio::test]
 async fn a_run_uses_only_accounts_of_the_person_who_starts_it() {
     let executor = Arc::new(Sized::new(6, |_, _| json!({"summary": "done"})));
