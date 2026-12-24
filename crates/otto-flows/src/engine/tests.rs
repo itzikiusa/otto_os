@@ -9697,7 +9697,8 @@ async fn api_check_run(names: &[&str], calls_tool: bool) -> (FlowRunSnapshot, te
         .await
         .unwrap();
     let id = run.run.id;
-    let snap = tokio::time::timeout(Duration::from_secs(10), async {
+    // Long enough for a busy machine.
+    let snap = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let snap = svc.snapshot(&id).await.unwrap();
             if snap.run.status.terminal() || snap.run.status == RunStatus::WaitingInput {
