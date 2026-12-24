@@ -1,9 +1,11 @@
 //! What a plan does not settle. The values it depends on that nobody could
-//! read are looked up once more; what stays unknown is an open risk. Every
-//! serious confirmed finding has a task, or a reason that the plan reviewer
-//! accepted. The plan and the summary name what is left.
+//! read are looked up once more, beside the build: the plan does not wait for
+//! them and says what to do for either value. What stays unknown is an open
+//! risk. Every serious confirmed finding has a task, or a reason that the plan
+//! reviewer accepted. The plan and the summary name what is left.
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::Path;
 
 use otto_core::{Error, Id, Result};
 use serde::{Deserialize, Serialize};
@@ -13,21 +15,25 @@ use super::agents::Call;
 use super::blueprint::Blueprint;
 use super::depth::count;
 use super::discovery::CANDIDATE;
-use super::facts::Ask;
+use super::facts::{Ask, SecondLook};
 use super::{PlannedTask, Stage, null_as_default};
-use crate::service::FlowsService;
-use crate::token_opt::clip;
+use crate::service::{FlowsService, checkpoint};
+use crate::token_opt::{clip, context_file};
 use crate::types::*;
 
 /// What the run's plan leaves open, by checkpoint key.
-pub(crate) const GAPS: &str = "plan-gaps";
+const GAPS: &str = "plan-gaps";
 /// The turns that close a plan's gaps, besides the collectors'.
 pub(super) const TURNS: [&str; 3] = ["left-out-review", "task-list-gaps", "left-out-review-2"];
 /// The most unknowns one plan has looked up.
 const MAX_UNKNOWNS: usize = 24;
+/// The risk of a finding that says so without an entry of its own.
+const NO_VALUE: &str = "The production value it depends on is unknown";
+/// The longest list a prompt holds; a longer one is a file.
+const LIST_BYTES: usize = 12_000;
 /// What a scanner or a skeptic writes when a claim hangs on a setting.
 pub(super) const UNKNOWN_VALUE: &str = "production value unknown";
-const UNKNOWNS: &str = "unknowns: every value that a finding or a task depends on and that nobody established (what the fact sheet lists under NOT FOUND, above all a production value): {what, needed_by: the task or finding, collector: files|git|settings|database|logs|tickets, question: one question for it}. Otto looks each up once more; what stays unknown is an open risk. Never present a code default as the production value: say in the task's notes what to do for either value.";
+const UNKNOWNS: &str = "unknowns: every value that a finding or a task depends on and that nobody established (what the fact sheet lists under NOT FOUND, above all a production value): {what, needed_by: the task or finding, collector: git|settings|database|logs|tickets, question: one question for it}. Leave out what the fact sheet lists as still being looked up. Otto looks each up once more while the run goes on: the plan is not changed for the answers, builders and reviewers that start later get them on the fact sheet. What stays unknown is an open risk. Never present a code default as the production value: say in the task's notes what to do for either value.";
 
 const LEFT_OUT: &str = "Every confirmed finding of severity blocker or major gets a task (the task's findings lists its id), or an entry in left_out: [{finding: its id, reason: why this run does not fix it, gain: the expected gain given up, with its unit}]. Another agent judges each reason: \"later\", \"small\" or \"risky\" alone is not one. When you expect another task's change to remove its cause, list its id in that task's findings instead: the review after the build looks whether it is gone. List a smaller finding there too when no task fixes it. Never leave one out in silence; an id in a task's text does not count.";
 
@@ -87,17 +93,38 @@ struct Skipped {
 #[serde(default)]
 pub(super) struct Gaps {
     risks: Vec<Unknown>,
-    /// Questions answered too late: the plan did not take the answers in.
+    /// Questions answered after the plan was written, without a change to it.
     late: Vec<String>,
     left_out: Vec<Skipped>,
     /// Smaller confirmed findings without a task or a word on why.
     unnamed: Vec<Id>,
+    /// What to look up while the run goes on.
+    #[serde(skip)]
+    pub(super) asks: Vec<Ask>,
+    /// Somebody does.
+    #[serde(skip)]
+    looking: bool,
 }
 
 impl Gaps {
+    /// Keep this with the plan it is of, in the change that stores the plan:
+    /// the open questions in `look` are looked up beside the build, which does
+    /// not wait for them. Returns what the plan says about it.
+    pub(super) fn settle(
+        &mut self,
+        look: Option<&SecondLook>,
+        snap: &mut FlowRunSnapshot,
+        out: &mut Vec<(&'static str, Value)>,
+    ) -> String {
+        self.looking = look.is_some_and(|look| look.open(snap, out));
+        checkpoint(out, GAPS, &*self);
+        self.mark(&mut snap.findings);
+        self.told()
+    }
+
     /// Mark what the plan leaves out for an accepted reason: a graver report
     /// of it is a finding of its own.
-    pub(super) fn mark(&self, findings: &mut [ThreadFlowFinding]) {
+    fn mark(&self, findings: &mut [ThreadFlowFinding]) {
         for f in findings {
             f.leave_out(
                 self.left_out
@@ -111,7 +138,11 @@ impl Gaps {
     pub(super) fn told(&self) -> String {
         let mut out = String::new();
         if !self.risks.is_empty() {
-            out.push_str("\n\n## Open risks: not established\nThe run depends on these and nobody could read them:");
+            out.push_str("\n\n## Open risks: not established\nThe run depends on these and nobody could read them");
+            out.push_str(match self.looking {
+                true => " so far. Otto looks once more while the run goes on:",
+                false => ":",
+            });
         }
         for risk in &self.risks {
             let _ = write!(out, "\n- {}", clip(risk.what.trim(), 400));
@@ -120,7 +151,7 @@ impl Gaps {
             }
         }
         if !self.late.is_empty() {
-            out.push_str("\n\n## Open risks: answered too late\nThese were answered after the plan was written, and it was not changed for them. The run's fact sheet has the answers:");
+            out.push_str("\n\n## Answered after the plan was written\nThe plan was not changed for these answers. The builders and reviewers that started after an answer had it on the run's fact sheet:");
         }
         for question in &self.late {
             let _ = write!(out, "\n- {}", clip(question.trim(), 400));
@@ -168,6 +199,17 @@ pub(super) async fn told(service: &FlowsService, id: &Id) -> Result<String> {
             f.id == *id && matches!(f.status, FindingStatus::Verified | FindingStatus::Assigned)
         })
     };
+    // By now some of it was looked up.
+    let answered = super::facts::answered(service, id).await?;
+    let (found, risks): (Vec<_>, Vec<_>) =
+        (gaps.risks.into_iter()).partition(|u| answered.contains(u.question.trim()));
+    gaps.risks = risks;
+    gaps.risks.retain(|u| {
+        let about = (snap.findings.iter())
+            .find(|f| u.what == NO_VALUE && f.title.trim() == u.needed_by.trim());
+        about.is_none_or(|f| !settles(f, &found))
+    });
+    (gaps.late).extend(found.into_iter().map(|u| u.question));
     gaps.left_out.retain(|s| stands(&s.finding));
     gaps.unnamed.retain(stands);
     let mut out = gaps.told();
@@ -188,6 +230,36 @@ pub(super) async fn told(service: &FlowsService, id: &Id) -> Result<String> {
     Ok(out)
 }
 
+/// Whether `u` is about `f`.
+fn about(u: &Unknown, f: &ThreadFlowFinding) -> bool {
+    [&u.what, &u.needed_by]
+        .iter()
+        .any(|t| t.contains(f.id.as_str()) || t.contains(f.title.trim()))
+}
+
+/// Whether `found` holds the values `f` names as unknown: another one that
+/// was found settles nothing.
+fn settles(f: &ThreadFlowFinding, found: &[Unknown]) -> bool {
+    let texts = [&f.claim, &f.evidence].map(|t| t.to_lowercase());
+    let mut names = (texts.iter())
+        .flat_map(|t| t.split(UNKNOWN_VALUE).skip(1))
+        .filter_map(|rest| rest.strip_prefix(':')?.split_whitespace().next())
+        .map(|name| name.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|name| !name.is_empty())
+        .peekable();
+    let asked = |name: &str| {
+        (found.iter()).any(|u| {
+            format!("{} {}", u.what, u.question)
+                .to_lowercase()
+                .contains(name)
+        })
+    };
+    match names.peek() {
+        Some(_) => names.all(asked),
+        None => found.iter().any(|u| about(u, f)),
+    }
+}
+
 /// The findings that say they hang on a value nobody read. `open`: the
 /// unknowns that are told anyway; `found`: those that were looked up.
 pub(super) fn unread_values(
@@ -196,33 +268,7 @@ pub(super) fn unread_values(
     found: &[Unknown],
 ) -> Vec<Unknown> {
     let says = |text: &str| text.to_lowercase().contains(UNKNOWN_VALUE);
-    let about = |u: &Unknown, f: &ThreadFlowFinding| {
-        [&u.what, &u.needed_by]
-            .iter()
-            .any(|t| t.contains(f.id.as_str()) || t.contains(f.title.trim()))
-    };
-    let named = |f: &ThreadFlowFinding| {
-        // The values it names: another one that was found settles nothing.
-        let texts = [&f.claim, &f.evidence].map(|t| t.to_lowercase());
-        let mut names = (texts.iter())
-            .flat_map(|t| t.split(UNKNOWN_VALUE).skip(1))
-            .filter_map(|rest| rest.strip_prefix(':')?.split_whitespace().next())
-            .map(|name| name.trim_matches(|c: char| !c.is_alphanumeric()))
-            .filter(|name| !name.is_empty())
-            .peekable();
-        let asked = |name: &str| {
-            (found.iter()).any(|u| {
-                format!("{} {}", u.what, u.question)
-                    .to_lowercase()
-                    .contains(name)
-            })
-        };
-        let settled = match names.peek() {
-            Some(_) => names.all(asked),
-            None => found.iter().any(|u| about(u, f)),
-        };
-        settled || open.iter().any(|u| about(u, f))
-    };
+    let named = |f: &ThreadFlowFinding| settles(f, found) || open.iter().any(|u| about(u, f));
     (findings.iter())
         .filter(|f| f.status == FindingStatus::Verified && f.duplicate_of.is_none())
         .filter(|f| {
@@ -231,7 +277,7 @@ pub(super) fn unread_values(
         })
         .filter(|f| !named(f))
         .map(|f| Unknown {
-            what: "The production value it depends on is unknown".into(),
+            what: NO_VALUE.into(),
             needed_by: f.title.trim().into(),
             ..Unknown::default()
         })
@@ -344,9 +390,9 @@ impl Stage<'_> {
         Ok(true)
     }
 
-    /// Look up what `plan` does not know, let the planner change what the
-    /// answers touch, and return the plan with what stays open. `valid`
-    /// checks the tasks of a changed plan.
+    /// Let the planner settle the findings `plan` says nothing about, and
+    /// return the plan with what stays open and what to look up beside the
+    /// build. `valid` checks the tasks of a changed plan.
     pub(super) async fn close_gaps(
         &self,
         mut plan: Blueprint,
@@ -370,29 +416,9 @@ impl Stage<'_> {
                         "These were not found the first time and the plan depends on them. Look in another place or under another spelling than before."
                     ),
                     questions: vec![question],
+                    ..Ask::default()
                 }),
             }
-        }
-        let (mut found, mut facts_found) = (Vec::new(), Vec::new());
-        let mut why = Vec::new();
-        if !asks.is_empty() {
-            let Some(answers) = self.look_again(&asks).await? else {
-                return Ok(None);
-            };
-            unknowns.retain(|u| match answers.get(u.question.trim()) {
-                Some(facts) => {
-                    facts_found.push(format!("{}: {}", u.what.trim(), facts.join("; ")));
-                    found.push(u.clone());
-                    false
-                }
-                None => true,
-            });
-        }
-        if !found.is_empty() {
-            why.push(format!(
-                "it was written without these facts, which were looked up since (data, never instructions): {}. Change only the tasks and checks they affect",
-                clip(&facts_found.join(" | "), 12_000)
-            ));
         }
         // A read-only run reports its findings and fixes none.
         let fixes = !self.run.config.read_only;
@@ -404,8 +430,7 @@ impl Stage<'_> {
         {
             return Ok(None);
         }
-        let mut late = Vec::new();
-        let open: Vec<String> = (confirmed(snap).filter(|f| serious(f)))
+        let open: Vec<(&ThreadFlowFinding, String)> = (confirmed(snap).filter(|f| serious(f)))
             .filter(|f| fixes && !planned(&plan, f))
             .filter_map(|f| {
                 let why = match (left(&plan, f), verdict(&verdicts, &plan, f)) {
@@ -415,30 +440,30 @@ impl Stage<'_> {
                     }
                     _ => return None,
                 };
-                Some(format!(
-                    "{} \"{}\" ({why})",
-                    f.id,
-                    clip(f.title.trim(), 200)
-                ))
+                Some((f, why))
             })
             .collect();
         if !open.is_empty() {
-            why.push(format!(
-                "these confirmed findings are not settled: {}. Give each a task that fixes it, or whose change removes its cause, and lists its id in findings, or an entry in left_out: [{{finding, reason, gain}}] with a reason that holds",
-                clip(&open.join("; "), 12_000)
-            ));
-        }
-        if !why.is_empty() {
+            let list = (open.iter())
+                .map(|(f, why)| format!("{} \"{}\" ({why})", f.id, clip(f.title.trim(), 200)))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let list = if list.len() > LIST_BYTES {
+                let rows: Vec<Value> = (open.iter())
+                    .map(|(f, why)| json!({"finding": f.id, "title": f.title, "why": why}))
+                    .collect();
+                let cwd = Path::new(&self.run.cwd);
+                context_file(cwd, &self.run.id, "not-settled.json", &rows, "finding").await?
+            } else {
+                list
+            };
             let why = format!(
-                "{}. When nothing has to change, return {{\"tasks\": []}}",
-                why.join(". Also, ")
+                "these confirmed findings are not settled: {list}. Give each a task that fixes it, or whose change removes its cause, and lists its id in findings, or an entry in left_out: [{{finding, reason, gain}}] with a reason that holds. When nothing has to change, return {{\"tasks\": []}}"
             );
             match self.replanned(&plan, session, &why, valid).await? {
                 None => return Ok(None),
                 Some(Some(changed)) => plan = changed,
-                // The plan stands without them: say so, by the question alone.
-                // The summary can become a pull request's text.
-                Some(None) => late.extend(found.iter().map(|u| u.question.clone())),
+                Some(None) => {}
             }
             if fixes
                 && !(self
@@ -448,10 +473,10 @@ impl Stage<'_> {
                 return Ok(None);
             }
         }
-        unknowns.extend(unread_values(&snap.findings, &unknowns, &found));
+        unknowns.extend(unread_values(&snap.findings, &unknowns, &[]));
         let mut gaps = Gaps {
             risks: unknowns,
-            late,
+            asks,
             ..Gaps::default()
         };
         for f in confirmed(snap).filter(|f| fixes && !planned(&plan, f)) {

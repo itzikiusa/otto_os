@@ -2,7 +2,7 @@
 //! code, and who gets the fact sheet.
 
 use super::*;
-use crate::engine::facts::{FACTS_STEP, SHEET};
+use crate::engine::facts::{FACTS_STEP, SHEET, Section, Sheet};
 
 fn asks(rows: &[(&str, &[&str])]) -> Value {
     let rows: Vec<_> = (rows.iter())
@@ -18,7 +18,6 @@ fn answer(fact: &str, proof: &str, quote: &str) -> Value {
 /// Which collector a turn is, by its heading.
 fn collector(turn: &FlowTurn) -> Option<&'static str> {
     [
-        ("# Collector: files", "files"),
         ("# Collector: git history", "git"),
         ("# Collector: production settings", "settings"),
         ("# Collector: database facts", "database"),
@@ -31,6 +30,15 @@ fn collector(turn: &FlowTurn) -> Option<&'static str> {
 
 fn facts_step() -> FlowStepSpec {
     step(FACTS_STEP, StepKind::Scan)
+}
+
+/// A scan waits for the facts, so the plan after it has all of them.
+fn facts_then_plan() -> Vec<FlowStepSpec> {
+    vec![
+        facts_step(),
+        step("scan", StepKind::Scan),
+        step("plan", StepKind::Plan),
+    ]
 }
 
 async fn finished(
@@ -53,14 +61,16 @@ async fn finished(
 #[tokio::test]
 async fn collectors_answer_and_only_proven_facts_reach_the_other_roles() {
     let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
-        Some("files") => json!({"answers": [{"q": 1, "facts": [
+        Some("git") => {
+            json!({"summary": "OWNWORDS\nof the collector", "answers": [{"q": 1, "facts": [
             {"fact": "GOOD the file holds base", "proof": "a.txt:1", "quote": "base"},
             {"fact": "WRONGLINE", "proof": "a.txt:7", "quote": "base"},
             {"fact": "WRONGQUOTE", "proof": "b.txt:1", "quote": "something else"},
             {"fact": "NOPROOF", "proof": "I read it", "quote": "base"},
             {"fact": "OUTSIDE", "proof": "../../etc/hosts:1", "quote": "localhost"}
-        ], "not_found": ["MISSING the retry count, looked in a.txt"]}], "conflicts": []}),
-        Some("settings") => {
+        ], "not_found": ["MISSING the retry count, looked in a.txt"]}], "conflicts": []})
+        }
+        Some("tickets") => {
             assert!(turn.prompt.contains("GOOD the file holds base"));
             assert!(
                 !turn.prompt.contains("WRONGLINE"),
@@ -68,14 +78,14 @@ async fn collectors_answer_and_only_proven_facts_reach_the_other_roles() {
             );
             answer(
                 "PRODVALUE save.limit is 50",
-                "SELECT v FROM config WHERE k='save.limit' -> 50",
+                "ticket T-1, its decision",
                 "50",
             )
         }
         Some(other) => panic!("nobody asked {other}"),
         None if turn.prompt.contains("FACT QUESTIONS") => asks(&[
-            ("files", &["Where is it saved?"]),
-            ("settings", &["Value of save.limit?"]),
+            ("git", &["Why is it saved there?"]),
+            ("tickets", &["Which save.limit was decided?"]),
         ]),
         None => json!({"summary": "planned", "approved": true}),
     });
@@ -93,15 +103,15 @@ async fn collectors_answer_and_only_proven_facts_reach_the_other_roles() {
     let calls = executor.calls.lock().unwrap();
     // One lead turn, two collectors, then the three steps.
     assert_eq!(calls.len(), 6);
+    assert!(calls[2].read_only);
     for turn in &calls[1..3] {
-        assert!(turn.read_only, "{}", turn.label);
         assert!(turn.prompt.contains("# Rules for every fact collector"));
         assert!(turn.prompt.contains("1. "));
     }
     assert!(!calls[1].otto_tools && calls[2].otto_tools);
     for turn in &calls[3..] {
         assert!(!turn.otto_tools, "{}", turn.label);
-        for held in ["GOOD", "PRODVALUE", "MISSING", "a.txt:1"] {
+        for held in ["GOOD", "PRODVALUE", "MISSING", "a.txt:1", "OWNWORDS of"] {
             assert!(turn.prompt.contains(held), "{} has no {held}", turn.label);
         }
         for dropped in ["WRONGLINE", "WRONGQUOTE", "NOPROOF", "OUTSIDE"] {
@@ -127,23 +137,19 @@ async fn a_collector_without_access_or_that_fails_does_not_stop_the_run() {
             json!({"answers": [{"q": 1, "facts": [], "not_found": ["not available: 401 from the log service"]}]})
         }
         Some("tickets") => json!({"summary": "no answers in it"}),
-        Some("files") => answer("GOOD", "a.txt:1", "base"),
+        Some("git") => answer("GOOD", "a.txt:1", "base"),
         Some(other) => panic!("nobody asked {other}"),
         None if turn.prompt.contains("FACT QUESTIONS") => asks(&[
-            ("files", &["a?"]),
+            ("git", &["a?"]),
             ("logs", &["p95?"]),
             ("tickets", &["why?"]),
+            ("files", &["where?"]),
             ("nonsense", &["x?"]),
-            ("git", &[]),
+            ("database", &[]),
         ]),
         None => json!({"summary": "planned"}),
     });
-    let (_, sheet) = finished(
-        &executor,
-        vec![facts_step(), step("plan", StepKind::Plan)],
-        json!({}),
-    )
-    .await;
+    let (_, sheet) = finished(&executor, facts_then_plan(), json!({})).await;
     let calls = executor.calls.lock().unwrap();
     let plan = &calls.last().unwrap().prompt;
     assert!(
@@ -176,12 +182,7 @@ async fn the_git_collector_works_in_a_checkout_of_its_own_and_its_commits_are_ch
         None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("git", &["Who added a.txt?"])]),
         None => json!({"summary": "planned"}),
     });
-    let (done, _) = finished(
-        &executor,
-        vec![facts_step(), step("plan", StepKind::Plan)],
-        json!({}),
-    )
-    .await;
+    let (done, _) = finished(&executor, facts_then_plan(), json!({})).await;
     let calls = executor.calls.lock().unwrap();
     assert_ne!(
         calls[1].cwd.to_string_lossy(),
@@ -200,12 +201,8 @@ async fn the_git_collector_works_in_a_checkout_of_its_own_and_its_commits_are_ch
 #[tokio::test]
 async fn no_questions_means_no_collectors_and_no_sheet() {
     let executor = MockFlowExecutor::new(|_, _| json!({"summary": "ok"}));
-    let (done, _) = finished(
-        &executor,
-        vec![facts_step(), step("plan", StepKind::Plan)],
-        json!({}),
-    )
-    .await;
+    let steps = vec![facts_step(), step("scan", StepKind::Scan)];
+    let (done, _) = finished(&executor, steps, json!({})).await;
     let calls = executor.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert!(!calls[1].prompt.contains("FACT SHEET"));
@@ -232,11 +229,7 @@ async fn a_secret_never_reaches_the_sheet_or_a_prompt() {
         .start(
             "w".into(),
             "u".into(),
-            request(
-                fs.path(),
-                vec![facts_step(), step("plan", StepKind::Plan)],
-                json!({}),
-            ),
+            request(fs.path(), facts_then_plan(), json!({})),
         )
         .await
         .unwrap();
@@ -273,15 +266,10 @@ async fn scanner_and_collector_have_models_of_their_own() {
     ] {
         let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
             Some(_) => answer("GOOD", "a.txt:1", "base"),
-            None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("files", &["a?"])]),
+            None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("git", &["a?"])]),
             None => json!({"summary": "ok"}),
         });
-        let steps = vec![
-            facts_step(),
-            step("scan", StepKind::Scan),
-            step("plan", StepKind::Plan),
-        ];
-        let (done, _) = finished(&executor, steps, json!({"roles": roles})).await;
+        let (done, _) = finished(&executor, facts_then_plan(), json!({"roles": roles})).await;
         let calls = executor.calls.lock().unwrap();
         let models: Vec<_> = (calls.iter())
             .map(|t| t.assignment.model.as_deref().unwrap())
@@ -298,8 +286,7 @@ async fn planned_with(who: &'static str, report: Value) -> String {
         None if turn.prompt.contains("FACT QUESTIONS") => asks(&[(who, &["Which value?"])]),
         None => json!({"summary": "planned"}),
     });
-    let steps = vec![facts_step(), step("plan", StepKind::Plan)];
-    finished(&executor, steps, json!({})).await;
+    finished(&executor, facts_then_plan(), json!({})).await;
     let calls = executor.calls.lock().unwrap();
     calls.last().unwrap().prompt.clone()
 }
@@ -338,7 +325,7 @@ async fn a_proof_in_a_file_named_after_a_secret_stays() {
             {"fact": "TEXT", "proof": "src/token.rs:1:hunter2", "quote": "fn issue"},
             {"fact": "RANGE", "proof": "src/token.rs:1-hunter2", "quote": "fn issue"}
         ]}]}),
-        None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("files", &["Where?"])]),
+        None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("git", &["Where?"])]),
         None => json!({"summary": "planned"}),
     });
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -353,7 +340,7 @@ async fn a_proof_in_a_file_named_after_a_secret_stays() {
         let args = [&who[..], args].concat();
         crate::token_opt::git(&repo, &args).await.unwrap();
     }
-    let steps = vec![facts_step(), step("plan", StepKind::Plan)];
+    let steps = facts_then_plan();
     let run = svc
         .start("w".into(), "u".into(), request(&repo, steps, json!({})))
         .await
@@ -420,10 +407,10 @@ async fn collected_text_stays_on_its_own_line() {
 async fn a_codex_collector_never_gets_the_otto_tools() {
     for (workspace, settings) in [("w", Some("claude")), ("no-claude", None)] {
         let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
-            Some("files") => answer("GOOD", "a.txt:1", "base"),
+            Some("git") => answer("GOOD", "a.txt:1", "base"),
             Some(_) => answer("PRODVALUE", "SELECT 1 -> 50", "50"),
             None if turn.prompt.contains("FACT QUESTIONS") => {
-                asks(&[("files", &["a?"]), ("settings", &["b?"])])
+                asks(&[("git", &["a?"]), ("settings", &["b?"])])
             }
             None => json!({"summary": "planned"}),
         });
@@ -431,7 +418,7 @@ async fn a_codex_collector_never_gets_the_otto_tools() {
         let repo = fs.path().join("repo");
         fixture_repo(&repo).await;
         let codex = json!({"provider": "codex", "model": "mini"});
-        let steps = vec![facts_step(), step("plan", StepKind::Plan)];
+        let steps = facts_then_plan();
         let patch = json!({"roles": {"planner": codex, "collector": codex}});
         let run = svc
             .start(workspace.into(), "u".into(), request(&repo, steps, patch))
@@ -446,7 +433,9 @@ async fn a_codex_collector_never_gets_the_otto_tools() {
                 "{}",
                 turn.label
             );
-            assert_eq!(turn.collects, collector(turn).is_some(), "{}", turn.label);
+            // The one that reads Git has a shell, so it is no sealed collector.
+            let sealed = collector(turn).is_some_and(|who| who != "git");
+            assert_eq!(turn.collects, sealed, "{}", turn.label);
         }
         let of = |who: &str| {
             calls
@@ -454,7 +443,7 @@ async fn a_codex_collector_never_gets_the_otto_tools() {
                 .find(|t| collector(t) == Some(who))
                 .map(provider)
         };
-        assert_eq!(of("files").as_deref(), Some("codex"));
+        assert_eq!(of("git").as_deref(), Some("codex"));
         assert_eq!(of("settings").as_deref(), settings);
         let plan = &calls.last().unwrap().prompt;
         assert_eq!(plan.contains("PRODVALUE"), settings.is_some());
@@ -470,17 +459,140 @@ async fn a_codex_collector_never_gets_the_otto_tools() {
 /// section loses first.
 #[test]
 fn a_second_look_stands_first_in_its_section() {
-    use crate::engine::facts::{Section, Sheet};
-    let section = |question: &str, fact: &str| -> Section {
-        serde_json::from_value(
+    let section = |question: &str, fact: &str| {
+        section(
             json!({"collector": "settings", "answers": [{"question": question,
             "facts": [{"fact": fact, "proof": "SELECT 1", "quote": "1"}]}]}),
         )
-        .unwrap()
     };
     let mut sheet = Sheet::default();
     sheet.join(section("old?", &"x".repeat(200_000)));
-    sheet.join(section("again?", "FOUND"));
-    let text = sheet.render();
-    assert!(text.contains("again?") && text.contains("FOUND"));
+    sheet.join(section("again?", "FIRST"));
+    let (text, whole) = sheet.fitted(32_000);
+    assert!(text.contains("again?") && text.contains("FIRST"));
+    assert!(!whole && text.len() < 40_000);
+    // The same question again: what was found before stays.
+    sheet.join(section("again?", "NEWER"));
+    let nothing = json!({"collector": "settings", "missing": "no access", "answers": [{"question": "again?", "not_found": ["x"]}]});
+    sheet.join(serde_json::from_value(nothing).unwrap());
+    let (text, _) = sheet.fitted(32_000);
+    assert!(text.contains("NEWER") && !text.contains("FIRST"), "{text}");
+    assert!(!text.contains("no access"), "{text}");
+}
+
+fn section(value: Value) -> Section {
+    serde_json::from_value(value).unwrap()
+}
+
+/// `n` facts of about 100 bytes.
+fn many(collector: &str, n: usize) -> Section {
+    let facts: Vec<_> = (0..n)
+        .map(|i| json!({"fact": format!("{collector}-{i} {}", "x".repeat(80)), "proof": "SELECT 1", "quote": "1"}))
+        .collect();
+    section(
+        json!({"collector": collector, "summary": format!("{collector} IN SHORT"),
+        "answers": [{"question": "q?", "facts": facts}]}),
+    )
+}
+
+/// Room that a short section leaves goes to a long one; each collector's own
+/// summary stands before its facts, and a section without facts is one line.
+#[test]
+fn the_sheet_uses_the_room_that_others_leave() {
+    let mut sheet = Sheet::default();
+    sheet.join(many("database", 250));
+    sheet.join(many("git", 2));
+    sheet.join(section(json!({"collector": "logs", "missing": "no access",
+        "answers": [{"question": "p95?", "not_found": ["p95, looked in both"]}]})));
+    let (text, whole) = sheet.fitted(32_000);
+    assert!(whole, "a third of the room each would cut it");
+    let at = |words: &str| {
+        text.find(words)
+            .unwrap_or_else(|| panic!("{words}: {text}"))
+    };
+    assert!(at("database IN SHORT") < at("database-0 "));
+    assert!(at("database-249 ") > 0);
+    let logs = text.lines().find(|l| l.starts_with("## logs")).unwrap();
+    assert!(logs.contains("no access") && logs.contains("p95, looked in both"));
+
+    let (text, whole) = sheet.fitted(16_000);
+    assert!(!whole && text.len() < 18_000);
+    // Whole lines, and it says how many are missing.
+    assert!(text.contains("git-1 ") && text.contains("more lines do not fit here"));
+}
+
+/// A sheet that an older version stored has other collectors and fewer fields.
+#[test]
+fn a_sheet_of_an_older_run_still_reads() {
+    let old = json!({"sections": [
+        {"collector": "files", "answers": [{"question": "where?", "not_found": [],
+            "facts": [{"fact": "SAVED here", "proof": "a.txt:1", "quote": "base"}]}],
+         "conflicts": [], "dropped": 1, "missing": null},
+        {"collector": "logs", "answers": [], "conflicts": [], "dropped": 0, "missing": "no access"}]});
+    let mut sheet: Sheet = serde_json::from_value(old).unwrap();
+    sheet.join(many("git", 1));
+    let (text, whole) = sheet.fitted(32_000);
+    assert!(whole && text.contains("SAVED here") && text.contains("git-0 "));
+    assert!(text.contains("## logs: no facts. no access"), "{text}");
+}
+
+/// A builder gets half the room. The rest is in a file in its own folder, the
+/// only one that every agent can read.
+#[tokio::test]
+async fn a_builder_can_open_the_complete_sheet_in_its_own_folder() {
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let seen = opened.clone();
+    let executor = MockFlowExecutor::new(move |turn, _| match collector(turn) {
+        Some(_) => {
+            let facts: Vec<_> = (0..60)
+                .map(|n| json!({"fact": format!("FACT{n}. {}", "x".repeat(500)), "proof": "SELECT 1", "quote": "1"}))
+                .collect();
+            json!({"summary": "IN SHORT", "answers": [{"q": 1, "facts": facts}]})
+        }
+        None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("settings", &["Which values?"])]),
+        None => match turn.role {
+            AgentRole::Planner => {
+                json!({"summary": "s", "goal": "g", "checklist": [{"title": "Reads well", "kind": "inspect"}],
+                "tasks": [{"title": "Do it", "description": "d", "owned_files": ["a.txt"], "checks": [0]}]})
+            }
+            AgentRole::Implementer => {
+                assert!(turn.prompt.contains("IN SHORT") && !turn.prompt.contains("FACT59."));
+                let (_, rest) = (turn.prompt.split_once("The complete one is the file ")).unwrap();
+                let (path, _) = rest.split_once(" in your folder").unwrap();
+                let sheet = std::fs::read_to_string(turn.cwd.join(path)).unwrap();
+                seen.lock().unwrap().push(sheet);
+                std::fs::write(turn.cwd.join("a.txt"), "built\n").unwrap();
+                json!({"summary": "built"})
+            }
+            _ => json!({"summary": "done"}),
+        },
+    });
+    let steps = vec![
+        facts_step(),
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+    ];
+    finished(&executor, steps, json!({})).await;
+    let opened = opened.lock().unwrap();
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].contains("FACT0.") && opened[0].contains("FACT59."));
+}
+
+/// Nobody is asked about a fact: the collector answers with what it has.
+#[tokio::test]
+async fn a_collector_that_asks_back_never_holds_the_run() {
+    let executor = MockFlowExecutor::new(|turn, _| {
+        if turn.prompt.contains("Nobody answers questions here") {
+            return answer("GOOD", "SELECT 1", "1");
+        }
+        match collector(turn) {
+            Some(_) => json!({"questions": [{"question": "Which site?"}]}),
+            None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("settings", &["Limit?"])]),
+            None => json!({"summary": "planned"}),
+        }
+    });
+    let (done, _) = finished(&executor, facts_then_plan(), json!({})).await;
+    assert!(done.questions.is_empty(), "{:?}", done.questions);
+    let calls = executor.calls.lock().unwrap();
+    assert!(calls.last().unwrap().prompt.contains("GOOD"));
 }

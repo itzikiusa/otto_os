@@ -88,4 +88,7 @@ export interface FlowPlanChange {
   checks_added: Id[];
   checks_dropped: Id[];
   notes: string[];
+  /** Set while it is open and decided beside the tasks at work. `holds`: the
+      tasks that start only after it is applied (`*`: all), null until decided. */
+  ahead?: { batch: Id; holds: Id[] | null };
 }

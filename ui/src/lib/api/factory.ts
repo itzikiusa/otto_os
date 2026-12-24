@@ -68,9 +68,22 @@ export function directFactoryItem(id: string, req: FactoryDirectionReq): Promise
 export function addFactoryRepository(id: string, req: AddFactoryRepositoryReq): Promise<FactoryItemDetail> {
   return api.post(`${item(id)}/repositories`, req);
 }
-/** The changed files; with `path`, also that file's unified `patch`. */
-export function getFactoryDiff(id: string, path?: string, signal?: AbortSignal): Promise<FactoryDiffResp> {
-  return api.get(`${item(id)}/diff${path ? `?path=${enc(path)}` : ''}`, signal);
+const ofFile = (path?: string, task?: string | null): string => {
+  const p = new URLSearchParams();
+  if (path) p.set('path', path);
+  if (task) p.set('task', task);
+  const qs = p.toString();
+  return qs ? `?${qs}` : '';
+};
+/** The changed files; with `path`, also that file's unified `patch`. With
+ *  `task`, one being built: its unfinished changes instead of the branch's. */
+export function getFactoryDiff(id: string, path?: string, signal?: AbortSignal, task?: string | null): Promise<FactoryDiffResp> {
+  return api.get(`${item(id)}/diff${ofFile(path, task)}`, signal);
+}
+/** Where one mockup or picture of the changes is served (fetch it with the
+ *  session's auth). HTML and SVG come as plain text: show them sandboxed. */
+export function factoryFilePath(id: string, path: string, task?: string | null): string {
+  return `${item(id)}/file${ofFile(path, task)}`;
 }
 /** `repo`: the repository's folder in a run that changed several. */
 export function previewFactoryPr(id: string, repo = '', signal?: AbortSignal): Promise<FactoryPrPreview> {

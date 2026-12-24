@@ -61,6 +61,16 @@ pub(crate) async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     checked(output(command(cwd).args(args)).await?)
 }
 
+/// [`git`] that only looks, in a worktree an agent works in: it never takes
+/// the index lock the agent's own Git needs.
+pub(crate) async fn peek(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut cmd = command(cwd);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-c", "diff.autoRefreshIndex=false"])
+        .args(args);
+    checked(output(&mut cmd).await?)
+}
+
 pub(crate) async fn git_root(cwd: &Path) -> Result<Option<String>> {
     let out = output(command(cwd).args(["rev-parse", "--show-toplevel"])).await?;
     if !out.status.success() {
@@ -416,26 +426,9 @@ pub(crate) async fn context_file(
     items: &[Value],
     key: &str,
 ) -> Result<String> {
-    let internal = |e: std::io::Error| Error::Internal(format!("flow context file: {e}"));
-    let dir = own_context_dir(cwd, run).await.ok_or_else(|| {
-        Error::Internal(format!(
-            "flow context file: {} holds a link",
-            cwd.join(".otto").display()
-        ))
-    })?;
-    tokio::fs::create_dir_all(&dir).await.map_err(internal)?;
-    let path = dir.join(name);
     // One field per line: line-based file readers never cut an item.
     let body = serde_json::to_string_pretty(items)?;
-    for (file, body) in [
-        (dir.join(".gitignore"), "*\n".to_string()),
-        (path.clone(), body),
-    ] {
-        // Atomic rename replaces (never follows) any symlink left in the folder.
-        otto_core::fs_atomic::write_atomic_async(&file, body.as_bytes())
-            .await
-            .map_err(internal)?;
-    }
+    let path = context_text(cwd, run, name, &body).await?;
     let mut index = String::with_capacity(items.len() * 48);
     for item in items {
         use std::fmt::Write as _;
@@ -451,6 +444,32 @@ pub(crate) async fn context_file(
         items.len(),
         path.display()
     ))
+}
+
+/// Write `body` as the file `name` of the run's context folder inside `cwd`
+/// (see [`context_file`]). Returns its path.
+pub(crate) async fn context_text(
+    cwd: &Path,
+    run: &str,
+    name: &str,
+    body: &str,
+) -> Result<std::path::PathBuf> {
+    let internal = |e: std::io::Error| Error::Internal(format!("flow context file: {e}"));
+    let dir = own_context_dir(cwd, run).await.ok_or_else(|| {
+        Error::Internal(format!(
+            "flow context file: {} holds a link",
+            cwd.join(".otto").display()
+        ))
+    })?;
+    tokio::fs::create_dir_all(&dir).await.map_err(internal)?;
+    let path = dir.join(name);
+    for (file, body) in [(dir.join(".gitignore"), "*\n"), (path.clone(), body)] {
+        // Atomic rename replaces (never follows) any symlink left in the folder.
+        otto_core::fs_atomic::write_atomic_async(&file, body.as_bytes())
+            .await
+            .map_err(internal)?;
+    }
+    Ok(path)
 }
 
 /// A worker's brief: the whole request, its task with the blueprint's
@@ -514,7 +533,8 @@ pub(crate) fn slice_brief(
     };
     format!(
         "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}{context}{linked}{shared}\n{owned}\n\
-         Where the repository supplies heavy.sh, apply it only to individual shared heavy commands. Keep the agent, source reads, edits and isolated focused checks independent.\n\
+         Start with the files this task changes and their direct callers, then read more when a question needs it. Do not print many whole files at once: search first and read the part you need.\n\
+         Where the repository supplies heavy.sh, apply it only to individual shared heavy commands. Keep the agent, source reads, edits and isolated focused checks independent. Test suites that start containers run one after another, never side by side.\n\
          Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n\
          User instructions: {}",
         run.id,
@@ -645,7 +665,7 @@ fn private_excludes() -> Vec<String> {
         .collect()
 }
 
-fn private_artifact(path: &str) -> bool {
+pub(crate) fn private_artifact(path: &str) -> bool {
     let leaf = path.rsplit('/').next().unwrap_or_default();
     leaf == ".env"
         || path.split('/').any(|part| part == ".otto-flow-evidence")

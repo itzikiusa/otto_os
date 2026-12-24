@@ -46,7 +46,9 @@ impl Factory {
         let mut cut = Vec::new();
         for item in &holders {
             let snap = self.snapshot(item).await?;
-            if let Some(snap) = snap.filter(interrupted) {
+            // One an earlier restart left to its person still waits for them.
+            let now = |s: &FlowRunSnapshot| self.flows().cut_by_this_restart(&s.run.id);
+            if let Some(snap) = snap.filter(|s| interrupted(s) && now(s)) {
                 cut.push((item, snap));
             }
         }

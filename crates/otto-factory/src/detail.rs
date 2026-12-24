@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use chrono::Utc;
-use otto_core::{Error, Result, domain::User};
-use otto_flows::factory_hooks::{self as hooks, RunChanges};
+use otto_core::{Error, Id, Result, domain::User};
+use otto_flows::factory_hooks::{self as hooks, ChangedFile, RunChanges, TaskChanges};
 use otto_flows::types::{
     FlowPresetConfig, FlowPullRequestReq, FlowRunSnapshot, RunStatus, ThreadFlowRun,
 };
@@ -35,18 +35,53 @@ fn file_changes(
         return Vec::new();
     };
     (changes.files.iter())
-        .map(|f| FactoryFileChange {
-            path: f.path.clone(),
-            additions: f.additions,
-            deletions: f.deletions,
-            status: file_status(f.status).into(),
-            task_id: snap.and_then(|s| {
+        .map(|f| {
+            let task = snap.and_then(|s| {
                 (s.tasks.iter())
                     .find(|t| t.owned_files.iter().any(|o| o == &f.path))
                     .map(|t| t.id.clone())
-            }),
+            });
+            file_change(f, task)
         })
         .collect()
+}
+
+fn file_change(f: &ChangedFile, task_id: Option<Id>) -> FactoryFileChange {
+    FactoryFileChange {
+        path: f.path.clone(),
+        additions: f.additions,
+        deletions: f.deletions,
+        status: file_status(f.status).into(),
+        task_id,
+    }
+}
+
+/// The run's repositories; the only one has the item's repository name.
+fn repo_changes(changes: Option<&RunChanges>, item: &ItemRow) -> Vec<FactoryRepoChanges> {
+    (changes.iter().flat_map(|c| &c.repos))
+        .map(|r| FactoryRepoChanges {
+            repo: r.rel.clone(),
+            name: match r.rel.as_str() {
+                "" => item.repo_name.clone().unwrap_or_default(),
+                rel => rel.to_string(),
+            },
+            files: r.files,
+            additions: r.additions,
+            deletions: r.deletions,
+        })
+        .collect()
+}
+
+fn task_changes(work: &TaskChanges) -> FactoryTaskChanges {
+    FactoryTaskChanges {
+        task_id: work.task_id.clone(),
+        title: work.title.clone(),
+        repo: work.repo().to_string(),
+        files: (work.files.iter())
+            .map(|f| file_change(f, Some(work.task_id.clone())))
+            .collect(),
+        more: work.more,
+    }
 }
 
 /// A preview of a pull request that cannot be opened, and why.
@@ -194,6 +229,53 @@ impl Factory {
         })
     }
 
+    /// What the tasks being built now have written and not finished.
+    async fn working(
+        &self,
+        snap: Option<&FlowRunSnapshot>,
+        only: Option<&str>,
+    ) -> Vec<TaskChanges> {
+        match snap {
+            Some(snap) => hooks::working(self.flows(), snap, only).await,
+            None => Vec::new(),
+        }
+    }
+
+    /// Where `reader` can open the item's work. The run's own copy is in
+    /// Otto's data folder, which only the root user's IDE may open.
+    async fn work_folder(
+        &self,
+        item: &ItemRow,
+        run: Option<&ThreadFlowRun>,
+        reader: &User,
+    ) -> Option<String> {
+        let own = (run.filter(|_| reader.is_root)).and_then(|r| r.worktree_path.clone());
+        let checkout = match (&item.folder, run) {
+            (Some(folder), _) => Some(folder.clone()),
+            (None, Some(run)) => {
+                let first = run.branches.first();
+                Some(first.map_or(&run.cwd, |b| &b.checkout).clone())
+            }
+            (None, None) => self.checkout_of(item).await,
+        };
+        for folder in own.into_iter().chain(checkout) {
+            if tokio::fs::metadata(&folder).await.is_ok_and(|m| m.is_dir()) {
+                return Some(folder);
+            }
+        }
+        None
+    }
+
+    /// The checkout of an item without a run, when it is still registered.
+    async fn checkout_of(&self, item: &ItemRow) -> Option<String> {
+        if let Some(picked) = item.picked() {
+            return Some(picked.to_string());
+        }
+        let git = self.ctx.flows_ctx().git()?;
+        let repo = git.store().get_repo(item.repo_id.as_ref()?).await.ok()?;
+        (repo.workspace_id == item.workspace_id).then_some(repo.path)
+    }
+
     /// The code at each finding, as the run left it: never what the person
     /// has checked out when the run worked elsewhere.
     async fn add_excerpts(
@@ -257,7 +339,9 @@ impl Factory {
             marks = mapping::decisions(snap, marks);
         }
         let log = self.store.logs(&item.id).await?;
-        let (changes, missing) = match self.changes(item).await {
+        let (changes, working) =
+            tokio::join!(self.changes(item), self.working(snap.as_ref(), None));
+        let (changes, missing) = match changes {
             Ok(changes) => (changes, None),
             Err(reason) => (None, Some(reason)),
         };
@@ -298,6 +382,8 @@ impl Factory {
                 deletions: files.iter().map(|f| f.deletions).sum(),
                 files,
                 missing,
+                repos: repo_changes(changes.as_ref(), item),
+                working: working.iter().map(task_changes).collect(),
             },
             checks: Vec::new(),
             attempts: Vec::new(),
@@ -313,6 +399,9 @@ impl Factory {
             instructions: item.extras.instructions.clone(),
             folder: item.folder.clone(),
             base_from: item.extras.base,
+            work_folder: self
+                .work_folder(item, snap.as_ref().map(|s| &s.run), reader)
+                .await,
             attachments: (item.extras.attachments.iter())
                 .map(|a| AttachmentInfo {
                     name: a.name.clone(),
@@ -368,9 +457,58 @@ impl Factory {
         Ok(out)
     }
 
+    /// The unfinished changes of task `task`, one being built now.
+    async fn task_work(&self, snap: Option<&FlowRunSnapshot>, task: &str) -> Result<TaskChanges> {
+        (self.working(snap, Some(task)).await.pop())
+            .ok_or_else(|| Error::NotFound("task being built".into()))
+    }
+
+    /// One mockup or picture the run changed, with its content type: a path
+    /// from its lists only, as for [`Self::diff`].
+    pub async fn asset(
+        &self,
+        item: &ItemRow,
+        path: &str,
+        task: Option<&str>,
+    ) -> Result<(Vec<u8>, &'static str)> {
+        let kind = hooks::asset_type(path)
+            .ok_or_else(|| Error::UnsupportedMedia("this file has no preview".into()))?;
+        let bytes = match task {
+            Some(task) => {
+                let snap = self.snapshot(item).await?;
+                let work = self.task_work(snap.as_ref(), task).await?;
+                hooks::working_bytes(&work, path).await?
+            }
+            None => {
+                let changes = self.changes(item).await.map_err(Error::Conflict)?;
+                let changes = changes.ok_or_else(|| Error::NotFound("changed file".into()))?;
+                hooks::file_bytes(&changes, path).await?
+            }
+        };
+        Ok((bytes, kind))
+    }
+
     /// The changed files; with `path` (one of them) its unified diff too.
-    pub async fn diff(&self, item: &ItemRow, path: Option<&str>) -> Result<serde_json::Value> {
+    /// With `task` both are the unfinished changes of that task.
+    pub async fn diff(
+        &self,
+        item: &ItemRow,
+        path: Option<&str>,
+        task: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let snap = self.snapshot(item).await?;
+        if let Some(task) = task {
+            let work = self.task_work(snap.as_ref(), task).await?;
+            let mut out = serde_json::json!({
+                "base": item.base_branch, "files": task_changes(&work).files, "missing": null,
+            });
+            if let Some(path) = path {
+                let patch = hooks::working_patch(&work, path).await?;
+                out["patch"] =
+                    serde_json::json!(patch.ok_or_else(|| Error::NotFound("changed file".into()))?);
+            }
+            return Ok(out);
+        }
         let (changes, missing) = match self.changes(item).await {
             Ok(changes) => (changes, None),
             Err(reason) => (None, Some(reason)),

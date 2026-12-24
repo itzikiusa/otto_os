@@ -412,6 +412,7 @@ const COLLECTOR_ROUTES: &[(&str, &str)] = &[
     ("GET", "/mcp/otto-server"),
     ("GET", "/mcp/otto-server/enabled"),
     ("GET", "/refs/directory"),
+    ("GET", "/refs/resolve"),
     ("GET", "/workspaces"),
     ("GET", "/workspaces/{}/connections"),
     ("POST", "/connections/{}/db/mcp-query"),

@@ -446,6 +446,36 @@ pub struct FactoryChanges {
     /// Why `files` is empty although the run may have changed some.
     #[serde(default)]
     pub missing: Option<String>,
+    /// Every repository of the run, also one with no finished change yet.
+    #[serde(default)]
+    pub repos: Vec<FactoryRepoChanges>,
+    /// What the tasks being built now have changed in their own worktrees. It
+    /// is not on the branch, nor counted above.
+    #[serde(default)]
+    pub working: Vec<FactoryTaskChanges>,
+}
+
+/// One repository of a run and its finished changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactoryRepoChanges {
+    /// Its folder, which its paths start with; empty for the only one.
+    pub repo: String,
+    pub name: String,
+    pub files: usize,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+/// The unfinished changes of one task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactoryTaskChanges {
+    pub task_id: Id,
+    pub title: String,
+    /// The folder of the repository it works in, as in `repos`.
+    pub repo: String,
+    pub files: Vec<FactoryFileChange>,
+    /// Changed files beyond the ones listed.
+    pub more: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -589,6 +619,10 @@ pub struct FactoryItemDetail {
     pub attachments: Vec<AttachmentInfo>,
     /// Who named `base_branch`; null = it is what was checked out.
     pub base_from: Option<crate::store::BaseFrom>,
+    /// The folder to open the item's work in: the run's own copy with all its
+    /// repositories while it is there, else the checkout. Null = none is there.
+    #[serde(default)]
+    pub work_folder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

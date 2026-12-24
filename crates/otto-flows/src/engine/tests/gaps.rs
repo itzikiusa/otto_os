@@ -57,10 +57,6 @@ async fn an_unknown_is_looked_up_again_and_what_stays_open_is_a_risk() {
         if turn.prompt.contains("FACT QUESTIONS") {
             return json!({"collect": []});
         }
-        if turn.prompt.contains(IS_CHANGE) {
-            assert!(turn.prompt.contains("save.limit is 50"));
-            return json!({"tasks": [{"replaces": 0, "title": "Cap it at 50"}]});
-        }
         if turn.prompt.contains(IS_PLAN) {
             assert!(turn.prompt.contains("unknowns: every value"));
             return blueprint(json!({"unknowns": [
@@ -71,7 +67,9 @@ async fn an_unknown_is_looked_up_again_and_what_stays_open_is_a_risk() {
         json!({"summary": "done"})
     });
     let done = finished(&executor, steps()).await;
-    assert_eq!(done.tasks[0].title, "Cap it at 50");
+    // The plan says what to do for either value: it is not written again.
+    assert_eq!(done.tasks[0].title, "Cap it");
+    assert_eq!(count_of(&executor, IS_CHANGE), 0);
     assert_eq!(count_of(&executor, "# Rules for every fact collector"), 1);
     let board = done.steps[1].output_summary.as_deref().unwrap();
     let end = done.run.summary_markdown.as_deref().unwrap();
@@ -79,8 +77,17 @@ async fn an_unknown_is_looked_up_again_and_what_stays_open_is_a_risk() {
         assert!(text.contains("## Open risks"), "{text}");
         assert!(text.contains("The pool size (needed by: Cap it)"), "{text}");
         assert!(text.contains("Whether two sites share it"), "{text}");
-        assert!(!text.contains("The save limit"), "{text}");
     }
+    assert!(
+        board.contains("The save limit") && board.contains("looks once more"),
+        "{board}"
+    );
+    assert!(
+        !end.contains("The save limit") && !end.contains("looks once more"),
+        "{end}"
+    );
+    assert!(end.contains("- save.limit in production?"), "{end}");
+    assert_eq!(done.steps[0].status, StepStatus::Completed);
 }
 
 #[tokio::test]
@@ -326,8 +333,8 @@ async fn a_task_added_for_a_finding_leaves_the_rest_of_the_plan() {
     assert_eq!(done.checks[10].task_ids, [done.tasks[5].id.clone()]);
 }
 
-/// A change that cannot be used leaves the plan as it was. What was found is
-/// told as its question: the summary can become a pull request's text.
+/// What was found after the plan is told as its question alone: the summary
+/// can become a pull request's text.
 #[tokio::test]
 async fn a_fact_the_plan_did_not_take_in_is_told_as_its_question() {
     let executor = MockFlowExecutor::new(|turn, _| {
@@ -336,11 +343,6 @@ async fn a_fact_the_plan_did_not_take_in_is_told_as_its_question() {
         }
         if turn.prompt.contains("FACT QUESTIONS") {
             return json!({"collect": []});
-        }
-        if turn.prompt.contains(IS_CHANGE) {
-            // A check that Otto could not run.
-            return json!({"tasks": [{"replaces": 0, "title": "Cap it at 5150"}],
-                "checklist": [{"title": "Fast", "kind": "metric"}]});
         }
         match turn.prompt.contains(IS_PLAN) {
             true => blueprint(json!({"unknowns": [
@@ -374,11 +376,11 @@ async fn every_unknown_is_told() {
     );
 }
 
-/// Stopped while the plan's gaps are closed, a run goes on with that plan:
-/// the answers it already has belong to it.
+/// Stopped after its plan was accepted, a run goes on with that plan: its open
+/// questions belong to it, and are looked up once.
 #[tokio::test]
 async fn a_stop_while_closing_the_gaps_keeps_the_plan_they_are_for() {
-    let (plans, changes) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (plans, reviews) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let executor = OutputExecutor::new(move |turn, n| {
         let said = |value: Value| turn_output(turn, n, value.to_string());
         let task = |title: &str| json!({"title": title, "description": "d", "owned_files": [format!("{title}.txt")], "checks": [0]});
@@ -393,15 +395,14 @@ async fn a_stop_while_closing_the_gaps_keeps_the_plan_they_are_for() {
         if turn.prompt.contains("parts of it were rejected") {
             return said(json!({"checklist": [{"replaces": 0, "kind": "inspect"}]}));
         }
-        if turn.prompt.contains(IS_CHANGE) {
-            if changes.fetch_add(1, Ordering::SeqCst) == 0 {
-                return AgentOutput {
-                    error: Some("You've hit your usage limit".into()),
-                    error_class: Some("usage_limit".into()),
-                    ..turn_output(turn, n, "")
-                };
-            }
-            return said(json!({"tasks": [{"replaces": 1, "title": "B at 50"}]}));
+        if turn.prompt.contains("CHECKLIST COVERAGE REVIEW")
+            && reviews.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            return AgentOutput {
+                error: Some("You've hit your usage limit".into()),
+                error_class: Some("usage_limit".into()),
+                ..turn_output(turn, n, "")
+            };
         }
         if turn.prompt.contains(IS_PLAN) {
             let tasks = match plans.fetch_add(1, Ordering::SeqCst) {
@@ -417,13 +418,13 @@ async fn a_stop_while_closing_the_gaps_keeps_the_plan_they_are_for() {
     let (svc, _, fs) = setup(executor).await;
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
-    let req = request(&repo, steps()[..2].to_vec(), json!({}));
+    let req = request(&repo, steps()[..2].to_vec(), json!({"depth": "deep"}));
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     until(&svc, &id, RunStatus::Paused).await;
     super::planner_repos::resume(&svc, &id).await;
     let done = until(&svc, &id, RunStatus::Completed).await;
     let titles: Vec<_> = done.tasks.iter().map(|t| t.title.as_str()).collect();
-    assert_eq!(titles, ["A", "B at 50"]);
+    assert_eq!(titles, ["A", "B"]);
     // The second look joined its collector's section, once.
     let sheet = svc.store.checkpoint(&id, crate::engine::facts::SHEET);
     let sheet = sheet.await.unwrap().unwrap();
@@ -525,6 +526,9 @@ async fn a_cause_another_task_should_remove_is_judged_after_the_build() {
     let calls = executor.calls.lock().unwrap();
     let fixes = |t: &&FlowTurn| t.role == AgentRole::Fixer && t.prompt.contains("Loud");
     assert_eq!(calls.iter().filter(fixes).count(), 1, "{:?}", done.tasks);
+    // A planned task that takes up a finding is read like any other.
+    let read = |t: &FlowTurn| t.role == AgentRole::LensReviewer && t.label.starts_with("implement");
+    assert!(calls.iter().any(read));
 }
 
 /// A correction that is the whole new plan and does not say so is taken as
@@ -658,25 +662,26 @@ async fn what_was_merged_into_a_finding_refuted_after_the_build_is_judged_alone(
 /// A plan change while the plan is written: the plan is written again.
 #[tokio::test]
 async fn a_repository_added_while_the_gaps_are_closed_is_planned() {
-    use super::planner_repos::{Runs, answers, by, folders, repos_at, resume, started, text};
-    use std::sync::atomic::AtomicBool;
+    use super::planner_repos::{answers, by, folders, repos_at, resume, started, text};
 
-    let (entered, go) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let (seen, wait) = (entered.clone(), go.clone());
-    let executor = Runs::new(move |turn, _| {
+    let reviews = AtomicUsize::new(0);
+    let executor = OutputExecutor::new(move |turn, n| {
+        let said = |value: Value| turn_output(turn, n, value.to_string());
         if turn.prompt.contains("FACT QUESTIONS") {
-            return json!({"collect": []});
+            return said(json!({"collect": []}));
         }
         if turn.prompt.contains("# Collector: production settings") {
-            seen.store(true, Ordering::SeqCst);
-            let start = std::time::Instant::now();
-            while !wait.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            return json!({"answers": [{"q": 1, "facts": [], "not_found": ["limit"]}]});
+            return said(json!({"answers": [{"q": 1, "facts": [], "not_found": ["limit"]}]}));
+        }
+        // Stopped once with the plan accepted and its tasks not made yet.
+        if turn.prompt.contains("CHECKLIST COVERAGE REVIEW")
+            && reviews.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            return AgentOutput {
+                error: Some("You've hit your usage limit".into()),
+                error_class: Some("usage_limit".into()),
+                ..turn_output(turn, n, "")
+            };
         }
         let mut reply = answers(turn, &json!({"summary": "s", "repos": []}));
         if turn.prompt.contains(IS_PLAN) {
@@ -685,7 +690,7 @@ async fn a_repository_added_while_the_gaps_are_closed_is_planned() {
             reply["unknowns"] =
                 json!([{"what": "The limit", "collector": "settings", "question": "limit?"}]);
         }
-        reply
+        said(reply)
     });
     let (svc, _, fs) = setup(executor.clone()).await;
     let repos = repos_at(fs.path(), &["api", "web"]).await;
@@ -695,22 +700,13 @@ async fn a_repository_added_while_the_gaps_are_closed_is_planned() {
         step("implement", StepKind::Implement),
         step("summary", StepKind::FinalSummary),
     ];
-    let id = started(&svc, &repos[0], steps, json!({}), by(&repos[..1])).await;
-    while !entered.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let pause = ControlFlowReq {
-        action: ControlAction::Pause,
-        step_key: None,
-        reason: None,
-        adopt_reply: false,
-    };
-    svc.control(&id, pause).await.unwrap();
+    let deep = json!({"depth": "deep"});
+    let id = started(&svc, &repos[0], steps, deep, by(&repos[..1])).await;
+    until(&svc, &id, RunStatus::Paused).await;
     let web = text(&repos[1]);
     svc.add_repository(&id, &"u".to_string(), &web, "Show it there")
         .await
         .unwrap();
-    go.store(true, Ordering::SeqCst);
     resume(&svc, &id).await;
     let done = until(&svc, &id, RunStatus::Completed).await;
     let titles: Vec<_> = done.tasks.iter().map(|t| t.title.as_str()).collect();

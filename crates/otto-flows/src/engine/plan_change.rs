@@ -1,20 +1,27 @@
 //! A change to the plan of an open run. Any worker may ask for one in its
-//! result, and so may the person; the lead decides every open request in one
-//! turn, and the change is applied at once between two turns, never beside a
-//! working agent. Lowering the bar needs the plan reviewer's agreement, and
-//! what only a person may change stays as it is.
+//! result, and so may the person; the lead decides the open requests together
+//! in one turn. Lowering the bar needs the plan reviewer's agreement, and what
+//! only a person may change stays as it is.
+//!
+//! Where several tasks are built at once the lead decides beside them, and a
+//! request holds back only the tasks and repositories it names. The change is
+//! still applied in one step between two turns, never beside a working agent:
+//! the step that builds laid out its tasks and repositories when it began, and
+//! going back to Build ends that step, so what an agent returns after it would
+//! be lost. Tasks the decision does not touch are started until then.
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
-use otto_core::{Error, Id, Result};
+use otto_core::{Error, Id, Result, cancel_signal::CancelSignal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::agents::{Call, wait_for_human};
 use super::plan_words;
 use super::repos::{self, RepoDraft};
-use super::tasks::{MAX_CHECKS, standing, task_context, valid_drafts};
+use super::tasks::{MAX_CHECKS, MOCKUPS, ONE_COMMAND, standing, task_context, valid_drafts};
 use super::{
     CheckDraft, PlannedTask, QuestionDraft, Repo, RepoCheckpoint, Report, Stage, StageChoices,
     TaskDraft, cut, digest, null_as_default,
@@ -39,6 +46,10 @@ pub(super) const DROPPED: &str = "plan-dropped-steps";
 /// The person's answers to a change that waits for them.
 const APPLY: &str = "Apply the change";
 const LEAVE: &str = "Leave the plan as it is";
+/// How soon a request made while tasks are built is seen.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1_000 });
+/// Every task, in [`FlowPlanAhead::holds`].
+const ALL: &str = "*";
 
 /// The lead's answer: what to change, by the ids it was given.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -120,7 +131,38 @@ fn undecided(change: &FlowPlanChange) -> bool {
     )
 }
 
-/// A request waits for the lead: no new task is started before it answers.
+/// The lead decided `change` while tasks were built; it is still to be applied.
+fn decided_ahead(change: &FlowPlanChange) -> Option<&[Id]> {
+    change.ahead.as_ref()?.holds.as_deref()
+}
+
+/// Those of the `open` requests to decide together next: the ones the lead
+/// already began with, else all of them.
+fn together(mut open: Vec<FlowPlanChange>) -> Vec<FlowPlanChange> {
+    let batch = |c: &FlowPlanChange| c.ahead.as_ref().map(|a| a.batch.clone());
+    if let Some(begun) = open.iter().find_map(batch) {
+        open.retain(|c| batch(c).as_ref() == Some(&begun));
+    }
+    open
+}
+
+/// Whether a task may start while requests are open.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    Free,
+    /// Not before the lead decided a request that names nothing.
+    Undecided,
+    /// Not before the change is applied.
+    Held,
+}
+
+/// What a request names.
+struct Named {
+    repos: BTreeSet<String>,
+    files: Vec<String>,
+}
+
+/// A request is open: it is decided, and applied, before the next step.
 pub(super) fn open(run: &ThreadFlowRun) -> bool {
     run.plan_changes.iter().any(undecided)
 }
@@ -327,6 +369,7 @@ pub(super) fn said_about(run: &ThreadFlowRun, id: &Id) -> String {
 }
 
 /// The changes a rejected `task` needs in files that are not its own.
+/// [`asked_files`] reads the file back.
 fn outside(report: &Report, task: &ThreadFlowTask) -> Vec<String> {
     let rows = match &report.outside {
         Some(Value::Array(rows)) => rows.as_slice(),
@@ -340,6 +383,14 @@ fn outside(report: &Report, task: &ThreadFlowTask) -> Vec<String> {
             (!file.is_empty() && !is_owned(&file, &task.owned_files))
                 .then(|| format!("Change {file}: {}", clip(field("change").trim(), 2_000)))
         })
+        .collect()
+}
+
+/// The files of other tasks a request names, as [`outside`] wrote them.
+fn asked_files(change: &FlowPlanChange) -> Vec<String> {
+    (change.wants.iter())
+        .filter_map(|want| want.strip_prefix("Change ")?.split_once(": "))
+        .map(|(file, _)| file.to_string())
         .collect()
 }
 
@@ -459,6 +510,25 @@ struct Settled {
     repos: Vec<FlowPlanRepo>,
     notes: Vec<String>,
     agreed: Vec<String>,
+    /// The lead's turn broke; nobody decided.
+    broke: bool,
+}
+
+impl Settled {
+    /// The tasks that must not start before this is applied: the ones it
+    /// edits, drops or orders, and those whose checks it changes.
+    fn holds(&self, snap: &FlowRunSnapshot) -> Vec<Id> {
+        let d = &self.decision;
+        let checks: Vec<&str> = d.edit_checks.iter().map(|e| e.id.trim()).collect();
+        let judged = (snap.checks.iter())
+            .filter(|c| checks.contains(&c.id.as_str()))
+            .flat_map(|c| c.task_ids.iter().cloned());
+        let named = (d.edit_tasks.iter().map(|e| &e.id)).chain(&d.order);
+        let all: BTreeSet<Id> = (named.map(|id| id.trim().to_string()))
+            .chain(judged)
+            .collect();
+        all.into_iter().collect()
+    }
 }
 
 impl Stage<'_> {
@@ -506,6 +576,222 @@ impl Stage<'_> {
         "If the plan itself turns out wrong or incomplete (a repository, task or check is missing, or one no longer fits), finish what you can and add plan_change to your result: {reason, evidence: the file, line or output that shows it, repos: [{path, reason, work: what must change there}], tasks: [string], checks: [string]}. The lead decides; never work around a check or edit outside your files instead.\n"
     }
 
+    /// The lead decides beside the tasks only where several agents may work at once.
+    fn decides_beside(&self) -> bool {
+        self.spec.kind == StepKind::Implement
+            && allowed(&self.run.config)
+            && !self.repo.repos.is_empty()
+            && self.parallel_agents().min(self.run.config.max_worktrees) > 1
+    }
+
+    /// What the undecided `change` is about; `None` when it does not say.
+    fn named(&self, change: &FlowPlanChange) -> Option<Named> {
+        let files = asked_files(change);
+        let repos: BTreeSet<String> = (self.repo.repos.iter())
+            .filter(|(rel, repo)| {
+                let path = repo.checkout.as_deref().unwrap_or(&repo.root);
+                let there = format!("Task: in {path}: ");
+                (change.repos.iter().map(|r| r.path.trim()))
+                    .any(|asked| asked == path || (!rel.is_empty() && asked == rel.as_str()))
+                    || change.wants.iter().any(|w| w.starts_with(&there))
+            })
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        // One that is not in the run yet is nobody's.
+        let says = !(change.waiting.is_empty()
+            && change.repos.is_empty()
+            && repos.is_empty()
+            && files.is_empty());
+        says.then_some(Named { repos, files })
+    }
+
+    /// What the open requests mean for task `id`, which has not started.
+    fn hold_on(&self, snap: &FlowRunSnapshot, id: &Id) -> Hold {
+        if !open(&snap.run) {
+            return Hold::Free;
+        }
+        if !self.decides_beside() {
+            return Hold::Held;
+        }
+        let Some(task) = snap.tasks.iter().find(|t| &t.id == id) else {
+            return Hold::Free;
+        };
+        let working = (snap.tasks.iter())
+            .any(|t| matches!(t.status, TaskStatus::InProgress | TaskStatus::InReview));
+        let home = self.repo.holding(&task.owned_files).map(|(rel, _)| rel);
+        let mut hold = Hold::Free;
+        for change in snap.run.plan_changes.iter().filter(|c| undecided(c)) {
+            if let Some(held) = decided_ahead(change) {
+                // With nobody at work it is applied first.
+                if !working || held.iter().any(|h| h == ALL || h == id) {
+                    return Hold::Held;
+                }
+                continue;
+            }
+            let Some(named) = self.named(change) else {
+                hold = Hold::Undecided;
+                continue;
+            };
+            let words = plain(&format!("{} {}", change.reason, change.wants.join(" ")));
+            if change.waiting.contains(id)
+                || home.is_none_or(|rel| named.repos.contains(rel))
+                || named.files.iter().any(|f| is_owned(f, &task.owned_files))
+                || words.contains(&plain(&task.title))
+            {
+                return Hold::Held;
+            }
+        }
+        hold
+    }
+
+    /// Task `id` may not start now: the lead first decides what the plan becomes.
+    pub(super) fn held(&self, snap: &FlowRunSnapshot, id: &Id) -> bool {
+        self.hold_on(snap, id) != Hold::Free
+    }
+
+    /// Wait while the lead decides a request that may be about any task. It is
+    /// deciding already, beside the tasks at work.
+    pub(super) async fn until_decided(&self, id: &Id) -> Result<()> {
+        loop {
+            let snap = self.service.store.snapshot(&self.run.id).await?;
+            if !self.live(&snap)
+                || snap.run.status != RunStatus::Running
+                || self.hold_on(&snap, id) != Hold::Undecided
+                || self.cancel.sleep(LOOK).await
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The run works: a task that waits for the lead does not stop the others.
+    pub(super) async fn goes_on(&self) -> bool {
+        (self.service.store.snapshot(&self.run.id).await)
+            .is_ok_and(|s| self.live(&s) && s.run.status == RunStatus::Running)
+    }
+
+    /// The repositories the open requests are about, whose checks wait until
+    /// the change is applied; `None` when all of them wait.
+    pub(super) fn repos_held(&self, run: &ThreadFlowRun) -> Option<BTreeSet<String>> {
+        let mut held = BTreeSet::new();
+        for change in run.plan_changes.iter().filter(|c| undecided(c)) {
+            if !self.decides_beside() {
+                return None;
+            }
+            // The tasks it holds are unfinished, or get a task that follows.
+            if let Some(tasks) = decided_ahead(change) {
+                if tasks.iter().any(|t| t == ALL) {
+                    return None;
+                }
+                continue;
+            }
+            let named = self.named(change)?;
+            held.extend(named.repos);
+            held.extend((named.files.into_iter()).filter_map(|file| {
+                let (rel, _) = self.repo.holding(&[file])?;
+                Some(rel.to_string())
+            }));
+        }
+        Some(held)
+    }
+
+    /// Drive the `tasks` of a step and, beside them, have the lead decide what
+    /// is asked for meanwhile. `None` also when the step goes on only after
+    /// such a decision is applied.
+    pub(super) async fn beside_changes(
+        &self,
+        tasks: impl Future<Output = Result<Option<String>>>,
+    ) -> Result<Option<String>> {
+        if !self.decides_beside() {
+            return tasks.await;
+        }
+        let over = CancelSignal::new();
+        let tasks = async {
+            let out = tasks.await;
+            over.cancel();
+            out
+        };
+        // A turn under way ends by itself: its answer is kept.
+        let lead = async {
+            while !over.sleep(LOOK).await {
+                if let Err(error) = otto_core::heap(|| self.decide_ahead()).await {
+                    tracing::warn!(run_id = %self.run.id, %error, "deciding a plan change beside the tasks");
+                }
+            }
+        };
+        let (out, ()) = tokio::join!(tasks, lead);
+        let out = out?;
+        let run = self.service.store.run(&self.run.id).await?;
+        let ready = (run.plan_changes.iter()).any(|c| undecided(c) && c.ahead.is_some());
+        Ok(out.filter(|_| !ready))
+    }
+
+    /// Have the lead decide the requests it has not seen, and write down which
+    /// tasks wait for the change. The turns are kept: [`Self::plan_changes`]
+    /// applies the same answer. One that changes nothing ends here.
+    async fn decide_ahead(&self) -> Result<()> {
+        let store = &self.service.store;
+        let unseen = |c: &FlowPlanChange| undecided(c) && decided_ahead(c).is_none();
+        if !(store.run(&self.run.id).await?.plan_changes.iter()).any(unseen) {
+            return Ok(());
+        }
+        let batch = store
+            .change(&self.run.id, |s, _| {
+                if !self.live(s) || s.run.status != RunStatus::Running || self.unplanned(s) {
+                    return Ok(Vec::new());
+                }
+                let all = (s.run.plan_changes.iter()).filter(|c| unseen(c)).cloned();
+                let batch = together(all.collect());
+                for c in &mut s.run.plan_changes {
+                    if batch.iter().any(|b| b.id == c.id) {
+                        c.ahead = Some(FlowPlanAhead {
+                            batch: batch[0].id.clone(),
+                            holds: None,
+                        });
+                    }
+                }
+                Ok(batch)
+            })
+            .await?;
+        let Some(first) = batch.first() else {
+            return Ok(());
+        };
+        let job = format!("plan-change-{}", first.id);
+        let snap = store.snapshot(&self.run.id).await?;
+        let (holds, decision) = match self.decided_on(&job, &batch, &snap, false, false).await {
+            Ok(None) => return Ok(()),
+            // Asked again when nobody works: a busy moment refuses nothing.
+            Ok(Some(settled)) if settled.broke => (vec![ALL.to_string()], String::new()),
+            Ok(Some(settled)) => {
+                let lines = self.lines(&snap, &settled);
+                let d = &settled.decision;
+                if lines.is_empty() && d.order.is_empty() && d.stages.is_none() {
+                    return self.apply_change(&batch, settled, false).await;
+                }
+                let said = format!("{}\n- {}", settled.summary, lines.join("\n- "));
+                (settled.holds(&snap), clip(&said, 4_000).to_string())
+            }
+            // It is asked again when nobody works, and may then stop the run.
+            Err(error) => {
+                tracing::warn!(run_id = %self.run.id, %error, "deciding a plan change beside the tasks");
+                (vec![ALL.to_string()], String::new())
+            }
+        };
+        store
+            .change(&self.run.id, |s, _| {
+                for c in s.run.plan_changes.iter_mut().filter(|c| undecided(c)) {
+                    if let Some(ahead) = &mut c.ahead
+                        && ahead.batch == first.id
+                    {
+                        ahead.holds = Some(holds.clone());
+                        c.decision.clone_from(&decision);
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// Settle every open request. `false` ends this drive: the run stopped, or
     /// it goes on from the changed plan.
     pub(super) async fn plan_changes(&self) -> Result<bool> {
@@ -547,9 +833,10 @@ impl Stage<'_> {
                 if !same.is_empty() {
                     return Ok(same);
                 }
-                let ids: Vec<_> = all.iter().map(|c| &c.id).collect();
+                let batch = together(all);
+                let ids: Vec<_> = batch.iter().map(|c| &c.id).collect();
                 checkpoint(out, BATCH, ids);
-                Ok(all)
+                Ok(batch)
             })
             .await?;
         if batch.is_empty() {
@@ -566,14 +853,12 @@ impl Stage<'_> {
         // join, and the blueprint plans the rest.
         let planning = self.unplanned(&snap);
         let Some(mut settled) = self
-            .decide(&job, &batch, &snap, planning, rethink.is_some())
+            .decided_on(&job, &batch, &snap, planning, rethink.is_some())
             .await?
         else {
             return Ok(false);
         };
-        if !self.second_opinion(&job, &snap, &mut settled).await?
-            || !self.persons_word(&job, &batch, &snap, &mut settled).await?
-        {
+        if !(self.persons_word(&job, &batch, &snap, &mut settled)).await? {
             return Ok(false);
         }
         self.apply_change(&batch, settled, planning).await?;
@@ -589,6 +874,24 @@ impl Stage<'_> {
                 && snap.tasks.is_empty()
                 && !matches!(row.status, StepStatus::Completed | StepStatus::Skipped)
         }) || !rows().any(|(_, spec)| spec.kind == StepKind::Implement && spec.enabled)
+    }
+
+    /// The lead's answer to `batch` with the agreement it needs from the plan
+    /// reviewer. `None` when the run stopped.
+    async fn decided_on(
+        &self,
+        job: &str,
+        batch: &[FlowPlanChange],
+        snap: &FlowRunSnapshot,
+        planning: bool,
+        rethink: bool,
+    ) -> Result<Option<Settled>> {
+        let decided = self.decide(job, batch, snap, planning, rethink).await?;
+        let Some(mut settled) = decided else {
+            return Ok(None);
+        };
+        let agreed = self.second_opinion(job, snap, &mut settled).await?;
+        Ok(agreed.then_some(settled))
     }
 
     /// The lead's answer to `batch`, held to every rule. `None` when the run stopped.
@@ -647,6 +950,7 @@ impl Stage<'_> {
                         clip(&error.public_message(), 300)
                     );
                     let mut settled = Settled {
+                        broke: true,
                         notes: vec![format!(
                             "{why}; only the repositories asked for were added."
                         )],
@@ -746,6 +1050,19 @@ impl Stage<'_> {
             json!(asks),
             snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
         );
+        // Decided beside the tasks and not on the board yet.
+        let before: Vec<&str> = (snap.run.plan_changes.iter())
+            .filter(|c| undecided(c) && !batch.iter().any(|b| b.id == c.id))
+            .filter(|c| decided_ahead(c).is_some() && !c.decision.is_empty())
+            .map(|c| c.decision.as_str())
+            .collect();
+        let before = match before.is_empty() {
+            true => String::new(),
+            false => format!(
+                "You decided this already; it is applied before your answer and does not show below: {}\n",
+                json!(before)
+            ),
+        };
         let refused = "refused: [{id: the request's, reason}]";
         if planning {
             return Ok(format!(
@@ -756,8 +1073,15 @@ impl Stage<'_> {
         let cwd = std::path::Path::new(&self.run.cwd);
         let tasks: Vec<_> = (snap.tasks.iter())
             .map(|t| {
-                json!({"id": t.id, "seq": t.seq, "title": t.title, "description": clip(&t.description, 2_000), "owned_files": t.owned_files,
-                    "status": t.status, "can_be_edited": untouched(snap, t) || waiting.contains(&&t.id), "built": built(t), "report": t.review_notes.as_deref().map(|n| clip(n, 1_000))})
+                let mut row = json!({"id": t.id, "seq": t.seq, "title": t.title, "description": clip(&t.description, 2_000), "owned_files": t.owned_files,
+                    "status": t.status, "can_be_edited": untouched(snap, t) || waiting.contains(&&t.id), "built": built(t), "report": t.review_notes.as_deref().map(|n| clip(n, 1_000))});
+                // Its work is not in the run's folder yet.
+                if t.status == TaskStatus::InProgress
+                    && let Some(folder) = &t.worktree_path
+                {
+                    row["works_in"] = json!(folder);
+                }
+                row
             })
             .collect();
         let checks: Vec<_> = (snap.checks.iter())
@@ -772,12 +1096,13 @@ impl Stage<'_> {
             "{head}Return one JSON object: {{summary: what you decided and why, in a few sentences, change: {{{refused}, goal: only when it changes, repos: [{{path, reason, work}}], \
              tasks: [{{title, description, owned_files, read_first, notes, repo, checks: [0-based indexes into checklist, or ids of existing checks, that it must make pass]}}], \
              edit_tasks: [{{id, title, description, owned_files, drop: bool, reason}}], order: [ids of the tasks not started yet, first to last], \
-             checklist: [{{title, detail, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command, how, expect}}], \
+             checklist: [{{title, detail, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: {ONE_COMMAND}, how, expect}}], \
              edit_checks: [{{id, title, detail, command, how, expect, priority, drop: bool, reason}}], \
              stages: {{build: bool, task_review: bool, review: bool}}, true to bring back a stage the plan dropped}}}}. Leave out every field that does not change.\n\
              Rules: finished work stays; an edit of a task somebody worked on becomes a task that follows it. Every new task gets a check that fails when its work is missing. Tasks run at the same time unless their files overlap: then in board order. Split a task by editing it to keep one part and adding the others. \
              Dropping or changing a check, or dropping a task, needs a reviewer's agreement: give the evidence that it is wrong, never that it is hard to pass. Never skip or disable a test, push, publish, deploy, or touch production or credentials.\n\
-             {stuck}{repos}Tasks: {tasks}\nChecklist: {checks}"
+             {MOCKUPS}\n\
+             {stuck}{before}{repos}Tasks: {tasks}\nChecklist: {checks}"
         ))
     }
 
@@ -1822,6 +2147,7 @@ fn record(
         repos,
         mut notes,
         agreed,
+        broke: _,
     } = settled;
     notes.extend(done.notes);
     let changed = !(done.added.is_empty() && done.edited.is_empty() && done.dropped.is_empty());
@@ -1860,6 +2186,7 @@ fn record(
             continue;
         };
         c.decided_at = Some(now);
+        c.ahead = None;
         c.repos
             .retain_mut(|r| match repos.iter().find(|a| a.path == r.path) {
                 Some(added) => {

@@ -17,6 +17,7 @@
   import { formatHtml } from '../../lib/formatHtml';
   import { ensureHljs, highlightLine, langFromPath, onHljsLanguageLoaded } from '../../lib/hl';
   import { ui } from '../../lib/stores/ui.svelte';
+  import { isolatedPage } from '../../lib/render/isolatedPage';
   import { renderD2 } from '../canvas/d2';
   import OpenApiView from './OpenApiView.svelte';
   import { vault } from './vault.svelte';
@@ -41,7 +42,6 @@
   // per-file toggle opts into allow-scripts (still no allow-same-origin).
   const isHtml = $derived(ext === 'html' || ext === 'htm');
   let allowScripts = $state(false);
-  const htmlSandbox = $derived(allowScripts ? 'allow-scripts' : '');
 
   // .d2 files render as diagrams (WASM, lazy) with a Source toggle — d2 is the
   // preferred format for data-model diagrams (sql_table), so agents drop these
@@ -385,10 +385,13 @@
         <div class="notice">Showing the first {VAULT_INT_FMT.format(BIG_MAX_ROWS)} lines.</div>
       {/if}
     {:else if isHtml && !showRaw && vault.fileText != null}
-      {#key htmlSandbox}
-        <iframe class="html-frame" sandbox={htmlSandbox} srcdoc={vault.fileText} title={name}
-        ></iframe>
-      {/key}
+      {#if allowScripts}
+        {#key vault.fileText}
+          <iframe class="html-frame" sandbox="allow-scripts" title={name} use:isolatedPage={{ page: vault.fileText }}></iframe>
+        {/key}
+      {:else}
+        <iframe class="html-frame" sandbox="" srcdoc={vault.fileText} title={name}></iframe>
+      {/if}
     {:else if isD2 && !showRaw && d2Svg}
       <div class="d2-wrap">{@html d2Svg}</div>
     {:else if isD2 && !showRaw && d2Error}

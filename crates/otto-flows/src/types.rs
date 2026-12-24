@@ -990,8 +990,8 @@ impl FlowPermission {
     }
 }
 
-// `Requested`: decided at the run's next safe point. `Waiting`: decided, and
-// waits for the person.
+// `Requested`: not applied yet; the lead decides it beside the tasks at work or
+// at the run's next safe point. `Waiting`: decided, and waits for the person.
 words!(PlanChangeStatus {
     Requested,
     Waiting,
@@ -1050,6 +1050,21 @@ pub struct FlowPlanChange {
     /// What was left out, and why.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Set while it is open and decided beside the tasks at work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<FlowPlanAhead>,
+}
+
+/// How far the lead is with a [`FlowPlanChange`] it decides while tasks are
+/// built. The plan changes only once no task is at work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowPlanAhead {
+    /// The first of the changes decided together.
+    pub batch: Id,
+    /// The tasks that start only after it is applied (`*`: every task);
+    /// unset until the lead decided.
+    #[serde(default)]
+    pub holds: Option<Vec<Id>>,
 }
 
 /// A repository of a [`FlowPlanChange`].

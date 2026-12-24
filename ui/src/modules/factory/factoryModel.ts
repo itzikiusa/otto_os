@@ -328,7 +328,7 @@ export function nowLine(it: Pick<FactoryItemSummary, 'now' | 'waiting_on'> & Par
 /** An item's time is the time agents worked on it; the wait shows in its tooltip. */
 export const workTime = (it: Pick<FactoryItemSummary, 'active_secs'>): string => formatDuration(it.active_secs);
 export const workTimeTitle = (it: Pick<FactoryItemSummary, 'active_secs' | 'elapsed_secs' | 'finished_at'>): string =>
-  `Agents worked for ${formatDuration(it.active_secs)}. ${formatDuration(it.elapsed_secs)} in all, waiting included${it.finished_at ? '' : ', since it was created'}.`;
+  `Agents worked for ${formatDuration(it.active_secs)}, added up over all of them. ${formatDuration(it.elapsed_secs)} in all, waiting included${it.finished_at ? '' : ', since it was created'}.`;
 
 export { formatDuration, agentTime, quietLabel, agentIsLive, checkRunBy } from '../../lib/components/run/runFormat.ts';
 

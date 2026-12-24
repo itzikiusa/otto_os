@@ -158,6 +158,49 @@ async fn agents_of_a_role_start_with_the_same_bytes_and_what_differs_comes_after
 }
 
 #[tokio::test]
+async fn every_agent_is_told_from_the_start_how_good_the_work_must_be() {
+    // The only task of a repository would have no review of its own.
+    let files = ["user.txt", "b.txt"];
+    let executor = Arc::new(Sized::new(6, move |t, _| match t.role {
+        AgentRole::Planner => build_review::plan(&files),
+        AgentRole::TaskReviewer => json!({"summary": "ok", "approved": true}),
+        _ => json!({"summary": "done"}),
+    }));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let mut steps = build_review::steps();
+    steps.push(step("lenses", StepKind::FullReview));
+    let req = request(&repo, steps, json!({"review_lenses": ["correctness"]}));
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    until(&svc, &run, RunStatus::Completed).await;
+    for role in [
+        AgentRole::Planner,
+        AgentRole::Implementer,
+        AgentRole::TaskReviewer,
+        AgentRole::LensReviewer,
+    ] {
+        let turns = executor.of(role);
+        assert!(!turns.is_empty(), "{role:?}");
+        for turn in &turns {
+            let (start, _) = shared(turn);
+            assert!(start.contains(agents::QUALITY), "{role:?}: {start}");
+        }
+    }
+    // A mockup is there to understand the feature: no reviewer asks more of it.
+    assert!(agents::QUALITY.contains("never a finding on a mockup"));
+    assert!(tasks::MOCKUPS.contains("one check and no more"));
+    // It goes deeper only when the screen itself is built.
+    assert!(tasks::MOCKUPS.contains("How deep it goes follows the request"));
+    // The tasks are cut with it in mind: a mockup starts from the product.
+    let planned = executor.of(AgentRole::Planner);
+    assert!(
+        (planned.iter()).any(|t| t.prompt.contains(tasks::MOCKUPS)),
+        "no blueprint turn has the mockup rule"
+    );
+}
+
+#[tokio::test]
 async fn readers_of_the_same_code_start_as_copies_of_one_neutral_context() {
     let lenses = ["correctness", "tests", "performance"];
     let executor = Arc::new(Sized::new(90_000, |_, _| json!({"summary": "read"})));
@@ -280,9 +323,9 @@ async fn a_fix_and_its_review_go_on_in_their_own_conversations() {
     ];
     assert_eq!(roles, expected);
     let (built, review, fix, again) = (&calls[0], &calls[1], &calls[2], &calls[3]);
-    assert_eq!(fix.thread.as_deref(), Some("worker-3"));
+    assert_eq!(fix.thread.as_deref(), Some("worker-2"));
     assert_eq!(fix.cwd, built.cwd, "the folder its conversation knows");
-    assert_eq!(again.thread.as_deref(), Some("worker-4"));
+    assert_eq!(again.thread.as_deref(), Some("worker-3"));
     assert!(
         review.thread.is_none() && review.copy_of.is_none(),
         "never the worker's"
@@ -306,6 +349,66 @@ async fn a_conversation_that_grew_too_large_hands_over_what_it_did() {
     assert_eq!(end.tasks[0].status, TaskStatus::Done);
 }
 
+/// What the lenses find during Build is fixed by the one who wrote that code,
+/// not by the last one who built something.
+#[tokio::test]
+async fn the_fix_of_a_review_goes_on_in_the_conversation_of_the_builder() {
+    let files = ["a.txt", "b.txt"];
+    let executor = Arc::new(Sized::new(90_000, move |t, n| match t.role {
+        AgentRole::Planner => build_review::plan(&files),
+        AgentRole::Implementer => {
+            let file = files.iter().find(|f| build_review::about(t, f)).unwrap();
+            std::fs::write(t.cwd.join(file), format!("built {n}\n")).unwrap();
+            json!({"summary": "built"})
+        }
+        AgentRole::Fixer => {
+            std::fs::write(t.cwd.join("a.txt"), "fixed\n").unwrap();
+            json!({"summary": "fixed"})
+        }
+        AgentRole::LensReviewer if t.label.contains("lens-1-") => json!({"findings": [{
+            "lens": "correctness", "severity": "major", "title": "Wrong state update",
+            "file_path": "a.txt", "line_start": 1, "claim": "Uses old value", "evidence": "a.txt line 1",
+        }]}),
+        AgentRole::Skeptic if t.prompt.contains("Independently validate") => {
+            let rows = extract_skeptic_findings(&t.prompt);
+            let verdict = |r: &Value| match r["status"] == "fixed" {
+                true => "reverified",
+                false => "verified",
+            };
+            json!({"verifications": rows.iter().map(|r| json!({"id": r["id"], "status": verdict(r), "note": "read a.txt line 1"})).collect::<Vec<_>>()})
+        }
+        _ => json!({"summary": "done", "approved": true}),
+    }));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let steps = vec![
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+        step("review", StepKind::FullReview),
+        step("fix", StepKind::FixLoop),
+    ];
+    let req = request(&repo, steps, json!({"review_lenses": ["correctness"]}));
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &run, RunStatus::Completed).await;
+    let calls = executor.calls();
+    let built = (calls.iter())
+        .position(|t| t.role == AgentRole::Implementer && build_review::about(t, "a.txt"))
+        .unwrap();
+    let fixes = executor.of(AgentRole::Fixer);
+    assert_eq!(fixes.len(), 1);
+    let fix = &fixes[0];
+    assert!(fix.label.starts_with("implement"), "{}", fix.label);
+    assert_eq!(fix.thread, Some(format!("worker-{}", built + 1)));
+    assert_eq!(
+        fix.cwd, calls[built].cwd,
+        "the folder its conversation knows"
+    );
+    assert!(fix.prompt.contains("You worked on this before"));
+    assert!(fix.prompt.contains("Wrong state update"));
+    assert_eq!(end.findings[0].status, FindingStatus::Reverified);
+}
+
 /// The provider lost the worker's conversation: the work goes on with a new
 /// worker who is told what the first one did.
 #[tokio::test]
@@ -317,7 +420,7 @@ async fn a_conversation_that_is_gone_never_fails_the_run() {
             .filter(|t| t.role == AgentRole::Fixer)
             .collect();
         assert_eq!(fixers.len(), 2, "{mode}");
-        assert_eq!(fixers[0].thread.as_deref(), Some("worker-3"));
+        assert_eq!(fixers[0].thread.as_deref(), Some("worker-2"));
         assert!(fixers[1].thread.is_none(), "{mode}");
         let prompt = &fixers[1].prompt;
         for told in [
@@ -330,6 +433,36 @@ async fn a_conversation_that_is_gone_never_fails_the_run() {
         assert!(!prompt.contains("You worked on this before"));
         assert_eq!(end.tasks[0].status, TaskStatus::Done);
     }
+}
+
+/// The blueprint goes on where the plan was made; when that conversation is
+/// lost, a new planner reads the plan.
+#[tokio::test]
+async fn a_blueprint_whose_planner_is_gone_is_told_the_plan() {
+    let mut executor = Sized::new(90_000, |t, _| {
+        if t.label.ends_with("· task-list") {
+            return build_review::plan(&["user.txt"]);
+        }
+        json!({"summary": "THEPLAN"})
+    });
+    executor.forgets = true;
+    let executor = Arc::new(executor);
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let steps = vec![
+        step("plan", StepKind::Plan),
+        step("tasks", StepKind::TaskList),
+    ];
+    let req = request(fs.path(), steps, json!({}));
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &run, RunStatus::Completed).await;
+    let calls = executor.of(AgentRole::Planner);
+    let threads: Vec<_> = calls.iter().map(|t| t.thread.as_deref()).collect();
+    assert_eq!(threads, [None, Some("worker-1"), None]);
+    let knows: Vec<_> = (calls.iter())
+        .map(|t| t.prompt.contains("THEPLAN"))
+        .collect();
+    assert_eq!(knows, [false, false, true]);
+    assert_eq!(end.tasks.len(), 1);
 }
 
 /// The lead answers in its earlier conversation when threads are reused. When
@@ -592,4 +725,40 @@ async fn a_saved_flow_names_only_accounts_of_the_person_who_saves_it() {
         (status, &kept["config"]["roles"]["fixer"]["account_id"]),
         (200, &json!("work"))
     );
+}
+
+/// A pause or a restart cuts a turn off: its agent goes on where it was, and
+/// does not read and work everything out a second time.
+#[tokio::test]
+async fn a_turn_that_was_cut_off_goes_on_in_its_conversation() {
+    let executor = MockFlowExecutor::with_held_first_turn();
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let steps = vec![step("summary", StepKind::FinalSummary)];
+    let req = request(fs.path(), steps, json!({}));
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    for _ in 0..200 {
+        let snap = svc.snapshot(&id).await.unwrap();
+        if snap.agents.iter().any(|a| a.session_id.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let control = |action| ControlFlowReq {
+        action,
+        step_key: None,
+        reason: None,
+        adopt_reply: false,
+    };
+    svc.control(&id, control(ControlAction::Pause))
+        .await
+        .unwrap();
+    until(&svc, &id, RunStatus::Paused).await;
+    svc.control(&id, control(ControlAction::Resume))
+        .await
+        .unwrap();
+    until(&svc, &id, RunStatus::Completed).await;
+    let calls = executor.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].thread.as_deref(), Some("worker-1"));
+    assert!(calls[1].prompt.contains("cut off"), "{}", calls[1].prompt);
 }

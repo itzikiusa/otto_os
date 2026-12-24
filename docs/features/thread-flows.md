@@ -102,8 +102,8 @@ Understand with [Collect Facts](#collect-facts).
 | Stage | What happens |
 |---|---|
 | Understand | A plan, a measured baseline, a reproduction, a scope or an audit, depending on the preset. Scans read and run commands without changing your files. Feature, bug-fix and refactor flows also challenge the plan here. Refactor, port and performance flows then record what the code does now (see [Record and replay](#record-and-replay)). |
-| Blueprint | The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
-| Build | Tasks run in parallel worktrees and are merged into your folder by the files each task owns. |
+| Blueprint | The planner goes on in its own conversation. The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
+| Build | One task for each repository, with its tests. A repository is split only when the parts have nothing in common; a mockup is a task of its own. Tasks run in worktrees and are merged into your folder by the files each task owns. When a Review step follows, the reviewers read each repository as soon as its tasks are done, and what they find is fixed before Build ends. |
 | Verify | Every open check is verified with evidence. Failing checks go back to agents to fix, a few rounds at most, then to you. |
 | Review | Reviewers look at the change through the lenses that fit it, a second agent confirms each finding, and fixers fix the confirmed ones (notes stay for you). Then the checklist is verified again. |
 | Summary | The final report, and the offer to open a pull request. |
@@ -121,10 +121,17 @@ you to review the checklist. Edit, add or drop checks, then answer
 
 ### Collect Facts
 
-A plan is only as good as what it knows. Before anybody plans, the lead writes
-down what the plan depends on (at most 12 questions), and read-only collectors
-look the answers up: the files, Git history, logs and traces, the production
-settings, the database and the tickets.
+A plan is only as good as what it knows. The lead writes down what the plan
+depends on and nobody can read in the code, and read-only collectors look the
+answers up: Git history, logs and traces, the production settings, the database
+and the tickets.
+
+Planning does not wait for them. The plan starts at once, is told which
+questions are still open, and says what to do for either answer. Each answer
+goes on the fact sheet as soon as it is there, and the agents that start after
+it get it. Verify waits for the last one. When reviewers already read the code
+by then, the Review step holds it against what came after. A step that measures or scans waits
+for all facts, and so does the plan in a run of one agent at a time.
 
 - **Every fact has its proof**: a line of a file, a commit, or the query with
   its result. Otto opens each cited line and commit itself and drops a fact
@@ -134,12 +141,14 @@ settings, the database and the tickets.
   and never one that can show other people's queries or password hashes. No
   clock ends a slow query. What Otto cannot parse is refused, also when it is
   harmless; the fact is then not known.
-- **No access is no error.** A source the person cannot read is named as not
-  available, and the run goes on. Only Claude gets these tools: with another
+- **No access is no error.** A source the person cannot read, or a collector
+  whose provider is at its limit, is named as not available, and the run goes
+  on. Only Claude gets these tools: with another
   provider's collector the enabled Claude does it, or the facts are missing.
-- The **fact sheet** goes to the scanners, the planner, the plan reviewer and
-  the skeptics. What the planner still does not know is looked up once more.
-  What stays unknown is an **open risk** in the plan and the summary; a default
+- The **fact sheet** goes to the agents that scan, plan, build, review and fix.
+  A long one is shortened in the prompt, and the complete one is a file beside
+  it. What the planner still does not know is looked up once more beside the
+  build; the plan is not changed for it. What stays unknown is an **open risk** in the plan and the summary; a default
   in the code never stands in for the production value.
 - When the sheet has the production settings, measurements run with them beside
   the code's defaults. The summary always says what the test setup cannot show:
@@ -209,9 +218,13 @@ to write mutation tests, or a check that a file is unchanged unless your
 request says so. Each check records the rung
 it stands on, strongest first: shape, static analysis, test, formal, runtime,
 feedback loop, and agent judgment, which is kept for what no tool can decide.
-Before the plan is accepted, one coverage turn by the plan reviewer adds what
-is missing, replaces checks that would still pass if the work were broken, and
-marks tests to confirm against a reverted change.
+The plan review also asks which requested behaviour would have no proof, which
+rule of the plan is wrong for a repeated, zero, empty, late, reordered or
+switched-off case, and where each stored or shown value comes from. The
+blueprint answers each point. At Deep, one more coverage turn by the plan
+reviewer adds the checks that are missing, replaces checks that would still
+pass if the work were broken, and marks tests to confirm against a reverted
+change.
 
 While the run is not finished you can change the checklist at any time:
 
@@ -251,6 +264,13 @@ of machine time and no agent turn; the evidence says **Run by Otto · 6s**
   this same code". Only Otto's own runs count, never what an agent says it
   ran. A failed check is always run again, and so are **Fix it** and a
   reopened check.
+- **Finished repositories are checked during Build.** In a run over several
+  repositories, once every task in one is done and what its reviewers found is
+  fixed, Otto runs its command checks while the others are still built, so a problem shows early. Verify keeps the
+  result when nothing in the repositories of that check changed since: a pass
+  stands, a failure goes straight to its fix. A check that names a repository
+  still being built, and everything only a verifier agent or you can judge,
+  waits for Verify.
 - **Its own temp folder.** Each command gets a private `TMPDIR`, removed when
   it ends, so agents and checks running beside it cannot delete its files.
 - **Not what an agent wrote later.** A command an agent added or changed after
@@ -318,6 +338,11 @@ The run continues once no check needs a decision and no blocking question is
 open. **N need you** on the run page counts checks that need you together
 with open questions, and opens the checklist first.
 
+In Git, the reviewers already read each finished repository during Build. The
+Review step then reads only what changed since and what crosses repositories;
+with nothing new it only settles the open findings. One fix task takes all
+findings of a repository, and repositories are fixed side by side.
+
 Review stops after a round with no confirmed blocker or major finding, often
 round 1. Confirmed minor findings from that round get one fix pass and no
 further review round; the closing checklist verification covers them. A
@@ -358,8 +383,8 @@ it are one agent turn: the Plan step says so and shows the plan. A step you
 changed, or put between them, runs as usual. With a single task, Verify is the
 one that checks it; the task has no checker of its own before the merge.
 
-Quick also runs one lead (no extra planners, no Plan Review step, no
-blueprint coverage reviewer), one fix round and one review pass. Any value
+Quick also runs one lead (no extra planners, no Plan Review step), one fix
+round and one review pass. Only Deep has a blueprint coverage reviewer. Any value
 can be set on the preset (`run_budget_secs`, `run_budget_tokens`,
 `max_checks_per_task`).
 
@@ -496,8 +521,8 @@ Review and flows that record behaviour first stay in one repository.
 
 **While the run is open** the plan can change as well. An agent that finds
 something missing asks for a repository, a task or a check in its result, at
-most ten times in a run. The lead decides all open requests in one turn between
-two tasks. Dropping a task, or dropping or weakening a check, also needs the
+most ten times in a run. The lead decides while the other tasks go on, and the
+change is applied once no task is at work. Dropping a task, or dropping or weakening a check, also needs the
 plan reviewer, and your own checks only you can change. Every change stays on
 the run (`plan_changes`) with who asked, what was decided and what it did.
 
@@ -988,6 +1013,12 @@ again. A run saves them where the result stays the same:
   judges nothing. The others start as copies of that conversation. Only Claude
   Code does this: a copy on Codex cannot use the cache of the conversation it
   came from and costs more than a fresh start, and the other CLIs cannot copy.
+- The blueprint goes on in the conversation its plan was made in, and is sent
+  only what came after the plan. With several planners, or another model for
+  the blueprint, it starts fresh with the whole plan.
+- A conversation is compacted at 200,000 tokens, or 250,000 for a role that
+  writes code. On a Claude model with a window of a million tokens it is
+  600,000, or 400,000 for a role that writes code.
 - A fix, or a second look at one, goes on in its own earlier conversation while
   that costs less than a fresh one. Above 250,000 tokens (200,000 for a role
   that writes no code), a fresh agent starts from a short handover.

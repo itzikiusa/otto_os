@@ -39,8 +39,8 @@
   //              effort + status chips and ledger detail), then the rest of
   //              the summary rendered through the sanitized GFM renderer
   //   Markdown — the summary source, verbatim
-  //   HTML     — the agent-generated report in a SANDBOXED iframe: srcdoc with
-  //              `allow-scripts` but never `allow-same-origin`, so its charts
+  //   HTML     — the agent-generated report in a SANDBOXED iframe (isolatedPage.ts)
+  //              with `allow-scripts` but never `allow-same-origin`, so its charts
   //              run while the app's storage (bearer token) stays out of reach
   //
   // Parsing is best-effort (insightsParse.ts): when the summary doesn't have
@@ -49,6 +49,7 @@
   import type { InsightReport } from '../../lib/api/types';
   import { insightsApi } from '../../lib/api/insights';
   import { openExternal } from '../../lib/external';
+  import { isolatedPage } from '../../lib/render/isolatedPage';
   import { reportLinkBridge, withLinkBridge } from './reportFrame';
   import { renderMarkdownGfm } from '../../lib/md';
   import { rel } from '../../lib/stores/now.svelte';
@@ -284,13 +285,15 @@
       {:else}
         <!-- Sandboxed: scripts run (charts), but never same-origin and never
              a popup — links go through the bridge to the system browser. -->
-        <iframe
-          bind:this={frameEl}
-          class="r-frame"
-          sandbox="allow-scripts"
-          srcdoc={bridgedHtml}
-          title="Insight report {periodText}"
-        ></iframe>
+        {#key bridgedHtml}
+          <iframe
+            bind:this={frameEl}
+            class="r-frame"
+            sandbox="allow-scripts"
+            use:isolatedPage={{ page: bridgedHtml }}
+            title="Insight report {periodText}"
+          ></iframe>
+        {/key}
       {/if}
     </div>
   {:else if effectiveMode === 'markdown'}

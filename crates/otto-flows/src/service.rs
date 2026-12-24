@@ -118,6 +118,8 @@ pub struct FlowsService {
     /// Set once the boot recovery is over (sessions adopted, interrupted runs
     /// settled): only then may something start a run by itself.
     booted: tokio::sync::watch::Sender<bool>,
+    /// The runs this start of the daemon found at work and paused.
+    cut_now: std::sync::Mutex<HashSet<Id>>,
     pub(crate) jobs: Mutex<HashMap<Id, CancelSignal>>,
     pub(crate) preset_writes: Mutex<()>,
     /// One integration gate per Git root (see [`Self::integrate`]).
@@ -151,6 +153,7 @@ impl FlowsService {
             presets_seeded: OnceCell::new(),
             ready: OnceCell::new(),
             booted: tokio::sync::watch::Sender::new(false),
+            cut_now: std::sync::Mutex::default(),
             jobs: Mutex::new(HashMap::new()),
             preset_writes: Mutex::new(()),
             integration: otto_core::keyed_lock::KeyedLocks::new(),
@@ -268,7 +271,11 @@ impl FlowsService {
                         tracing::warn!(%id, %error, "writing an interrupted Thread Flow's result");
                     }
                     match stale {
-                        Ok(stale) => stale_threads.extend(stale),
+                        Ok(stale) => {
+                            stale_threads.extend(stale);
+                            let mut cut = self.cut_now.lock().unwrap_or_else(|e| e.into_inner());
+                            cut.insert(id);
+                        }
                         Err(error) => {
                             tracing::warn!(%id, %error, "settling an interrupted Thread Flow");
                         }
@@ -340,6 +347,13 @@ impl FlowsService {
             }
             flows.booted.send_replace(true);
         });
+    }
+
+    /// Whether run `id` was at work when the daemon stopped. One that was
+    /// paused already waits for its person, whatever paused it.
+    pub fn cut_by_this_restart(&self, id: &str) -> bool {
+        let cut = self.cut_now.lock().unwrap_or_else(|e| e.into_inner());
+        cut.iter().any(|run| run.as_str() == id)
     }
 
     /// Returns once [`Self::spawn_recover_stale_runs`] is through.
@@ -831,7 +845,8 @@ impl FlowsService {
 
     async fn supervise(self: Arc<Self>, id: Id, mut signal: CancelSignal) {
         loop {
-            let driven = std::panic::AssertUnwindSafe(crate::engine::drive(&self, &id, &signal))
+            let drive = otto_core::heap(|| crate::engine::drive(&self, &id, &signal));
+            let driven = std::panic::AssertUnwindSafe(drive)
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err(Error::Internal("Thread Flow worker panicked".into())));
@@ -1026,6 +1041,8 @@ impl FlowsService {
                         .iter()
                         .rev()
                         .filter(|a| step_started.is_none_or(|st| a.started_at >= st))
+                        // Not one that worked beside the failed step.
+                        .filter(|a| a.step_id.is_none() || a.step_id == failed_step_id)
                         .find_map(|a| a.session_id.clone())
                     {
                         candidates.push(worker);

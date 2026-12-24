@@ -13,8 +13,8 @@ use super::{
 };
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
-    apply_slice, clip, context_file, diff_stat, is_owned, normalize_owned_path, owned_path,
-    prepare_worktree, slice_brief, stat_in, task_owned_path, tree,
+    apply_slice, clip, context_file, delta_review, diff_stat, is_owned, normalize_owned_path,
+    owned_path, prepare_worktree, slice_brief, stat_in, task_owned_path, tree,
 };
 use crate::types::*;
 
@@ -29,7 +29,6 @@ pub(super) fn plan_keys() -> impl Iterator<Item = String> {
         .into_iter()
         .chain(super::gaps::TURNS)
         .map(str::to_string)
-        .chain(super::facts::collector_keys())
 }
 pub(crate) const MAX_TASK_FIXES: u32 = 2;
 /// How a worker reports a skill check that fails for errors it did not make.
@@ -38,6 +37,32 @@ const OLD_ERRORS_RULE: &str = " When a check fails, run the one command that sho
 pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).
 pub(super) const MAX_CHECKS: usize = 200;
+/// How a worker names the commit Otto makes of its change.
+pub(crate) const COMMIT_RULE: &str = " Return commit: the subject line for the commit Otto makes of your change, written as this repository writes them. Look at git log --format=%s -20 and at a commit rule it has (commitlint, a hook, AGENTS.md): emoji, type, scope, case and length. One line, about the change itself, with no mention of an AI or of Otto.";
+/// The one form of a check's command that Otto takes.
+pub(crate) const ONE_COMMAND: &str = "one command whose exit code is the verdict, in the form `cd <folder> && env NAME=value program args` (cd and env only when it needs them; one with export, a pipe, ;, ||, a newline or a second && is refused)";
+/// How the blueprint asks for a mockup, and for a real screen.
+pub(crate) const MOCKUPS: &str = "MOCKUPS: a mockup lets a person see how the feature will look, how it behaves and what its user goes through. It is there to understand the feature, not a first version of the screen. \
+     Plan one self-contained HTML file for each product (a site, a back office), each a task of its own in a folder of its own, so that they are built at the same time. \
+     It looks good and belongs to today's product: the description names the screen the feature lives on and how a person gets there, read_first names the few components, design tokens and pictures to borrow from, and when the product is in another repository, that repository. \
+     It shows the whole page around the feature with real-looking content, the main path a user can click through and the few states that explain the feature, on desktop and phone. \
+     How deep it goes follows the request. Only the backend is built: the behaviour and its user's steps, nothing more. The screen itself is built too: a little deeper, with every state that screen will have, so that it can be built from the mockup. \
+     Either way it stays a small task, and leaves out what only the real screen needs: input validation, rare cases, clean code, a pixel-exact copy. No scripts, tests, comparison pictures or documents beside it, unless the person asked for them. \
+     Give each mockup one check and no more, an inspect check: opened on desktop and phone, it looks like part of the product, and a newcomer understands the feature, its behaviour and its user's steps from it. A repository that changes only by a mockup gets no build, lint, type or test checks. \
+     A task that builds a real screen starts from the current product in the same way, and covers all its states.";
+/// How a plan becomes tasks: one builder for each repository, who sees the
+/// whole of it and has its tests written before anybody reviews.
+const ONE_TASK: &str = "TASKS: Plan one task for each repository, with its tests, including the test of the whole flow. \
+     Split a repository only when the parts share no code, table or definition, or when the instructions or the inventory of this run ask for another split; a mockup stays a task of its own.";
+/// What a task tells its builder, and what it leaves to the builder.
+const TASK_TEXT: &str = "A task says what must be true for the user, which facts are known, and what is risky or still open. It contains no SQL, no code and no classification rules: the builder reads the code and decides those. \
+     Answer each point of the plan review, in notes of the task it concerns: what the task does about it, or why nothing. List every rule of the plan and every correction of the plan review that you changed or dropped, with the reason, in notes. \
+     Do not tell a task to run the full test suite or a full build: Otto runs them once for each repository; name the focused tests. Link the checks for the full test suite, the build, lint and types to no task.";
+/// What a plan is asked before it becomes tasks: each answer is a point the
+/// blueprint has to answer.
+pub(super) const PLAN_QUESTIONS: &str = "(1) Which behaviour that the request asks for would have no proof when this plan is done? \
+     (2) Which rule of the plan gives a wrong result for a case that is repeated, zero, empty, late, reordered or switched off? \
+     (3) Where does each value that is stored or shown come from? Name the source of each one, and say where the plan has none or a wrong one.";
 /// The answers to a file a task changed outside its list.
 pub(crate) const ALLOW_FILES: &str = "Allow the change";
 pub(crate) const RETRY_WITHOUT: &str = "Retry the task without it";
@@ -118,8 +143,9 @@ impl Stage<'_> {
         }
         let mut previous = self.prior_summaries().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
-        previous.push_str(&super::discovery::inventory(&snap).await?);
-        previous.push_str(&super::plan_change::before_blueprint(&snap.run));
+        let mut since = super::discovery::inventory(&snap).await?;
+        since.push_str(&super::plan_change::before_blueprint(&snap.run));
+        previous.push_str(&since);
         let findings = snap
             .findings
             .iter()
@@ -153,59 +179,54 @@ impl Stage<'_> {
                 clip(&json!(presets).to_string(), 20_000)
             )
         };
-        let limit = self.check_limit();
         let plan = self.plans_too(&snap);
         if let Some(step) = plan {
             // That step's line is for the person, not for the planner.
             previous = previous.replacen(&format!("{}: {ONE_STEP}", snap.steps[step].title), "", 1);
         }
         let quick = self.run.config.depth == FlowDepth::Quick;
-        let rules = if quick {
-            let first = if plan.is_some() {
-                "The plan is yours to write too: read the code the request touches and its callers, and find the repository's own test, build and lint commands (never assume them). summary is the plan a person approves: the approach, the files that change and any risk, in at most 12 short lines of Markdown, with nothing the tasks or checks already say."
-            } else {
-                "summary: one or two sentences."
-            };
-            let measured = match crate::presets::category(&self.run.preset_id) {
-                PresetCategory::Performance => METRICS,
-                _ if self.run.config.capture_before_after => METRICS,
-                _ => "",
-            };
-            format!(
-                "QUICK: this is a small change. Be brief and say each thing once. {first} Use one task unless parts are truly independent; its description is what to do, in a few sentences.\n\
-                 Checklist: one check for each thing the request asks for, the edge or error case most likely to break, one for existing behaviour that must stay as it is, and the full test suite. Usually 3 to 7 in all; do not split one behaviour over several. Leave out every field that adds nothing to the title, and leave method and why_judgment out. {READABLE}\n\
-                 {limit}\n\
-                 Each check must fail if the work were broken. Selected skills ({skills}): one check for each rule that applies, with skill set to its name. {measured} A change to a web page or an API gets one ui or api check of it (an api check's requests go to {{{{base_url}}}}, each with an assertion); a command-line tool's output is a command check, never a terminal capture."
+        let (description, notes) = if quick {
+            (
+                "what to do and how to test it",
+                "the part of the plan this task implements (decisions, interfaces, pitfalls)",
             )
         } else {
-            format!(
-                "Write the checklist (at most 200 checks) from these sources:\n\
-             1. The acceptance criteria in the request.\n\
-             2. Proper behaviour in general: the repository builds and its existing tests and linters pass. Find the commands in the repository (manifests, AGENTS.md, scripts); never assume them.\n\
-             Check required tool versions against the baseline inventory. Fresh workers do not inherit shell exports. When a non-default interpreter is required, put the observed absolute executable or environment prefix directly in the command. Never invent a path or alter the test selection. Use a repository-provided heavy.sh for shared builds only when appropriate, never for all work.\n\
-             3. Each selected skill ({skills}): what that skill says a correct result must satisfy. Set skill to its name.\n\
-             4. When the change has a graphical or web surface or an API, at least one visible check (a command-line tool has none: its output is a command check, never a terminal capture): ui, with what to capture and, in how, which page and state to show, what the repository can run to capture it (Playwright, its end-to-end harness, or whatever drives that surface) and, for a web page, how to save a self-contained HTML snapshot of it (the page's DOM in that state with inline CSS and images as data URIs), or human with the steps to look when nothing can capture it; or api, preferably as requests on {{{{base_url}}}}, each with at least one assertion such as its status (a request without one is refused; the daemon runs them through its API client) and, in how, how to start the service locally on a given port; else a command that sends the request and exits non-zero when a field is wrong.\n\
-             5. {METRICS}\n\
-             {limit}\n\
-             Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images or an HTML snapshot), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
-             Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
-             {COVERAGE}\n{READABLE}\n{LADDER}"
+            (
+                "what must be true for the user when it is done, and the focused tests that show it",
+                "the facts that are known, what is risky or still open, each point of the plan review with its answer, and what of the plan was changed or dropped and why",
             )
         };
+        let split = self.split_rule(&snap);
+        let rules = self.checklist_rules(plan.is_some(), &skills);
         let gaps = self.gap_rules(&snap).await?;
-        let base_prompt = format!(
+        let head = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
-             tasks: [{{title (short, in the imperative: it becomes the commit subject), description (what to do and how to test it), owned_files: [string], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
-             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it, expected_minutes: how long the command takes, only when something in the repository or the fact sheet tells (it is no limit), expected_why: what tells}}], \
+             tasks: [{{title (short, in the imperative: it becomes the commit subject), description ({description}), owned_files: [string], read_first: [files to read before editing], notes: {notes}, checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
+             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: {ONE_COMMAND}, how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it, expected_minutes: how long the command takes, only when something in the repository or the fact sheet tells (it is no limit), expected_why: what tells}}], \
              preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
-             {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
+             {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. When there are several tasks, they run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
+             {split}{MOCKUPS}\n\
              {rules}\n\
-             {preset_rule}{moonshot}{gaps}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
+             {preset_rule}{moonshot}{gaps}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.",
             self.run.config.review_lenses.join(", "),
-            clip(&json!(findings).to_string(), 10000),
         );
+        let found = format!(
+            "\nVerified findings: {}",
+            clip(&json!(findings).to_string(), 10000)
+        );
+        // Where the plan was made nothing of it is told again, only what came
+        // after it: its review, new facts and what was asked for since.
+        let mut onward = self.onward(&snap).await?;
+        if let Some(on) = &mut onward {
+            let later = self.summaries_but(on.said.as_ref()).await?;
+            on.prompt = format!(
+                "Go on from your plan, above in this conversation: what you read for it still counts, read again only what you are not sure of. What follows was said after it, and counts where it differs.\n{head}\n{later}{since}{found}{}",
+                on.prompt
+            );
+        }
+        let base_prompt = format!("{head}\n{previous}{found}");
         let mut accepted = None;
         let mut planned = String::new();
         // What was rejected, with why; its tasks, when only the checklist was
@@ -232,7 +253,9 @@ impl Stage<'_> {
                     self.repair_prompt(draft, &why).await?
                 }
             };
-            let call = Call::new(AgentRole::Planner, call_key, &prompt).continue_thread(session);
+            let call = Call::new(AgentRole::Planner, call_key, &prompt)
+                .continue_thread(session)
+                .onward(onward.as_ref().filter(|_| rejected.is_none()));
             let Some(receipt) = self.call(call).await? else {
                 return Ok(None);
             };
@@ -287,9 +310,8 @@ impl Stage<'_> {
             self.mark(ACCEPTED, json!((&accepted, &session, &planned)))
                 .await?;
         }
-        let accepted = accepted.unwrap_or_default();
-        let closed = Box::pin(self.close_gaps(accepted, session, &snap, valid));
-        let Some((accepted, gaps)) = closed.await? else {
+        let closed = self.close_gaps(accepted.unwrap_or_default(), session, &snap, valid);
+        let Some((accepted, mut gaps)) = Box::pin(closed).await? else {
             return Ok(None);
         };
         let Blueprint {
@@ -327,6 +349,7 @@ impl Stage<'_> {
         }
         // Before the gate: what the person approves is what runs.
         let (linked, fitted) = self.fit_checks(linked, tasks.len());
+        let look = self.second_look(&gaps.asks).await?;
         let summary = self
             .service
             .store
@@ -465,9 +488,7 @@ impl Stage<'_> {
                 if !added.is_empty() {
                     let _ = write!(summary, "\nAlso works in: {added}.");
                 }
-                summary.push_str(&gaps.told());
-                checkpoint(out, super::gaps::GAPS, &gaps);
-                gaps.mark(&mut s.findings);
+                summary.push_str(&gaps.settle(look.as_ref(), s, out));
                 checkpoint(out, "task-review", stages.task_review.run == Some(true));
                 checkpoint(out, &self.key("task-board"), &summary);
                 if s.run.config.pause_after_planning {
@@ -495,6 +516,7 @@ impl Stage<'_> {
                 Ok(Some(summary))
             })
             .await?;
+        drop(look);
         let Some(summary) = summary else {
             return Ok(None);
         };
@@ -502,6 +524,73 @@ impl Stage<'_> {
             self.notify_waiting(&[PAUSE_QUESTION]).await;
         }
         self.after_planning(summary).await
+    }
+
+    /// How the blueprint divides the work and what each task's text says.
+    fn split_rule(&self, snap: &FlowRunSnapshot) -> String {
+        let quick = self.run.config.depth == FlowDepth::Quick;
+        if quick {
+            String::new()
+        } else {
+            // The tasks of a moonshot are bets, each measured by itself.
+            let one = if self.run.config.keep_only_measured_wins {
+                "TASKS:"
+            } else {
+                ONE_TASK
+            };
+            let reviewed = (snap.steps.iter().zip(&self.run.config.steps)).any(|(step, spec)| {
+                step.step_order < self.step.step_order
+                    && spec.enabled
+                    && spec.kind == StepKind::PlanReview
+            });
+            let questions = if reviewed {
+                String::new()
+            } else {
+                format!(
+                    " Nobody reviewed the plan, so answer these yourself, in notes: {PLAN_QUESTIONS}"
+                )
+            };
+            format!("{one} {TASK_TEXT}{questions}\n")
+        }
+    }
+
+    /// What the blueprint's checklist holds; `plans_too` when it is the plan
+    /// as well.
+    fn checklist_rules(&self, plans_too: bool, skills: &str) -> String {
+        let quick = self.run.config.depth == FlowDepth::Quick;
+        let limit = self.check_limit();
+        if quick {
+            let first = if plans_too {
+                "The plan is yours to write too: read the code the request touches and its callers, and find the repository's own test, build and lint commands (never assume them). summary is the plan a person approves: the approach, the files that change and any risk, in at most 12 short lines of Markdown, with nothing the tasks or checks already say."
+            } else {
+                "summary: one or two sentences."
+            };
+            let measured = match crate::presets::category(&self.run.preset_id) {
+                PresetCategory::Performance => METRICS,
+                _ if self.run.config.capture_before_after => METRICS,
+                _ => "",
+            };
+            format!(
+                "QUICK: this is a small change. Be brief and say each thing once. {first} Use one task unless parts are truly independent; its description is what to do, in a few sentences.\n\
+                 Checklist: one check for each thing the request asks for, the edge or error case most likely to break, one for existing behaviour that must stay as it is, and the full test suite. Usually 3 to 7 in all; do not split one behaviour over several. Leave out every field that adds nothing to the title, and leave method and why_judgment out. {READABLE}\n\
+                 {limit}\n\
+                 Each check must fail if the work were broken. Selected skills ({skills}): one check for each rule that applies, with skill set to its name. {measured} A change to a web page or an API gets one ui or api check of it (an api check's requests go to {{{{base_url}}}}, each with an assertion); a command-line tool's output is a command check, never a terminal capture."
+            )
+        } else {
+            format!(
+                "Write the checklist (at most 200 checks) from these sources:\n\
+             1. The acceptance criteria in the request.\n\
+             2. Proper behaviour in general: the repository builds and its existing tests and linters pass. Find the commands in the repository (manifests, AGENTS.md, scripts); never assume them.\n\
+             Check required tool versions against the baseline inventory. Fresh workers do not inherit shell exports. When a non-default interpreter is required, put the observed absolute executable or environment prefix directly in the command. Never invent a path or alter the test selection. Use a repository-provided heavy.sh for shared builds only when appropriate, never for all work.\n\
+             3. Each selected skill ({skills}): what that skill says a correct result must satisfy. Set skill to its name.\n\
+             4. When the change has a graphical or web surface or an API, at least one visible check (a command-line tool has none: its output is a command check, never a terminal capture): ui, with what to capture and, in how, which page and state to show, what the repository can run to capture it (Playwright, its end-to-end harness, or whatever drives that surface) and, for a web page, how to save a self-contained HTML snapshot of it (the page's DOM in that state with inline CSS and images as data URIs), or human with the steps to look when nothing can capture it; or api, preferably as requests on {{{{base_url}}}}, each with at least one assertion such as its status (a request without one is refused; the daemon runs them through its API client) and, in how, how to start the service locally on a given port; else a command that sends the request and exits non-zero when a field is wrong.\n\
+             5. {METRICS}\n\
+             {limit}\n\
+             Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images or an HTML snapshot), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
+             Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
+             {COVERAGE}\n{READABLE}\n{LADDER}"
+            )
+        }
     }
 
     /// The repositories the blueprint's tasks may work in, when the folder holds
@@ -763,12 +852,14 @@ impl Stage<'_> {
     /// assignment (else the planner's): missing checks are added, unfalsifiable
     /// ones replaced, and checks a revert would not fail are flagged in `how`.
     /// Returns the checklist and, per check, the task indexes the turn linked.
+    /// Only Deep pays for it: else its receipt is a skip (`skip_coverage`).
     async fn coverage(
         &self,
         tasks: &[PlannedTask],
         mut checklist: Vec<CheckDraft>,
         presets: &str,
     ) -> Result<Option<(Vec<CheckDraft>, Vec<Vec<usize>>)>> {
+        self.skip_coverage().await?;
         let assignment = self.plan_reviewer();
         let rows: Vec<_> = (tasks.iter().enumerate())
             .map(|(i, t)| json!({"index": i, "title": t.task.title, "description": t.task.description, "owned_files": t.task.owned_files, "checks": t.checks}))
@@ -980,6 +1071,11 @@ impl Stage<'_> {
                 .checkpoint(&self.run.id, "task-review")
                 .await?
                 == Some(json!(true));
+        // Fixes of a review that Build itself drives go on there.
+        let early = match self.reviews_early(&snap) {
+            true => self.early_fixes().await?,
+            false => Vec::new(),
+        };
         // Moonshot: the harness and other plain tasks first, then the bets.
         let (bets, tasks): (Vec<_>, Vec<_>) = snap
             .tasks
@@ -990,6 +1086,7 @@ impl Stage<'_> {
                     TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
                 ) || (reviewed && under_review(t))
             })
+            .filter(|t| !early.contains(&t.id))
             .partition(|t| t.bet.is_some() && self.measures_bets());
         // Planned together, tasks share no file and all may run at once; one a
         // plan change added after another in the same files waits for it.
@@ -1000,15 +1097,21 @@ impl Stage<'_> {
                 after.insert(task.id.clone(), serde_json::from_value(ids)?);
             }
         }
-        for wave in super::plan_change::waves(tasks, &after) {
-            if !self.task_batch(wave, false, reviewed).await? {
-                return Ok(None);
+        let build = async {
+            for wave in super::plan_change::waves(tasks, &after) {
+                if !self.task_batch(wave, false, reviewed).await? {
+                    return Ok(false);
+                }
             }
+            Ok(true)
+        };
+        if !otto_core::heap(|| self.beside_reviews(build)).await? {
+            return Ok(None);
         }
         if reviewed {
             self.all_settled().await?;
         }
-        if !bets.is_empty() && !Box::pin(self.run_bets(bets)).await? {
+        if !bets.is_empty() && !otto_core::heap(|| self.run_bets(bets)).await? {
             return Ok(None);
         }
         Ok(Some("Implementation tasks settled.".into()))
@@ -1090,7 +1193,8 @@ impl Stage<'_> {
     /// Work `tasks` off, as many at once as the limits let. `review`: they are
     /// built already. `reviewed`: each one is reviewed, and fixed, as soon as
     /// it is integrated, in the slot that built it: the others build on, and
-    /// share no file with it.
+    /// share no file with it. The only task of a repository the lenses read
+    /// right after it has no review of its own.
     pub(super) async fn task_batch(
         &self,
         tasks: Vec<ThreadFlowTask>,
@@ -1109,11 +1213,13 @@ impl Stage<'_> {
             repo.check_branch().await?;
         }
         let concurrent = self.linked_parallel_agents().await.min(worktrees.max(1));
-        let pending = tasks.into_iter().map(|task| async move {
+        let ended = &tokio::sync::Notify::new();
+        let build = |task: ThreadFlowTask| async move {
             if review || (reviewed && under_review(&task)) {
-                return Box::pin(self.review_task(&task.id)).await;
+                return otto_core::heap(|| self.review_task(&task.id)).await;
             }
-            if !Box::pin(self.run_task(&task.id, false, reviewed)).await? {
+            let reviewed = reviewed && !self.read_as_a_whole(&task).await?;
+            if !otto_core::heap(|| self.run_task(&task.id, false, reviewed)).await? {
                 return Ok(false);
             }
             if !reviewed {
@@ -1124,12 +1230,26 @@ impl Stage<'_> {
             if row.is_none_or(|t| t.status != TaskStatus::ReadyForReview) {
                 return Ok(true);
             }
-            Box::pin(self.review_task(&task.id)).await
+            otto_core::heap(|| self.review_task(&task.id)).await
+        };
+        let pending = tasks.into_iter().map(|task| async move {
+            let out = build(task).await;
+            ended.notify_one();
+            out
         });
-        super::scheduling::run(pending, concurrent).await
+        otto_core::heap(|| {
+            self.beside_build(
+                ended,
+                super::scheduling::run_while(pending, concurrent, || self.goes_on()),
+            )
+        })
+        .await
     }
 
     pub(super) async fn run_task(&self, id: &Id, fix: bool, review_later: bool) -> Result<bool> {
+        if !fix {
+            self.until_decided(id).await?;
+        }
         // Claim the task only while the run is running, so siblings never
         // show as in progress behind a pause or an open question.
         let started = self
@@ -1140,7 +1260,7 @@ impl Stage<'_> {
                     return Ok(None);
                 }
                 // The lead first decides what the plan becomes.
-                if !fix && super::plan_change::open(&snap.run) {
+                if !fix && self.held(snap, id) {
                     return Ok(None);
                 }
                 let task = snap
@@ -1193,6 +1313,7 @@ impl Stage<'_> {
             );
         }
         prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
+        prompt.push_str(COMMIT_RULE);
         if !task.required_skills.is_empty() {
             prompt.push_str(OLD_ERRORS_RULE);
         }
@@ -1205,17 +1326,24 @@ impl Stage<'_> {
             .task(id, cwd.as_deref())
             .write()
             .collect();
-        let before = task.fix_attempts.saturating_sub(1);
         let handoff = if fix {
-            self.handed_over(&format!("task-{id}-{before}"), rel)
-                .await?
+            // The first try at a review's findings takes up the work of the
+            // task that wrote the code, a later one its own.
+            let wrote = match task.fix_attempts {
+                0 => self.builder_of(id).await?,
+                _ => None,
+            };
+            let builder = (latest_of(&self.service.store.snapshot(&self.run.id).await?, wrote))
+                .unwrap_or_else(|| (id.clone(), task.fix_attempts.saturating_sub(1)));
+            let attempt = format!("task-{}-{}", builder.0, builder.1);
+            self.handed_over(&attempt, rel).await?
         } else {
             String::new()
         };
         if fix {
             work = work.takes_up(&handoff);
         }
-        let built = self.call(work).await;
+        let built = otto_core::heap(|| self.call(work)).await;
         if !matches!(built, Ok(Some(_)))
             && let (Some(worker), Some(base)) = (worker.as_deref(), baseline.as_deref())
         {
@@ -1341,20 +1469,27 @@ impl Stage<'_> {
             let snap = self.service.store.snapshot(&self.run.id).await?;
             !self.verify_checks_it(&snap)
         };
+        let mut unmet = String::new();
         let review_later = if !own_checks {
             review_later
         } else {
-            let verified = self.task_checks(
-                &task,
-                &key,
-                role,
-                worktree.as_deref(),
-                baseline.as_deref(),
-                receipt.session.clone(),
-            );
-            match Box::pin(verified).await? {
+            let verified = otto_core::heap(|| {
+                self.task_checks(
+                    &task,
+                    &key,
+                    role,
+                    worktree.as_deref(),
+                    baseline.as_deref(),
+                    receipt.session.clone(),
+                )
+            });
+            match verified.await? {
                 None => return Ok(false),
-                Some(passed) => review_later && passed,
+                Some(true) => review_later,
+                Some(false) => {
+                    unmet = self.unmet(id).await?;
+                    false
+                }
             }
         };
         let mut allowed = Vec::new();
@@ -1372,7 +1507,7 @@ impl Stage<'_> {
                     );
                     self.edit_task(id, |row| row.review_notes = Some(note))
                         .await?;
-                    return Box::pin(self.run_task(id, fix, review_later)).await;
+                    return otto_core::heap(|| self.run_task(id, fix, review_later)).await;
                 }
             }
         }
@@ -1440,21 +1575,39 @@ impl Stage<'_> {
             } else {
                 TaskStatus::Done
             };
-            row.review_notes = Some(if allowed.is_empty() {
-                receipt.report.summary
-            } else {
-                format!(
-                    "{}\n\nAlso changed, outside the task's planned files: {}",
-                    receipt.report.summary,
+            let mut notes = format!("{unmet}{}", receipt.report.summary);
+            if !allowed.is_empty() {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    notes,
+                    "\n\nAlso changed, outside the task's planned files: {}",
                     clip(&allowed.join(", "), 1000)
-                )
-            });
+                );
+            }
+            row.review_notes = Some(notes);
         })
         .await?;
         if let Some(path) = worktree.as_deref() {
             self.remove_workspace(path).await;
         }
         Ok(true)
+    }
+
+    /// Says which of task `id`'s own checks its worker could not get to pass:
+    /// it is merged as it stands, and nobody may take it for finished work.
+    async fn unmet(&self, id: &Id) -> Result<String> {
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let failed: Vec<&str> = (snap.checks.iter())
+            .filter(|c| c.status == CheckStatus::Failed && c.task_ids == std::slice::from_ref(id))
+            .map(|c| c.title.as_str())
+            .collect();
+        if failed.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            "Its own checks still failed when it was merged: {}. Verify runs them again.\n\n",
+            clip(&failed.join("; "), 1000)
+        ))
     }
 
     /// Forget attempt `key`: the next one starts from the branch with a fresh
@@ -1516,8 +1669,10 @@ impl Stage<'_> {
         }
         let deleted = changed("--diff-filter=D").await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
+        // A fix that owns the whole repository claims no single file.
+        let whole = |t: &ThreadFlowTask| t.owned_files.iter().any(|f| f == "." || f == rel);
         let others: Vec<(usize, Vec<String>)> = (snap.tasks.iter())
-            .filter(|t| t.id != task.id && t.status != TaskStatus::Skipped)
+            .filter(|t| t.id != task.id && t.status != TaskStatus::Skipped && !whole(t))
             .map(|t| (t.seq, self.repo_paths(rel, &t.owned_files)))
             .collect();
         let owner = |f: &str| others.iter().find(|(_, paths)| is_owned(f, paths));
@@ -1638,7 +1793,7 @@ impl Stage<'_> {
                 id
             }
         };
-        let Some(snap) = Box::pin(self.when_runnable_for(Some(&task.id))).await? else {
+        let Some(snap) = otto_core::heap(|| self.when_runnable_for(Some(&task.id))).await? else {
             return Ok(None);
         };
         self.edit_task(&task.id, |row| {
@@ -1668,8 +1823,9 @@ impl Stage<'_> {
         // A fix works where the task was built, so its worker can go on in the
         // conversation that wrote it. That folder was removed with the attempt.
         let mut path = trees.join(key);
-        if task.fix_attempts > 0 && !path.is_dir() {
-            path = trees.join(format!("task-{}-0", task.id));
+        let wrote = self.builder_of(&task.id).await?;
+        if (task.fix_attempts > 0 || wrote.is_some()) && !path.is_dir() {
+            path = trees.join(format!("task-{}-0", wrote.as_ref().unwrap_or(&task.id)));
         }
         let worker = at(&path, rel);
         let checkpoint_key = format!("{key}-base");
@@ -1918,6 +2074,7 @@ impl Stage<'_> {
                 .map_or("", |(rel, _)| rel);
             // Kept by the step that built it: Build, or this one for a fix.
             let mut changed = String::new();
+            let mut trees = None;
             for step in self.service.store.snapshot(&self.run.id).await?.steps {
                 let read = |job: &str| {
                     let key = format!("{}:{attempt}-{job}", step.id);
@@ -1928,17 +2085,36 @@ impl Stage<'_> {
                 {
                     let stat = diff_stat(&at(Path::new(&self.run.cwd), rel), &base, &end).await?;
                     changed = stat_in(rel, &stat);
+                    trees = Some((base, end));
                     break;
                 }
             }
+            let fix = match trees {
+                Some((base, end)) if task.fix_attempts > 0 => {
+                    self.fix_to_review(&task, rel, &base, &end).await?
+                }
+                _ => None,
+            };
             let outside = if super::plan_change::allowed(&self.run.config) {
                 " Its worker may only change the owned files. A needed change in any other file is not a fix for the worker: list it as outside: [{file, change: what must change there}], and the lead changes the plan."
             } else {
                 ""
             };
+            let job = match &fix {
+                Some(_) => format!(
+                    "Review the fix of task {}, not the whole task again: whether each finding below is answered, and whether the fix itself is right and breaks nothing that uses it.",
+                    task.seq
+                ),
+                None => format!(
+                    "Review the implementation of task {}, its linked checks and the skill eval evidence.",
+                    task.seq
+                ),
+            };
             let base_prompt = format!(
-                "Review implementation against the task, its linked checks and the skill eval evidence. Return approved: true only if requirements and validation are met. For rejection return approved: false and concrete fixes in summary.{outside}{}\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
+                "{job} {} Answer every open point of the report: fix, accept with a reason, or outside. Return approved: true only if requirements and validation are met and the result reaches the quality bar. For rejection return approved: false and concrete fixes in summary.{outside}{}{}\n{}\nFiles this attempt changed, the ones to review (git diff --stat):\n{changed}\nExisting checks and implementation report: {} {}",
+                crate::playbooks::YARDSTICK,
                 super::plan_change::said_about(self.run, id),
+                fix.unwrap_or_default(),
                 slice_brief(self.run, &task, &checks),
                 json!(task.skill_checks),
                 task.review_notes.as_deref().unwrap_or_default(),
@@ -2016,6 +2192,46 @@ impl Stage<'_> {
         }
     }
 
+    /// What the review of a fix reads: the findings the review before it
+    /// returned, and what the fix changed (tree `base` to `end`). `None`
+    /// when no review asked for this attempt: the whole task is reviewed.
+    async fn fix_to_review(
+        &self,
+        task: &ThreadFlowTask,
+        rel: &str,
+        base: &str,
+        end: &str,
+    ) -> Result<Option<String>> {
+        let last = format!("review-{}-{}", task.id, task.fix_attempts - 1);
+        let mut asked = None;
+        for step in self.service.store.snapshot(&self.run.id).await?.steps {
+            for job in [format!("{last}-repair"), last.clone()] {
+                let key = format!("{}:{job}", step.id);
+                let receipt = self.service.store.checkpoint(&self.run.id, &key).await?;
+                if let Some(receipt) = receipt
+                    && receipt["report"]["approved"] == json!(false)
+                    && let Some(said) = receipt["report"]["summary"].as_str()
+                    && asked.is_none()
+                {
+                    asked = Some(said.to_string());
+                }
+            }
+        }
+        let Some(asked) = asked.filter(|said| !said.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let folder = at(Path::new(&self.run.cwd), rel);
+        let (diff, _) = delta_review(&folder, base, end, base).await?;
+        let inside = match rel {
+            "" => String::new(),
+            rel => format!("In {rel} (paths of the changes are inside it):\n"),
+        };
+        Ok(Some(format!(
+            "\nThe findings of the review before this fix:\n{}\nWhat the fix changed (git diff {base} {end}):\n{inside}{diff}\nThe task, for reference only:",
+            clip(&asked, 8_000)
+        )))
+    }
+
     pub(super) async fn edit_task<T: Send>(
         &self,
         id: &Id,
@@ -2051,6 +2267,12 @@ pub(crate) fn under_review(task: &ThreadFlowTask) -> bool {
             task.status,
             TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
         ))
+}
+
+/// Task `id` of the board with its last attempt.
+fn latest_of(snap: &FlowRunSnapshot, id: Option<Id>) -> Option<(Id, u32)> {
+    let id = id?;
+    (snap.tasks.iter().find(|t| t.id == id)).map(|t| (id, t.fix_attempts))
 }
 
 /// Where a task's worker works; all unset outside a repository.
@@ -2171,7 +2393,7 @@ pub(super) fn valid_drafts(
 }
 
 /// What a worker should know beyond its task: the files to read first and
-/// the blueprint's notes.
+/// the blueprint's notes, whole: what is cut here nobody would know of.
 pub(super) fn task_context(read_first: &[String], notes: &str) -> String {
     let mut parts = Vec::new();
     if !read_first.is_empty() {
@@ -2180,5 +2402,5 @@ pub(super) fn task_context(read_first: &[String], notes: &str) -> String {
     if !notes.trim().is_empty() {
         parts.push(format!("Plan notes: {}", notes.trim()));
     }
-    clip(&parts.join("\n"), 8_000).to_string()
+    parts.join("\n")
 }

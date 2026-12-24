@@ -19,6 +19,9 @@ use crate::token_opt::git;
 use crate::types::*;
 
 pub use crate::api::{Reach, refused_folder};
+pub use crate::factory_work::{
+    MAX_ASSET_BYTES, TaskChanges, asset_type, file_bytes, working, working_bytes, working_patch,
+};
 pub use crate::plan::step_roles;
 pub use crate::service::{INTERRUPTED, RepoCandidate, StartBy};
 
@@ -341,25 +344,48 @@ pub struct ChangedFile {
 pub struct RunChanges {
     /// Where Git runs (in the first repository of several).
     pub root: PathBuf,
-    parts: Vec<Part>,
+    pub(crate) parts: Vec<Part>,
     pub files: Vec<ChangedFile>,
+    /// Every repository of the run, also one without a finished change.
+    pub repos: Vec<RunRepo>,
+}
+
+/// One repository of a run, and what is finished in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRepo {
+    /// Its folder in the flow folder; empty when the flow folder is inside it.
+    pub rel: String,
+    pub files: usize,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+impl RunRepo {
+    fn of(rel: &str, files: &[ChangedFile]) -> Self {
+        Self {
+            rel: rel.into(),
+            files: files.len(),
+            additions: files.iter().map(|f| f.additions).sum(),
+            deletions: files.iter().map(|f| f.deletions).sum(),
+        }
+    }
 }
 
 /// One repository of a [`RunChanges`].
 #[derive(Debug, Clone)]
-struct Part {
+pub(crate) struct Part {
     /// Its folder in the flow folder; empty when the flow folder is inside it.
-    rel: String,
+    pub(crate) rel: String,
     /// Where Git runs. For an own branch the person's checkout, whose files
     /// are not the run's: its own worktree goes away when it settles.
-    root: PathBuf,
-    base: String,
-    end: Option<String>,
+    pub(crate) root: PathBuf,
+    pub(crate) base: String,
+    pub(crate) end: Option<String>,
 }
 
 impl Part {
     /// `path` (of the run) in this repository.
-    fn own<'a>(&self, path: &'a str) -> Option<&'a str> {
+    pub(crate) fn own<'a>(&self, path: &'a str) -> Option<&'a str> {
         if self.rel.is_empty() {
             return Some(path);
         }
@@ -367,7 +393,7 @@ impl Part {
     }
 
     /// `path` of this repository in the run.
-    fn shown(&self, path: &str) -> String {
+    pub(crate) fn shown(&self, path: &str) -> String {
         match self.rel.as_str() {
             "" => path.to_string(),
             rel => format!("{rel}/{path}"),
@@ -392,7 +418,7 @@ pub async fn changes(service: &FlowsService, run: &str) -> Result<Option<RunChan
         Some(value) => split_stamp(&serde_json::from_value::<String>(value)?),
         None => BTreeMap::new(),
     };
-    let (mut parts, mut files) = (Vec::new(), Vec::new());
+    let (mut parts, mut files, mut repos) = (Vec::new(), Vec::new(), Vec::new());
     for (rel, state) in &repo.repos {
         let (Some(branch), Some(checkout)) = (&state.branch, &state.checkout) else {
             continue;
@@ -410,6 +436,7 @@ pub async fn changes(service: &FlowsService, run: &str) -> Result<Option<RunChan
             end: Some(end),
         };
         let changed = numstat(&part.root, &part.base, part.end.as_deref(), &[]).await?;
+        repos.push(RunRepo::of(rel, &changed));
         files.extend(changed.into_iter().map(|f| ChangedFile {
             path: part.shown(&f.path),
             ..f
@@ -421,6 +448,7 @@ pub async fn changes(service: &FlowsService, run: &str) -> Result<Option<RunChan
             root: first.root.clone(),
             parts,
             files,
+            repos,
         }));
     }
     let Some(state) = repo.one() else {
@@ -449,6 +477,7 @@ pub async fn changes(service: &FlowsService, run: &str) -> Result<Option<RunChan
     Ok(Some(RunChanges {
         root,
         parts: vec![part],
+        repos: vec![RunRepo::of("", &files)],
         files,
     }))
 }
@@ -551,26 +580,8 @@ async fn numstat(
         args.extend(paths.iter().map(String::as_str));
         async move { git(root, &args).await }
     };
-    let stats = String::from_utf8_lossy(&run("--numstat").await?).into_owned();
-    let names = String::from_utf8_lossy(&run("--name-status").await?).into_owned();
-    let mut status: BTreeMap<String, char> = BTreeMap::new();
-    let mut parts = names.split_terminator('\0');
-    while let (Some(letter), Some(path)) = (parts.next(), parts.next()) {
-        status.insert(path.into(), letter.chars().next().unwrap_or('M'));
-    }
-    let mut files: Vec<ChangedFile> = stats
-        .split_terminator('\0')
-        .filter_map(|line| {
-            let mut cols = line.splitn(3, '\t');
-            let (add, del, path) = (cols.next()?, cols.next()?, cols.next()?);
-            Some(ChangedFile {
-                additions: add.parse().unwrap_or(0),
-                deletions: del.parse().unwrap_or(0),
-                status: status.get(path).copied().unwrap_or('M'),
-                path: path.into(),
-            })
-        })
-        .collect();
+    let (stats, names) = (run("--numstat").await?, run("--name-status").await?);
+    let mut files = listed(&stats, &names);
     // Against the working tree, a file the run created is still untracked
     // and git leaves it out: count its lines.
     if end.is_none() {
@@ -593,4 +604,29 @@ async fn numstat(
         }
     }
     Ok(files)
+}
+
+/// The files of `git diff --numstat -z` with the letters of the same diff's
+/// `--name-status -z`.
+pub(crate) fn listed(stats: &[u8], names: &[u8]) -> Vec<ChangedFile> {
+    let stats = String::from_utf8_lossy(stats);
+    let names = String::from_utf8_lossy(names);
+    let mut status: BTreeMap<String, char> = BTreeMap::new();
+    let mut parts = names.split_terminator('\0');
+    while let (Some(letter), Some(path)) = (parts.next(), parts.next()) {
+        status.insert(path.into(), letter.chars().next().unwrap_or('M'));
+    }
+    stats
+        .split_terminator('\0')
+        .filter_map(|line| {
+            let mut cols = line.splitn(3, '\t');
+            let (add, del, path) = (cols.next()?, cols.next()?, cols.next()?);
+            Some(ChangedFile {
+                additions: add.parse().unwrap_or(0),
+                deletions: del.parse().unwrap_or(0),
+                status: status.get(path).copied().unwrap_or('M'),
+                path: path.into(),
+            })
+        })
+        .collect()
 }

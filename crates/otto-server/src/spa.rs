@@ -85,7 +85,7 @@ fn harden(mut response: Response, preview: bool) -> Response {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("text/html"));
     if is_html {
-        // Inline scripts run only inside the confirmed, opaque preview.
+        // Inline scripts run only inside the opaque preview.
         let policy = if preview {
             "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
              style-src 'unsafe-inline'; img-src data:; font-src data:; \

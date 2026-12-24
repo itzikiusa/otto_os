@@ -27,7 +27,7 @@ use futures_util::future::{BoxFuture, join_all};
 use otto_automation::verify_command::{self, End, Pulse, Spec};
 use otto_core::{Id, Result, new_id};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 
 use super::waits::Ended;
 use super::{RepoCheckpoint, Stage};
@@ -74,11 +74,18 @@ pub(super) fn check_cwd(cwd: &str, repo: &RepoCheckpoint) -> PathBuf {
 }
 
 /// A command Otto is asked to run.
+#[derive(Default)]
 pub(super) struct Job {
     pub(super) command: String,
     pub(super) heavy: bool,
     /// A person asked for it again then: an earlier run does not answer it.
     pub(super) since: Option<DateTime<Utc>>,
+    /// The part of the stamp its result depends on, when that is known: a pass
+    /// stands as long as this part is the same.
+    pub(super) on: Option<String>,
+    /// It only prepares the checkout for the other commands of its project:
+    /// it is run when one of them is, and nobody waits for its result.
+    pub(super) setup: bool,
 }
 
 /// One command's run by Otto.
@@ -180,13 +187,30 @@ pub(crate) struct Runner<'a> {
 }
 
 impl Runner<'_> {
-    /// Run each distinct command of `jobs` (`(command, heavy)`) once: light
-    /// ones `LIGHT_PARALLEL` at a time, heavy ones one by one through the
-    /// heavy lock. Keyed by the trimmed command; `None` when `stop` resolved.
+    /// [`Self::run_each`], for the results together.
+    #[cfg(test)]
     pub(crate) async fn run<S, F>(
         &self,
         jobs: impl IntoIterator<Item = (String, bool)>,
         stop: S,
+    ) -> Option<HashMap<String, Ran>>
+    where
+        S: Fn() -> F,
+        F: Future<Output = ()>,
+    {
+        self.run_each(jobs, stop, &|_| ()).await
+    }
+
+    /// Run each distinct command of `jobs` (`(command, heavy)`) once: light
+    /// ones `LIGHT_PARALLEL` at a time, heavy ones one by one through the
+    /// heavy lock. `ended` gets each run as soon as it ends, so that a slow one
+    /// holds back only its own result. Keyed by the trimmed command; `None`
+    /// when `stop` resolved.
+    pub(crate) async fn run_each<S, F>(
+        &self,
+        jobs: impl IntoIterator<Item = (String, bool)>,
+        stop: S,
+        ended: &(dyn Fn(&Ran) + Sync),
     ) -> Option<HashMap<String, Ran>>
     where
         S: Fn() -> F,
@@ -203,15 +227,24 @@ impl Runner<'_> {
                 None => distinct.push((command, heavy)),
             }
         }
-        let (heavy, light): (Vec<_>, Vec<_>) = distinct.into_iter().partition(|(_, h)| *h);
         let stop = &stop;
+        let mut out = HashMap::new();
+        // What the others need first: they fail in a checkout without it.
+        let (first, distinct): (Vec<_>, Vec<_>) =
+            distinct.into_iter().partition(|(c, _)| installs(c));
+        for (command, heavy) in first {
+            let ran = otto_core::heap(|| self.one(&command, heavy, stop)).await?;
+            ended(&ran);
+            out.insert(command, ran);
+        }
+        let (heavy, light): (Vec<_>, Vec<_>) = distinct.into_iter().partition(|(_, h)| *h);
         let light = join_all(light.into_iter().map(|(command, _)| async move {
             let slot = tokio::select! {
                 slot = LIGHT.acquire() => slot,
                 () = stop() => return (command, None),
             };
             let ran = async {
-                let mut ran = std::pin::pin!(self.one(&command, false, stop));
+                let mut ran = otto_core::heap(|| self.one(&command, false, stop));
                 let done = tokio::select! {
                     ran = &mut ran => Some(ran),
                     () = tokio::time::sleep(LIGHT_SLOT) => None,
@@ -223,13 +256,15 @@ impl Runner<'_> {
                 }
             };
             let ran = ran.await;
+            ran.iter().for_each(ended);
             (command, ran)
         }));
         let heavy = async {
             let mut out = Vec::new();
             for (command, _) in heavy {
-                let ran = self.one(&command, true, stop).await;
+                let ran = otto_core::heap(|| self.one(&command, true, stop)).await;
                 let stopped = ran.is_none();
+                ran.iter().for_each(ended);
                 out.push((command, ran));
                 if stopped {
                     break;
@@ -238,7 +273,6 @@ impl Runner<'_> {
             out
         };
         let (light, heavy) = tokio::join!(light, heavy);
-        let mut out = HashMap::new();
         for (command, ran) in light.into_iter().chain(heavy) {
             out.insert(command, ran?);
         }
@@ -319,11 +353,13 @@ impl Runner<'_> {
                     None => std::future::pending().await,
                 }
             };
-            let done = verify_command::execute(&spec, async {
-                tokio::select! {
-                    () = stop() => {}
-                    word = told => ended = Some(word),
-                }
+            let done = otto_core::heap(|| {
+                verify_command::execute(&spec, async {
+                    tokio::select! {
+                        () = stop() => {}
+                        word = told => ended = Some(word),
+                    }
+                })
             })
             .await;
             if let Some(watch) = self.watch {
@@ -461,9 +497,53 @@ pub(crate) fn blocked(code: i32, output: &str, sandboxed: bool) -> Option<String
     None
 }
 
+/// Whether `command` only installs what a project's other commands need.
+pub(super) fn installs(command: &str) -> bool {
+    let Some((argv, _)) = super::review::resource_args(command) else {
+        return false;
+    };
+    let program = argv[0].rsplit('/').next().unwrap_or_default();
+    let mut words = (argv.iter().skip(1).map(String::as_str)).filter(|a| !a.starts_with('-'));
+    let words = (words.next(), words.next());
+    match program {
+        "npm" => matches!(words.0, Some("ci" | "install" | "i")),
+        "pnpm" | "bun" => matches!(words.0, Some("install" | "i")),
+        "yarn" => matches!(words.0, None | Some("install")),
+        "npx" => words == (Some("playwright"), Some("install")),
+        "go" => words == (Some("mod"), Some("download")),
+        "cargo" => words.0 == Some("fetch"),
+        "pip" | "pip3" | "poetry" | "bundle" | "composer" => words.0 == Some("install"),
+        "uv" => words.0 == Some("sync"),
+        _ => false,
+    }
+}
+
+/// Whether `install` prepares the folder `command` runs in; one that does not
+/// say where counts for every folder.
+fn serves(install: &str, command: &str) -> bool {
+    let folder = super::review::command_folder;
+    folder(install).is_none_or(|home| {
+        folder(command).is_none_or(|there| is_owned(&there, std::slice::from_ref(&home)))
+    })
+}
+
+/// An install that passed on this tree left nothing in a new checkout of it:
+/// it runs again when another command of its project still does.
+fn install_again(out: &mut HashMap<String, Ran>, todo: &mut Vec<(String, bool)>) {
+    let again: Vec<String> = (out.keys())
+        .filter(|c| installs(c) && todo.iter().any(|(other, _)| serves(c, other)))
+        .cloned()
+        .collect();
+    for command in again {
+        out.remove(&command);
+        todo.push((command, false));
+    }
+}
+
 /// Whether a failure says the project's dependencies are not installed: a
-/// tool the shell cannot find, or a package (not a file of the project) that
-/// does not resolve. Doubt goes to the verifier, whose own run then decides.
+/// tool the shell cannot find, a package (not a file of the project) that
+/// does not resolve, or a browser its test runner has not downloaded. Doubt
+/// goes to the verifier, whose own run then decides.
 fn needs_setup(code: i32, output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     let package = |marker: &str| {
@@ -475,6 +555,9 @@ fn needs_setup(code: i32, output: &str) -> bool {
         || package("cannot find module '")
         || package("cannot find package '")
         || package("no module named '")
+        || lower.contains("npx canceled due to missing packages")
+        || lower.contains("cannot find package '/") && lower.contains("/node_modules/")
+        || lower.contains("executable doesn't exist at") && lower.contains("playwright install")
 }
 
 /// Changed files between trees `from` and `to`, relative to `cwd`.
@@ -526,8 +609,10 @@ pub(super) fn ran_tree_key(check: &str) -> String {
 
 impl Stage<'_> {
     /// Run `jobs` in `cwd`; with `stamp` that is a checkout of Otto's own, of
-    /// that tree, and what already passed on it is not run again (whatever
-    /// step asked); a failure always is. Only its own runs count, never an agent's word. `Off` when
+    /// that tree, and what already passed on it, or on the part of it the job
+    /// depends on, is not run again (whatever step asked); a failure always is.
+    /// Only its own runs count, never an agent's word. `told` gets each result
+    /// as soon as it is there, a pass once it is kept. `Off` when
     /// the preset turned the runner off, the daemon wired no host, or a
     /// read-only run's verifier would get the forced read-only profile Otto
     /// cannot reproduce without a sandbox.
@@ -536,6 +621,7 @@ impl Stage<'_> {
         cwd: &Path,
         stamp: Option<&str>,
         jobs: Vec<Job>,
+        told: &(dyn Fn(Ran) + Sync),
     ) -> Result<Pass> {
         if !self.run.config.checks_run_by_daemon || jobs.is_empty() {
             return Ok(Pass::Off);
@@ -544,29 +630,51 @@ impl Stage<'_> {
             return Ok(Pass::Off);
         };
         let (mut out, mut todo) = (HashMap::new(), Vec::new());
+        let (mut parts, mut setup) = (HashMap::new(), Vec::new());
         for job in jobs {
             let command = job.command.trim();
-            if let Some(stamp) = stamp
-                && !out.contains_key(command)
-                && let Some(prior) = (self.service.store)
-                    .checkpoint(&self.run.id, &ran_key(stamp, command))
-                    .await?
-                && let Ok(ran) = serde_json::from_value::<Ran>(prior)
-                // A failure may be chance (a neighbour, a port): run it again.
-                && ran.passed
-                && job.since.is_none_or(|since| ran.at > since)
-            {
-                out.insert(
-                    command.to_string(),
-                    Ran {
-                        reused: true,
-                        ..ran
-                    },
-                );
+            if job.setup {
+                setup.push(command.to_string());
+                continue;
             }
-            todo.push((command.to_string(), job.heavy));
+            for on in [stamp, stamp.and(job.on.as_deref())].into_iter().flatten() {
+                if out.contains_key(command) {
+                    break;
+                }
+                let prior = (self.service.store)
+                    .checkpoint(&self.run.id, &ran_key(on, command))
+                    .await?;
+                if let Some(prior) = prior
+                    && let Ok(ran) = serde_json::from_value::<Ran>(prior)
+                    // A failure may be chance (a neighbour, a port): run it again.
+                    && ran.passed
+                    && job.since.is_none_or(|since| ran.at > since)
+                {
+                    out.insert(
+                        command.to_string(),
+                        Ran {
+                            reused: true,
+                            ..ran
+                        },
+                    );
+                }
+            }
+            let command = command.to_string();
+            if let Some(on) = job.on {
+                parts.insert(command.clone(), on);
+            }
+            todo.push((command, job.heavy));
         }
         todo.retain(|(command, _)| !out.contains_key(command));
+        install_again(&mut out, &mut todo);
+        // A new checkout has nothing installed, whichever batch the install's
+        // own check is in.
+        for command in setup {
+            if todo.iter().any(|(other, _)| serves(&command, other)) {
+                todo.push((command, false));
+            }
+        }
+        out.values().cloned().for_each(told);
         if todo.is_empty() {
             return Ok(Pass::Ran(out));
         }
@@ -604,20 +712,35 @@ impl Stage<'_> {
             lock: self.run.config.use_heavy_lock.then_some(&self.service.lock),
             watch: Some(self),
         };
-        let Some(ran) = runner.run(todo, || self.stopped()).await else {
+        let (tx, mut ended) = mpsc::unbounded_channel::<Ran>();
+        let run = async move {
+            let each = |ran: &Ran| {
+                let _ = tx.send(ran.clone());
+            };
+            otto_core::heap(|| runner.run_each(todo, || self.stopped(), &each)).await
+        };
+        let keep = async {
+            let mut kept = Ok(());
+            while let Some(ran) = ended.recv().await {
+                if let Some(stamp) = stamp.filter(|_| ran.passed && kept.is_ok()) {
+                    let save = (self.service.store).change(&self.run.id, |_, out| {
+                        let part = parts.get(&ran.command).map(String::as_str);
+                        for on in std::iter::once(stamp).chain(part) {
+                            checkpoint(out, &ran_key(on, &ran.command), &ran);
+                        }
+                        Ok(())
+                    });
+                    kept = save.await;
+                }
+                told(ran);
+            }
+            kept
+        };
+        let (ran, kept) = tokio::join!(otto_core::heap(|| run), keep);
+        kept?;
+        let Some(ran) = ran else {
             return Ok(Pass::Stopped);
         };
-        if let Some(stamp) = stamp {
-            self.service
-                .store
-                .change(&self.run.id, |_, out| {
-                    for ran in ran.values().filter(|r| r.passed) {
-                        checkpoint(out, &ran_key(stamp, &ran.command), ran);
-                    }
-                    Ok(())
-                })
-                .await?;
-        }
         out.extend(ran);
         Ok(Pass::Ran(out))
     }
@@ -692,10 +815,12 @@ impl Stage<'_> {
         let job = Job {
             command: command.to_string(),
             heavy,
-            since: None,
+            ..Job::default()
         };
         let cwd = self.subdir(path);
-        let Pass::Ran(mut ran) = self.run_commands(&cwd, Some(stamp), vec![job]).await? else {
+        let told = |_: Ran| ();
+        let pass = self.run_commands(&cwd, Some(stamp), vec![job], &told);
+        let Pass::Ran(mut ran) = pass.await? else {
             return Ok(None);
         };
         Ok(ran.remove(command.trim()))
@@ -1017,12 +1142,113 @@ mod tests {
             1,
             "ModuleNotFoundError: No module named 'pytest'"
         ));
+        assert!(needs_setup(
+            1,
+            "npm error npx canceled due to missing packages and no YES option: [\"prettier@3.0.0\"]"
+        ));
+        assert!(needs_setup(
+            1,
+            "Error: Cannot find package '/repo/node_modules/playwright/index.js' imported from /repo/verify.mjs"
+        ));
+        assert!(needs_setup(
+            1,
+            "browserType.launch: Executable doesn't exist at /cache/chrome\nPlease run: npx playwright install"
+        ));
         assert!(!needs_setup(1, "Error: Cannot find module './cli.js'"));
         assert!(!needs_setup(
             1,
             "Error: Cannot find module '/repo/src/cli.js'"
         ));
         assert!(!needs_setup(1, "test failed: 404 not found"));
+    }
+
+    #[test]
+    fn installs_are_told_from_other_commands() {
+        for yes in [
+            "npm ci",
+            "cd web && env \"PATH=/opt/bin:$PATH\" npm ci",
+            "pnpm install --frozen-lockfile",
+            "yarn",
+            "go mod download",
+            "npx playwright install chromium",
+        ] {
+            assert!(installs(yes), "{yes}");
+        }
+        for no in [
+            "npm test",
+            "yarn build",
+            "go test ./...",
+            "npm run install-check",
+            "npm ci && npm test",
+            "npx prettier --check install",
+        ] {
+            assert!(!installs(no), "{no}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_install_ends_before_the_commands_that_need_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let npm = dir.path().join("npm");
+        std::fs::write(&npm, "#!/bin/sh\nsleep 0.4\ntouch installed\n").unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = Runner {
+            path: Some(format!("{}:/usr/bin:/bin", dir.path().display())),
+            ..runner(dir.path())
+        };
+        let ran = run(
+            &r,
+            &[
+                ("test -f installed", false),
+                ("test -f installed && true", true),
+                ("npm ci", false),
+            ],
+        )
+        .await;
+        assert_eq!(ran.len(), 3);
+        assert!(ran.values().all(|r| r.passed), "{ran:?}");
+    }
+
+    #[test]
+    fn a_fresh_checkout_installs_again_for_what_still_runs() {
+        let passed = |command: &str| {
+            let ran = Ran {
+                command: command.into(),
+                passed: true,
+                ..Ran::default()
+            };
+            (command.to_string(), ran)
+        };
+        let mut out = HashMap::from([passed("npm ci"), passed("npm run lint")]);
+        let mut todo = Vec::new();
+        install_again(&mut out, &mut todo);
+        assert!(todo.is_empty() && out.len() == 2, "nothing left to run");
+        todo.push(("npm test".to_string(), false));
+        install_again(&mut out, &mut todo);
+        assert!(todo.contains(&("npm ci".to_string(), false)), "{todo:?}");
+        assert!(!out.contains_key("npm ci") && out.contains_key("npm run lint"));
+    }
+
+    #[test]
+    fn an_install_is_for_the_commands_of_its_project() {
+        for (install, command, yes) in [
+            ("npm ci", "cd web && npm test", true),
+            ("cd web && npm ci", "cd web && npm test", true),
+            ("cd web && npm ci", "cd web/app && npm test", true),
+            ("cd web && npm ci", "cd api && go test ./...", false),
+        ] {
+            assert_eq!(serves(install, command), yes, "{install} for {command}");
+        }
+        let ran = Ran {
+            command: "cd web && npm ci".into(),
+            passed: true,
+            ..Ran::default()
+        };
+        let mut out = HashMap::from([(ran.command.clone(), ran)]);
+        let mut todo = vec![("cd api && go test ./...".to_string(), false)];
+        install_again(&mut out, &mut todo);
+        assert_eq!((out.len(), todo.len()), (1, 1), "web has nothing to run");
     }
 
     #[tokio::test]

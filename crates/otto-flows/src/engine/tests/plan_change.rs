@@ -1,6 +1,7 @@
 //! The plan of an open run changes: repositories, tasks, checks and stages.
 
-use super::planner_repos::{Runs, answers, by, repos_at, resume, started, text};
+use super::build_review::{Paced, start_on};
+use super::planner_repos::{ASKS, Runs, answers, by, repos_at, resume, started, text};
 use super::*;
 
 const NONE: &str = r#"{"summary": "s", "repos": []}"#;
@@ -13,6 +14,18 @@ fn deciding(turn: &FlowTurn) -> bool {
 /// Whether the plan reviewer is asked to agree to one.
 fn agreeing(turn: &FlowTurn) -> bool {
     turn.prompt.contains("REVIEW A PLAN CHANGE")
+}
+
+/// A lens of the Review step. Build had the repository read before it, and
+/// `whole()` lets the step read all of it again.
+fn in_review(turn: &FlowTurn) -> bool {
+    turn.role == AgentRole::LensReviewer && turn.label.starts_with("review")
+}
+
+/// Every review round reads all of the change, not only what is new in it.
+fn whole(rounds: u32) -> Value {
+    json!({"review_lenses": ["correctness"], "review_fix_iterations": rounds,
+        "delta_only_rereviews": false})
 }
 
 fn count(executor: &MockFlowExecutor, which: impl Fn(&FlowTurn) -> bool) -> usize {
@@ -266,9 +279,57 @@ async fn a_reviewers_finding_returns_the_run_to_build() {
                 write_owned(turn);
                 json!({"summary": "built"})
             }
-            AgentRole::LensReviewer if !turn.prompt.contains("b.txt") => {
+            AgentRole::LensReviewer if in_review(turn) && !turn.prompt.contains("b.txt") => {
                 json!({"summary": "r", "findings": [], "plan_change": {
                     "reason": "Nothing writes b", "evidence": "grep b.txt", "tasks": ["Write b"], "checks": ["b is there"],
+                }})
+            }
+            _ => json!({"summary": "done", "repos": [], "findings": []}),
+        }
+    });
+    let (svc, fs, id) = one_repo(&executor, reviewed(), whole(1)).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(
+        titles(&end),
+        [("One", TaskStatus::Done), ("Two", TaskStatus::Done)]
+    );
+    assert!(landed(fs.path().join("app/b.txt")).is_ok());
+    // Built once each, then verified and reviewed again: each time once at the
+    // end of Build and once in the Review step.
+    assert_eq!(count(&executor, |t| t.role == AgentRole::Implementer), 2);
+    assert_eq!(count(&executor, in_review), 2);
+    assert_eq!(count(&executor, |t| t.role == AgentRole::LensReviewer), 4);
+    assert_eq!(end.run.current_iteration, 4);
+    // A task without a check of its own got one, and nothing is left open.
+    let read = check(&end, "Two");
+    assert_eq!(read.kind, CheckKind::Inspect);
+    assert!(end.checks.iter().all(|c| c.status == CheckStatus::Passed));
+    assert!(end.steps.iter().all(|s| s.status == StepStatus::Completed));
+    let change = only(&end, PlanChangeStatus::Applied);
+    assert_eq!(change.wants, ["Task: Write b", "Check: b is there"]);
+}
+
+/// What a lens misses while the repository is reviewed in Build is built there,
+/// before anything is verified.
+#[tokio::test]
+async fn a_finding_of_the_review_during_build_adds_to_the_build() {
+    let executor = Runs::new(|turn, _| {
+        if deciding(turn) {
+            // Its own checks passed; the change is not verified as a whole yet.
+            assert_eq!(row(turn, "change-checks", "One works")["status"], "passed");
+            return json!({"summary": "The other half is missing", "change": {
+                "tasks": [{"title": "Two", "description": "d", "owned_files": ["b.txt"]}],
+            }});
+        }
+        match turn.role {
+            AgentRole::Planner if turn.label.contains("task-list") => plan(&[("One", "a.txt")]),
+            AgentRole::Implementer => {
+                write_owned(turn);
+                json!({"summary": "built"})
+            }
+            AgentRole::LensReviewer if turn.label.contains("lens-1-") => {
+                json!({"summary": "r", "findings": [], "plan_change": {
+                    "reason": "Nothing writes b", "evidence": "grep b.txt", "tasks": ["Write b"],
                 }})
             }
             _ => json!({"summary": "done", "repos": [], "findings": []}),
@@ -282,17 +343,12 @@ async fn a_reviewers_finding_returns_the_run_to_build() {
         [("One", TaskStatus::Done), ("Two", TaskStatus::Done)]
     );
     assert!(landed(fs.path().join("app/b.txt")).is_ok());
-    // Built once each, then verified and reviewed again.
     assert_eq!(count(&executor, |t| t.role == AgentRole::Implementer), 2);
+    // What it added is read as well; then the Review step has nothing new.
     assert_eq!(count(&executor, |t| t.role == AgentRole::LensReviewer), 2);
-    assert_eq!(end.run.current_iteration, 2);
-    // A task without a check of its own got one, and nothing is left open.
-    let read = check(&end, "Two");
-    assert_eq!(read.kind, CheckKind::Inspect);
+    assert_eq!(count(&executor, in_review), 0);
     assert!(end.checks.iter().all(|c| c.status == CheckStatus::Passed));
-    assert!(end.steps.iter().all(|s| s.status == StepStatus::Completed));
-    let change = only(&end, PlanChangeStatus::Applied);
-    assert_eq!(change.wants, ["Task: Write b", "Check: b is there"]);
+    only(&end, PlanChangeStatus::Applied);
 }
 
 #[tokio::test]
@@ -378,7 +434,9 @@ async fn an_open_fix_keeps_its_edits_when_the_plan_goes_back_to_build() {
         let fixes = turn.prompt.contains("Evidence: e");
         match turn.role {
             AgentRole::Planner if turn.label.contains("task-list") => plan(&[("One", "a.txt")]),
-            AgentRole::LensReviewer if !std::mem::replace(&mut *found.lock().unwrap(), true) => {
+            AgentRole::LensReviewer
+                if in_review(turn) && !std::mem::replace(&mut *found.lock().unwrap(), true) =>
+            {
                 json!({"summary": "r", "findings": [{"title": "Wrong", "file_path": "app/a.txt", "line_start": 1, "severity": "blocker", "claim": "c", "evidence": "e", "lens": "correctness"}]})
             }
             AgentRole::LensReviewer => json!({"summary": "r", "findings": []}),
@@ -428,8 +486,7 @@ async fn an_open_fix_keeps_its_edits_when_the_plan_goes_back_to_build() {
             _ => json!({"summary": "done", "repos": [], "approved": true}),
         }
     });
-    let lens = json!({"review_lenses": ["correctness"], "review_fix_iterations": 2});
-    let (svc, fs, id) = one_repo(&executor, reviewed(), lens).await;
+    let (svc, fs, id) = one_repo(&executor, reviewed(), whole(2)).await;
     for _ in 0..6000 {
         if entered.load(SeqCst) {
             break;
@@ -501,7 +558,7 @@ async fn a_finding_whose_fix_is_given_up_is_not_forgotten() {
             match turn.role {
                 AgentRole::Planner if turn.label.contains("task-list") => plan(&[("One", "a.txt")]),
                 AgentRole::LensReviewer
-                    if !std::mem::replace(&mut *found.lock().unwrap(), true) =>
+                    if in_review(turn) && !std::mem::replace(&mut *found.lock().unwrap(), true) =>
                 {
                     json!({"summary": "r", "findings": [{"title": "Wrong", "file_path": "app/a.txt", "line_start": 1, "severity": "blocker", "claim": "c", "evidence": "e", "lens": "correctness"}]})
                 }
@@ -537,8 +594,7 @@ async fn a_finding_whose_fix_is_given_up_is_not_forgotten() {
                 _ => json!({"summary": "done", "repos": [], "approved": true}),
             }
         });
-        let lens = json!({"review_lenses": ["correctness"], "review_fix_iterations": 2});
-        let (svc, fs, id) = one_repo(&executor, reviewed(), lens).await;
+        let (svc, fs, id) = one_repo(&executor, reviewed(), whole(2)).await;
         opened(&fixing).await;
         let req = DirectFlowReq {
             message: "Write b too".into(),
@@ -573,15 +629,6 @@ async fn a_finding_whose_fix_is_given_up_is_not_forgotten() {
         let statuses: Vec<_> = fixes.map(|t| t.status).collect();
         assert_eq!(statuses, [TaskStatus::Skipped, TaskStatus::Done], "{skips}");
     }
-}
-
-/// The finding ids a prompt carries inline.
-fn ids_in(prompt: &str) -> Vec<String> {
-    prompt
-        .split("\"id\":\"")
-        .skip(1)
-        .filter_map(|rest| rest.split('"').next().map(str::to_string))
-        .collect()
 }
 
 /// A script whose builder of `title` waits until the test lets it go.
@@ -680,6 +727,8 @@ async fn a_persons_rethink_edits_and_drops_tasks_and_adds_a_check() {
     let executor = Runs::new(|turn, _| {
         if deciding(turn) {
             assert!(turn.label.contains("rethink-"), "{}", turn.label);
+            // A mockup asked for here is cut as well as one in the blueprint.
+            assert!(turn.prompt.contains(super::tasks::MOCKUPS));
             let id = |title| row(turn, "change-tasks", title)["id"].clone();
             let mine = row(turn, "change-checks", "Mine");
             assert_eq!(mine["only_a_person_changes_it"], true);
@@ -823,7 +872,8 @@ async fn a_check_is_dropped_only_when_the_reviewer_agrees_and_never_a_standing_o
 
 #[tokio::test]
 async fn an_edited_check_and_a_pass_whose_files_change_are_verified_again() {
-    let executor = Runs::new(|turn, _| {
+    let asked = Mutex::new(false);
+    let executor = Runs::new(move |turn, _| {
         if deciding(turn) {
             let checks = context_items(&turn.prompt, "change-checks");
             let id =
@@ -846,14 +896,15 @@ async fn an_edited_check_and_a_pass_whose_files_change_are_verified_again() {
                 write_owned(turn);
                 json!({"summary": "built"})
             }
-            AgentRole::LensReviewer if !turn.prompt.contains("One more") => {
+            AgentRole::LensReviewer
+                if in_review(turn) && !std::mem::replace(&mut *asked.lock().unwrap(), true) =>
+            {
                 json!({"summary": "r", "findings": [], "plan_change": {"reason": "a is half done", "tasks": ["Finish a"]}})
             }
             _ => json!({"summary": "done", "repos": [], "findings": []}),
         }
     });
-    let lens = json!({"review_lenses": ["correctness"]});
-    let (svc, _fs, id) = one_repo(&executor, reviewed(), lens).await;
+    let (svc, _fs, id) = one_repo(&executor, reviewed(), whole(1)).await;
     let end = until(&svc, &id, RunStatus::Completed).await;
     let rounds = |title: &str| {
         (check(&end, title).evidence.iter())
@@ -867,19 +918,30 @@ async fn an_edited_check_and_a_pass_whose_files_change_are_verified_again() {
     assert!(end.checks.iter().all(|c| c.status == CheckStatus::Passed));
 }
 
+/// The requests the lead is asked to decide in this turn.
+fn requests(turn: &FlowTurn) -> Vec<Value> {
+    let rows = turn.prompt.split("Requests: ").nth(1).unwrap();
+    (serde_json::Deserializer::from_str(rows).into_iter().next())
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_requests_at_once_get_one_decision_and_running_work_goes_on() {
+async fn two_requests_at_once_are_each_decided_once_and_running_work_goes_on() {
     use std::sync::atomic::Ordering::SeqCst;
     let met = std::sync::atomic::AtomicUsize::new(0);
     let executor = Runs::new(move |turn, _| {
         if deciding(turn) {
-            let ids = ids_in(turn.prompt.split("Goal: ").next().unwrap());
-            assert_eq!(ids.len(), 2, "{}", turn.prompt);
-            assert_eq!(row(turn, "change-tasks", "Three")["status"], "pending");
-            return json!({"summary": "one of them", "change": {
-                "refused": [{"id": ids[1], "reason": "covered already"}],
-                "tasks": [{"title": "Four", "description": "d", "owned_files": ["d.txt"]}],
-            }});
+            // They come together, or the second while the first is decided.
+            let (one, two): (Vec<_>, Vec<_>) = (requests(turn).into_iter())
+                .partition(|r| r["asked_by"].as_str().unwrap().ends_with("One"));
+            let refused: Vec<_> = (two.iter())
+                .map(|r| json!({"id": r["id"], "reason": "covered already"}))
+                .collect();
+            let tasks: Vec<_> = (one.iter())
+                .map(|_| json!({"title": "Four", "description": "d", "owned_files": ["d.txt"]}))
+                .collect();
+            return json!({"summary": "one of them", "change": {"refused": refused, "tasks": tasks}});
         }
         match turn.role {
             AgentRole::Planner if turn.label.contains("task-list") => {
@@ -901,16 +963,251 @@ async fn two_requests_at_once_get_one_decision_and_running_work_goes_on() {
             _ => json!({"summary": "done", "repos": []}),
         }
     });
-    let wide = json!({"max_worktrees": 2, "max_parallel_agents": 2});
-    let (svc, _fs, id) = one_repo(&executor, build(), wide).await;
+    let (svc, _fs, id) = one_repo(&executor, build(), wide()).await;
     let end = until(&svc, &id, RunStatus::Completed).await;
-    assert_eq!(count(&executor, deciding), 1);
+    let asked: Vec<Value> = (executor.calls.lock().unwrap().iter())
+        .filter(|t| deciding(t))
+        .flat_map(requests)
+        .collect();
+    assert_eq!(asked.len(), 2, "each request once: {asked:?}");
     assert_eq!(end.tasks.len(), 4);
     assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
     assert_eq!(count(&executor, |t| t.role == AgentRole::Implementer), 4);
     only(&end, PlanChangeStatus::Applied);
     let refused = only(&end, PlanChangeStatus::Refused);
     assert_eq!(refused.decision, "covered already");
+}
+
+/// What the builders and the lead did, in the order they ended.
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn wide() -> Value {
+    json!({"max_worktrees": 2, "max_parallel_agents": 2})
+}
+
+/// One, Two and Three on files of their own; One asks for more work. Two waits
+/// until `gate` opens, the lead answers with `lead`, and `seen` gets the name
+/// of whoever ended.
+fn asking(
+    seen: Log,
+    gate: Arc<std::sync::atomic::AtomicBool>,
+    opens: &'static str,
+    lead: impl Fn(&FlowTurn) -> Value + Send + Sync + 'static,
+) -> Arc<MockFlowExecutor> {
+    MockFlowExecutor::new(move |turn, _| {
+        let end = |name: &str| {
+            seen.lock().unwrap().push(name.to_string());
+            if name == opens {
+                gate.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        if deciding(turn) {
+            let answer = lead(turn);
+            end("lead");
+            return answer;
+        }
+        match turn.role {
+            AgentRole::Planner => plan(&[("One", "a.txt"), ("Two", "b.txt"), ("Three", "c.txt")]),
+            AgentRole::Implementer => {
+                write_owned(turn);
+                for name in ["One", "Two", "Three", "Four"] {
+                    if on(turn, name) {
+                        end(name);
+                    }
+                }
+                match on(turn, "One") {
+                    true => {
+                        json!({"summary": "built", "plan_change": {"reason": "It is not all of it", "tasks": ["more"]}})
+                    }
+                    false => json!({"summary": "built"}),
+                }
+            }
+            _ => json!({"summary": "done"}),
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_refused_request_lets_the_other_tasks_start_beside_the_work() {
+    let (log, gate) = (Log::default(), Arc::default());
+    let mock = asking(log.clone(), Arc::clone(&gate), "Three", |turn| {
+        let id = &requests(turn)[0]["id"];
+        json!({"summary": "no", "change": {"refused": [{"id": id, "reason": "covered already"}]}})
+    });
+    let executor = Paced::gated(mock, |t| on(t, "Two"), gate);
+    let (svc, id, _fs) = start_on(executor.clone(), build(), wide()).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert!(
+        executor.in_time.load(std::sync::atomic::Ordering::SeqCst),
+        "Three started while Two was at work"
+    );
+    assert_eq!(*log.lock().unwrap(), ["One", "lead", "Three", "Two"]);
+    let refused = only(&end, PlanChangeStatus::Refused);
+    assert_eq!(refused.decision, "covered already");
+    assert_eq!(refused.ahead, None);
+    assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
+}
+
+#[tokio::test]
+async fn a_change_decided_beside_the_work_is_applied_after_it() {
+    let (log, gate) = (Log::default(), Arc::default());
+    let mock = asking(log.clone(), Arc::clone(&gate), "lead", |turn| {
+        let three = row(turn, "change-tasks", "Three");
+        json!({"summary": "both", "change": {
+            "edit_tasks": [{"id": three["id"], "description": "sort it first", "reason": "r"}],
+            "tasks": [{"title": "Four", "description": "d", "owned_files": ["d.txt"]}],
+        }})
+    });
+    let executor = Paced::gated(mock, |t| on(t, "Two"), gate);
+    let (svc, id, _fs) = start_on(executor.clone(), build(), wide()).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert!(
+        executor.in_time.load(std::sync::atomic::Ordering::SeqCst),
+        "the lead decided while Two was at work"
+    );
+    // The task it edits waits for the change, and the change for Two.
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log[..3], ["One", "lead", "Two"], "{log:?}");
+    assert_eq!(log.len(), 5, "nobody is asked twice: {log:?}");
+    let calls = executor.calls();
+    let three = calls.iter().find(|t| on(t, "Three")).unwrap();
+    assert!(three.prompt.contains("sort it first"), "{}", three.prompt);
+    assert_eq!(end.tasks.len(), 4);
+    assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
+    assert_eq!(only(&end, PlanChangeStatus::Applied).ahead, None);
+}
+
+#[tokio::test]
+async fn only_the_repository_a_request_names_waits_for_the_lead() {
+    let paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let (known, log) = (paths.clone(), Log::default());
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (seen, open) = (log.clone(), gate.clone());
+    let mock = MockFlowExecutor::new(move |turn, _| {
+        let web = text(&known.lock().unwrap()[1]);
+        if turn.label.ends_with(ASKS) {
+            return json!({"summary": "Both", "repos": [{"path": web, "reason": "It shows them"}]});
+        }
+        if deciding(turn) {
+            seen.lock().unwrap().push("lead".into());
+            return json!({"summary": "more there", "change": {"tasks": [
+                {"title": "More", "description": "d", "repo": "web", "owned_files": ["web/b.txt"]}]}});
+        }
+        match turn.role {
+            AgentRole::Planner => {
+                let task = |title: &str, repo: &str, file: &str| {
+                    json!({"title": title, "description": title, "repo": repo,
+                        "owned_files": [format!("{repo}/{file}")], "checks": [0]})
+                };
+                json!({"goal": "g", "checklist": [{"title": "It works", "kind": "command", "command": "check"}],
+                    "tasks": [task("One", "api", "a.txt"), task("Two", "api", "b.txt"),
+                        task("There", "web", "a.txt"), task("Later", "api", "c.txt")]})
+            }
+            AgentRole::Implementer => {
+                write_owned(turn);
+                for name in ["One", "Two", "There", "Later", "More"] {
+                    if on(turn, name) {
+                        seen.lock().unwrap().push(name.into());
+                    }
+                }
+                if on(turn, "Later") {
+                    open.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                match on(turn, "One") {
+                    true => {
+                        json!({"summary": "built", "plan_change": {"reason": "It has another list",
+                        "repos": [{"path": web, "reason": "r", "work": "the other list"}]}})
+                    }
+                    false => json!({"summary": "built"}),
+                }
+            }
+            _ => json!({"summary": "done"}),
+        }
+    });
+    let executor = Paced::gated(mock, |t| deciding(t) || on(t, "Two"), gate);
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repos = repos_at(fs.path(), &["api", "web"]).await;
+    paths.lock().unwrap().clone_from(&repos);
+    let id = started(&svc, &repos[0], build(), wide(), by(&repos)).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert!(
+        executor.in_time.load(std::sync::atomic::Ordering::SeqCst),
+        "Later started before the lead decided"
+    );
+    let log = log.lock().unwrap().clone();
+    let at = |name: &str| log.iter().position(|l| l == name).unwrap();
+    assert!(at("Later") < at("lead"), "{log:?}");
+    assert!(at("lead") < at("There"), "{log:?}");
+    assert_eq!(log.len(), 6, "each once: {log:?}");
+    assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
+    only(&end, PlanChangeStatus::Applied);
+}
+
+#[tokio::test]
+async fn a_restart_after_a_decision_beside_the_work_applies_it_once() {
+    let (log, gate) = (Log::default(), Arc::default());
+    // Nothing but the test lets Two go.
+    let mock = asking(log.clone(), Arc::default(), "", |_| {
+        json!({"summary": "more", "change": {
+            "tasks": [{"title": "Four", "description": "d", "owned_files": ["d.txt"]}]}})
+    });
+    let executor = Paced::gated(mock, |t| on(t, "Two"), Arc::clone(&gate));
+    let (svc, id, fs) = start_on(executor.clone(), build(), wide()).await;
+    let decided = async {
+        loop {
+            let snap = svc.snapshot(&id).await.unwrap();
+            let ahead = snap.run.plan_changes.iter().find_map(|c| c.ahead.clone());
+            if ahead.is_some_and(|a| a.holds.is_some()) {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let snap = (tokio::time::timeout(Duration::from_secs(8), decided).await)
+        .expect("the lead decides while Two is at work");
+    only(&snap, PlanChangeStatus::Requested);
+    assert_eq!(snap.tasks.len(), 3, "not applied beside a working agent");
+    let pause = ControlFlowReq {
+        action: ControlAction::Pause,
+        step_key: None,
+        reason: None,
+        adopt_reply: false,
+    };
+    svc.control(&id, pause).await.unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    while svc.jobs.lock().await.contains_key(&id) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (events, _) = broadcast::channel(512);
+    let next = FlowsService::with_executor(
+        svc.store.pool.clone(),
+        events,
+        executor.clone(),
+        fs.path().join("worktrees"),
+    );
+    next.initialize().await.unwrap();
+    resume(&next, &id).await;
+    let end = until(&next, &id, RunStatus::Completed).await;
+    assert_eq!(only(&end, PlanChangeStatus::Applied).ahead, None);
+    assert_eq!(end.tasks.len(), 4);
+    assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
+    let log = log.lock().unwrap().clone();
+    for once in ["lead", "Four"] {
+        assert_eq!(log.iter().filter(|l| *l == once).count(), 1, "{log:?}");
+    }
+}
+
+#[test]
+fn a_change_stored_before_the_lead_decided_beside_the_work_still_loads() {
+    let change = crate::engine::repos::asked("r".into(), vec!["A".into()]);
+    let stored = json!(change);
+    assert!(stored.get("ahead").is_none(), "{stored}");
+    assert_eq!(
+        serde_json::from_value::<FlowPlanChange>(stored)
+            .unwrap()
+            .ahead,
+        None
+    );
 }
 
 #[tokio::test]

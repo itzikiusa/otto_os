@@ -3,7 +3,8 @@
 // structured `DiffResp`. This turns the one into the other, and keeps the
 // person's "viewed" ticks per item in localStorage. Pure (node:test).
 import type { DiffLine, DiffResp, FileChangeStatus, Hunk } from '../../lib/api/types/git.ts';
-import type { FactoryFileChange } from '../../lib/api/types/factory.ts';
+import type { FactoryFileChange, FactoryItemDetail, FactoryRepoChanges, FactoryTaskChanges } from '../../lib/api/types/factory.ts';
+import { plural } from '../../lib/plural.ts';
 import { safeJsonParse } from '../../lib/safeJson.ts';
 
 const HUNK = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
@@ -52,20 +53,89 @@ export function patchToDiff(patch: string, change: Pick<FactoryFileChange, 'path
 
 /** A file tree's rows: directories once, files indented under them. */
 export interface TreeRow { kind: 'dir' | 'file'; name: string; path: string; depth: number; change?: FactoryFileChange }
-export function fileTree(files: readonly FactoryFileChange[]): TreeRow[] {
+/** `root`: the folder all of them are in, which is then left out. */
+export function fileTree(files: readonly FactoryFileChange[], root = ''): TreeRow[] {
+  const top = root ? root.split('/').length : 0;
   const rows: TreeRow[] = [];
   const seen = new Set<string>();
   for (const f of [...files].sort((a, b) => a.path.localeCompare(b.path))) {
     const parts = f.path.split('/');
-    for (let i = 0; i < parts.length - 1; i++) {
+    for (let i = top; i < parts.length - 1; i++) {
       const dir = parts.slice(0, i + 1).join('/');
       if (seen.has(dir)) continue;
       seen.add(dir);
-      rows.push({ kind: 'dir', name: parts[i], path: dir, depth: i });
+      rows.push({ kind: 'dir', name: parts[i], path: dir, depth: i - top });
     }
-    rows.push({ kind: 'file', name: parts.at(-1) ?? f.path, path: f.path, depth: parts.length - 1, change: f });
+    rows.push({ kind: 'file', name: parts.at(-1) ?? f.path, path: f.path, depth: parts.length - 1 - top, change: f });
   }
   return rows;
+}
+
+// ── A run's repositories and what is still being written ────────────────
+
+type Changes = FactoryItemDetail['changes'];
+
+/** "6 files, +587 −0", or that nothing is finished there. */
+export function repoState(r: Pick<FactoryRepoChanges, 'files' | 'additions' | 'deletions'>, over: boolean): string {
+  if (!r.files) return over ? 'No changes' : 'No finished changes yet';
+  return `${plural(r.files, 'file')}, +${r.additions} −${r.deletions}`;
+}
+
+export interface RepoGroup { repo: string; name: string; state: string; rows: TreeRow[] }
+/** The finished files by repository; none for a run in one repository, whose
+ *  files are simply the list. `over`: the run has ended. */
+export function repoGroups(changes: Pick<Changes, 'files' | 'repos'>, over: boolean): RepoGroup[] {
+  const repos = changes.repos ?? [];
+  if (repos.length < 2) return [];
+  return repos.map((r) => ({
+    repo: r.repo,
+    name: r.name,
+    state: repoState(r, over),
+    rows: fileTree(changes.files.filter((f) => f.path.startsWith(`${r.repo}/`)), r.repo),
+  }));
+}
+
+/** A changed file: on the branch, or (`task`) still being written by one. */
+export interface ShownFile { change: FactoryFileChange; task: FactoryTaskChanges | null }
+export function shownFiles(changes: Pick<Changes, 'files' | 'working'>): ShownFile[] {
+  return [
+    ...changes.files.map((change) => ({ change, task: null })),
+    ...(changes.working ?? []).flatMap((task) => task.files.map((change) => ({ change, task }))),
+  ];
+}
+
+/** What the page shows: the person's pick, also once its task has finished,
+ *  else the file a link named, else the first one. */
+export function openFile(files: readonly ShownFile[], picked: { path: string; task: string | null } | null, focus: string | null): ShownFile | null {
+  const at = (path: string) => files.find((f) => f.change.path === path);
+  return (
+    (picked && (files.find((f) => f.change.path === picked.path && (f.task?.task_id ?? null) === picked.task) ?? at(picked.path))) ||
+    (focus && at(focus)) ||
+    files[0] ||
+    null
+  );
+}
+
+const ASSET = /\.(html?|svg|png|jpe?g|webp|gif|pdf)$/i;
+/** A mockup or picture: it opens as what it looks like, not as a diff. */
+export const isAsset = (f: ShownFile): boolean => f.change.status !== 'deleted' && ASSET.test(f.change.path);
+/** The mockups and pictures among the changes, finished ones first. */
+export const assetsOf = (files: readonly ShownFile[]): ShownFile[] => files.filter(isAsset);
+
+/** What an HTML page may use and `GET …/file` serves. */
+const PART = /\.(html?|css|m?js|svg|png|jpe?g|webp|gif|woff2?|ttf|otf)$/i;
+/** The files a page of `task` (null: of the branch) can load and link to, each
+ *  with the task to read it from: that task's own version, else the branch's. */
+export function pageParts(files: readonly ShownFile[], task: string | null): Map<string, string | null> {
+  const parts = new Map<string, string | null>();
+  // Finished ones come first, so the task's version replaces them.
+  for (const f of files) {
+    const of = f.task?.task_id ?? null;
+    if ((of !== null && of !== task) || !PART.test(f.change.path)) continue;
+    if (f.change.status === 'deleted') parts.delete(f.change.path);
+    else parts.set(f.change.path, of);
+  }
+  return parts;
 }
 
 // ── Viewed ticks (local, per item) ──────────────────────────────────────

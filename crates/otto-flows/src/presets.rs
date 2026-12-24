@@ -22,7 +22,7 @@ const FACTS: Step = (
     crate::engine::FACTS_STEP,
     "Collect Facts",
     Scan,
-    "Look up what the code, its history, the production settings, database, logs and tickets say, with proof for each fact.",
+    "Look up what the code does not say: its history, the production settings, the database, logs and tickets, with proof for each fact.",
 );
 const PLAN_REVIEW: Step = (
     "plan_review",
@@ -157,7 +157,7 @@ const BUILTINS: &[Builtin] = &[
         id: "feature-implementation",
         name: "Feature Implementation",
         category: Feature,
-        description: "End-to-end feature delivery: plan and plan review, a blueprint with a verification checklist, parallel worktree implementation, verification with evidence, lens review and a verified fix loop.",
+        description: "End-to-end feature delivery: plan and plan review, a blueprint with a verification checklist, implementation in worktrees, verification with evidence, lens review and a verified fix loop.",
         icon: "sparkle",
         shortcut: "/feat",
         steps: &[FACTS, PLAN, PLAN_REVIEW],

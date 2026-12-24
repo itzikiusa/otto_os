@@ -254,9 +254,12 @@ async fn rejected_fix_is_worked_on_again(forgets: bool) {
             }
             return turn_output(turn, n, reply.to_string());
         }
-        reviewer_reply(turn, n, &finding, "reverified").unwrap_or_else(|| (inner.script)(turn, n))
+        found_by_the_review_step(turn, n, &finding)
+            .or_else(|| reviewer_reply(turn, n, &finding, "reverified"))
+            .unwrap_or_else(|| (inner.script)(turn, n))
     });
-    let patch = json!({"review_fix_iterations": 1, "review_lenses": ["correctness"]});
+    let patch = json!({"review_fix_iterations": 1, "review_lenses": ["correctness"],
+        "delta_only_rereviews": false});
     let (svc, id, _fs) = start_review_run(executor.clone(), patch).await;
     let end = until(&svc, &id, RunStatus::Completed).await;
     let turns = executor.calls.lock().unwrap().clone();
@@ -281,7 +284,10 @@ async fn skipping_a_later_build_does_not_skip_a_running_fix() {
             std::fs::write(turn.cwd.join("a.txt"), format!("{:?}\n", turn.role)).unwrap();
             json!({"summary": "built"})
         }
-        AgentRole::LensReviewer => json!({"summary": "read", "findings": [finding]}),
+        // What Build has read is fine: the Review step finds it.
+        AgentRole::LensReviewer if turn.label.starts_with("review") => {
+            json!({"summary": "read", "findings": [finding]})
+        }
         AgentRole::Skeptic if !turn.prompt.contains("Independently validate") => {
             json!({"summary": "checked"})
         }
@@ -309,7 +315,8 @@ async fn skipping_a_later_build_does_not_skip_a_running_fix() {
         step("fix", StepKind::FixLoop),
         step("again", StepKind::Implement),
     ];
-    let patch = json!({"review_lenses": ["correctness"], "review_fix_iterations": 1});
+    let patch = json!({"review_lenses": ["correctness"], "review_fix_iterations": 1,
+        "delta_only_rereviews": false});
     let req = request(&repo, steps, patch);
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     let fixing = async {

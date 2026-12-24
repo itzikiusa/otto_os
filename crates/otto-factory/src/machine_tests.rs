@@ -710,7 +710,7 @@ fn a_retry_shows_its_number_and_its_reason() {
 }
 
 #[test]
-fn verify_is_failing_while_its_table_has_failed_checks() {
+fn verify_is_failing_only_once_it_was_reached() {
     let mut s = snap(RunStatus::Running);
     let build = s
         .steps
@@ -728,6 +728,10 @@ fn verify_is_failing_while_its_table_has_failed_checks() {
     s.checks.push(check("c", CheckStatus::Failed));
     assert_eq!(verify(&s), StageStatus::Pending, "planned, not run");
     s.checks[0].evidence.push(evidence(CheckRunBy::Agent, None));
+    assert_eq!(verify(&s), StageStatus::Pending, "Build still works on it");
+    s.steps[build.unwrap()].status = StepStatus::Completed;
+    let step = (s.steps.iter()).position(|x| step_stage(&s, x) == FactoryStage::Verify);
+    s.run.current_step_id = Some(s.steps[step.unwrap()].id.clone());
     assert_eq!(verify(&s), StageStatus::Failing);
 }
 

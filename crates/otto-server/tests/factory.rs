@@ -238,6 +238,13 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
         .status();
     assert!(denied == 403 || denied == 404, "{denied}");
     let denied = get(
+        format!("{base}/factory/items/{id}/file?path=a.png"),
+        other.clone(),
+    )
+    .await
+    .status();
+    assert!(denied == 403 || denied == 404, "{denied}");
+    let denied = get(
         format!("{base}/workspaces/{}/factory/items", ws.id),
         other.clone(),
     )

@@ -8909,11 +8909,34 @@ agent's or MCP credential, which could otherwise approve its own work).
 | POST | `/factory/items/{id}/control` | `{action: "queue"\|"run_next"\|"hold"\|"pause"\|"resume"\|"stop"\|"retry"\|"start_over", reason?}`. `start_over` puts a `stopped` or `failed` item (`409` for another) in the start queue as if it had never run: same request, set-up and files, a new run on a branch of its own, starting for the caller; the old run stays under `/factory/runs`. The files added to an item are kept until it is done or deleted. On an item without a run (it waits, or its start failed), `resume`/`retry` start it now (ignoring the workspace's limit), `queue` puts it at the end of the start queue and `run_next` at its front (one that is in the queue already keeps who it starts for); `hold` takes one that waits out of the queue until `queue`, `run_next` or a start, and `stop` stops it. While the daemon is still starting, a start waits up to 20 s for its recovery, then answers `409`. When the item's run was removed by Settings → Storage, `stop` does nothing and the others are `409`. Otherwise the rest map to the run's Pause / Resume / Cancel / Resume, and `queue`, `run_next` and `hold` are a `409`. Returns `FactoryItemDetail`; `409` when the run refuses. |
 | POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. The gate is claimed before the effect runs: of two concurrent resolves one runs the effect and the other gets `409`; an effect that fails reopens the gate (unless a newer open gate of its key exists). Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
 | POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
-| GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], missing, patch?}`. For a run on its own branch `files` is everything on that branch, from the run's starting tree to its recorded end tree, or to the branch itself while the run has none (it works, failed or was stopped); the person's checkout is never read. For a run in the checkout it is what the run's integrations wrote. A renamed file is a deleted and an added one. `missing` (also in `FactoryItemDetail.changes`) says why there is no list, else `null`; asking for a `path` is then a `409`. `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
+| GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], missing, patch?}`. For a run on its own branch `files` is everything on that branch, from the run's starting tree to its recorded end tree, or to the branch itself while the run has none (it works, failed or was stopped); the person's checkout is never read. For a run in the checkout it is what the run's integrations wrote. A renamed file is a deleted and an added one. `missing` (also in `FactoryItemDetail.changes`) says why there is no list, else `null`; asking for a `path` is then a `409`. `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). With `task` (a `task_id` of [`changes.working`](#what-a-run-changed)) `files` and `patch` are that task's unfinished changes, read in its own worktree (`404` once it is not being built any more). |
+| GET | `/factory/items/{id}/file` | `path`, and `task` as for the diff. The bytes of one mockup or picture among the changes (`html`, `htm`, `svg`, `png`, `jpg`, `jpeg`, `webp`, `gif`, `pdf`), or of what a mockup loads (`css`, `js`, `mjs`, `woff`, `woff2`, `ttf`, `otf`); `415` for another file. Same access as the diff. Only a `path` in `files` (of the task with `task`), read from the run's recorded tree or branch, or from the task's worktree: `404` for any other path, a deleted file and a symbolic link, also one in a folder on the way; `413` above 10 MiB. It needs neither the run nor its worktrees any more once the end tree is recorded. HTML, SVG, CSS and JavaScript are sent as `text/plain`; every answer has `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and `Content-Security-Policy: default-src 'none'; sandbox`. An agent wrote the file: show HTML only in a sandboxed frame, with `allow-scripts` at most and never `allow-same-origin`. |
 | POST | `/factory/items/{id}/repositories` | `{repo_id?, path?, note?}`, one of `repo_id` and `path`. A signed-in person's own credential only (`403` otherwise), with the rules of [a create](#where-an-item-works). Adds a repository to the item's open run, working or paused; the lead gives it its tasks at the next safe point. `note` (at most 2000 bytes) says what to do there. `400` for a folder outside Git; `409` when the run is over, works directly in one folder, or has another checkout of that repository. Returns `FactoryItemDetail`. |
 | GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Optional `repo`: the repository's folder in the run (`pr_repos[].repo`), needed when the run changed several; without it `can_open` is then false and `reason` lists them. The files, base branch and `repository` are that repository's: the picked one goes to the item's `base_branch`, each other one to the branch the run started from there. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, that repository has its PR, the repository is not registered or not editable, the base is missing, `blocked_files` is non-empty (files that mix the person's own edits with the run's: commit or revert them, then preview again; always empty for an own-branch run, whose pull request is its branch), or nothing changed. |
 | POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard, repo?}` (`repo` as for the preview; one pull request per repository); a signed-in person's own credential only (`403` otherwise), whatever the item's autonomy. `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create) and logs it. The `open_pr` gate is resolved, and the item done, with the last repository that can get one. Returns `FactoryItemDetail`. |
 | DELETE | `/factory/items/{id}` | Only when `state` is `done`, `stopped` or `failed` (`409` otherwise). Archives the item: its `F-<n>` number is never reused, and the run, branch and PR are untouched. Returns `{deleted: true}` and sends `factory_item_updated` with `deleted: true`. |
+
+### What a run changed
+
+`FactoryItemDetail.changes` holds `{base, files, additions, deletions, missing}`,
+the finished changes as the diff route lists them, and:
+
+- `repos: [{repo, name, files, additions, deletions}]`: every repository of the
+  run, also one without a finished change (`files` is a count). `repo` is its
+  folder, which its paths start with; it is empty for a run inside one
+  repository. Empty until the run has looked at its repositories.
+- `working: [{task_id, title, repo, files: FactoryFileChange[], more}]`: the
+  tasks being built now and what each has changed so far in its own worktree,
+  against the tree it started from. None of it is on the run's branch or counted
+  in `files`. Untracked files count as `added`; files that never join the
+  branch (`.env`, keys, new files above 10 MB) are left out. At most 300 files
+  per task, `more` counts the rest. A worktree that is gone or cannot be read
+  within 4 seconds is left out of this answer. Empty once the run is over.
+
+`FactoryItemDetail.work_folder` is the folder to open the work in: the run's own
+copy, which holds all its repositories, while it exists, else the item's
+checkout or folder. The own copy lies in Otto's data folder, so only the root
+user gets it. Null when no such folder is there.
 
 ### Where an item works
 
@@ -9441,9 +9464,14 @@ the workspace's folder), and only `FlowBranch.reason` says why one was added.
 `run.plan_changes[]` (`FlowPlanChange`) lists every change to the plan, the
 planner's choice first: `{id, status, asked_by[], user, asked_at, reason,
 evidence, waiting[], repos[], wants[], decided_at, decision, agreed_by, added[],
-edited[], dropped[], checks_added[], checks_dropped[], notes[]}`. `status` is
-`requested` (decided at the next safe point), `waiting` (for the person),
-`applied` or `refused`; `repos[]` holds `{path, name, reason, work}`.
+edited[], dropped[], checks_added[], checks_dropped[], notes[], ahead?}`. `status` is
+`requested` (not applied yet), `waiting` (for the person),
+`applied` or `refused`; `repos[]` holds `{path, name, reason, work}`. Where several
+agents build at once the lead decides a request while they work, and it is applied
+once no task is at work: `ahead` holds `{batch, holds}` until then, `batch` the first
+of the requests decided together and `holds[]` the ids of the tasks that start only
+after it is applied (`*` for all; null until the lead decided). An undecided request
+holds back only the tasks, checks and reviews of what it names, or everything when it names none.
 
 **Governed runs.** The run budget is the one limit. At four fifths of it the
 root thread is told and, when tasks have not started, the lead is asked which
@@ -9461,9 +9489,9 @@ out, remove or delete a test or check, …), is outward-facing or
 irreversible (push, merge, deploy, publish, release, force, reset, revert,
 drop, production, credentials, secrets, tokens, …), or is the
 pause-after-planning gate never gets a deadline, even when delegated, and
-says so in its `context`. Quick depth skips the
-blueprint's coverage reviewer and, when the Plan step and the blueprint
-right after it are the built-in's own, does both in the blueprint: the Plan
+says so in its `context`. Only Deep depth has
+a coverage reviewer for the blueprint. At Quick depth, when the Plan step and the blueprint
+right after it are the built-in's own, the blueprint does both: the Plan
 step completes without an agent and its `output_summary` says so, followed by
 the plan. A Quick run of one task has no check of its own before Verify.
 The checklist is fitted to the depth before `pause_after_planning` asks, and

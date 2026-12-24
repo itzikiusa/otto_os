@@ -7,6 +7,17 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.18
+
+- **Factory works on several things at once.** Planning starts while the facts are still being looked up, and each answer reaches the agents that start after it. A finished repository is reviewed, fixed and checked while the others are still built, instead of after the whole build. A slow lookup, a long check or a request to change the plan holds up only what depends on it.
+- **Reviewers judge the result, not the notes.** A builder and a reviewer now read the plan's notes as a proposal. A rule in them that gives a wrong result is a finding, and what a builder left open is answered point by point. A fact that comes after a review is held against the code that was already read.
+- **Less work done twice.** The task list goes on in the planner's own conversation, one agent builds one repository, and a check that passed is not run again while its repository is unchanged. A pause or a restart goes on where each agent was, instead of beginning its turn again.
+- **Mockups show the idea.** A mockup shows how a feature looks, behaves and feels, starting from the product as it is today. It is a small task of its own and does not hold up the code. When the screens are built too, it covers every state of them.
+- **Build shows everything.** Every repository of the item is listed with its state, also work that is still in progress. Mockups open as pages, at desktop or phone width, and **Open in IDE** opens the folder with the work.
+- **Verify is no longer red while Build works.** A project's packages are installed before the checks that need them, so a missing package is not charged to the builder. A task that is merged with a failing check says so.
+- **HTML previews with scripts work in the app.** They stayed blank in mockups, Vault files, Design Hall and Insights. They now run in an isolated page that cannot reach Otto.
+- **Otto no longer stops during a long check.** Watching a task's own check could end Otto's background service in the middle of a run.
+
 #### 0.8.6-rc.17
 
 - **Git actions are one click again.** The repositories have the top row. The row under it has the branch, the views and a button for each action: **Fetch**, **Pull** and **Push** with their counts, **New branch**, **Stash** and **Pop**. The arrow beside **Pull** has merge, rebase and fast-forward only. **More actions → Customize view** chooses which buttons stay.

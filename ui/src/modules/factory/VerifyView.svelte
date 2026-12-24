@@ -13,7 +13,7 @@
   const failedOnce = $derived(item.attempts.some((a) => a.failing_check_ids.length > 0));
   const round = (s: string): string => s.replace(/^Round \d+:\s*/, '');
   // The decision above says it for its own check (`open`).
-  /** Before Verify begins, the results are the tasks' own. */
+  /** Before Verify begins, the results are from Build. */
   const early = $derived(item.stages.find((s) => s.stage === 'verify')?.status === 'pending' && !!earlyResults(item.checks));
   const failing = $derived(item.checks.filter((c) => (c.status === 'failed' || c.status === 'blocked') && c.id !== open).flatMap((c) => { const why = whyFailed(run, c.id); return why ? [{ id: c.id, title: c.title, why }] : []; }));
   const proves = (c: { id: string }) => {
@@ -34,10 +34,10 @@
       </ol>
     </section>
   {/if}
-  {#if early}<p class="rule" data-testid="verify-early">These ran inside their tasks. The whole change is checked again once it is built.</p>{/if}
+  {#if early}<p class="rule" data-testid="verify-early">These ran while the change is still being built. What changes after that is checked again.</p>{/if}
   {#if failing.length}
     <section aria-label="Why it failed" data-testid="verify-why">
-      <h2 class="h">Why it failed</h2>
+      <h2 class="h">{early ? 'Failing so far' : 'Why it failed'}</h2>
       <ul class="a-list">{#each failing as c (c.id)}<li><span class="a-n" dir="auto">{c.title}</span><span dir="auto">{c.why}</span></li>{/each}</ul>
     </section>
   {/if}

@@ -32,7 +32,7 @@ pub(super) struct Paced {
     /// A held turn went on because the gate opened, not for the time.
     pub(super) in_time: AtomicBool,
     now: AtomicUsize,
-    most: AtomicUsize,
+    pub(super) most: AtomicUsize,
 }
 
 impl Paced {
@@ -145,6 +145,50 @@ async fn a_task_is_reviewed_and_fixed_while_another_is_still_built() {
     let calls = executor.calls();
     let reviews = calls.iter().filter(|t| t.role == AgentRole::TaskReviewer);
     assert_eq!(reviews.count(), 3, "nothing is reviewed twice");
+}
+
+/// The first review reads the task, the next one the fix it asked for and what
+/// it had found.
+#[tokio::test]
+async fn the_second_review_of_a_task_reads_the_fix_not_the_whole_task() {
+    let mock = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => plan(&["a.txt"]),
+        AgentRole::Implementer | AgentRole::Fixer => {
+            std::fs::write(turn.cwd.join("a.txt"), format!("{:?}\n", turn.role)).unwrap();
+            json!({"summary": "built"})
+        }
+        AgentRole::TaskReviewer => {
+            json!({"approved": turn.label.ends_with("-1"), "summary": "say who fixed it"})
+        }
+        _ => json!({"summary": "covered"}),
+    });
+    let executor = Paced::new(mock, |_| false);
+    let (svc, id, _fs) = start_on(executor.clone(), steps(), json!({})).await;
+    until(&svc, &id, RunStatus::Completed).await;
+    let mut reviews = executor.calls();
+    reviews.retain(|t| t.role == AgentRole::TaskReviewer);
+    let [first, second] = reviews.as_slice() else {
+        panic!("{} reviews", reviews.len());
+    };
+    for turn in [first, second] {
+        assert!(turn.prompt.contains(crate::playbooks::YARDSTICK));
+        assert!(
+            turn.prompt
+                .contains("Answer every open point of the report")
+        );
+    }
+    let whole = "Review the implementation of task 1";
+    assert!(first.prompt.contains(whole), "{}", first.prompt);
+    assert!(!first.prompt.contains("What the fix changed"));
+    assert!(!second.prompt.contains(whole), "{}", second.prompt);
+    for told in [
+        "Review the fix of task 1, not the whole task again",
+        "The findings of the review before this fix:\nsay who fixed it",
+        "What the fix changed",
+        "-Implementer\n+Fixer",
+    ] {
+        assert!(second.prompt.contains(told), "{told}: {}", second.prompt);
+    }
 }
 
 #[tokio::test]

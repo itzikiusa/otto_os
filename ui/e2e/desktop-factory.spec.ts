@@ -386,8 +386,8 @@ test('a stopped item says who stopped it, calmly, and which stage it stood in', 
   await expect(page.getByTestId('stage-row-build')).toContainText('Stopped');
   await expect(page.getByTestId('stage-row-review')).toContainText('Not started');
   await expect(page.getByTestId('stage-rail')).not.toContainText('Skipped');
-  // The time agents worked, not the two hours since it was created.
-  await expect(page.locator('.facts')).toContainText('Working time');
+  // The time agents worked, beside the two hours since it was created.
+  await expect(page.locator('.facts')).toContainText('Agents’ time');
   await expect(page.locator('.facts')).toContainText('3m');
   await shot(page, 'item-stopped-light');
   // The next step is on the page, and it is one the daemon allows.
@@ -688,5 +688,58 @@ for (const scheme of ['light', 'dark'] as const) {
     await page.getByTestId('add-repository-submit').click();
     await expect.poll(() => added).toEqual([{ repo_id: 'r9', note: 'Describe the field' }]);
     await expect(sheet).toHaveCount(0);
+  });
+}
+
+for (const scheme of ['light', 'dark'] as const) {
+  test(`Build shows a finished mockup as a page that works, its diff second (${scheme})`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const added = (path: string) => ({ path, additions: 3, deletions: 0, status: 'added', task_id: null });
+    await setup(page, { items: { i5: { work_folder: '/tmp/run/integration', changes: { base: 'main', files: [added('mockups/home.html'), added('mockups/look.css'), added('mockups/next.html'), added('src/a.rs')], additions: 12, deletions: 0 } } } });
+    const FILES: Record<string, string> = {
+      'mockups/home.html': '<link rel="stylesheet" href="look.css"><h1>Home</h1><button onclick="this.textContent=\'Saved \' + window.origin">Save</button><a href="next.html">Next</a>',
+      'mockups/look.css': 'h1 { color: rgb(1, 2, 3) }',
+      'mockups/next.html': '<h1>Second page</h1>',
+    };
+    await page.route(/\/api\/v1\/factory\/items\/i5\/file\?/, (r) => r.fulfill({ status: 200, contentType: 'text/plain; charset=utf-8', body: FILES[new URL(r.request().url()).searchParams.get('path')!] }));
+    await page.goto('/#/factory/i5');
+    await page.getByTestId('stage-row-build').click({ timeout: 20_000 });
+    const list = page.getByTestId('build-assets');
+    await expect(list).toBeInViewport();
+    await list.getByRole('button', { name: 'mockups/home.html' }).click();
+    const pane = page.getByTestId('build-patch');
+    await expect(pane.getByTestId('mockup-frame')).toHaveAttribute('sandbox', 'allow-scripts');
+    const mockup = pane.frameLocator('[data-testid="mockup-frame"]');
+    await expect(mockup.getByRole('heading', { name: 'Home' })).toHaveCSS('color', 'rgb(1, 2, 3)', { timeout: 20_000 });
+    // Its script runs, and has no origin.
+    await mockup.getByRole('button').click();
+    await expect(mockup.getByRole('button')).toHaveText('Saved null');
+    const wide = () => mockup.locator('html').evaluate((el) => el.clientWidth);
+    expect(await wide()).toBeGreaterThanOrEqual(1200);
+    await shot(page, `build-mockup-${scheme}`);
+    // The width changes under the same page.
+    await pane.getByRole('button', { name: 'Phone', exact: true }).click();
+    await expect.poll(wide).toBeLessThanOrEqual(390);
+    await expect(mockup.getByRole('button')).toHaveText('Saved null');
+
+    await pane.getByRole('button', { name: 'View large' }).click();
+    const large = page.getByRole('dialog', { name: 'Preview of home.html' });
+    await expect(large.frameLocator('[data-testid="mockup-frame"]').getByRole('heading', { name: 'Home' })).toBeVisible();
+    const box = (await large.boundingBox())!;
+    expect([box.width, box.height]).toEqual([1440, 900]);
+    await shot(page, `build-mockup-large-${scheme}`);
+    await large.getByRole('button', { name: 'Close' }).click();
+    await expect(large).toHaveCount(0);
+
+    await mockup.getByRole('link', { name: 'Next' }).click();
+    await expect(mockup.getByRole('heading', { name: 'Second page' })).toBeVisible();
+    await pane.getByRole('button', { name: 'Diff', exact: true }).click();
+    await expect(pane.getByTestId('mockup-frame')).toHaveCount(0);
+    await expect(pane.locator('text=fs::rename')).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+    // The IDE opens on the run's own folder, not on nothing.
+    await page.getByRole('button', { name: 'Open in IDE' }).click();
+    await expect(page).toHaveURL(/#\/ide\?root=%2Ftmp%2Frun%2Fintegration/);
   });
 }

@@ -255,7 +255,8 @@
                 {#if d.flow?.name ?? d.flow_name}<div><dt>Flow</dt><dd title={d.flow?.name ?? d.flow_name}>{d.flow?.name ?? d.flow_name}</dd></div>{/if}
                 <div><dt>Depth</dt><dd>{DEPTH_LABEL[d.depth]}</dd></div>
                 <div><dt>Autonomy</dt><dd>{AUTONOMY_LABEL[d.autonomy]}</dd></div>
-                {#if d.active_secs}<div><dt>Working time</dt><dd title={workTimeTitle(d)}>{workTime(d)}</dd></div>{/if}
+                {#if d.active_secs}<div><dt>Since created</dt><dd>{formatDuration(d.elapsed_secs)}</dd></div>
+                <div><dt>Agents’ time</dt><dd title={workTimeTitle(d)}>{workTime(d)}</dd></div>{/if}
                 {#if d.expected_secs && !isFinished(d.state)}<div><dt>Expected time</dt><dd title="How long a run like this should work. It stops nothing.">{formatDuration(d.expected_secs)}</dd></div>{/if}
                 {#if tokensLabel(d.spent)}<div><dt>Tokens</dt><dd title={tokensTitle(d.spent)} data-testid="item-tokens">{tokensLabel(d.spent)}</dd></div>{/if}
                 {#if costLabel(d.cost)}<div><dt>Cost so far</dt><dd title={costTitle(d.cost)}>{costLabel(d.cost)}</dd></div>{/if}

@@ -164,6 +164,11 @@ export interface FactoryItemDetail extends FactoryItemSummary {
     base: string | null; files: FactoryFileChange[]; additions: number; deletions: number;
     /** Why `files` is empty although the run may have changed some. */
     missing?: string | null;
+    /** Every repository of the run, also one with no finished change yet. */
+    repos?: FactoryRepoChanges[];
+    /** What the tasks being built now changed in their own worktrees: not on
+     *  the branch, nor counted above. */
+    working?: FactoryTaskChanges[];
   };
   checks: FactoryCheck[];
   /** verify→build loops, oldest first. */
@@ -188,6 +193,9 @@ export interface FactoryItemDetail extends FactoryItemSummary {
   folder?: string | null;
   /** The files added to it (their content is not sent back). */
   attachments?: { name: string | null; mime: string; bytes: number }[];
+  /** The folder to open its work in: the run's own copy with all its
+   *  repositories while it is there, else the checkout; null = none is there. */
+  work_folder?: string | null;
   /** Who named `base_branch`, which the run is then built from; null = nobody: it is what was checked out. */
   base_from?: 'item' | 'workspace' | null;
   /** Whether a pull request can be opened now and, when not, why (no remote,
@@ -308,6 +316,25 @@ export interface FactoryFileChange {
   deletions: number;
   status: 'added' | 'modified' | 'deleted' | 'renamed';
   task_id: string | null;
+}
+/** One repository of a run and its finished changes. */
+export interface FactoryRepoChanges {
+  /** Its folder, which its paths start with; '' for the only one. */
+  repo: string;
+  name: string;
+  files: number;
+  additions: number;
+  deletions: number;
+}
+/** The unfinished changes of one task. */
+export interface FactoryTaskChanges {
+  task_id: string;
+  title: string;
+  /** The folder of the repository it works in, as in `repos`. */
+  repo: string;
+  files: FactoryFileChange[];
+  /** Changed files beyond the ones listed. */
+  more: number;
 }
 export interface FactoryCheck {
   id: string;
@@ -435,6 +462,8 @@ export interface FactoryPatchReq extends FactorySetupReq {
 export interface FactoryDiffResp {
   base: string | null;
   files: FactoryFileChange[];
+  /** Why there is no list. */
+  missing?: string | null;
   /** Unified diff, only with `path`. */
   patch?: string;
 }

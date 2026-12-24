@@ -90,12 +90,44 @@ pub(super) fn neutral(agent: &ThreadFlowAgent) -> bool {
     agent.role == AgentRole::Conductor && job.starts_with(SHARED_CONTEXT)
 }
 
-/// The context size a role's conversation is compacted at. What it wrote is in
-/// its folder by then, so nothing is lost with the older messages.
-pub(super) fn context_limit(role: AgentRole) -> u64 {
-    match role {
-        AgentRole::Implementer | AgentRole::Fixer => 250_000,
-        _ => 200_000,
+/// The context size a role's conversation is compacted at. What a builder wrote
+/// is in its folder by then. Who only reads has nothing but the conversation:
+/// what it read is lost with the older messages and is read again, so it gets
+/// the most room where the model has it.
+pub(super) fn context_limit(role: AgentRole, assignment: &FlowRoleAssignment) -> u64 {
+    match (role, wide(assignment)) {
+        (AgentRole::Implementer | AgentRole::Fixer, true) => 400_000,
+        (AgentRole::Implementer | AgentRole::Fixer, false) => 250_000,
+        (_, true) => 600_000,
+        (_, false) => 200_000,
+    }
+}
+
+/// Whether the assigned model has a window of 1,000,000 tokens. A provider only
+/// tells at the end of a turn, so the name decides, and a model this does not
+/// know is not wide. A name without a version is its family's newest model.
+fn wide(assignment: &FlowRoleAssignment) -> bool {
+    if assignment.provider.as_deref().unwrap_or("claude") != "claude" {
+        return false;
+    }
+    let Some(model) = assignment.model.as_deref() else {
+        return false;
+    };
+    let model = model.trim().to_ascii_lowercase();
+    if model.ends_with("[1m]") {
+        return true;
+    }
+    let mut parts = model.trim_start_matches("claude-").split('-');
+    let family = parts.next().unwrap_or_default();
+    if !matches!(family, "fable" | "mythos" | "opus" | "sonnet" | "haiku") {
+        return false;
+    }
+    let mut number = || parts.next().and_then(|n| n.parse::<u32>().ok());
+    match (number(), number()) {
+        (None, _) => model.trim_start_matches("claude-") == family,
+        // A dated name (-4-20250514) has no minor version.
+        (Some(4), minor) => family != "haiku" && minor.is_some_and(|m| (6..100).contains(&m)),
+        (Some(major), _) => (5..100).contains(&major),
     }
 }
 
@@ -103,18 +135,19 @@ fn context(agent: &ThreadFlowAgent) -> Option<u64> {
     agent.usage.as_ref()?.peak_context_tokens
 }
 
-/// The last conversation about this task that `role` may go on in, when that
+/// The last conversation about one of `tasks` that `role` may go on in, when that
 /// is cheaper than a fresh one. It works in `cwd`: elsewhere it could not go on.
 pub(super) fn earlier(
     role: AgentRole,
-    task: &Id,
+    tasks: &[Id],
     assignment: &FlowRoleAssignment,
     cwd: Option<&Path>,
     history: &[ThreadFlowAgent],
     cache: CacheLifetime,
 ) -> Option<Id> {
-    let last = (history.iter().rev())
-        .find(|a| a.task_id.as_ref() == Some(task) && may_share(a.role, role))?;
+    let last = (history.iter().rev()).find(|a| {
+        a.task_id.as_ref().is_some_and(|t| tasks.contains(t)) && may_share(a.role, role)
+    })?;
     let idle = Utc::now() - last.finished_at?;
     // The row of a provider's default model names the model it turned out to be.
     let same = last.status == AgentStatus::Done
@@ -127,6 +160,27 @@ pub(super) fn earlier(
     (same && !busy && economy::goes_on(context(last), idle.to_std().unwrap_or_default(), cache))
         .then(|| last.session_id.clone())
         .flatten()
+}
+
+/// The conversation of `label`'s last turn when a pause or a restart cut it off:
+/// its agent goes on there. One that another turn followed is over.
+pub(super) fn cut_off(
+    role: AgentRole,
+    label: &str,
+    assignment: &FlowRoleAssignment,
+    cwd: Option<&Path>,
+    history: &[ThreadFlowAgent],
+) -> Option<Id> {
+    let last = (history.iter().rev()).find(|a| a.role == role && a.label == label)?;
+    let same = last.status == AgentStatus::Cancelled
+        && last.finished_at.is_some()
+        && last.worktree_path.as_deref().map(Path::new) == cwd
+        && last.provider == assignment.provider.as_deref().unwrap_or("claude")
+        && (assignment.model.is_none() || last.model == assignment.model);
+    let id = last.session_id.as_ref().filter(|_| same)?;
+    let busy =
+        (history.iter()).any(|a| a.session_id.as_ref() == Some(id) && a.finished_at.is_none());
+    (!busy).then(|| id.clone())
 }
 
 pub(super) fn reusable_thread(agent: &ThreadFlowAgent, history: &[ThreadFlowAgent]) -> Option<Id> {
@@ -146,7 +200,40 @@ pub(super) fn reusable_thread(agent: &ThreadFlowAgent, history: &[ThreadFlowAgen
     })
 }
 
+/// The checkpoint naming the task that built what fix `id` is to fix.
+pub(super) fn built_by(id: &str) -> String {
+    format!("fix-of:{id}")
+}
+
 impl Stage<'_> {
+    /// The task that built what `id`, the fix of a review's findings, fixes.
+    pub(super) async fn builder_of(&self, id: &str) -> Result<Option<Id>> {
+        let saved = (self.service.store)
+            .checkpoint(&self.run.id, &built_by(id))
+            .await?;
+        Ok(saved.and_then(|v| v.as_str().map(Into::into)))
+    }
+
+    /// The tasks whose conversation a worker of `id` may go on in: its own, and
+    /// for a fix those of the task that wrote the code and its earlier fixes.
+    pub(super) async fn line_of(&self, snap: &FlowRunSnapshot, id: &Id) -> Result<Vec<Id>> {
+        let mut line = vec![id.clone()];
+        let Some(builder) = self.builder_of(id).await? else {
+            return Ok(line);
+        };
+        let fixes: std::collections::BTreeSet<&Id> = (snap.findings.iter())
+            .filter_map(|f| f.assigned_task_id.as_ref())
+            .filter(|fix| *fix != id)
+            .collect();
+        for fix in fixes {
+            if self.builder_of(fix).await?.as_ref() == Some(&builder) {
+                line.push(fix.clone());
+            }
+        }
+        line.push(builder);
+        Ok(line)
+    }
+
     /// The conversation `expected` readers of this commit start as a copy of:
     /// one agent reads the files most of them need, once. Too few readers use
     /// one that is there and do not have one made. `None` when a copy is
@@ -279,7 +366,7 @@ mod tests {
     fn before(role: AgentRole, history: &[ThreadFlowAgent]) -> Option<Id> {
         let who = FlowRoleAssignment::default();
         let cwd = Some(Path::new("/w"));
-        earlier(role, &"t".into(), &who, cwd, history, CacheLifetime::Long)
+        earlier(role, &["t".into()], &who, cwd, history, CacheLifetime::Long)
     }
 
     #[test]

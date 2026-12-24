@@ -7,9 +7,23 @@ use otto_core::Result;
 
 /// Refill on any success. Stop claiming work at the first error or pause
 /// and drain the already running siblings so their work stays recoverable.
-pub(super) async fn run<F>(mut pending: impl Iterator<Item = F>, width: usize) -> Result<bool>
+pub(super) async fn run<F>(pending: impl Iterator<Item = F>, width: usize) -> Result<bool>
 where
     F: Future<Output = Result<bool>>,
+{
+    run_while(pending, width, || std::future::ready(false)).await
+}
+
+/// [`run`], where a job may end with `false` because of something only it
+/// waits for: the others are still claimed while the run `goes` on.
+pub(super) async fn run_while<F, G>(
+    mut pending: impl Iterator<Item = F>,
+    width: usize,
+    goes: impl Fn() -> G,
+) -> Result<bool>
+where
+    F: Future<Output = Result<bool>>,
+    G: Future<Output = bool>,
 {
     let mut active = pending
         .by_ref()
@@ -19,9 +33,12 @@ where
     while let Some(settled) = active.next().await {
         match settled {
             Err(err) if result.is_ok() => result = Err(err),
-            Ok(false) if result.is_ok() => result = Ok(false),
-            Ok(true) if matches!(result, Ok(true)) => {
-                if let Some(next) = pending.next() {
+            Ok(done) if result.is_ok() => {
+                let well = done && matches!(result, Ok(true));
+                result = Ok(well);
+                if (well || goes().await)
+                    && let Some(next) = pending.next()
+                {
                     active.push(next);
                 }
             }
@@ -90,5 +107,28 @@ pub(super) fn shared(check: &ThreadFlowCheck, isolated: bool) -> bool {
         "make" => args.is_empty() || has("all") || has("test") || has("build"),
         "xcodebuild" | "gradle" | "gradlew" | "bench" | "benchmark" => true,
         _ => raw.contains("scripts/check.sh") || raw.contains("perf-guard.sh"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[tokio::test]
+    async fn a_job_that_waits_stops_the_others_only_when_the_run_stops() {
+        for (goes, claimed) in [(true, 3), (false, 1)] {
+            let started = AtomicUsize::new(0);
+            let jobs = [false, true, true].into_iter().map(|done| {
+                let started = &started;
+                async move {
+                    started.fetch_add(1, SeqCst);
+                    Ok(done)
+                }
+            });
+            let all = run_while(jobs, 1, || std::future::ready(goes)).await;
+            assert!(!all.unwrap());
+            assert_eq!(started.load(SeqCst), claimed);
+        }
     }
 }

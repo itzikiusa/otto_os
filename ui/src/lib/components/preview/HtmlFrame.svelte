@@ -25,17 +25,19 @@
 </script>
 
 <script lang="ts">
-  // An HTML file rendered in a sandboxed `srcdoc` frame, the Workbench preview's
-  // policy (lib/render/previewText.ts: a strict CSP meta in front of the page):
+  // An HTML file rendered in a sandboxed frame, the Workbench preview's policy
+  // (lib/render/previewText.ts: a strict CSP meta in front of the page):
   //   • never `allow-same-origin` — the page is an opaque origin: it cannot read
   //     Otto's DOM, storage or API token, and never navigates the app;
   //   • scripts OFF by default; "Enable for this file" adds `allow-scripts` only
-  //     (inline scripts; the CSP still blocks every network fetch);
+  //     (inline scripts; the CSP still blocks every network fetch) and loads
+  //     the page through lib/render/isolatedPage.ts, where they can run;
   //   • relative files (images, CSS, JS next to the page) are not loaded — the
   //     bar says so rather than showing a silently broken page.
   // The frame keeps a white page (`color-scheme: light`): an HTML file's own
   // colours are its author's, whatever Otto's theme.
   import { buildHtmlPreviewDoc, htmlLooksEmpty, htmlUsesScripts } from '../../render/previewText';
+  import { isolatedPage } from '../../render/isolatedPage';
   import { htmlSandboxFor } from '../filePreviewKind';
 
   interface Props {
@@ -93,16 +95,27 @@
     </div>
   {/if}
   <!-- A new frame per policy: a changed `sandbox` only applies on the next load. -->
-  {#key scripts}
+  {#if scripts}
+    {#key doc}
+      <iframe
+        class="fp-html-frame"
+        sandbox={htmlSandboxFor(true)}
+        referrerpolicy="no-referrer"
+        title={`Preview of ${name}`}
+        use:isolatedPage={{ page: doc }}
+        data-testid="file-preview-html-frame"
+      ></iframe>
+    {/key}
+  {:else}
     <iframe
       class="fp-html-frame"
-      sandbox={htmlSandboxFor(scripts)}
+      sandbox={htmlSandboxFor(false)}
       referrerpolicy="no-referrer"
       title={`Preview of ${name}`}
       srcdoc={doc}
       data-testid="file-preview-html-frame"
     ></iframe>
-  {/key}
+  {/if}
 </div>
 
 <style>

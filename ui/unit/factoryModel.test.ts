@@ -139,7 +139,7 @@ test('a stopped item: where it stood is Stopped, what came after never started, 
 test('an item’s time is the agents’, with the whole in the tooltip', () => {
   const it = { active_secs: 44, elapsed_secs: 600, finished_at: null };
   assert.equal(workTime(it), '44s');
-  assert.equal(workTimeTitle(it), 'Agents worked for 44s. 10m in all, waiting included, since it was created.');
+  assert.equal(workTimeTitle(it), 'Agents worked for 44s, added up over all of them. 10m in all, waiting included, since it was created.');
 });
 
 test('a report reads as Markdown, without a stray language line, and says Continue', () => {

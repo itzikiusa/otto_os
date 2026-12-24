@@ -8,6 +8,7 @@ mod command_words;
 mod engine;
 pub mod executor;
 pub mod factory_hooks;
+mod factory_work;
 pub mod heavy_lock;
 pub mod plan;
 mod playbooks;

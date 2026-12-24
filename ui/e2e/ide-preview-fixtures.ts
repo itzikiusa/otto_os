@@ -116,6 +116,24 @@ export async function bootPreviewIde(page: Page, scheme: 'dark' | 'light' = 'dar
   return s;
 }
 
+/** Vite serves the app without the script policy the desktop app and ottod send.
+ *  Put it on the open page: a `srcdoc` frame inherits it, so a preview that runs
+ *  a page's scripts in one works here and stays blank in the real app. */
+export async function enforceAppPolicy(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const policy = document.createElement('meta');
+    policy.httpEquiv = 'Content-Security-Policy';
+    policy.content = "script-src 'self' 'wasm-unsafe-eval'; frame-src 'self' blob: data: https: http:";
+    document.head.append(policy);
+  });
+  await page.route('**/file-preview.html*', async (route) => {
+    const response = await route.fetch();
+    const policy =
+      "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+    await route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': policy } });
+  });
+}
+
 /** A project-tree file button by its path relative to the root. */
 export function treeFile(page: Page, rel: string) {
   return page

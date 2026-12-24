@@ -64,7 +64,9 @@ export function stageAttempt(run: FlowRunSnapshot | null | undefined, item: Pick
   if (item.stage !== stage || run?.run.finished_at) return null;
   const told = counted(item.stage_info?.find((s) => s.stage === stage));
   if (!run || (stage !== 'build' && stage !== 'verify')) return told;
-  const again = retried(run);
+  // Otto checks a finished repository while others are built: what fails there waits for its fix.
+  const open = new Set(run.tasks.filter((t) => t.status !== 'done' && t.status !== 'skipped').map((t) => t.id));
+  const again = retried(run).filter((c) => stage === 'verify' || c.task_ids.some((id) => open.has(id)));
   if (again.length) {
     const n = most(again.map((c) => c.attempts)) + 1;
     const of = most(again.map((c) => c.rounds_allowed));
@@ -76,7 +78,7 @@ export function stageAttempt(run: FlowRunSnapshot | null | undefined, item: Pick
   return tasks.sort((a, b) => b.n - a.n)[0] ?? told;
 }
 
-/** Results Verify already has before it began: the tasks ran their own checks. */
+/** Results Verify already has before it began: tasks ran their own checks, and Otto those of finished repositories. */
 export function earlyResults(checks: readonly Pick<FactoryCheck, 'status'>[]): string | null {
   const ran = checks.filter((c) => c.status === 'passed' || c.status === 'failed');
   if (!ran.length) return null;

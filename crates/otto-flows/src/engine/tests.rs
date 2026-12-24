@@ -195,15 +195,19 @@ mod branch;
 mod build_review;
 mod capacity;
 mod check_runner;
+mod early;
+mod early_review;
 mod economy;
 mod factory;
 mod facts;
+mod facts_beside;
 mod gaps;
 mod governed;
 mod limits;
 mod live;
 mod multirepo;
 mod old_errors;
+mod onward;
 mod permission;
 mod plan_change;
 mod planner_repos;
@@ -1725,7 +1729,6 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
         ]}),
         AgentRole::TaskReviewer => json!({"approved":false,"summary":"needs a fix"}),
         AgentRole::Fixer => json!({"summary":"claimed a fix without rerunning checks"}),
-        AgentRole::PlanReviewer => json!({"summary":"covered"}),
         role => panic!("unexpected role: {role:?}"),
     });
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -1747,11 +1750,11 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
     assert!(!crate::service::skills_passed(&failed.tasks[0], true));
     // The fix and its one skill-check repair go on where the code was written.
     let calls = executor.calls.lock().unwrap();
-    assert_eq!(calls.len(), 6);
-    assert_eq!(calls[5].role, AgentRole::Fixer);
-    assert_eq!(calls[4].thread.as_deref(), Some("worker-3"));
-    assert_eq!(calls[5].thread.as_deref(), Some("worker-3"));
-    assert!(calls[5].prompt.contains("SKILL CHECK CORRECTION"));
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[4].role, AgentRole::Fixer);
+    assert_eq!(calls[3].thread.as_deref(), Some("worker-2"));
+    assert_eq!(calls[4].thread.as_deref(), Some("worker-2"));
+    assert!(calls[4].prompt.contains("SKILL CHECK CORRECTION"));
 }
 
 #[tokio::test]
@@ -1770,7 +1773,6 @@ async fn a_skill_check_repair_turn_rescues_a_task_in_the_same_thread() {
             std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
             json!({"summary":"implemented without evidence"})
         }
-        AgentRole::PlanReviewer => json!({"summary":"covered"}),
         role => panic!("unexpected role: {role:?}"),
     });
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -1790,8 +1792,8 @@ async fn a_skill_check_repair_turn_rescues_a_task_in_the_same_thread() {
     assert!(crate::service::skills_passed(&done.tasks[0], true));
     assert_eq!(landed(repo.join("a.txt")).unwrap(), "worker change\n");
     let calls = executor.calls.lock().unwrap();
-    assert_eq!(calls.len(), 4);
-    assert_eq!(calls[3].thread.as_deref(), Some("worker-3"));
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].thread.as_deref(), Some("worker-2"));
 }
 
 #[tokio::test]
@@ -1801,11 +1803,10 @@ async fn interrupted_task_fix_is_retried_before_review() {
             json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]})
         }
         AgentRole::Implementer | AgentRole::Fixer => json!({"summary":"implemented"}),
-        AgentRole::TaskReviewer => json!({"approved": n != 4, "summary":"review"}),
-        AgentRole::PlanReviewer => json!({"summary":"covered"}),
+        AgentRole::TaskReviewer => json!({"approved": n != 3, "summary":"review"}),
         role => panic!("unexpected role: {role:?}"),
     });
-    Arc::get_mut(&mut executor).unwrap().hold_call = Some(5);
+    Arc::get_mut(&mut executor).unwrap().hold_call = Some(4);
     let (svc, mut events, fs) = setup(executor.clone()).await;
     let run = svc
         .start(
@@ -1861,7 +1862,6 @@ async fn interrupted_task_fix_is_retried_before_review() {
             .collect::<Vec<_>>(),
         [
             AgentRole::Planner,
-            AgentRole::PlanReviewer,
             AgentRole::Implementer,
             AgentRole::TaskReviewer,
             AgentRole::Fixer,
@@ -1880,7 +1880,7 @@ async fn a_task_patch_cannot_enqueue_review_for_unintegrated_work() {
         ]}),
         _ => json!({"summary":"implemented"}),
     });
-    Arc::get_mut(&mut executor).unwrap().hold_call = Some(3);
+    Arc::get_mut(&mut executor).unwrap().hold_call = Some(2);
     let (svc, mut events, fs) = setup(executor).await;
     let mut task = None;
     let run = svc
@@ -1905,7 +1905,7 @@ async fn a_task_patch_cannot_enqueue_review_for_unintegrated_work() {
                 if kind == "task" && payload["seq"] == 2 {
                     task = payload["id"].as_str().map(str::to_string);
                 }
-                if kind == "agent" && payload["session_id"] == "worker-3" {
+                if kind == "agent" && payload["session_id"] == "worker-2" {
                     break;
                 }
             }
@@ -3199,7 +3199,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                         ]
                     })
                 }
-            } else if turn.label.starts_with("Build") {
+            } else if matches!(turn.role, AgentRole::Implementer | AgentRole::Fixer) {
                 let p = turn.cwd.join("a.txt");
                 if p.exists() {
                     let _ = std::fs::write(&p, "optimized\n");
@@ -3534,19 +3534,21 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
                     .to_string()
                 } else {
                     assert!(turn.prompt.contains("VALIDATION CORRECTION"));
-                    json!({"summary":"good","replace_all":true,"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"T1","owned_files":["a.txt"]}]})
-                        .to_string()
+                    json!({"summary":"good","replace_all":true,"checklist":[{"title":"Tests pass"}],"tasks":[
+                        {"title":"T1","owned_files":["a.txt"]},
+                        {"title":"T2","owned_files":["b.txt"]}
+                    ]})
+                    .to_string()
                 }
             } else if turn.role == AgentRole::Implementer {
                 json!({"summary": "done"}).to_string()
             } else if turn.role == AgentRole::TaskReviewer {
-                let attempt = self.rv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if attempt == 0 {
+                self.rv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if turn.prompt.contains("VALIDATION CORRECTION") {
+                    json!({"approved": true, "summary": "Approved"}).to_string()
+                } else {
                     // Omit `approved` -> auto repair must recover.
                     json!({"summary": "Forgot approved boolean"}).to_string()
-                } else {
-                    assert!(turn.prompt.contains("VALIDATION CORRECTION"));
-                    json!({"approved": true, "summary": "Approved"}).to_string()
                 }
             } else if turn.role == AgentRole::LensReviewer {
                 json!({
@@ -3623,7 +3625,8 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
     let done = until(&svc, &started.run.id, RunStatus::Completed).await;
     assert_eq!(done.run.status, RunStatus::Completed);
     assert_eq!(seen_task_list.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(seen_review.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Each of the two tasks is asked about again once.
+    assert_eq!(seen_review.load(std::sync::atomic::Ordering::SeqCst), 4);
     assert_eq!(seen_skeptic.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
@@ -4740,7 +4743,7 @@ async fn a_150_check_checklist_reaches_the_coverage_and_summary_agents_complete(
             step("tasks", StepKind::TaskList),
             step("summary", StepKind::FinalSummary),
         ],
-        json!({"max_checks_per_task":150}),
+        json!({"depth":"deep","max_checks_per_task":150}),
     );
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     until(&svc, &id, RunStatus::Completed).await;
@@ -6153,8 +6156,8 @@ async fn pause_after_planning_waits_for_the_person_then_resumes() {
     let question = &waiting.questions[0];
     assert_eq!(question.question, "Review the checklist, then continue");
     assert!(question.blocking);
-    // The blueprint and its coverage turn.
-    assert_eq!(executor.calls.lock().unwrap().len(), 2);
+    // The blueprint.
+    assert_eq!(executor.calls.lock().unwrap().len(), 1);
     svc.answer(
         id,
         &question.id,
@@ -6169,8 +6172,8 @@ async fn pause_after_planning_waits_for_the_person_then_resumes() {
     let done = until(&svc, id, RunStatus::Completed).await;
     assert_eq!(done.steps[0].status, StepStatus::Completed);
     assert_eq!(done.questions.len(), 1);
-    // The blueprint and coverage, then the check's verification before Summary.
-    assert_eq!(executor.calls.lock().unwrap().len(), 4);
+    // The blueprint, then the check's verification before Summary.
+    assert_eq!(executor.calls.lock().unwrap().len(), 3);
 }
 
 const IS_COVERAGE: &str = "CHECKLIST COVERAGE REVIEW";
@@ -6213,7 +6216,7 @@ async fn the_coverage_turn_adds_replaces_and_flags_checks_once_across_a_restart(
             step("tasks", StepKind::TaskList),
             step("summary", StepKind::FinalSummary),
         ],
-        json!({}),
+        json!({"depth":"deep"}),
     );
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -6860,6 +6863,12 @@ async fn unattestable_check_commands_get_a_repair_with_the_reason() {
         .filter(|t| t.role == AgentRole::Planner)
         .collect();
     assert_eq!(planner.len(), 2);
+    // The first turn is told the form that passes, so most plans need no repair.
+    assert!(planner[0].prompt.contains(tasks::ONE_COMMAND));
+    let form = tasks::ONE_COMMAND.split('`').nth(1).unwrap();
+    let form = form.replace("<folder>", "api");
+    assert!(review::attestable(&form), "{form}");
+    assert!(!review::attestable("cd api && export A=b && go test ./..."));
     let repair = &planner[1].prompt;
     for lack in [
         "'Prints totals' (command) lacks one command Otto can attest",
@@ -7355,8 +7364,8 @@ async fn an_inspect_pass_needs_a_citation_from_a_thread_that_did_not_build() {
                     vec![json!({"id":ids[0],"passed":true,"evidence":"See a.txt:1 for the guard"})];
                 let mut out = verifier_output(turn, n, rows, Vec::new());
                 if builder_thread {
-                    // The thread that built task 1 (the third call, after the coverage turn).
-                    out.session_id = Some("worker-3".into());
+                    // The thread that built task 1 (the second call, after the blueprint).
+                    out.session_id = Some("worker-2".into());
                 }
                 out
             }),
@@ -7500,11 +7509,11 @@ async fn a_result_for_a_check_edited_during_its_turn_is_dropped() {
             )
         }),
     );
-    // Blueprint, coverage, Build, then the first verifier turn is held.
-    *executor.hold.lock().unwrap() = Some(4);
+    // Blueprint, Build, then the first verifier turn is held.
+    *executor.hold.lock().unwrap() = Some(3);
     let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.calls.lock().unwrap().len() < 4 {
+        while executor.calls.lock().unwrap().len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -7597,13 +7606,13 @@ async fn a_tasks_own_failing_check_goes_back_to_its_thread_then_integrates() {
 async fn a_skip_during_the_tasks_own_fix_turn_holds() {
     let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
     let executor = checklist_executor(plan(checklist, true, json!({})), failing_first(1));
-    // Blueprint, coverage, Build, verification, then the own-check fix waits.
-    *executor.hold.lock().unwrap() = Some(5);
+    // Blueprint, Build, verification, then the own-check fix waits.
+    *executor.hold.lock().unwrap() = Some(4);
     let (svc, id, fs) = start_checklist_run(executor.clone(), json!({})).await;
     let task = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let snap = svc.snapshot(&id).await.unwrap();
-            if executor.calls.lock().unwrap().len() >= 5
+            if executor.calls.lock().unwrap().len() >= 4
                 && snap.tasks.first().map(|t| t.status) == Some(TaskStatus::NeedsFixes)
             {
                 return snap.tasks[0].id.clone();
@@ -7614,7 +7623,7 @@ async fn a_skip_during_the_tasks_own_fix_turn_holds() {
     .await
     .unwrap();
     assert!(
-        executor.calls.lock().unwrap()[4]
+        executor.calls.lock().unwrap()[3]
             .prompt
             .contains(IS_OWN_FIX)
     );
@@ -7735,6 +7744,11 @@ async fn a_task_out_of_attempts_integrates_and_verify_takes_over() {
     // Integrated as it stood; Verify checked the integrated tree before any fix task.
     assert_eq!(done.tasks.len(), 1);
     assert_eq!(done.tasks[0].status, TaskStatus::Done);
+    let notes = done.tasks[0].review_notes.as_deref().unwrap();
+    assert!(
+        notes.contains("still failed when it was merged: Tests pass"),
+        "{notes}"
+    );
     let text = landed(fs.path().join("repo/a.txt")).unwrap();
     assert_eq!(text.matches("work").count(), 3, "{text}");
     let calls = executor.calls.lock().unwrap();
@@ -7872,17 +7886,17 @@ async fn a_restart_mid_task_verification_counts_it_once() {
     let checklist = json!([{"title":"Tests pass","kind":"command","command":"cargo test"}]);
     let blueprint = plan(checklist, true, json!({}));
     let before = checklist_executor(blueprint.clone(), failing_first(0));
-    // Blueprint, coverage, Build, then the task's verification never returns.
-    *before.hold.lock().unwrap() = Some(4);
+    // Blueprint, Build, then the task's verification never returns.
+    *before.hold.lock().unwrap() = Some(3);
     let (svc, id, fs) = start_checklist_run(before.clone(), json!({})).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while before.calls.lock().unwrap().len() < 4 {
+        while before.calls.lock().unwrap().len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(before.calls.lock().unwrap()[3].prompt.contains(IS_VERIFY));
+    assert!(before.calls.lock().unwrap()[2].prompt.contains(IS_VERIFY));
     let (events, _) = broadcast::channel(512);
     let after = checklist_executor(blueprint, failing_first(0));
     let restarted = FlowsService::with_executor(
@@ -7925,17 +7939,17 @@ async fn a_restart_mid_round_keeps_evidence_and_counts_the_round_once() {
     });
     let blueprint = plan(checklist, false, json!({}));
     let before = checklist_executor(blueprint.clone(), script.clone());
-    // Blueprint, coverage, Build, round 1 (fails), the fix, then round 2 never returns.
-    *before.hold.lock().unwrap() = Some(6);
+    // Blueprint, Build, round 1 (fails), the fix, then round 2 never returns.
+    *before.hold.lock().unwrap() = Some(5);
     let (svc, id, fs) = start_checklist_run(before.clone(), json!({})).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while before.calls.lock().unwrap().len() < 6 {
+        while before.calls.lock().unwrap().len() < 5 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(before.calls.lock().unwrap()[5].prompt.contains(IS_VERIFY));
+    assert!(before.calls.lock().unwrap()[4].prompt.contains(IS_VERIFY));
     // A new daemon on the same database and folders.
     let (events, _) = broadcast::channel(512);
     let after = checklist_executor(
@@ -8073,6 +8087,21 @@ fn reviewer_reply(
     Some(turn_output(turn, n, reply.to_string()))
 }
 
+/// Lens reviewers whose first look, during Build, finds nothing: `finding`
+/// comes with the first round of the Review step, which reads all of the code
+/// again under `delta_only_rereviews: false`.
+fn found_by_the_review_step(turn: &FlowTurn, n: usize, finding: &Value) -> Option<AgentOutput> {
+    if turn.role != AgentRole::LensReviewer {
+        return None;
+    }
+    let findings = match turn.label.contains("lens-2-") {
+        true => json!([finding]),
+        false => json!([]),
+    };
+    let reply = json!({"summary": "read", "findings": findings});
+    Some(turn_output(turn, n, reply.to_string()))
+}
+
 #[tokio::test]
 async fn review_on_a_checklist_run_uses_the_chosen_lenses_and_rechecks_fixes() {
     let checklist = json!([
@@ -8113,32 +8142,36 @@ async fn review_on_a_checklist_run_uses_the_chosen_lenses_and_rechecks_fixes() {
         let inner = executor.clone();
         let finding = finding.clone();
         move |turn, n| {
-            reviewer_reply(turn, n, &finding, "reverified")
+            found_by_the_review_step(turn, n, &finding)
+                .or_else(|| reviewer_reply(turn, n, &finding, "reverified"))
                 .unwrap_or_else(|| (inner.script)(turn, n))
         }
     });
     let (svc, id, _fs) = start_review_run(
         reviewer.clone(),
         json!({"review_fix_iterations":1,"require_build_gate_before_review":true,
-            "review_lenses":["correctness","security","usability"]}),
+            "delta_only_rereviews":false,"review_lenses":["correctness","security","usability"]}),
     )
     .await;
     let done = until(&svc, &id, RunStatus::Completed).await;
     let turns = reviewer.calls.lock().unwrap().clone();
     // The plan's lenses replace the preset's, and no old build gate runs.
     let lenses: Vec<_> = turns.iter().filter_map(|t| t.lens.clone()).collect();
-    assert_eq!(lenses, ["security", "security"]);
+    assert_eq!(
+        lenses, ["security"; 3],
+        "in Build, in Review, after its fix"
+    );
     assert!(!turns.iter().any(|t| t.prompt.contains("BUILD & TEST GATE")));
-    // The broken command check is verified and fixed before the delta review.
+    // The broken command check is verified and fixed before the next review.
     let at = |pred: &dyn Fn(&FlowTurn) -> bool| turns.iter().position(pred).unwrap();
     let review_fix = at(&|t| t.role == AgentRole::Fixer);
     let check_fix = at(&|t| {
         t.role == AgentRole::Fixer && t.prompt.contains("Make this check pass: Tests pass")
     });
-    let delta = at(&|t| t.label.contains("lens-2-"));
+    let next = at(&|t| t.label.contains("lens-3-"));
     assert!(
-        review_fix < check_fix && check_fix < delta,
-        "{review_fix} {check_fix} {delta}"
+        review_fix < check_fix && check_fix < next,
+        "{review_fix} {check_fix} {next}"
     );
     // The review's fixer is told which approved checks it must not break.
     let told = &turns[review_fix].prompt;
@@ -8301,11 +8334,11 @@ async fn a_blocker_left_after_the_rounds_asks_the_person_fix_more_or_accept() {
     );
 }
 
-/// Review fixes own the flow folder and run one after the other: a fix in
-/// src/ writes its regression test in test/, the next fix starts from that
-/// tree, and the run records exactly the paths the fixers wrote.
+/// One task fixes what the review found in a repository, whatever the folder:
+/// it writes the code in src/ and its regression test in test/, and the run
+/// records exactly the paths the fixer wrote.
 #[tokio::test]
-async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
+async fn one_fix_covers_the_findings_of_a_repository_and_may_write_its_tests() {
     let findings = json!([
         {"lens":"correctness","severity":"major","title":"Wrong total","file_path":"src/a.rs",
          "line_start":1,"claim":"sums twice","evidence":"src/a.rs:1"},
@@ -8313,10 +8346,8 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
          "line_start":1,"claim":"asserts nothing","evidence":"test/a_test.rs:1"},
     ]);
     let live: Arc<Mutex<Option<PathBuf>>> = Arc::default();
-    // What the second fixer found in test/a_test.rs.
-    let seen: Arc<Mutex<Option<String>>> = Arc::default();
     let executor = OutputExecutor::new({
-        let (live, seen) = (live.clone(), seen.clone());
+        let live = live.clone();
         move |turn, n| {
             let write = |file: &str, text: &str| {
                 let path = turn.cwd.join(file);
@@ -8341,30 +8372,23 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
                         .collect();
                     json!({"verifications":rows})
                 }
-                AgentRole::Fixer if turn.prompt.contains("Wrong total") => {
-                    assert!(
-                        turn.prompt.contains("including its tests"),
-                        "{}",
-                        turn.prompt
-                    );
+                AgentRole::Fixer => {
+                    for told in [
+                        "including its tests",
+                        "Wrong total: sums twice\nWhere: src/a.rs:1",
+                        "Weak test: asserts nothing\nWhere: test/a_test.rs:1",
+                    ] {
+                        assert!(turn.prompt.contains(told), "{told}: {}", turn.prompt);
+                    }
                     write("src/a.rs", "fn total() {}\n");
                     write("test/a_test.rs", "#[test] fn total() {}\n");
                     // The person edits another file of the checkout meanwhile.
                     let repo = live.lock().unwrap().clone().unwrap();
                     std::fs::write(repo.join("b.txt"), "person edit\n").unwrap();
-                    json!({"summary":"Changed src/a.rs and test/a_test.rs."})
-                }
-                AgentRole::Fixer => {
-                    let before = landed(turn.cwd.join("test/a_test.rs")).ok();
-                    *seen.lock().unwrap() = before.clone();
-                    write(
-                        "test/a_test.rs",
-                        &format!("{}assert!(true);\n", before.unwrap_or_default()),
-                    );
-                    // It builds on the person's edit of b.txt.
-                    let theirs = landed(turn.cwd.join("b.txt")).unwrap();
-                    write("b.txt", &format!("{theirs}fixed\n"));
-                    json!({"summary":"Changed test/a_test.rs."})
+                    // The run's own copy of it does not have that edit.
+                    let own = std::fs::read_to_string(turn.cwd.join("b.txt")).unwrap();
+                    write("b.txt", &format!("{own}fixed\n"));
+                    json!({"summary":"Changed src/a.rs, test/a_test.rs and b.txt."})
                 }
                 _ => json!({"summary":"report","findings":[]}),
             };
@@ -8402,27 +8426,15 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
         .collect();
     assert_eq!(
         fixes,
-        [
-            (
-                "Fix review findings in src",
-                vec![".".to_string()],
-                TaskStatus::Done
-            ),
-            (
-                "Fix review findings in test",
-                vec![".".to_string()],
-                TaskStatus::Done
-            ),
-        ]
-    );
-    assert_eq!(
-        seen.lock().unwrap().as_deref(),
-        Some("#[test] fn total() {}\n"),
-        "the second fix starts from the first one's tree"
+        [(
+            "Fix review findings",
+            vec![".".to_string()],
+            TaskStatus::Done
+        )]
     );
     assert_eq!(
         landed(repo.join("test/a_test.rs")).unwrap(),
-        "#[test] fn total() {}\nassert!(true);\n"
+        "#[test] fn total() {}\n"
     );
     assert_eq!(
         landed(repo.join("b.txt")).unwrap(),
