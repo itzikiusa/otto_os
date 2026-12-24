@@ -190,7 +190,7 @@ test('"Always delete" pref: split-pane header End deletes without asking again',
   await openTab(page, 'Gattuso');
   // ⌘D splits the focused session into a second pane → each header has End.
   await page.keyboard.press('Meta+d');
-  const hdrClose = page.getByRole('button', { name: 'End session (⌘W) — deletes the session and transcript' }).first();
+  const hdrClose = page.getByRole('button', { name: 'End session — deletes the session and transcript' }).first();
   await expect(hdrClose).toBeVisible({ timeout: 10_000 });
   await hdrClose.click();
   // The remembered Delete applies directly — no second dialog.

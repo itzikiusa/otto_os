@@ -3,7 +3,7 @@
   import { ShareModalChunk } from './overlays.svelte';
   import { rowMenu } from '../lib/rowMenu';
   // Session tabs: click activates; × and middle-click close the view and leave
-  // the session running. "End session…", ⌘W and Delete end it.
+  // the session running, and so do ⌘W and Delete. "End session…" ends it.
   // ⌃Tab cycles (handled in keys.ts → workspace store).
   import Icon from '../lib/components/Icon.svelte';
   import { focusOnMount } from '../lib/focusOnMount';
@@ -168,7 +168,7 @@
     }
     if ((e.key === 'Delete' || e.key === 'Backspace') && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      void ws.requestCloseTab(id);
+      closeMany([id]);
       return;
     }
     onTabKey(e);
@@ -367,7 +367,7 @@
       ...(s.kind === 'agent' && (st === 'running' || st === 'working')
         ? [{ label: 'Restart session', icon: 'refresh', action: () => void ws.requestRestart(id) } as MenuItem]
         : []),
-      { label: 'End session…', icon: 'stop', hint: '⌘W', action: () => void ws.requestCloseTab(id) },
+      { label: 'End session…', icon: 'stop', action: () => void ws.requestCloseTab(id) },
       ...(ws.openTabs.some((t) => t !== id && !notSession(t))
         ? [{ label: 'End other sessions…', icon: 'stop', action: () => endMany(ws.openTabs.filter((t) => t !== id && !notSession(t))) } as MenuItem]
         : []),

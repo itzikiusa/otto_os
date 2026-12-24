@@ -252,6 +252,7 @@
   import Icon from './Icon.svelte';
   import { terminalReply } from './terminalInput';
   import { guardSelection } from './termSelection';
+  import { installBidi } from './termBidi';
   import { attachTermWheel, syncViewportScroll } from './termWheel';
   import { plural } from '../plural';
 
@@ -2373,7 +2374,7 @@
     const parkable = untrack(() => keepAlive && !shareToken && !socketFactory);
     const adopted = parkable && untrack(() => adoptEngine(sessionId));
     if (!adopted) untrack(buildTerm);
-    untrack(bindTerm);
+    untrack(bindTerm); if (rtl && term) installBidi(term);
     // Edit ▸ Select All (⌘A) while this terminal has focus selects the whole
     // BUFFER. xterm renders only the visible rows, so a DOM-level select-all
     // would grab just what is on screen.
@@ -3099,15 +3100,11 @@
   /* Experimental RTL (ui.rtlBidi, DOM renderer only). xterm renders each run as
      a fixed-width `inline-block` span, which is atomic to the bidi algorithm —
      so words stay left-to-right. Forcing the spans back to inline flow makes the
-     whole row one bidi paragraph; `unicode-bidi: plaintext` then gives each line
-     a per-line base direction (RTL when it starts with Hebrew). The browser then
-     lays the line out exactly like native bidi: Hebrew right-to-left with English
-     embedded left-to-right. Cost: the monospace grid no longer aligns to exact
-     columns (fine for prose, imperfect for TUI tables/boxes). */
-  .term-host.rtl-bidi :global(.xterm-rows > div) {
-    unicode-bidi: plaintext;
-  }
-  .term-host.rtl-bidi :global(.xterm-rows > div span) {
+     whole row one bidi paragraph, which the browser lays out like native bidi.
+     termBidi.ts marks the rows with such text (.bidi) and sets the direction of
+     each, and maps the mouse and the selection to what is drawn. Other rows keep
+     the column grid. */
+  .term-host.rtl-bidi :global(.xterm-rows > div.bidi span) {
     display: inline !important;
     unicode-bidi: normal !important;
     width: auto !important;

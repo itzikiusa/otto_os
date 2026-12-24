@@ -1147,12 +1147,13 @@ the updated `Session`.
 
 - **Close pane** (the pane `×`, tooltip *"Close pane (keeps running)"*) only
   detaches the UI; the session keeps running on the daemon.
-- **Close tab** — a tab's × or a middle-click closes the view without asking;
+- **Close tab** — a tab's ×, a middle-click, **⌘W** or Delete on a focused tab
+  closes the view without asking;
   the session keeps running and stays in the list. *Close others*, *Close tabs
   after this* and *Close all tabs* in the tab's menu do the same. Closed tabs
   are reopenable with **⌘⇧T**.
-- **End session** — the pane's **End**, *End session…* in a tab or row menu,
-  **⌘W**, or Delete on a focused tab. It asks whether to archive (stop it, keep
+- **End session** — the pane's **End**, or *End session…* in a tab or row menu.
+  It asks whether to archive (stop it, keep
   its history) or delete, with a "remember my choice" checkbox (reset under
   **Settings → Appearance**). *End other sessions…* shows ONE dialog for the
   whole set.

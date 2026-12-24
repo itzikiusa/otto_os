@@ -78,7 +78,7 @@ In Agents you can open a **Terminal** session or a **Thread** in a pane. A termi
 | `⌘↵` | Start the session from anywhere in the **New session** sheet |
 | `←` `→` `↑` `↓` | Switch between available providers in **New session** (`Home` / `End` for first / last) |
 | `+` / `−` | One more / one less session for the selected provider card |
-| `⌘W` | End the session in front, after asking (`⌃⇧W` in a browser tab) |
+| `⌘W` | Close the tab in front; its session keeps running (`⌃⇧W` in a browser tab) |
 | `⌘⇧T` | Reopen closed tab |
 | `⌃Tab` / `⌃⇧Tab` | Next / previous tab |
 | `⌘]` / `⌘[` | Next / previous session |

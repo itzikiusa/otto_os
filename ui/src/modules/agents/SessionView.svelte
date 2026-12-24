@@ -575,7 +575,7 @@
     if (manage.length) items.push({ label: 'Manage session', icon: 'archive', children: manage });
     items.push({ separator: true });
     if (showClose && foldedMinimal) items.push({ label: closeTitle.split(' (')[0], icon: 'x', action: onclosepane });
-    if (canEnd) items.push({ label: 'End session…', icon: 'stop', hint: '⌘W', action: () => onend?.() });
+    if (canEnd) items.push({ label: 'End session…', icon: 'stop', action: () => onend?.() });
     return items;
   }
   function openPaneMenu(e: MouseEvent | KeyboardEvent): void {

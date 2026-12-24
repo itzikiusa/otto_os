@@ -1323,9 +1323,9 @@ class WorkspaceStore {
   }
 
   /**
-   * End a session: the End button, "End session…" in a menu, ⌘W, Delete on a
-   * focused tab and the mobile bar funnel here (an × only closes the view,
-   * {@link closeTab}). The outcome is the same as Archive / Delete from its
+   * End a session: the End button and "End session…" in a menu funnel here
+   * (an ×, ⌘W, Delete on a focused tab and the mobile bar only close the
+   * view, {@link closeTab}). The outcome is the same as Archive / Delete from its
    * menu. The user picks
    * Archive (stop, history kept, resumable) or Delete (stop, history gone) in
    * a confirm dialog with a "remember my choice" checkbox (reset in Settings →
@@ -1393,7 +1393,7 @@ class WorkspaceStore {
    *  asking anyway made the setting a lie. But "Always delete" is never
    *  silently irreversible: it resolves to 'delete-deferred' (archive now,
    *  delete after an Undo toast — see {@link deleteWithUndo}), so a stray
-   *  ⌘W / ⌫ / middle-click can be taken back. A close that ends **more than
+   *  End can be taken back. A close that ends **more than
    *  one** session (Close others / to the right / all) always confirms once.
    *  Neither remembered choice asks about a working agent: archive keeps the
    *  conversation resumable and "Always delete" keeps its Undo window. */
@@ -1450,7 +1450,7 @@ class WorkspaceStore {
   /** Tooltip for a session's End button: says what ending it will actually
    *  do under the current remembered preference. */
   endTitle(id: Id): string {
-    const base = 'End session (⌘W)';
+    const base = 'End session';
     if (!this.isEndable(id)) return base;
     if (ui.closeTabPref === 'archive') return `${base} — archives the session (resumable)`;
     if (ui.closeTabPref === 'delete') return `${base} — deletes the session and transcript`;
@@ -1511,14 +1511,16 @@ class WorkspaceStore {
   /** ⌘W / File ▸ Close Tab / the palette's "Close tab" / the mobile bar.
    *  Only while the Agents page is on screen: `activeSessionId` is the
    *  focused pane's session whatever module is showing, so ⌘W on Git / Vault
-   *  / Settings used to end a session the user wasn't looking at. Elsewhere
+   *  / Settings used to close a session the user wasn't looking at. Like the
+   *  tab's ×, it closes the view only: the session keeps running and ⌘⇧T
+   *  brings it back. Elsewhere
    *  it is a no-op (open dialogs already consume ⌘W via `modalKeyVerdict`;
    *  the side pane closes itself via `embeddedKeyTarget`). Returns whether a
    *  close was requested. */
   closeActiveTab(): boolean {
     if (!sessionVerbsApply(router.module)) return false;
     if (!this.activeSessionId) return false;
-    void this.requestCloseTab(this.activeSessionId);
+    this.closeTab(this.activeSessionId);
     return true;
   }
 

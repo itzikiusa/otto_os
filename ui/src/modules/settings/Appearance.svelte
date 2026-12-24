@@ -419,9 +419,9 @@
           onchange={(v) => ui.setRtlBidi(v)}
         >
           Lays out Hebrew and Arabic right-to-left with English embedded left-to-right, using the
-          browser’s bidi engine (it switches the terminal off the GPU renderer). Text is reflowed for
-          reading, so the monospace grid no longer lines up exactly: good for chat-style output,
-          imperfect for TUI tables or box art. Toggling reloads open terminals.
+          browser’s bidi engine (it switches the terminal off the GPU renderer). Lines with such text
+          are reflowed for reading, so a table or box that contains Hebrew may not line up; all other
+          lines keep the monospace grid. Toggling reloads open terminals.
         </SettingToggle>
       </div>
 
@@ -483,8 +483,8 @@
     <div class="appearance-row">
       <h3 class="section-title">Ending a session</h3>
       <p class="hint-line">
-        End (in the pane header, a session’s menu or ⌘W) stops the session — the same as Archive or
-        Delete from its menu. A tab’s × only closes the view. Choose what happens, or be asked each
+        End (in the pane header or a session’s menu) stops the session — the same as Archive or
+        Delete from its menu. A tab’s × and ⌘W only close the view. Choose what happens, or be asked each
         time. A remembered choice applies without asking — "Always delete" also skips the confirm on
         a session’s Delete command. Ending or deleting several sessions at once still asks once,
         naming the count.
