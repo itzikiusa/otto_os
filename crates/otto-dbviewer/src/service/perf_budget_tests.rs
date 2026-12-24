@@ -714,11 +714,9 @@ async fn scoped_reader_filters_root_search_and_graph_edges() {
     );
 }
 
-/// integrations-4-02: an agent's read-only query always reaches the driver
-/// with a bounded timeout — absent, `0` ("no limit") or too large all clamp to
-/// [`MCP_QUERY_TIMEOUT_MS`]; a smaller one is kept.
+/// Otto sets no time limit on an agent's query; one the caller asks for is kept.
 #[tokio::test]
-async fn mcp_read_only_query_always_sends_a_bounded_timeout() {
+async fn an_agents_query_has_only_the_limit_its_caller_asks_for() {
     struct Recording(std::sync::Mutex<Vec<Option<u64>>>);
     #[async_trait::async_trait]
     impl Driver for Recording {
@@ -770,11 +768,6 @@ async fn mcp_read_only_query_always_sends_a_bounded_timeout() {
     }
     assert_eq!(
         *driver.0.lock().unwrap(),
-        [
-            Some(MCP_QUERY_TIMEOUT_MS),
-            Some(MCP_QUERY_TIMEOUT_MS),
-            Some(MCP_QUERY_TIMEOUT_MS),
-            Some(2_000)
-        ]
+        [Some(0), Some(0), Some(600_000), Some(2_000)]
     );
 }

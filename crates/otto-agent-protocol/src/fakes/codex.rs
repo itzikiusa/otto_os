@@ -483,6 +483,14 @@ impl McpReload {
     }
 }
 
+/// The thread a request opens: a copy goes on under an id of its own.
+fn opened(method: &str, thread: &str) -> String {
+    match method {
+        "thread/fork" => format!("fake-th-{}", fake_io::pid()),
+        _ => thread.to_string(),
+    }
+}
+
 pub fn main() {
     fake_script::log_start();
     let cfg = fake_script::Config::from_env("codex", &["child", "finish-child"]);
@@ -601,14 +609,14 @@ pub fn main() {
                     "approvalPolicy": params["approvalPolicy"], "sandbox": params["sandbox"]}}),
                 );
             }
-            "thread/resume" => {
+            "thread/resume" | "thread/fork" => {
                 let tid = params["threadId"].as_str().unwrap_or_default();
                 if tid == "busy-writer" {
                     out(json!({"id": id, "error": {
                         "code": -32600, "message": "thread already has an active writer"
                     }}));
                 } else if tid.starts_with("fake-th-") {
-                    thread = tid.to_string();
+                    thread = opened(method, tid);
                     out(
                         json!({"id": id, "result": {"thread": {"id": thread}, "model": "fake-model"}}),
                     );

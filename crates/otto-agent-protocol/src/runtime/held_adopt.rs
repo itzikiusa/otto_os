@@ -336,6 +336,7 @@ impl AgentRuntime {
                         // A holder records that we sent Stop, but the elapsed
                         // time was on the previous daemon's monotonic clock.
                         stalled_after: t_snap.stalled.then_some(Duration::ZERO),
+                        silence: Default::default(),
                     });
                 }
             }

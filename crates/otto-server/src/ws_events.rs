@@ -842,7 +842,8 @@ async fn allowed(ctx: &ServerCtx, user: &User, event: &Event, caches: &mut AuthC
     };
 
     let Some((session_id, owner)) = session else {
-        return otto_flows::can_view_event(event, user, ctx.grants()).await;
+        let owner = async |id: &Id| resolve_owner(ctx, id, &mut caches.owner).await;
+        return otto_flows::can_view_event(event, user, ctx.grants(), owner).await;
     };
     let owner = match owner {
         Some(owner) => owner.clone(),

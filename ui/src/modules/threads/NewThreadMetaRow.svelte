@@ -4,7 +4,6 @@
   import type { Repo } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
   import type { InteractionMode } from '../../lib/providerModels';
-  import { canonicalPath } from './newThreadDefaults';
   import { openBranchMenu, openCheckoutMenu } from './threadGitMenus';
   import { modeLabel } from './threadPickerMenus';
   import { threads } from './threadsStore.svelte';
@@ -12,6 +11,8 @@
   interface Props {
     repo: Repo | null;
     cleanCwd: string;
+    /** What the person chose the folder by (the stage's `draftChoice`). */
+    choice: string;
     onWorktree: boolean;
     /** The chosen folder's name ("Home" for the home folder). */
     folderName: string;
@@ -38,6 +39,7 @@
   let {
     repo,
     cleanCwd,
+    choice,
     onWorktree,
     folderName,
     isHome,
@@ -59,10 +61,8 @@
 
   // A folder switch can reuse this button while refs are still loading.
   function menuOwner(): () => boolean {
-    // The default folder may settle to the repository's own spelling
-    // (/var → /private/var) while the menu is open: still the same place.
-    const id = repo?.id, path = canonicalPath(cleanCwd), choice = newWorktree;
-    return () => repo?.id === id && canonicalPath(cleanCwd) === path && newWorktree === choice;
+    const id = repo?.id, at = choice, wt = newWorktree;
+    return () => repo?.id === id && choice === at && newWorktree === wt;
   }
 </script>
 

@@ -18,7 +18,7 @@ use otto_state::{capability_for_role, GrantsRepo, SettingsRepo, WorkspacesRepo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ensure_read_only, force_read_only_execution, mcp_query_timeout_ms, DbViewerService};
+use super::{ensure_read_only, force_read_only_execution, DbViewerService};
 use crate::driver::Driver;
 use crate::types::{
     Engine, NodeKind, NodePath, QueryRequest, QueryResult, ResolvedConfig, SchemaNode, TlsConfig,
@@ -381,7 +381,7 @@ impl DbViewerService {
             // a client-side deadline retires the pooled session after every
             // read (`governed_read`), a fresh TCP/TLS/SSH connect per table
             // per stop.
-            timeout_ms: (req.engine != Engine::Mysql).then(|| mcp_query_timeout_ms(Some(10_000))),
+            timeout_ms: (req.engine != Engine::Mysql).then_some(10_000),
             read_only: true,
             ..QueryRequest::default()
         };

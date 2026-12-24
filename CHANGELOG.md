@@ -24,6 +24,20 @@ from this file (`packaging/release-manifest.py notes`).
 - **An agent can't redirect a secret.** A secret of an environment or a login goes only to hosts that a person allowed.
 - **Fixes across the app.** Switching IDE projects with Git changes open no longer risks an error page. Tabs keep their place when you choose one and are easier to tap on a phone.
 
+#### 0.8.6-rc.15
+
+- **Pick one repository, the plan finds the others.** A Factory item starts in the repository you choose. A first look names the others that have to change, each with its reason, and each gets its own branch and folder. An agent, or you with **⋯ → Add a repository…**, can add one later, also while the item is paused. Every repository gets its own pull request with its own preview, and nothing is opened without your click. **Customize… → Behavior** turns this off.
+- **The plan can change while the work goes on.** When an agent finds something missing, it asks for a task, a check or a repository, and the lead decides. Finished work stays. Whatever would push, publish, deploy or stop tests from counting still waits for you.
+- **Facts before the plan.** Before anybody plans, Otto looks up what the plan depends on in the files, Git history, logs, production settings, databases and tickets, as far as you have access. Every fact carries its proof. What stays unknown is named as an open risk.
+- **No time limits on work.** Queries, tools, checks and agents run as long as they need, in Factory, Threads, MCP and scheduled agents. The depth of an item now only says how long it should take; a run pauses only at a time or token budget you set. An item from an earlier version that has no budget of its own has no limit any more.
+- **Something that hangs does not hold up the run.** When a command or agent shows no sign of life, the lead or you decide: keep waiting, look closer, try again or go on without it. A check that is given up reads **Not verified**, never passed. In an ordinary thread, a tool that prints nothing for 45 minutes is named once, with **Stop** beside it.
+- **Runs cost less.** Agents that read the same code share one reading (Claude), a fix goes on in the conversation it began in, and Otto keeps the provider's cache only as long as it is needed. In our tests a task with review and fix cost about 38% less with Claude and a scan of a larger project about 57% less, at list prices and with the same planted defects found. With Codex the same scan used about a fifth fewer new tokens. Who reviews work never starts from the conversation that made it. Expect a scan to list more small findings than before.
+- **Faster runs.** A task is reviewed as soon as it is done, findings are checked while other scanners still work, and only the rejected parts of a plan are written again.
+- **Fewer questions in a hands-off run.** With **Let AI answer questions** on, Otto decides a permission request itself when the command only reads or stays in the task's own folder. Everything else still waits for you.
+- **Your own account for a role.** Each role of an item can run on one of your named agent accounts. An account that is gone is refused; a run never changes to another login by itself.
+- **What you type in Threads stays.** Text typed while the page is still loading is no longer lost, and the folder does not change under it.
+- **Fixes.** The cost of a copied conversation is counted once. A stopped agent's database query also ends on the server. A long usage limit pauses a run with its work so far.
+
 #### 0.8.6-rc.14
 
 - **Code scans follow your data further.** IDE → Security follows a value through more functions, files and web frameworks, mainly in Go and JavaScript/TypeScript, and also in Java, C#, Python and C/C++. New checks find raw error text sent to visitors, stored secrets encrypted without a tamper check, certificate checks that are off by default, archives whose links can write outside their folder, and login cookies without their safety flags.

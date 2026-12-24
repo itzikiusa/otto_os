@@ -138,6 +138,10 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
             "/thread-flows/{run_id}/questions/{qid}/answer",
             post(answer),
         )
+        .route(
+            "/thread-flows/{run_id}/waits/{wait_id}/answer",
+            post(answer_wait),
+        )
         .route("/thread-flows/{run_id}/tasks/{tid}", patch(update_task))
         .route("/thread-flows/{run_id}/checks", post(add_check))
         .route("/thread-flows/{run_id}/checks/{cid}", patch(update_check))
@@ -248,6 +252,34 @@ pub(crate) async fn run_access(
     Ok(wid)
 }
 
+/// Whether `user` may open the threads of `run`: the person it works for, a
+/// workspace admin or root, as for the threads themselves.
+pub async fn opens_threads(roles: &dyn RoleChecker, user: &User, run: &ThreadFlowRun) -> bool {
+    user.is_root
+        || run.created_by == user.id
+        || (roles.check(user, &run.workspace_id, WorkspaceRole::Admin))
+            .await
+            .is_ok()
+}
+
+/// `run` as `user` may read it: what an agent asked permission for or waits
+/// for is in its thread, so it is for whoever may open that.
+async fn shown(ctx: &dyn FlowsCtx, user: &User, run: &mut ThreadFlowRun) {
+    let asks = !run.permissions.is_empty() || !run.waits.is_empty();
+    if asks && !opens_threads(&**ctx.roles(), user, run).await {
+        run.hide_permissions();
+    }
+}
+
+async fn shown_snapshot(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    mut snap: FlowRunSnapshot,
+) -> Json<FlowRunSnapshot> {
+    shown(ctx, user, &mut snap.run).await;
+    Json(snap)
+}
+
 async fn scoped_run_access(
     ctx: &dyn FlowsCtx,
     user: &User,
@@ -332,6 +364,7 @@ async fn create_preset(
     write_preset(&*ctx, &user, auth.as_deref(), req.workspace_id.as_ref()).await?;
     let service = ctx.flows();
     service.initialize().await?;
+    crate::plan::check_accounts(service, &user.id, &mut req.config.clone()).await?;
     let _write = service.preset_writes.lock().await;
     Ok((
         StatusCode::CREATED,
@@ -370,6 +403,8 @@ async fn update_preset(
         }
         row
     };
+    let mut config = presets::apply_override(&preset.config, req.config.clone())?;
+    crate::plan::check_accounts(service, &user.id, &mut config).await?;
     Ok(Json(
         presets::update(&service.store, preset, &user.id, req).await?,
     ))
@@ -409,7 +444,11 @@ async fn list_runs(
 ) -> ApiResult<Json<Value>> {
     workspace(&*ctx, &user, auth.as_deref(), &wid, WorkspaceRole::Viewer).await?;
     ctx.flows().initialize().await?;
-    Ok(Json(json!({"runs":ctx.flows().store.runs(&wid, q).await?})))
+    let mut runs = ctx.flows().store.runs(&wid, q).await?;
+    for run in &mut runs {
+        shown(&*ctx, &user, run).await;
+    }
+    Ok(Json(json!({"runs": runs})))
 }
 
 async fn start(
@@ -590,7 +629,8 @@ async fn snapshot(
         scope.workspace_id.as_ref(),
     )
     .await?;
-    Ok(Json(ctx.flows().snapshot(&run).await?))
+    let snap = ctx.flows().snapshot(&run).await?;
+    Ok(shown_snapshot(&*ctx, &user, snap).await)
 }
 
 /// A signed-in person's own credential. Steering a run and settling what it
@@ -625,7 +665,8 @@ async fn direct(
     )
     .await?;
     person_only(auth.as_deref(), "redirect a flow")?;
-    Ok(Json(ctx.flows().direct(&run, &user.id, req).await?))
+    let snap = ctx.flows().direct(&run, &user.id, req).await?;
+    Ok(shown_snapshot(&*ctx, &user, snap).await)
 }
 
 async fn control(
@@ -650,7 +691,8 @@ async fn control(
         let stored = ctx.flows().store.run(&run).await?;
         resume_scope(ctx.flows(), &stored).await?;
     }
-    Ok(Json(ctx.flows().control(&run, req).await?))
+    let snap = ctx.flows().control(&run, req).await?;
+    Ok(shown_snapshot(&*ctx, &user, snap).await)
 }
 
 async fn answer(
@@ -672,6 +714,38 @@ async fn answer(
     .await?;
     person_only(auth.as_deref(), "answer a flow's question")?;
     Ok(Json(ctx.flows().answer(&run, &q, &user.id, req).await?))
+}
+
+/// What to do about something that runs long. As with a permission request
+/// it is its thread's business: the run's owner or a workspace admin.
+async fn answer_wait(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, wait)): Path<(Id, Id)>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<AnswerFlowWaitReq>,
+) -> ApiResult<Json<FlowRunSnapshot>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    person_only(auth.as_deref(), "decide what a flow waits for")?;
+    let stored = ctx.flows().store.run(&run).await?;
+    if !opens_threads(&**ctx.roles(), &user, &stored).await {
+        return Err(Error::Forbidden(
+            "only the person the run works for or a workspace admin can decide this".into(),
+        )
+        .into());
+    }
+    ctx.flows().decide_wait(&run, &wait, &user.id, req).await?;
+    let snap = ctx.flows().snapshot(&run).await?;
+    Ok(shown_snapshot(&*ctx, &user, snap).await)
 }
 
 async fn update_task(

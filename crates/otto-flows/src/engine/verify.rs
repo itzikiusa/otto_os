@@ -12,6 +12,7 @@ use serde_json::json;
 use super::agents::{Call, wait_for_human};
 use super::check_runner::{Job, Pass, Ran, asked_again_key, check_cwd, ran_tree_key};
 use super::moonshot;
+use super::old_errors::{OLD_ERRORS, compare};
 use super::review::{command_folder, command_matches_any_evidence_in, fix_title};
 use super::tasks::{MAX_TASK_FIXES, REVERT_CHECK};
 use super::{GateCheck, Stage, TaskDraft, at};
@@ -41,6 +42,9 @@ pub(super) struct Scope {
     /// The checks' commands must fail on `stamp` (the task's change reverted);
     /// recorded as evidence only.
     revert: bool,
+    /// A task's own verification: its base tree, and the files it owns. A
+    /// failure with only errors the base has, in other files, waits for Verify.
+    base: Option<(String, Vec<String>)>,
 }
 
 /// What one verification established for one check.
@@ -57,6 +61,8 @@ struct Verdict {
     otto: Option<OttoRun>,
     /// It failed the same way on the run's starting tree (Otto's baseline run).
     preexisting: bool,
+    /// Every error was on the task's base, in files that are not the task's.
+    not_the_tasks: bool,
 }
 
 /// What Otto's own run of a check's command adds to its evidence.
@@ -65,6 +71,8 @@ struct OttoRun {
     lock_wait_secs: f64,
     timed_out: bool,
     blocked: Option<String>,
+    /// Why it was given up, and who decided that.
+    given_up: Option<(String, Id)>,
 }
 
 impl Stage<'_> {
@@ -94,7 +102,7 @@ impl Stage<'_> {
             .await?;
         loop {
             let snap = self.service.store.snapshot(&self.run.id).await?;
-            if !self.live(&snap) {
+            if !self.live(&snap) || super::plan_change::open(&snap.run) {
                 return Ok(None);
             }
             let pending: Vec<_> = snap
@@ -377,6 +385,7 @@ impl Stage<'_> {
                     api: None,
                     otto: None,
                     preexisting: false,
+                    not_the_tasks: false,
                 };
                 verdicts.push((c.clone(), verdict, Vec::new(), None));
                 false
@@ -387,7 +396,7 @@ impl Stage<'_> {
         // verifier agent.
         let baseline = scope.round > 0 && !scope.revert && !untouched;
         let tree = stamp.as_deref();
-        let otto = self.otto_checks(&mut pending, &mut verdicts, &folder, tree, baseline);
+        let otto = self.otto_checks(&mut pending, &mut verdicts, &folder, tree, baseline, scope);
         if !Box::pin(otto).await? {
             return Ok(false);
         }
@@ -562,12 +571,22 @@ impl Stage<'_> {
                     let blocked = verdict.otto.as_ref().and_then(|o| o.blocked.clone());
                     if verdict.passed
                         && verdict.otto.is_some()
-                        && let (Some(stamp), Some(_)) = (stamp.as_deref(), self.repo.one())
+                        && let Some(stamp) = stamp.as_deref().filter(|_| self.tracks_runs())
                     {
                         checkpoint(out, &self.key(&ran_tree_key(&c.id)), stamp);
                     }
+                    let given_up = verdict.otto.as_ref().and_then(|o| o.given_up.clone());
                     c.status = if verdict.passed {
                         CheckStatus::Passed
+                    } else if let Some((why, by)) = given_up {
+                        // Neither passed nor a fixer's problem.
+                        c.decision = Some(CheckDecision {
+                            decision: CheckDecisionKind::Skip,
+                            note: format!("{NOT_VERIFIED}{why}"),
+                            by,
+                            at: now,
+                        });
+                        CheckStatus::Skipped
                     } else if let Some(needs) = blocked {
                         // Not a fixer's problem: the person decides.
                         c.triage = Some(CheckTriage {
@@ -577,6 +596,9 @@ impl Stage<'_> {
                             risk: String::new(),
                         });
                         CheckStatus::NeedsDecision
+                    } else if verdict.not_the_tasks {
+                        // Verify looks at it again, with the whole change.
+                        CheckStatus::Pending
                     } else if preexisting {
                         c.preexisting = true;
                         if c.task_ids.is_empty() {
@@ -622,6 +644,7 @@ impl Stage<'_> {
         folder: &Path,
         stamp: Option<&str>,
         baseline: bool,
+        scope: &Scope,
     ) -> Result<bool> {
         let command =
             |c: &ThreadFlowCheck| c.command.as_deref().unwrap_or_default().trim().to_string();
@@ -653,7 +676,10 @@ impl Stage<'_> {
             Pass::Stopped => return Ok(false),
             Pass::Ran(ran) => ran,
         };
+        use std::fmt::Write as _;
         let mut base: BTreeMap<String, Option<Ran>> = BTreeMap::new();
+        let on_base = (self.service.worktrees.join(&self.run.id))
+            .join(format!("base-{}", folder_of(&scope.tag)));
         let mut decided = HashSet::new();
         for c in pending.iter().filter(|c| runnable(c)) {
             let Some(r) = ran.get(&command(c)) else {
@@ -667,7 +693,9 @@ impl Stage<'_> {
                 continue;
             }
             let mut verdict = otto_verdict(r);
-            if baseline && !r.passed && r.blocked.is_none() && !r.timed_out {
+            if r.given_up.is_some() {
+                // It says nothing, so there is nothing to compare.
+            } else if baseline && !r.passed && r.blocked.is_none() && !r.timed_out {
                 let before = match base.get(&r.command) {
                     Some(before) => before,
                     None => {
@@ -679,9 +707,54 @@ impl Stage<'_> {
                 // same failure, in the command's own words, was there before.
                 verdict.preexisting = before.as_ref().is_some_and(|b| r.fails_like(b))
                     && (c.task_ids.is_empty() || !r.output_tail.trim().is_empty());
+                let errors = match &before {
+                    // Only this one asks which are new.
+                    Some(b) if c.source == OLD_ERRORS => match self.compared(r, b).await? {
+                        Ok(errors) => errors,
+                        Err(()) => return Ok(false),
+                    },
+                    Some(b) => compare(r, b),
+                    None => None,
+                };
+                if let Some(errors) = errors {
+                    let _ = write!(
+                        verdict.summary,
+                        " Against the starting tree: {}.",
+                        errors.counts()
+                    );
+                    // This check asks for no new errors, not for none.
+                    verdict.passed = c.source == OLD_ERRORS && errors.new.is_empty();
+                }
+            } else if let Some((base, owned)) = &scope.base
+                && !r.passed
+                && r.blocked.is_none()
+                && !r.timed_out
+                && r.lines.as_ref().is_some_and(|l| !l.is_empty())
+            {
+                let before = Box::pin(self.on_tree(base, &on_base, &r.command, heavy(c))).await?;
+                let mut errors = before.as_ref().and_then(|b| compare(r, b));
+                if let (Some(b), Some(true)) =
+                    (&before, errors.as_ref().map(|e| e.elsewhere(owned)))
+                {
+                    errors = match self.compared(r, b).await? {
+                        Ok(errors) => errors,
+                        Err(()) => return Ok(false),
+                    };
+                }
+                if let Some(errors) = errors {
+                    let _ = write!(
+                        verdict.summary,
+                        " Against the task's base: {}.",
+                        errors.counts()
+                    );
+                    verdict.not_the_tasks = errors.new.is_empty() && errors.elsewhere(owned);
+                }
             }
             decided.insert(c.id.clone());
             verdicts.push((c.clone(), verdict, Vec::new(), None));
+        }
+        if on_base.exists() {
+            self.remove_workspace(&on_base).await;
         }
         pending.retain(|c| !decided.contains(&c.id));
         Ok(true)
@@ -771,6 +844,16 @@ impl Stage<'_> {
                             round: 0,
                             stamp,
                             revert: false,
+                            base: match base {
+                                // As the run's folder and as the repository names them.
+                                Some(base) => Some((
+                                    self.stamp_with(rel, base.to_string()).await?,
+                                    (task.owned_files.iter().cloned())
+                                        .chain(self.repo_paths(rel, &task.owned_files))
+                                        .collect(),
+                                )),
+                                None => None,
+                            },
                         };
                         let snap = self.service.store.snapshot(&self.run.id).await?;
                         if !Box::pin(self.verify_round(&scope, sent.clone(), &snap)).await? {
@@ -878,6 +961,7 @@ impl Stage<'_> {
             round: 0,
             stamp: Some(base.to_string()),
             revert: true,
+            base: None,
         };
         Box::pin(self.verify_round(&scope, flagged, &snap)).await
     }
@@ -1299,6 +1383,7 @@ impl Scope {
             round,
             stamp: None,
             revert: false,
+            base: None,
         }
     }
 }
@@ -1316,6 +1401,7 @@ fn otto_verdict(r: &Ran) -> Verdict {
         format!("run by Otto in {:.0} s{again}", r.duration_secs)
     };
     let summary = match (r.exit_code, &r.blocked) {
+        _ if let Some(why) = &r.given_up => format!("{NOT_VERIFIED}{why} ({took})."),
         _ if r.passed => format!("The command passed ({took})."),
         (Some(code), Some(needs)) => format!(
             "Blocked: needs {needs}. The command exited {code} in Otto's sandboxed run ({took})."
@@ -1323,6 +1409,10 @@ fn otto_verdict(r: &Ran) -> Verdict {
         _ if r.timed_out => format!("The command timed out and Otto stopped it ({took})."),
         (Some(code), None) => format!("The command failed with exit {code} ({took})."),
         (None, _) => format!("The command failed ({took})."),
+    };
+    let summary = match &r.ran_as {
+        Some(other) => format!("{summary} Ran in its place: `{}`.", clip(other, 500)),
+        None => summary,
     };
     Verdict {
         passed: r.passed,
@@ -1338,8 +1428,10 @@ fn otto_verdict(r: &Ran) -> Verdict {
             lock_wait_secs: r.lock_wait_secs,
             timed_out: r.timed_out,
             blocked: r.blocked.clone(),
+            given_up: (r.given_up.clone()).zip(r.given_up_by.clone()),
         }),
         preexisting: false,
+        not_the_tasks: false,
     }
 }
 
@@ -1500,6 +1592,7 @@ fn judge(
         api: None,
         otto: None,
         preexisting: false,
+        not_the_tasks: false,
     };
     // A command decides these kinds; a reply without their row only lacks a note.
     let commanded = matches!(
@@ -1544,6 +1637,7 @@ fn judge(
                 api: None,
                 otto: None,
                 preexisting: false,
+                not_the_tasks: false,
             };
             if ran.exit_code.is_none() && ran.output_tail.is_none() {
                 verdict.passed = false;
@@ -1658,6 +1752,7 @@ fn judge_api(run: Option<ApiCheckRun>) -> Verdict {
         api: run,
         otto: None,
         preexisting: false,
+        not_the_tasks: false,
     }
 }
 

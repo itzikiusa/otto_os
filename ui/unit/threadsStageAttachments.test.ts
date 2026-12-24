@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
-import { clearTransientComposerDrafts, getTransientComposerDraft, getTransientComposerMode, saveTransientComposerDraft } from '../src/lib/stores/runtimeDraftCursor.ts';
+import { clearTransientComposerDrafts, getTransientComposerDraft, getTransientComposerMode, moveTransientComposerDraft, saveTransientComposerDraft } from '../src/lib/stores/runtimeDraftCursor.ts';
 
 function stage() {
   clearTransientComposerDrafts();
@@ -20,8 +20,8 @@ function stage() {
     ['hydrateDraft', 'run', 'newAttachments', 'setDraft', 'handoff'], {
       assembleComposerMessage: (text: string, context: unknown[]) => [text, ...context.map((c) => JSON.stringify(c))].join('\n'),
       files, StageAttachments, stageCaps: { images: true }, runtime: true, councilOn: false,
-      hydratedKey: 'a', hydratedOf: null, draftKey: 'a', prompt: 'review this', stageExtrasByKey: new Map(),
-      untrack: (f: () => unknown) => f(), saveTransientComposerDraft, getTransientComposerDraft, getTransientComposerMode,
+      hydratedKey: 'a', hydratedChoice: undefined, hydratedText: '', draftKey: 'a', prompt: 'review this', stageExtrasByKey: new Map(),
+      untrack: (f: () => unknown) => f(), saveTransientComposerDraft, getTransientComposerDraft, getTransientComposerMode, moveTransientComposerDraft,
       busy: false, blocked: null, terminalReview: false, provider: 'claude', providerReadiness: () => ({ available: true }), ownError: '',
       councilReady: false, selectedModel: null, accountId: '', takesEffort: false,
       interactionMode: 'full', planSupported: false, accessMode: null, onlaunch: async () => true,
@@ -156,4 +156,33 @@ test('Send to Factory waits for an attachment that is still being read, like Sen
   assert.equal(entry().disabled, false);
   assert.equal(state.handoff().request, 'review this');
   assert.deepEqual([...state.handoff().attachments].map((a: { name: string }) => a.name), ['shot.png']);
+});
+
+test('what was typed goes along when the page settles on another folder, and nothing else moves it', () => {
+  const { state } = stage();
+  state.hydratedText = '';
+  // The first folder, with the choice it stands for; then the page learns more.
+  state.hydratedChoice = 'ws:';
+  state.hydrateDraft('b', 'ws:');
+  assert.equal(state.prompt, 'review this');
+  assert.equal(getTransientComposerDraft('a'), '', 'moved, not copied');
+  // A draft that waited there is not lost either.
+  saveTransientComposerDraft('c', 'an older draft');
+  state.hydrateDraft('c', 'ws:');
+  assert.equal(state.prompt, 'an older draft\n\nreview this');
+  // Text nobody touched here stays with its folder.
+  state.hydratedText = state.prompt;
+  state.hydrateDraft('d', 'ws:');
+  assert.equal(state.prompt, '');
+  assert.equal(getTransientComposerDraft('c'), 'an older draft\n\nreview this');
+  // The person picks a folder: its own draft. A start under way keeps its key.
+  state.prompt = 'for d';
+  state.hydrateDraft('e', 'ws:/e');
+  assert.equal(state.prompt, '');
+  assert.equal(getTransientComposerDraft('d'), 'for d');
+  state.prompt = 'being sent';
+  state.busy = true;
+  state.hydrateDraft('f', 'ws:/e');
+  assert.equal(state.prompt, '');
+  assert.equal(getTransientComposerDraft('e'), 'being sent');
 });

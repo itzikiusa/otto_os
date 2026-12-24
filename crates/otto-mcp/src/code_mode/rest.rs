@@ -339,7 +339,7 @@ impl RestCatalog {
             .bearer_auth(token)
             .header(AGENT_ORIGIN_HEADER, "1")
             .query(&input.query)
-            .timeout(std::time::Duration::from_secs(30));
+            .timeout(crate::outward::call_timeout(short, args));
         if let Some(body) = input.body {
             req = req.json(&body)
         }

@@ -195,7 +195,7 @@ pub(super) fn mask_secrets(mut body: RuntimeEventBody, secrets: &[String]) -> Ru
     body
 }
 
-fn mask_str(s: &mut String, secrets: &[String]) {
+pub(super) fn mask_str(s: &mut String, secrets: &[String]) {
     for secret in secrets {
         if !secret.is_empty() && s.contains(secret.as_str()) {
             *s = s.replace(secret.as_str(), "••••••");
@@ -203,7 +203,7 @@ fn mask_str(s: &mut String, secrets: &[String]) {
     }
 }
 
-fn mask_opt(s: &mut Option<String>, secrets: &[String]) {
+pub(super) fn mask_opt(s: &mut Option<String>, secrets: &[String]) {
     if let Some(v) = s.as_mut() {
         mask_str(v, secrets);
     }

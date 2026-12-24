@@ -163,6 +163,23 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
         }
     };
 
+    // An account that is not the person's is refused before anything is stored.
+    let foreign = json!({"implementer": {"provider": "claude", "account_id": "not-mine"}});
+    let refused = post(
+        format!("{base}/workspaces/{}/factory/items", ws.id),
+        json!({"request":"Add CSV export","repo_id":repo.id,"config":{"roles":foreign}}),
+    )
+    .await;
+    assert_eq!(refused.status(), 400);
+    let saved = http
+        .put(format!("{base}/workspaces/{}/factory/settings", ws.id))
+        .bearer_auth(&bearer)
+        .json(&json!({"roles": foreign}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 400);
+
     // Create: 201 with the first key of the workspace.
     let created = post(
         format!("{base}/workspaces/{}/factory/items", ws.id),

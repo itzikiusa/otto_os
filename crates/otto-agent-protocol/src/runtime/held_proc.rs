@@ -16,8 +16,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     apply_step, apply_step_opts, cancel_pending, descendants, dispatch_child_stdout,
     evict_if_dead_after_flush, finish_turn, flush_held, idle_settle_deadline, interrupt_turn,
-    record_claude_stdout_line, retire, set_session_status, settle_background, stall_deadline,
-    Inner, Live, PersistOp, Proc, ProcTransport, RequestIds, State,
+    record_claude_stdout_line, retire, set_session_status, settle_background, silence, Inner, Live,
+    PersistOp, Proc, ProcTransport, RequestIds, State,
 };
 use crate::driver::{LaunchContext, StructuredDriver};
 use crate::holder::{
@@ -352,10 +352,11 @@ async fn pump_held_inner(
         tokio::pin!(changed);
         changed.as_mut().enable();
         let due = {
-            let st = live.lock();
+            let mut st = live.lock();
             if st.proc.as_ref().map(|p| p.epoch) != Some(epoch) {
                 return;
             }
+            silence::look(inner, live, &mut st);
             let sideband_iv = st
                 .proc
                 .as_ref()
@@ -375,7 +376,7 @@ async fn pump_held_inner(
             }
             let held = st.held_deadline(window);
             let settle = idle_settle_deadline(&st, &inner.config);
-            let stall = stall_deadline(&st, &inner.config);
+            let stall = silence::due(&st, &inner.config);
             let cp_due = checkpoint_flush_deadline(&st);
             held.into_iter()
                 .chain(settle)
@@ -423,6 +424,7 @@ async fn pump_held_inner(
                     }
                     continue;
                 }
+                silence::tell(inner, live, &mut st, Instant::now());
                 if super::mark_stalled(&mut st, &inner.config, Instant::now()) {
                     tracing::warn!(session = %st.session.id, "runtime turn stalled; stopping it");
                     drop(st);

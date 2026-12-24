@@ -190,6 +190,12 @@ export function earlierSteps(
   return n >= 2 ? n : 0;
 }
 
+/** The daemon's notice about a tool that runs without output (`runtime/silence.rs`):
+ *  open while the tool runs, with Stop next to it. */
+export function silentTool(i: TurnItem): boolean {
+  return i.type === 'system_notice' && i.id.includes(':quiet:') && isLive(i);
+}
+
 /** The context key of a timeline's open/closed choices (RuntimeTimelineRows
  *  sets a SvelteMap<id, open>): a row or group the person toggled keeps it
  *  for as long as the thread is on screen, even when it remounts (folding

@@ -140,6 +140,39 @@ fn service(pool: &DbPool) -> DbViewerService {
     )
 }
 
+/// A service with a connection to the MySQL of `mysql_e2e` on `port`.
+pub(crate) async fn mysql_service(port: u16) -> (DbViewerService, Id, Id) {
+    struct Password;
+    impl SecretStore for Password {
+        fn put(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn get(&self, _: &str) -> Result<Option<String>> {
+            Ok(Some("ottopw".into()))
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+    let pool = mem_pool().await;
+    let user = seed_user(&pool).await;
+    let ws = seed_ws(&pool).await;
+    let conn = seed_conn(&pool, Some(ws), &user, ConnectionKind::Mysql).await;
+    let params = serde_json::json!({"host": "127.0.0.1", "port": port, "user": "otto"});
+    sqlx::query("UPDATE connections SET params_json = ?, secret_ref = 's' WHERE id = ?")
+        .bind(params.to_string())
+        .bind(&conn)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let service = DbViewerService::new(
+        ConnectionsRepo::new(pool.clone()),
+        Arc::new(Password),
+        DbExplorerRepo::new(pool),
+    );
+    (service, conn, user)
+}
+
 fn req(stmt: &str) -> QueryRequest {
     QueryRequest {
         statement: stmt.into(),

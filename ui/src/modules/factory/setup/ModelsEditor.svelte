@@ -9,18 +9,21 @@
   interface Props {
     config: FlowPresetConfig;
     base: FlowPresetConfig;
+    /** A flow everyone uses names no person's account. */
+    shared?: boolean;
     disabled?: boolean;
     onchange: (path: string, value: unknown) => void;
   }
-  let { config, base, disabled = false, onchange }: Props = $props();
+  let { config, base, shared = false, disabled = false, onchange }: Props = $props();
   const MAX = 16;
-  const EMPTY: FlowRoleAssignment = { provider: null, model: null, effort: null };
+  const EMPTY: FlowRoleAssignment = { provider: null, model: null, effort: null, account_id: null };
   const several = $derived(config.steps.filter((s) => s.enabled && s.multi_model));
 
   const fallback = (role: FlowRole): string => {
-    // The verifier runs on the skeptic's pick when it has none of its own.
-    const s = config.roles.skeptic;
-    return role === 'verifier' && (s?.provider || s?.model) ? `same as Skeptic, ${roleLabel(s)}` : roleLabel(null);
+    // These run on another role's pick when they have none of their own.
+    if (role === 'collector') return 'a lighter model of the Lead’s agent';
+    const s = role === 'verifier' ? config.roles.skeptic : role === 'scanner' ? config.roles.planner : null;
+    return s?.provider || s?.model ? `same as ${role === 'verifier' ? 'Skeptic' : 'Lead'}, ${roleLabel(s)}` : roleLabel(null);
   };
   function forAll(): void {
     const first = config.roles.planner ?? EMPTY;
@@ -41,7 +44,7 @@
         {/if}
       </div>
       <div class="me-pick">
-        <ModelPick label={r.label} value={v} fallback={fallback(r.role)} {disabled} testid="flow-role-{r.role}" onchange={(x) => onchange(`roles.${r.role}`, x)} />
+        <ModelPick label={r.label} value={v} fallback={fallback(r.role)} {shared} {disabled} testid="flow-role-{r.role}" onchange={(x) => onchange(`roles.${r.role}`, x)} />
         {#if r.role === 'planner' && v?.provider}<button type="button" class="btn small ghost" {disabled} onclick={forAll}>Use this for every role</button>{/if}
       </div>
     </div>
@@ -56,7 +59,7 @@
   </p>
   {#each config.extra_planners as p, i (i)}
     <div class="me-planner">
-      <ModelPick label="Extra planner {i + 1}" value={p} fallback={roleLabel(null)} {disabled} testid="extra-planner-{i}" onchange={(x) => onchange('extra_planners', config.extra_planners.map((y, j) => (j === i ? x : y)))} />
+      <ModelPick label="Extra planner {i + 1}" value={p} fallback={roleLabel(null)} {shared} {disabled} testid="extra-planner-{i}" onchange={(x) => onchange('extra_planners', config.extra_planners.map((y, j) => (j === i ? x : y)))} />
       <button type="button" class="icon-btn" {disabled} aria-label="Remove extra planner {i + 1}" title="Remove" onclick={() => onchange('extra_planners', config.extra_planners.filter((_, j) => j !== i))}><Icon name="trash" size={14} /></button>
     </div>
   {/each}

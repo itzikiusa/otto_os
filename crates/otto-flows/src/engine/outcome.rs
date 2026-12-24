@@ -1,22 +1,19 @@
 //! A stopped run's result, written from the store with no agent: what was
 //! asked, what was finished, the checklist, the findings, what was not done,
 //! where the work is, and why the run stopped with the next action. On a
-//! failure the summarizer may rewrite it within [`AGENT_REWRITE`]; the
-//! deterministic text stands otherwise.
+//! failure the summarizer rewrites it afterwards; the deterministic text
+//! stands until then.
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::sync::Arc;
 
 use chrono::Utc;
-use otto_core::{Error, Result, cancel_signal::CancelSignal};
+use otto_core::{Error, Id, Result, cancel_signal::CancelSignal};
 use tokio::sync::mpsc;
 
 use crate::executor::FlowTurn;
 use crate::service::FlowsService;
 use crate::token_opt::clip;
 use crate::types::*;
-
-/// The summarizer's whole budget for rewriting a failed run's result.
-pub(crate) const AGENT_REWRITE: Duration = Duration::from_secs(180);
 
 /// How a stop is settled: parked (resumable, every turn and worktree kept)
 /// or failed.
@@ -320,6 +317,12 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
     {
         let _ = writeln!(md, "- ✗ {}", c.title);
     }
+    for c in &snap.checks {
+        let why = c.decision.as_ref().map(|d| d.note.as_str());
+        if let Some(why) = why.filter(|w| w.starts_with(NOT_VERIFIED)) {
+            let _ = writeln!(md, "- {}: {why}", c.title);
+        }
+    }
     if o.findings_open + o.findings_fixed + o.findings_accepted > 0 {
         let _ = writeln!(
             md,
@@ -338,6 +341,24 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
         let _ = writeln!(md, "\n### Heavy-lock waits");
         for w in &o.lock_waits {
             let _ = writeln!(md, "- {}: {} s", w.label, w.secs);
+        }
+    }
+    md
+}
+
+/// The branches no list of the run shows: cut for a change of the plan the
+/// cancel came before. They are the person's to delete.
+fn left_behind(repos: &[super::Repo]) -> String {
+    let mut md = String::new();
+    for repo in repos {
+        if let (Some(branch), Some(checkout)) = (&repo.branch, &repo.checkout) {
+            if md.is_empty() {
+                md = "\n### Left behind\n".into();
+            }
+            let _ = writeln!(
+                md,
+                "- Branch `{branch}` in `{checkout}`: made for a change of the plan that was not applied. No work is on it; delete it if you do not want it."
+            );
         }
     }
     md
@@ -380,11 +401,12 @@ fn branch_lines(branch: Option<&str>, branches: &[FlowBranch]) -> Vec<String> {
 
 /// The paths the run's integrations wrote, from its checkpoints.
 async fn files_changed(service: &FlowsService, id: &str) -> Vec<String> {
-    let mut rels = vec![String::new()];
+    let (mut rels, mut named) = (vec![String::new()], false);
     if let Ok(Some(repo)) = service.store.checkpoint(id, "repo").await
         && let Ok(repo) = serde_json::from_value::<super::RepoCheckpoint>(repo)
     {
         rels = repo.repos.keys().cloned().collect();
+        named = repo.picked.is_some();
     }
     let mut files = Vec::new();
     for rel in rels {
@@ -395,7 +417,10 @@ async fn files_changed(service: &FlowsService, id: &str) -> Vec<String> {
             && let Ok(map) =
                 serde_json::from_value::<std::collections::BTreeMap<String, String>>(value)
         {
-            files.extend(map.into_keys());
+            files.extend(map.into_keys().map(|file| match named {
+                true => format!("{rel}/{file}"),
+                false => file,
+            }));
         }
     }
     files.sort();
@@ -431,15 +456,11 @@ pub(crate) async fn record(service: &FlowsService, id: &str, stop: Option<Stop>)
         },
     });
     let files = files_changed(service, id).await;
-    let (mut outcome, mut md) = build(&snap, files, &stop);
-    // The engine's tests script every turn; the rewrite is a real summarizer's.
-    if snap.run.status == RunStatus::Failed
-        && !cfg!(test)
-        && let Some(text) = agent_rewrite(service, &snap, &md).await
-    {
-        md = format!("{text}\n\n---\n\n{md}");
-        outcome.written_by = "agent".into();
+    let (outcome, mut md) = build(&snap, files, &stop);
+    if snap.run.status == RunStatus::Cancelled {
+        md += &left_behind(&super::plan_change::left_behind(service, id).await?);
     }
+    md += &super::gaps::told(service, &snap.run.id).await?;
     let prior = snap.run.outcome.clone();
     service
         .store
@@ -461,8 +482,41 @@ pub(crate) async fn record(service: &FlowsService, id: &str, stop: Option<Stop>)
         .await
 }
 
+/// Put the summarizer's words before the recorded result of failed run `id`,
+/// unless the run went on or was summarized meanwhile.
+pub(crate) async fn rewrite(service: Arc<FlowsService>, id: Id) {
+    let done = async {
+        let snap = service.store.snapshot(&id).await?;
+        let Some(md) = snap.run.summary_markdown.clone() else {
+            return Ok(());
+        };
+        let ours = (snap.run.outcome.as_ref()).is_some_and(|o| o.written_by == "deterministic");
+        if snap.run.status != RunStatus::Failed || !ours {
+            return Ok(());
+        }
+        let Some(text) = agent_rewrite(&service, &snap, &md).await else {
+            return Ok(());
+        };
+        let change = service.store.change(&id, |s, _| {
+            let same = s.run.status == RunStatus::Failed
+                && s.run.summary_markdown.as_ref() == Some(&md)
+                && s.run.outcome == snap.run.outcome;
+            if let Some(outcome) = s.run.outcome.as_mut().filter(|_| same) {
+                outcome.written_by = "agent".into();
+                s.run.summary_markdown = Some(format!("{text}\n\n---\n\n{md}"));
+            }
+            Ok(())
+        });
+        change.await
+    };
+    let done: Result<()> = done.await;
+    if let Err(error) = done {
+        tracing::warn!(run_id = %id, %error, "rewriting a failed Thread Flow's result");
+    }
+}
+
 /// One short summarizer turn on a failed run's result; `None` when it does
-/// not answer usably within [`AGENT_REWRITE`].
+/// not answer usably.
 async fn agent_rewrite(service: &FlowsService, snap: &FlowRunSnapshot, md: &str) -> Option<String> {
     let prompt = format!(
         "Otto Thread Flow | {} | Result\nThis run failed. Rewrite the record below as a short report for the person: what was asked, what got done, what did not, why it stopped and the next action. Keep every number and path; invent nothing. Do not run commands or edit files. Return one JSON object {{\"summary\": \"<the report, in Markdown>\"}}.\n\n{md}",
@@ -475,24 +529,23 @@ async fn agent_rewrite(service: &FlowsService, snap: &FlowRunSnapshot, md: &str)
         assignment: snap.run.config.roles.summarizer.clone(),
         cwd: snap.run.cwd.clone().into(),
         thread: None,
+        copy_of: None,
+        context_limit: super::reuse::context_limit(AgentRole::Summarizer),
         task_id: None,
         lens: None,
         prompt,
+        shared_len: 0,
         read_only: true,
         detached: false,
         collect_commands: false,
+        otto_tools: false,
+        collects: false,
+        git_dirs: Vec::new(),
     };
     let (tx, _rx) = mpsc::unbounded_channel();
     let cancel = CancelSignal::new();
-    let run = service.executor.execute(turn, tx, cancel.clone());
-    let output = match tokio::time::timeout(AGENT_REWRITE, run).await {
-        Ok(Ok(output)) if output.error.is_none() => output,
-        Ok(_) => return None,
-        Err(_) => {
-            cancel.cancel();
-            return None;
-        }
-    };
+    let run = service.executor.execute(turn, tx, cancel);
+    let output = run.await.ok().filter(|o| o.error.is_none())?;
     super::parse_report(&output.reply)
         .ok()
         .map(|r| r.summary)
@@ -511,6 +564,7 @@ mod where_tests {
             base_sha: "abc".into(),
             checkout: checkout.into(),
             worktree_path: None,
+            reason: None,
         }
     }
 

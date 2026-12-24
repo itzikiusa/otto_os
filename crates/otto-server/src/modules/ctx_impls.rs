@@ -752,6 +752,12 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
             },
         );
     }
+    fn bounded_reads<'a>(
+        &'a self,
+        auth: Option<&'a otto_core::auth::AuthContext>,
+    ) -> BoxFuture<'a, otto_core::Result<bool>> {
+        Box::pin(otto_assistant::policy::bounded_reads(&self.pool, auth))
+    }
     fn on_mcp_activity<'a>(
         &'a self,
         auth: Option<&'a otto_core::auth::AuthContext>,

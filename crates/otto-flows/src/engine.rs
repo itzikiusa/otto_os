@@ -12,24 +12,41 @@ use crate::token_opt::{blobs, build_context_digest, clip, git_root, is_owned, tr
 use crate::types::*;
 
 mod agents;
+mod blueprint;
 mod check_runner;
 mod depth;
 mod directions;
 mod discovery;
+mod facts;
+mod gaps;
 mod governor;
 mod moonshot;
+mod old_errors;
 pub(crate) mod outcome;
 mod pentest;
+mod permission;
+mod plan_change;
+mod plan_words;
 mod record;
+pub(crate) mod repos;
+mod reuse;
 pub(crate) mod review;
 mod scheduling;
+mod signs;
 pub(crate) mod tasks;
 mod verify;
+mod waits;
+
+pub use waits::Ended;
+pub(crate) use waits::{Pace, end as end_wait};
 
 pub use check_runner::CheckHost;
 pub(crate) use check_runner::asked_again_key;
 
+pub(crate) use facts::FACTS_STEP;
+pub(crate) use plan_change::{left_behind, stands_again};
 pub(crate) use record::RECORD_STEP;
+pub(crate) use repos::READING;
 pub(crate) use verify::{evidence_type, recount};
 
 fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
@@ -84,6 +101,37 @@ pub(crate) struct Report {
     pub(crate) speedup_target: Option<Value>,
     /// A Security Review agent that will not do its part: `{reason}`.
     pub(crate) declined: Option<Value>,
+    /// The repositories that have to change besides the picked one.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) repos: Vec<repos::RepoDraft>,
+    /// A worker's request to change the plan (`plan_change::wanted`), and the
+    /// short form that asks for repositories only.
+    pub(crate) plan_change: Option<Value>,
+    pub(crate) needs_repos: Option<Value>,
+    /// A task review: the changes its fix needs in files that are not the
+    /// task's, as `{file, change}`.
+    pub(crate) outside: Option<Value>,
+    /// The lead's answer to such requests.
+    pub(crate) change: Option<plan_change::Decision>,
+    /// The Collect facts step: the lead's questions, then a collector's answers.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) collect: Vec<facts::Ask>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) answers: Vec<facts::Answered>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) conflicts: Vec<Value>,
+    /// A blueprint: what it depends on without knowing it.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) unknowns: Vec<gaps::Unknown>,
+    /// Its correction: `tasks` and `checklist` are the whole new lists.
+    pub(crate) replace_all: Option<bool>,
+    /// The confirmed findings it leaves alone, and those of them whose
+    /// reason the plan reviewer refuses; none = it did not judge them.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) left_out: Vec<gaps::LeftOut>,
+    pub(crate) refused: Option<Vec<gaps::Refused>>,
+    /// The errors a comparison says are new; none = it was not judged.
+    pub(crate) new: Option<Vec<old_errors::NewError>>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -106,6 +154,17 @@ pub(crate) struct PlannedTask {
     /// The repository's folder, when the flow folder holds several.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) repo: String,
+    /// The confirmed findings it fixes, by id.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) findings: Vec<String>,
+    /// A repair turn: the index of the task this one changes, or removes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) replaces: Option<Value>,
+    #[serde(
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub(crate) drop: bool,
 }
 
 /// A blueprint's word on one preset check: the tasks it concerns, or why it
@@ -149,7 +208,12 @@ pub(crate) struct CheckDraft {
     /// Why no tool can decide a `judgment` check.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) why_judgment: String,
-    /// The coverage turn: 0-based task indexes, and the existing check this one replaces.
+    /// How long the command should take, when the plan knows it, and from what.
+    pub(crate) expected_minutes: Option<Value>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) expected_why: String,
+    /// The coverage turn: 0-based task indexes, and the existing check this
+    /// one replaces (a repair turn: changes).
     #[serde(deserialize_with = "crate::types::lenient_strings")]
     pub(crate) tasks: Vec<String>,
     pub(crate) replaces: Option<Value>,
@@ -260,6 +324,9 @@ pub(crate) struct Verification {
         deserialize_with = "null_as_default"
     )]
     pub(crate) note: String,
+    /// The earlier finding with the same root cause.
+    #[serde(default)]
+    pub(crate) duplicate_of: Option<Id>,
     /// A Security Review's triage verdict.
     #[serde(default, deserialize_with = "crate::security::lenient_verdict")]
     pub(crate) verdict: Option<crate::security::Verdict>,
@@ -298,6 +365,9 @@ pub(crate) struct Repo {
     pub(crate) base_branch: Option<String>,
     #[serde(default)]
     pub(crate) base_sha: Option<String>,
+    /// Why the plan works here too (never for the repository the person picked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
 }
 
 impl Repo {
@@ -336,6 +406,10 @@ impl Repo {
 #[serde(from = "RepoWire", into = "RepoWire")]
 pub(crate) struct RepoCheckpoint {
     pub(crate) repos: BTreeMap<String, Repo>,
+    /// A run whose plan may add repositories (`planner_picks_repos`): the
+    /// folder of the one the person picked. Even alone it has a folder of its
+    /// own, so that nothing the run recorded moves when another joins it.
+    pub(crate) picked: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -343,6 +417,8 @@ pub(crate) struct RepoCheckpoint {
 enum RepoWire {
     Many {
         repos: BTreeMap<String, Repo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picked: Option<String>,
     },
     One {
         root: Option<String>,
@@ -356,8 +432,12 @@ enum RepoWire {
 
 impl From<RepoWire> for RepoCheckpoint {
     fn from(wire: RepoWire) -> Self {
+        let mut home = None;
         let repos = match wire {
-            RepoWire::Many { repos } => repos,
+            RepoWire::Many { repos, picked } => {
+                home = picked;
+                repos
+            }
             RepoWire::One {
                 root,
                 baseline,
@@ -374,12 +454,16 @@ impl From<RepoWire> for RepoCheckpoint {
                         branch: None,
                         base_branch: None,
                         base_sha: None,
+                        reason: None,
                     };
                     (String::new(), repo)
                 })
                 .collect(),
         };
-        Self { repos }
+        Self {
+            repos,
+            picked: home,
+        }
     }
 }
 
@@ -389,6 +473,7 @@ impl From<RepoCheckpoint> for RepoWire {
         if checkpoint.multi() || checkpoint.own_branch() {
             return Self::Many {
                 repos: checkpoint.repos,
+                picked: checkpoint.picked,
             };
         }
         let one = checkpoint.repos.into_values().next();
@@ -492,9 +577,9 @@ impl RepoCheckpoint {
         })
     }
 
-    /// The run's branch per repository, for the run row.
+    /// The run's branch per repository, for the run row: the picked one first.
     pub(crate) fn branches(&self) -> Vec<FlowBranch> {
-        (self.repos.iter())
+        let mut branches: Vec<FlowBranch> = (self.repos.iter())
             .filter_map(|(rel, r)| {
                 Some(FlowBranch {
                     repo: rel.clone(),
@@ -506,9 +591,14 @@ impl RepoCheckpoint {
                         .join(".git")
                         .exists()
                         .then(|| r.root.clone()),
+                    reason: r.reason.clone(),
                 })
             })
-            .collect()
+            .collect();
+        if let Some(picked) = &self.picked {
+            branches.sort_by_key(|b| &b.repo != picked);
+        }
+        branches
     }
 }
 
@@ -592,21 +682,44 @@ pub(crate) async fn drive(
     if !service.admit(id, cancel).await? {
         return Ok(());
     }
-    let repo = prepare(service, &initial.run, cancel).await?;
     let governor = governor::Governor::new(service, id, cancel);
-    let steps = drive_steps(service, id, cancel, &initial, &repo);
-    let result = tokio::select! {
+    // The plan may first choose repositories, a turn the budgets hold for too.
+    let steps = async {
+        match Box::pin(prepare(service, &initial, cancel)).await? {
+            Some(repo) => drive_steps(service, id, cancel, &initial, &repo).await,
+            None => Ok(()),
+        }
+    };
+    tokio::select! {
         result = steps => result,
         () = governor.watch() => Ok(()),
-    };
-    match result {
-        // A turn the governor ended with a stand-in report: drive again.
-        Err(error) if governor.redrive() => {
-            tracing::info!(run_id = %id, %error, "re-driving a Thread Flow after a turn budget cut");
-            Ok(())
-        }
-        result => result,
     }
+}
+
+/// Make step `index` the run's current one. `false` when the run stopped or
+/// the step was skipped meanwhile.
+async fn enter(
+    service: &FlowsService,
+    id: &str,
+    index: usize,
+    cancel: &CancelSignal,
+) -> Result<bool> {
+    service
+        .store
+        .change(id, |s, _| {
+            if s.run.status != RunStatus::Running || cancel.is_cancelled() {
+                return Ok(false);
+            }
+            let step = &mut s.steps[index];
+            if step.status == StepStatus::Skipped {
+                return Ok(false);
+            }
+            step.status = StepStatus::Running;
+            step.started_at.get_or_insert_with(Utc::now);
+            s.run.current_step_id = Some(step.id.clone());
+            Ok(true)
+        })
+        .await
 }
 
 async fn drive_steps(
@@ -615,6 +728,22 @@ async fn drive_steps(
     cancel: &CancelSignal,
     initial: &FlowRunSnapshot,
     repo: &RepoCheckpoint,
+) -> Result<()> {
+    let mut recorder = record::Recorder::default();
+    let steps = steps_in_order(service, id, cancel, initial, repo, &mut recorder);
+    let result = Box::pin(steps).await;
+    // Nothing goes on recording for a run that stopped here.
+    recorder.stop().await;
+    result
+}
+
+async fn steps_in_order(
+    service: &Arc<FlowsService>,
+    id: &str,
+    cancel: &CancelSignal,
+    initial: &FlowRunSnapshot,
+    repo: &RepoCheckpoint,
+    recorder: &mut record::Recorder,
 ) -> Result<()> {
     let repo = repo.clone();
     // An own-branch run's agents work, and its checks run, in the flow
@@ -638,23 +767,7 @@ async fn drive_steps(
         if !service.admit(id, cancel).await? {
             return Ok(());
         }
-        let running = service
-            .store
-            .change(id, |s, _| {
-                if s.run.status != RunStatus::Running || cancel.is_cancelled() {
-                    return Ok(false);
-                }
-                let step = &mut s.steps[index];
-                if step.status == StepStatus::Skipped {
-                    return Ok(false);
-                }
-                step.status = StepStatus::Running;
-                step.started_at.get_or_insert_with(Utc::now);
-                s.run.current_step_id = Some(step.id.clone());
-                Ok(true)
-            })
-            .await?;
-        if !running {
+        if !enter(service, id, index, cancel).await? {
             let latest = service.store.run(id).await?;
             if latest.status == RunStatus::Running && !cancel.is_cancelled() {
                 continue;
@@ -670,6 +783,11 @@ async fn drive_steps(
             cancel,
             deciding: otto_core::keyed_lock::KeyedLocks::new(),
         };
+        Box::pin(recorder.start_beside(&stage)).await?;
+        if stage.spec.key == RECORD_STEP {
+            // What it recorded beside the scan is this step's result.
+            recorder.finished().await;
+        }
         // Also resolves questions imported from a failed turn, including
         // stages that have no new agent call on resume.
         let pending = snap
@@ -685,7 +803,7 @@ async fn drive_steps(
         if !pending.is_empty() && !stage.answer_delegated(pending).await? {
             return Ok(());
         }
-        if !stage.rethink().await? {
+        if !Box::pin(stage.plan_changes()).await? {
             return Ok(());
         }
         if stage.spec.kind == StepKind::TaskList {
@@ -697,17 +815,12 @@ async fn drive_steps(
             Some((plan, _)) if plan == index => Some(depth::ONE_STEP.to_string()),
             _ => stage.run().await?,
         };
-        let Some(mut summary) = ran else {
+        let Some(summary) = ran else {
             return Ok(());
         };
-        match stage.spec.kind {
-            StepKind::Implement if stage.add_followups().await? > 0 => {
-                let Some(more) = stage.run().await? else {
-                    return Ok(());
-                };
-                summary = format!("{summary}\nFollow-ups: {more}");
-            }
-            _ => {}
+        // A question the recorder asked meanwhile holds the run, not its end.
+        if recorder.busy() && stage.when_runnable().await?.is_none() {
+            return Ok(());
         }
         let note = format!(
             "✓ {} done.\n{}",
@@ -718,6 +831,16 @@ async fn drive_steps(
             .store
             .change(id, |s, _| {
                 if stage.live(s) && s.run.status == RunStatus::Running {
+                    // The last step ends the run: what was asked for meanwhile
+                    // is decided first.
+                    let settled = |st: &ThreadFlowStep| {
+                        matches!(st.status, StepStatus::Completed | StepStatus::Skipped)
+                    };
+                    let last =
+                        (s.steps.iter().enumerate()).all(|(i, st)| i == index || settled(st));
+                    if last && plan_change::open(&s.run) {
+                        return Ok(false);
+                    }
                     let step = &mut s.steps[index];
                     step.status = StepStatus::Completed;
                     step.output_summary = Some(summary);
@@ -745,16 +868,22 @@ async fn drive_steps(
                 snap.run.current_step_id = None;
                 snap.run.finished_at = Some(Utc::now());
             }
+            if snap.run.status == RunStatus::Completed {
+                plan_change::too_late(&mut snap.run);
+            }
             Ok(())
         })
         .await
 }
 
+/// The run's repositories, each with its worktree there. `None` when the run
+/// stopped while its plan chose them.
 async fn prepare(
-    service: &FlowsService,
-    run: &ThreadFlowRun,
+    service: &Arc<FlowsService>,
+    initial: &FlowRunSnapshot,
     cancel: &CancelSignal,
-) -> Result<RepoCheckpoint> {
+) -> Result<Option<RepoCheckpoint>> {
+    let run = &initial.run;
     let cwd = tokio::fs::canonicalize(&run.cwd)
         .await
         .map_err(|e| Error::Conflict(format!("flow checkout is unavailable: {e}")))?;
@@ -773,7 +902,7 @@ async fn prepare(
                     .await
                     .map_err(|e| Error::Internal(format!("the flow's folder: {e}")))?;
             }
-            return Ok(saved);
+            return Ok(Some(saved));
         }
         let root = git_root(&cwd).await?;
         if saved.one().map(|r| &r.root) != root.as_ref() {
@@ -786,9 +915,20 @@ async fn prepare(
                 repo.check_branch().await?;
             }
         }
-        return Ok(saved);
+        return Ok(Some(saved));
     }
     let root = git_root(&cwd).await?;
+    if let Some(root) = root.as_ref().filter(|root| cwd == Path::new(root))
+        && repos::picks(&run.config)
+    {
+        let Some(change) = repos::choose(service, initial, root, cancel).await? else {
+            return Ok(None);
+        };
+        let mut roots = vec![(repos::folder_name(root, std::iter::empty()), root.clone())];
+        roots.extend((change.repos.iter()).map(|r| (r.name.clone(), r.path.clone())));
+        let cut = own_branches(service, run, &cwd, roots, Some(change), cancel);
+        return Box::pin(cut).await.map(Some);
+    }
     // Outside a repository, the repositories side by side under the folder.
     let roots: Vec<(String, String)> = match root {
         Some(root) => vec![(String::new(), root)],
@@ -804,7 +944,9 @@ async fn prepare(
     // A run that writes works on its own branch; a read-only one reads the
     // checkout as it is, uncommitted edits included.
     if !run.config.read_only && !roots.is_empty() {
-        return Box::pin(own_branches(service, run, &cwd, roots, cancel)).await;
+        return Box::pin(own_branches(service, run, &cwd, roots, None, cancel))
+            .await
+            .map(Some);
     }
     let mut repo = RepoCheckpoint::default();
     for (rel, root) in roots {
@@ -823,6 +965,7 @@ async fn prepare(
             branch: None,
             base_branch: None,
             base_sha: None,
+            reason: None,
         };
         repo.repos.insert(rel, state);
     }
@@ -837,7 +980,7 @@ async fn prepare(
             Ok(())
         })
         .await?;
-    Ok(repo)
+    Ok(Some(repo))
 }
 
 /// The shared context digest of the flow folder `cwd` (when the run asks).
@@ -863,53 +1006,58 @@ async fn digest(run: &ThreadFlowRun, cwd: &str, repo: &RepoCheckpoint) -> Result
 /// and check it out in the run's own worktree. Fails here, before any agent
 /// works, when a branch or worktree cannot be made. The person's checkout
 /// is only read (its HEAD and whether it has uncommitted changes).
+///
+/// `chosen`: the plan's choice of repositories, whose first root is the one
+/// the person picked. One of the others that cannot be checked out is left
+/// out with a note.
 async fn own_branches(
     service: &FlowsService,
     run: &ThreadFlowRun,
     cwd: &Path,
     roots: Vec<(String, String)>,
+    mut chosen: Option<FlowPlanChange>,
     cancel: &CancelSignal,
 ) -> Result<RepoCheckpoint> {
     let work = service.worktrees.join(&run.id).join(INTEGRATION_DIR);
-    let name = (run.branch.clone()).unwrap_or_else(|| crate::branch::default_name(&run.id));
-    let mut repo = RepoCheckpoint::default();
+    let mut repo = RepoCheckpoint {
+        picked: (chosen.as_ref()).and_then(|_| roots.first().map(|(rel, _)| rel.clone())),
+        ..RepoCheckpoint::default()
+    };
     let mut dirty = Vec::new();
     for (rel, root) in roots {
-        let checkout = Path::new(&root);
-        let path = at(&work, &rel);
-        // What an attempt that failed half-way left: never the person's.
-        if path.exists() {
-            let _ = crate::token_opt::remove_worktree(checkout, &path).await;
-            let _ = tokio::fs::remove_dir_all(&path).await;
-            crate::branch::prune_own(checkout, &service.worktrees).await;
+        let first = repo.repos.is_empty() && (rel.is_empty() || chosen.is_some());
+        let mut base =
+            (run.base_sha.clone().filter(|_| first)).map(|sha| (sha, run.base_branch.clone()));
+        if !first && let Some(change) = &mut chosen {
+            let (start, note) = repos::start_of(&rel, &root, repo.base()).await;
+            base = start;
+            change.notes.extend(note);
         }
-        let (base_sha, base_branch) = match (&run.base_sha, repo.repos.is_empty() && rel.is_empty())
-        {
-            (Some(sha), true) => (sha.clone(), run.base_branch.clone()),
-            _ => crate::branch::resolve_base(checkout, None).await?,
+        let (mut state, changes) = match cut(service, run, &rel, &root, base).await {
+            Ok(cut) => cut,
+            Err(error) if !first && let Some(change) = &mut chosen => {
+                tracing::warn!(run_id = %run.id, %root, %error, "adding a repository");
+                change.repos.retain(|r| r.name != rel);
+                change.notes.push(format!(
+                    "Left out: {root} could not be checked out ({}).",
+                    clip(&error.public_message(), 300)
+                ));
+                continue;
+            }
+            Err(error) => return Err(error),
         };
-        let changes = crate::branch::dirty_count(checkout).await.unwrap_or(0);
         if changes > 0 {
             dirty.push(match rel.as_str() {
                 "" => format!("{changes} uncommitted change(s)"),
                 rel => format!("{changes} uncommitted change(s) in {rel}"),
             });
         }
-        let branch = crate::branch::create(checkout, &path, &name, &base_sha).await?;
-        let (head, baseline) = tokio::try_join!(crate::token_opt::head_tree(&path), tree(&path),)?;
-        let state = Repo {
-            root: path.to_string_lossy().into_owned(),
-            baseline,
-            clean_head: Some(head),
-            head_ref: None,
-            checkout: Some(root),
-            branch: Some(branch),
-            base_branch,
-            base_sha: Some(base_sha),
-        };
+        state.reason = (chosen.iter().flat_map(|c| &c.repos))
+            .find(|r| r.name == rel)
+            .map(|r| r.reason.clone());
         repo.repos.insert(rel, state);
     }
-    if repo.multi() {
+    if repo.multi() && repo.picked.is_none() {
         let rels: Vec<&str> = repo.repos.keys().map(String::as_str).collect();
         crate::token_opt::copy_loose(cwd, &work, &rels).await?;
     }
@@ -943,6 +1091,15 @@ async fn own_branches(
             snap.run.worktree_path = Some(folder.to_string_lossy().into_owned());
             snap.run.branches = branches;
             snap.run.branch_notice = notice.clone();
+            if let (Some(home), Some(change)) = (&repo.picked, &chosen) {
+                // Written for the repository; they run beside the others now.
+                for check in &mut snap.checks {
+                    if let Some(command) = &mut check.command {
+                        *command = repos::in_repo(home, command);
+                    }
+                }
+                snap.run.plan_changes.push(change.clone());
+            }
             checkpoint(out, "repo", &repo);
             Ok(())
         })
@@ -957,9 +1114,58 @@ async fn own_branches(
         if let Some(notice) = notice {
             note = format!("{note}\n{notice}");
         }
+        if let Some(change) = &chosen {
+            for r in &change.repos {
+                note = format!("{note}\n+ {} ({}): {}", r.name, r.path, r.reason);
+            }
+            for left in &change.notes {
+                note = format!("{note}\n{left}");
+            }
+        }
         service.notify_root(run, &note).await;
     }
     Ok(repo)
+}
+
+/// Cut the run's branch in the repository at `root` from `base` (its commit
+/// and branch; the checked-out HEAD without one) and check it out as `rel` in
+/// the run's folder. Also returns how many uncommitted changes the person's
+/// checkout has.
+async fn cut(
+    service: &FlowsService,
+    run: &ThreadFlowRun,
+    rel: &str,
+    root: &str,
+    base: Option<(String, Option<String>)>,
+) -> Result<(Repo, usize)> {
+    let name = (run.branch.clone()).unwrap_or_else(|| crate::branch::default_name(&run.id));
+    let checkout = Path::new(root);
+    let path = at(&service.worktrees.join(&run.id).join(INTEGRATION_DIR), rel);
+    // What an attempt that failed half-way left: never the person's.
+    if path.exists() {
+        let _ = crate::token_opt::remove_worktree(checkout, &path).await;
+        let _ = tokio::fs::remove_dir_all(&path).await;
+        crate::branch::prune_own(checkout, &service.worktrees).await;
+    }
+    let (base_sha, base_branch) = match base {
+        Some(base) => base,
+        None => crate::branch::resolve_base(checkout, None).await?,
+    };
+    let changes = crate::branch::dirty_count(checkout).await.unwrap_or(0);
+    let branch = crate::branch::create(checkout, &path, &name, &base_sha).await?;
+    let (head, baseline) = tokio::try_join!(crate::token_opt::head_tree(&path), tree(&path),)?;
+    let state = Repo {
+        root: path.to_string_lossy().into_owned(),
+        baseline,
+        clean_head: Some(head),
+        head_ref: None,
+        checkout: Some(root.to_string()),
+        branch: Some(branch),
+        base_branch,
+        base_sha: Some(base_sha),
+        reason: None,
+    };
+    Ok((state, changes))
 }
 
 struct Stage<'a> {
@@ -979,7 +1185,8 @@ impl Stage<'_> {
                 snap.run.status,
                 RunStatus::Running | RunStatus::WaitingInput
             )
-            && snap.run.current_step_id.as_ref() == Some(&self.step.id)
+            && (snap.run.current_step_id.as_ref() == Some(&self.step.id)
+                || (self.spec.key == RECORD_STEP && record::beside(snap)))
             && snap.steps.iter().any(|s| {
                 s.id == self.step.id
                     && matches!(s.status, StepStatus::Running | StepStatus::WaitingInput)
@@ -1014,6 +1221,7 @@ impl Stage<'_> {
     async fn run(&self) -> Result<Option<String>> {
         use StepKind::*;
         match self.spec.kind {
+            Scan if self.spec.key == FACTS_STEP => Box::pin(self.collect_facts()).await,
             Scan if self.spec.key == RECORD_STEP => Box::pin(self.record()).await,
             Scan if self.spec.key == "perf_scan"
                 && (self.run.config.finding_target > 0 || self.run.config.discovery_passes > 1) =>
@@ -1033,7 +1241,7 @@ impl Stage<'_> {
             Summary => self.one(AgentRole::Summarizer, "summary",
                 "Summarize the implemented changes, validations, risks, and pending items.").await,
             FullReview => {
-                let round = if let Some(prior) = self.prior("full-review-round").await? {
+                let round = if let Some(prior) = self.kept("full-review-round").await? {
                     serde_json::from_value(prior)?
                 } else {
                     let latest = self.service.store.run(&self.run.id).await?.current_iteration;
@@ -1113,6 +1321,11 @@ impl Stage<'_> {
         } else {
             "Produce a concrete plan or diagnosis based on evidence in the repository. Describe risks and verification."
         };
+        let prompt = match self.spec.key.as_str() {
+            "security_scan" => prompt.to_string(),
+            _ => format!("{prompt} {}", self.production_rule().await?),
+        };
+        let prompt = prompt.trim_end();
         // Non-security Scan steps (e.g. baseline performance measurement, bug
         // reproduction, coverage scan) need shell/tool access when the flow is
         // not read-only; read-only security scans stay confined without a shell.
@@ -1157,8 +1370,11 @@ impl Stage<'_> {
         // Refill a slot whenever any planner settles, even when the
         // first one is waiting for approval. Restore order on handoff.
         use futures_util::{StreamExt, stream};
-        let mut replies = stream::iter(planners.into_iter().enumerate().map(
-            |(n, assignment)| async move {
+        let alike = |who: &FlowRoleAssignment| planners.iter().filter(|a| *a == who).count();
+        let mut replies = stream::iter(planners.iter().cloned().enumerate().map(
+            |(n, assignment)| {
+                let readers = alike(&assignment);
+                async move {
                 let key = format!("planner-{n}");
                 let shell = needs_shell && (!performance || n == 0);
                 let isolated_cwd = if shell && let Some(stamp) = self.repo.baseline() {
@@ -1175,6 +1391,7 @@ impl Stage<'_> {
                 } else { prompt };
                 let mut call = agents::Call::new(role, &key, prompt)
                     .assignment(assignment)
+                    .one_of(readers)
                     .heavy(performance && shell);
                 // In a Git repo, require an isolated worktree before granting
                 // shell/write access so measurements never mutate the live tree.
@@ -1182,6 +1399,7 @@ impl Stage<'_> {
                     call = call.write().isolated(isolated_cwd.as_deref());
                 }
                 self.call(call).await.map(|reply| (n, reply))
+                }
             },
         ))
         .buffer_unordered(concurrency)
@@ -1298,6 +1516,8 @@ impl Stage<'_> {
         let items: Vec<(&str, &str)> = snap
             .steps
             .iter()
+            // The fact sheet goes to the roles that read it by itself.
+            .filter(|s| s.step_key != FACTS_STEP)
             .filter_map(|s| {
                 s.output_summary
                     .as_deref()
@@ -1440,6 +1660,9 @@ impl Stage<'_> {
                 crate::token_opt::prepare_worktree(Path::new(&repo.root), &at(path, &rel), &tree)
                     .await?;
             }
+        }
+        if self.repo.picked.is_some() {
+            return Ok(());
         }
         let rels: Vec<&str> = self.repo.repos.keys().map(String::as_str).collect();
         crate::token_opt::copy_loose(Path::new(&self.run.cwd), path, &rels).await
@@ -1589,19 +1812,27 @@ impl Stage<'_> {
         } else {
             ""
         };
+        let limits = match self.measures() && !self.run.config.read_only && !quick {
+            true => format!(
+                "Add a section \"{}\": partitions and replicas, data size and distribution, network and load, as far as they differ from production, and whether each number was measured with production settings or with the code defaults.",
+                facts::CANNOT_SHOW
+            ),
+            false => String::new(),
+        };
         let shape = if quick {
             "Write a final summary in Markdown of a small change: at most 120 words, nothing said twice. Sections: What changed (at most 4 bullets, each a file and what it now does); Tested (what ran and its result, in one or two lines); Open (only when a check failed or did not run, or a finding stands). The records below hold all you need to say it."
         } else {
             "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it."
         };
         let prompt = format!(
-            "{shape} {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist: {checks}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
+            "{shape} {perf} {limits}\nGoal: {}\nPrior phases:\n{previous}\nChecklist: {checks}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
             snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
             findings,
             json!(measured),
             clip(&json!(snap.run.review_scores).to_string(), 4000),
         ) + &bets
-            + &discovery;
+            + &discovery
+            + &plan_change::told(&snap.run);
         let mut final_call = agents::Call::new(AgentRole::Summarizer, "final", &prompt);
         if measure && (final_isolated.is_some() || self.repo.repos.is_empty()) {
             final_call = final_call
@@ -1630,6 +1861,17 @@ impl Stage<'_> {
         } else {
             summary
         };
+        let silent =
+            !summary.contains(facts::CANNOT_SHOW) && (!measured.is_empty() || !rows.is_empty());
+        let summary = match !limits.is_empty() && silent {
+            true => format!(
+                "{summary}\n\n## {}\n{}",
+                facts::CANNOT_SHOW,
+                facts::CANNOT_SHOW_NOTE
+            ),
+            false => summary,
+        };
+        let summary = summary + &gaps::told(self.service, &self.run.id).await?;
         // The pull request carries this tree: the run's work as it ended.
         let end = match self.run.config.read_only {
             false => self.stamp().await?,
@@ -1767,6 +2009,11 @@ impl Stage<'_> {
             .store
             .checkpoint(&self.run.id, &self.key(job))
             .await
+    }
+
+    /// [`Self::prior`], but nothing for one a plan change took back.
+    async fn kept(&self, job: &str) -> Result<Option<Value>> {
+        Ok(self.prior(job).await?.filter(|v| !v.is_null()))
     }
 
     fn question(&self, task_id: Option<&Id>, draft: QuestionDraft) -> ThreadFlowQuestion {
@@ -1924,6 +2171,15 @@ fn has_report_keys(v: &Value) -> bool {
             "stages",
             "triage",
             "declined",
+            "repos",
+            "plan_change",
+            "needs_repos",
+            "change",
+            "collect",
+            "answers",
+            "refused",
+            "left_out",
+            "new",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))

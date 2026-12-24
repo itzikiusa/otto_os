@@ -13,12 +13,16 @@
   import type { FactoryItemDetail } from '../../lib/api/types';
   import { isFinished } from './factoryModel';
   import { sendDirection } from './factoryActions';
+  import FlowWaits from './flows/FlowWaits.svelte';
+  import { longWaits } from './flows/flowWaits';
 
   let { item, canEdit }: { item: FactoryItemDetail; canEdit: boolean } = $props();
   const uid = $props.id();
   const live = $derived(item.agents.filter(agentIsLive));
   let opened = $state(false);
-  const expanded = $derived(live.length > 0 || opened);
+  /** A command Otto runs itself has no agent, and is work all the same. */
+  const running = $derived(longWaits(item.waits, Date.now()).length > 0);
+  const expanded = $derived(live.length > 0 || running || opened);
 
   let message = $state('');
   let rethink = $state(false);
@@ -50,7 +54,7 @@
   <aside class="agents-pane" aria-label="Agents and activity" data-testid="agents-pane">
     <header class="ap-head">
       <h2 class="ap-h">Agents now</h2>
-      {#if !live.length}
+      {#if !live.length && !running}
         <button type="button" class="icon-btn" aria-label="Hide activity" title="Hide activity" aria-expanded="true" onclick={() => (opened = false)}><Icon name="x" size={13} /></button>
       {/if}
     </header>
@@ -60,9 +64,10 @@
           <AgentNowRow agent={a} onopen={openInThreads} />
         {/each}
       </div>
-    {:else}
+    {:else if !running}
       <p class="ap-none">No agent is working on this item right now.</p>
     {/if}
+    {#if item.flow_run_id}<FlowWaits runId={item.flow_run_id} waits={item.waits} {canEdit} gated level={2} />{/if}
     {#if canEdit && !isFinished(item.state) && item.state !== 'queued'}
       <form class="ap-direct" onsubmit={send}>
         <label class="sr-only" for="{uid}-msg">Tell the lead</label>

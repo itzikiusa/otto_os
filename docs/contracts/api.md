@@ -370,7 +370,7 @@ Notes:
   `explain:true` is still blocked. The UI requires a typed confirmation before sending
   `confirm_write`. An agent credential's `confirm_write` never lifts the guard (S6-304), so
   for an agent caller (e.g. the approval-gated MCP writer `otto.query_db`, which posts here
-  with `mask:true`, `max_rows ≤ 200`, `timeout_ms:60000` and no `confirm_write`) the same
+  with `mask:true`, `max_rows ≤ 200`, `timeout_ms:0` = no time limit and no `confirm_write`) the same
   `409 write_blocked:` message names the setting instead of a confirmation: `… so an agent
   cannot write to it; a person can run the write in the Database Explorer, or turn off
   Read-only / set an environment other than Production in the connection's settings`. On an
@@ -1198,10 +1198,11 @@ and the old spawn's credentials are retired before the new spawn mints its
 own.
 
 **Stall watchdog.** A turn that emits nothing for **15 min** (`RuntimeConfig
-.stall_after`; 45 min while one of its tools is still running) is
-interrupted as stalled: `turn.terminal` `interrupted` with `reason:
-"stalled"` and a `system_notice`. Waiting on a person (a pending approval)
-or on background work never counts as a stall.
+.stall_after`) with no tool running is interrupted as stalled:
+`turn.terminal` `interrupted` with `reason: "stalled"` and a
+`system_notice`. Waiting on a person (a pending approval) or on background
+work never counts as a stall, and a running tool is never stopped: after
+45 min without output the thread says so once.
 
 **Fresh context in the same thread.** A person may send `fresh_context: true`
 on the prompt endpoint. This keeps the Otto session ID, owner, workspace, folder,
@@ -1660,7 +1661,7 @@ profile's `ws viewer`; queries that hit the live DB use `ws editor`.
 | POST /connections/{id}/db/query-plan | ws **viewer** | `{statement, node?}` | `DbQueryPlan` — a normalized query plan from the engine's native EXPLAIN (MySQL `EXPLAIN FORMAT=JSON`, Postgres `EXPLAIN (FORMAT JSON)`, ClickHouse `EXPLAIN json=1` w/ plain-text fallback, Mongo `explain` queryPlanner). The statement is **EXPLAIN-wrapped, never executed raw** — read-only by construction, hence `viewer`. Redis → 400 (no plan surface). |
 | POST /connections/{id}/db/cancel | ws editor | `{query_id}` | `DbCancelOutcome` `{status}` — what the Stop achieved: `cancelled` (engine-native cancel issued and the run ended), `aborted` (Otto dropped the run: a mongosh child is killed and no further statement is sent, but a statement already on the server may still complete), `not_running` (unknown / already finished), `not_stoppable` (no native cancel and nothing Otto can drop — it runs until it ends or times out) |
 | POST /connections/{id}/db/close | ws viewer | — | `{"closed": true}` — tear down all server-side state for the connection: cancels its in-flight queries (engine-native, best-effort), evicts and closes the driver's cached connection pool, and drops the cached SSH tunnel (killing the ssh child). Idempotent — closing an already-closed/never-opened connection succeeds. Answers once ownership is detached; the teardown (cancels, pool close, tunnel drop — each phase capped at 5 s) finishes in the background, and an open of the same connection meanwhile waits for it and then connects fresh. Fired by the UI when a connection tab is closed. |
-| POST /connections/{id}/db/mcp-query | ws viewer | `{statement, max_rows?, node?}` | Read-only DB query for agents over MCP: writes/DDL are refused server-side **before any driver call** (403, `mcp_read_only:` prefix) independent of the write-guard — statements are split with the engine's own lexer and, on MySQL/PostgreSQL, a `SELECT`/`WITH`/`EXPLAIN`/`DESCRIBE` must parse as a provable read (unparseable = refused). What passes then **executes in the engine's native read-only mode** (MySQL `START TRANSACTION READ ONLY`, PostgreSQL `BEGIN READ ONLY`, ClickHouse HTTP `readonly=2`); MongoDB and Redis run only allow-listed read operations. Rows hard-capped at 200; PII masking forced on. Always runs with `timeout_ms = min(req.timeout_ms ?? 15000, 15000)` (`MCP_QUERY_TIMEOUT_MS`, PC-8); the `otto_db_query` stdio bridge budget stays ≥ 20 s so the server-side timeout answers first. Response: QueryResult. |
+| POST /connections/{id}/db/mcp-query | ws viewer | `{statement, max_rows?, node?}` | Read-only DB query for agents over MCP: writes/DDL are refused server-side **before any driver call** (403, `mcp_read_only:` prefix) independent of the write-guard — statements are split with the engine's own lexer and, on MySQL/PostgreSQL, a `SELECT`/`WITH`/`EXPLAIN`/`DESCRIBE` must parse as a provable read (unparseable = refused). What passes then **executes in the engine's native read-only mode** (MySQL `START TRANSACTION READ ONLY`, PostgreSQL `BEGIN READ ONLY`, ClickHouse HTTP `readonly=2`); MongoDB and Redis run only allow-listed read operations. Rows hard-capped at 200; PII masking forced on. **No time limit** (`timeout_ms` only when the caller sends one; the server's own limits still hold): the request may stay open for hours. When the caller goes away, the statement is ended on the server and the activity event says `stopped`. A connection that is lost, or cannot be opened, is opened again and the read repeated up to 3 times, then `502` *could not connect*. The session of a Thread Flow fact collector is held to more (`403`): one statement that Otto can parse, and none that reads other people's queries, sessions or password hashes (`pg_stat_activity`, `pg_shadow`, `mysql.*`, `performance_schema`, ClickHouse `system.query_log` / `processes` / `users`, MongoDB `system.*`, Redis `ACL` / `CLIENT` / `SLOWLOG` / `CONFIG GET` with a pattern), takes locks or changes settings; any other read is allowed. An agent session whose own record cannot be read gets `403`. Response: QueryResult. |
 | GET /connections/{id}/db/mcp-activity | ws viewer | — | the latest state of the recent agent activities on this connection (last 64 daemon-wide, oldest first), each in the shape of its `db_mcp_activity` event and only for workspaces the caller views — how a page whose event socket was down learns how a query it saw start ended. In memory: empty after a daemon restart, when nothing is running either. |
 | POST /connections/{id}/db/query-status | ws editor | `{query_id}` | `QueryStatus` — re-attach probe for a run whose HTTP wait was lost (queries with a `query_id` execute detached from their request): `{status:"running", elapsed_ms}` while it executes (`elapsed_ms` = time since the run started, so a client that did not start it — an agent, another window, a reload — shows the real running time), `{status:"done", result?/error?}` while the parked outcome is retained (TTL 10m, capped), `{status:"unknown"}` otherwise. Scoped to the connection — never serves another connection's outcome. |
 | POST /connections/{id}/db/completion | ws viewer | `{prefix, suffix?, database?, node?}` | Context-aware completion items (`{items:[DbCompletionItem]}`). The daemon parses `prefix` (text before the cursor) + `suffix` (text after, to resolve a `FROM` that follows the cursor) to decide intent — tables after `FROM`/`JOIN`, columns after `WHERE`/`AND`/`alias.`, Mongo collections/methods/field-keys (incl. embedded `x.a`). Each item carries a `score` (→ CodeMirror `boost`) so **index columns/fields rank first**, then the rest of the schema. Items that can't match the identifier being typed at the end of `prefix` (an in-order, case-insensitive subsequence test — a superset of the editor's fuzzy match) are dropped, and at most **1,500** items are returned (best score first); when that cap clips the list the response carries `truncated: true` (omitted otherwise) and the editor must re-ask on the next keystroke instead of filtering the clipped list. Access-enforced connections get the same context-aware, ranked items, built from the caller's authorized schema graph (cached ~60 s per user + schema). Mongo field slots additionally load only the selected collection's authorized schema metadata and index names, cached separately by user + resolved credential/policy scope + schema + collection for ~60 s; the bulk graph remains a bounded top-level sample. Enforced snapshot and field caches each retain at most 128 entries, evicting expired entries and then the oldest entry when full. Native Mongo dotted keys are inserted quoted, while the Mongo SQL dialect retains bare dotted paths. Backed by a per-connection schema snapshot **cached until refresh** (see below; ~5-min TTL safety net). |
@@ -1750,6 +1751,8 @@ anything actually stopped. Without a native handle (mongosh scripts, Mongo write
 Redis) the detached run is aborted instead (`aborted`); after a native cancel the
 run gets a short grace period to end on its own (`cancelled`) before it is
 aborted. A mongosh script also honours the request's `timeout_ms`.
+An agent's credential cannot use a `query_id`: it is ignored, and the query ends
+on the server with the request that asked for it.
 
 **MySQL local-file commands.** `LOAD DATA LOCAL INFILE` and `LOAD XML LOCAL
 INFILE` use the existing root-only host-file permission, even on legacy
@@ -8907,8 +8910,9 @@ agent's or MCP credential, which could otherwise approve its own work).
 | POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. The gate is claimed before the effect runs: of two concurrent resolves one runs the effect and the other gets `409`; an effect that fails reopens the gate (unless a newer open gate of its key exists). Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
 | POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
 | GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], missing, patch?}`. For a run on its own branch `files` is everything on that branch, from the run's starting tree to its recorded end tree, or to the branch itself while the run has none (it works, failed or was stopped); the person's checkout is never read. For a run in the checkout it is what the run's integrations wrote. A renamed file is a deleted and an added one. `missing` (also in `FactoryItemDetail.changes`) says why there is no list, else `null`; asking for a `path` is then a `409`. `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
-| GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, a PR exists, the repository is not registered or not editable, the base is missing, `blocked_files` is non-empty (files that mix the person's own edits with the run's: commit or revert them, then preview again; always empty for an own-branch run, whose pull request is its branch), or nothing changed. |
-| POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard}`; a signed-in person's own credential only (`403` otherwise), whatever the item's autonomy. `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create), resolves the `open_pr` gate and logs it. Returns `FactoryItemDetail`. |
+| POST | `/factory/items/{id}/repositories` | `{repo_id?, path?, note?}`, one of `repo_id` and `path`. A signed-in person's own credential only (`403` otherwise), with the rules of [a create](#where-an-item-works). Adds a repository to the item's open run, working or paused; the lead gives it its tasks at the next safe point. `note` (at most 2000 bytes) says what to do there. `400` for a folder outside Git; `409` when the run is over, works directly in one folder, or has another checkout of that repository. Returns `FactoryItemDetail`. |
+| GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Optional `repo`: the repository's folder in the run (`pr_repos[].repo`), needed when the run changed several; without it `can_open` is then false and `reason` lists them. The files, base branch and `repository` are that repository's: the picked one goes to the item's `base_branch`, each other one to the branch the run started from there. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, that repository has its PR, the repository is not registered or not editable, the base is missing, `blocked_files` is non-empty (files that mix the person's own edits with the run's: commit or revert them, then preview again; always empty for an own-branch run, whose pull request is its branch), or nothing changed. |
+| POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard, repo?}` (`repo` as for the preview; one pull request per repository); a signed-in person's own credential only (`403` otherwise), whatever the item's autonomy. `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create) and logs it. The `open_pr` gate is resolved, and the item done, with the last repository that can get one. Returns `FactoryItemDetail`. |
 | DELETE | `/factory/items/{id}` | Only when `state` is `done`, `stopped` or `failed` (`409` otherwise). Archives the item: its `F-<n>` number is never reused, and the run, branch and PR are untouched. Returns `{deleted: true}` and sends `factory_item_updated` with `deleted: true`. |
 
 ### Where an item works
@@ -9013,11 +9017,11 @@ The configuration of a run is, later wins:
    when it has no such one). `deep` only raises: at least 4 agents, 4
    worktrees, 3 review-fix and 4 verify-fix rounds and 2 discovery passes. A
    flow's own lower or higher number stands; `standard` leaves them all. The
-   depth also is the run's engine depth: it fills the budgets that neither the
-   flow, the workspace nor the item names (whole run: `quick` 60 min and 5M
-   tokens, `standard` 3 h and 20M, `deep` 8 h and 60M; also the turn budgets
-   and the checks per task), and `quick` plans with one lead and no plan
-   reviewers. A budget somebody named is never raised or lowered;
+   depth also is the run's engine depth: it sets the checks per task where
+   nothing names them and says how long the run is expected to work
+   (`limits.expected_secs`: `quick` 1 h, `standard` 3 h, `deep` 8 h), and
+   `quick` plans with one lead and no plan reviewers. It sets no budget, and
+   one somebody named is never raised or lowered;
 4. the workspace's `max_parallel_agents`, which only lowers;
 5. `autonomy`;
 6. `provider` / `model` (the lead);
@@ -9145,12 +9149,15 @@ raised, and what its actions do:
 | `approve_plan` | autonomy `ask_every_gate` paused the run after planning | `approve` → continue; `change` → send the note as a direction, then continue; `stop` |
 | `finding` | a verified finding has no fixer and review has stopped working on it | `fix` (only while the run is open) → direct the lead; `accept` → stored `accepted`, listed under Known issues in the PR body; `dismiss` → stored `dismissed` (and refuted in an open run) |
 | `check_decision` | a check needs a decision | `fix` / `skip` / `not_relevant` → the check decision |
+| `permission` | a permission request of an agent waits for a person (`permissions[]` of the run, status `waiting`); `title` names who asks, `body` starts with the whole command (for a reader who may not open the run's threads it only says that, and the item's log names the decision without the command; `resolution` is null for them) | `allow` → once, this request only; `deny`; `deny_note` → deny and send the words to the agent; `stop`. `403` unless the caller is the person the run works for or a workspace admin, as in the thread. Only `stop` for one answered in Otto's approvals |
+| `wait` | something that runs long asks the person (`waits[]` of the run, `asks_person`); `body` starts with what runs, then what is known of it (hidden like a permission's) | `wait` → it runs on, asked again later; `look` → look closer, then ask again; `again` → stop it and try again; `again_how` (an agent's turn or tool) → stop it and send the words to the agent; `without` (only when the run can go on without it) → stop it, its result counts as not verified; `stop`. `403` as for `permission` |
 | `resume` | the run is paused (by a person, a daemon restart, or a rethink) | `resume`, `stop` |
 | `limit` | the run is paused at a provider rate or usage limit (`state` is `waiting`) | `resume`, `stop` |
 | `conflict` | the run failed because a merge did not go through | `retry`, `stop` |
-| `open_pr` | the run completed with nothing else open and no PR | `open_pr` → `400`: use the preview route, then confirm; `finish` → done without a PR. Only `finish`, with the reason in `body`, when no pull request can be opened |
+| `open_pr` | the run completed with nothing else open, and a repository it changed has no PR yet | `open_pr` → `400`: use the preview route, then confirm; `finish` → done without a PR, or without the ones still missing. Only `finish`, with the reason in `body`, when no pull request can be opened |
 
-A record gate (`question`, `approve_plan`, `finding`, `check_decision`) is
+A record gate (`question`, `approve_plan`, `finding`, `check_decision`,
+`permission`, `wait`) is
 never raised again after it is resolved. A condition gate is raised again
 whenever its condition returns. Open gates whose condition ended are
 marked `expired`. `gates` lists open gates first, newest first.
@@ -9160,7 +9167,14 @@ marked `expired`. `gates` lists open gates first, newest first.
 - `created_by` is the creator's user id.
 - `criteria` is always `[]` and `criterion_id` always null (Thread Flows has
   no acceptance criteria); `plan.risks` is `[]`.
-- `estimate` is null.
+- `estimate` is null. `expected_secs` is how long the run should work by its
+  depth (null when a time budget is set) and `spent[]` what its agents used, per
+  step and role; both are the run's `metrics`.
+- `waits[]` is the run's (`FlowWait`), and each decision on one is in `log`.
+- `pr_repos[]` has one entry per repository a finished run changed, the picked
+  one first: `{repo, name, can_open, reason, pr}`. It is empty before that.
+  `pull_request.can_open` is true while at least one can be opened; `pr` is the
+  first one opened.
 - `branch` is the run's own branch: an item's run asks for
   `factory/<key>` (e.g. `factory/F-12`; suffixed `-2`… when taken). Null
   means the changes are in the person's checkout (a read-only run, or one
@@ -9203,10 +9217,11 @@ gives every user implicit membership.
 | DELETE | `/thread-flows/presets/{id}` | For a built-in override, optional `workspace_id`. Returns `{deleted: true, reset_builtin: boolean}`. |
 | GET | `/workspaces/{wid}/thread-flows` | Optional `session_id`, `status` and `limit` (default 50, maximum 500). Returns `{runs: ThreadFlowRun[]}`, newest first. |
 | POST | `/workspaces/{wid}/thread-flows/start` | `StartThreadFlowReq` (`branch?`: the run's branch name, suffixed `-2`, `-3`… when taken, `400` when Git would refuse it; `base?`: a commit-ish the branch starts from, resolved at start, `400` when it is not a commit or the flow folder is not inside one repository; both ignored for read-only flows). `cwd` is held to the rule in [Where an item works](#where-an-item-works): the workspace folder, or for a signed-in person also a repository registered in the workspace (`403` otherwise). Returns `201` and `FlowRunSnapshot`. A run that writes works on its **own branch** (default `otto/flow-<last 8 of the run id>`) cut from `base` or the checkout's HEAD commit (a detached HEAD's commit; an empty root commit in a repository without commits), checked out in its own worktree under the daemon's data folder; tasks integrate into it and each integration is a commit on it, so the person's checkout is never written, switched or read again (switching branches, committing or pulling there does not affect the run). With several repositories each gets its own branch and worktree. A branch or worktree that cannot be made fails the run at once. `ThreadFlowRun` then carries `branch`, `base_branch` (null for a detached HEAD or explicit commit), `base_sha`, `worktree_path` (the flow folder in the run's worktree; null once removed), `branches[]` (`FlowBranch` `{repo, branch, base_branch, base_sha, checkout, worktree_path}` per repository) and `branch_notice` (e.g. the checkout had uncommitted changes, which are not on the branch). When the run is completed or cancelled its worktree's leftovers are committed as `wip: Otto flow leftovers` and the worktree is removed; the branch is never deleted. Resume re-attaches the worktree or checks the branch out again. A task whose files conflict with what is already on the branch pauses the run with the files named; Resume rebuilds that task from the branch. Rows from before own branches have these fields null/empty (they worked in the checkout and keep its branch guard). |
-| GET | `/thread-flows/{run_id}` | Returns `FlowRunSnapshot`. |
+| GET | `/thread-flows/{run_id}` | Returns `FlowRunSnapshot`. `run.permissions[]` (`FlowPermission`) holds each permission request of the run's agents: the whole `command` (known secrets masked), the CLI's `reason`, `status` (`deciding`, `waiting` for a person, `allowed` once, `denied`, `withdrawn`), `why`, `decided_by` (a user id, `ai` or `otto`), and `holds[]` (`{path, files, bytes, uncommitted}`): what it would delete or replace, counted before the decision. With `delegate_questions_to_ai` a fixed check in the daemon comes first, then a read-only turn of another role; without it every request is `waiting`. `command`, `reason`, `why` and `holds` are for whoever may open the run's threads: the person it works for, workspace admins and root. For any other reader they are empty here, in `GET /workspaces/{wid}/thread-flows` and in every route that returns the run; the request and its `status` stay. An agent's live line (`activity`) is not part of this: it names the command an agent runs or ran for every viewer. |
 | POST | `/thread-flows/{run_id}/control` | A signed-in person's own credential (`403` for an agent's or MCP one, the run's own lead and workers included). `{action, step_key?, reason?, adopt_reply?}`. Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/directions` | `{message, rethink?: boolean}`. A signed-in workspace editor with Agents Edit can redirect future turns. Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/questions/{qid}/answer` | A signed-in person's own credential, as for control. `{answer?: string, dismiss?: boolean}`. `answer` is required unless `dismiss: true`. Returns the question. |
+| POST | `/thread-flows/{run_id}/waits/{wait_id}/answer` | A signed-in person's own credential, and only the person the run works for or a workspace admin (`403` otherwise). `{word: "wait"\|"look"\|"again"\|"without", reason?, how?, look_again_minutes?}`: what to do about something that runs long (`run.waits[]`). `how`, with `again`, is another command for a check, or what the agent does instead; `look_again_minutes` (more than 0), with `wait`, is when to ask again. `400` for a text over 2000 bytes; `409` when it is over or decided already. Returns the `FlowRunSnapshot`. |
 | PATCH | `/thread-flows/{run_id}/tasks/{tid}` | `{status?, review_notes?, skill_checks?}`. Returns the task. |
 | POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`, or `agent` when an agent's credential added it; an agent that changes a check's kind, command or requests makes its source `agent` too. The daemon never runs the command of such a check itself). |
 | PATCH | `/thread-flows/{run_id}/checks/{cid}` | `UpdateFlowCheckReq`; `decision` and `status` need a signed-in person's own credential, as for control. Returns the check. |
@@ -9275,6 +9290,24 @@ gate commands are relative to it. The daemon rechecks the directory on resume. T
 choices are persisted with the run. On restart, stale queued or running runs
 become paused. Runs already awaiting answers retain their open questions.
 
+A role in `config.roles` (`FlowRoleAssignment`) is `{provider, model, effort,
+account_id?}`; `account_id` names one of the person's own accounts of that
+provider (`/auth/provider-accounts`), none = the default login. A preset, the
+Factory settings, an item and a start that name an account of somebody else, of
+another provider or a deleted one get `400`; a run never falls back to another
+login.
+
+**What agents start from.** The prompts of all agents of a role begin with the
+same bytes; a conversation that holds that part is not sent it again. A fix goes
+on in the conversation that wrote the code, a re-review in that reviewer's own,
+up to 150,000 tokens of context (60,000 when the provider's cache has run out);
+beyond that a fresh agent gets a short handover. On Claude, three or more
+readers of the same code start as copies of one read-only agent that read
+the shared files and judges nothing. A copy keeps its own access, folder and
+login. A reviewer or skeptic never starts from a conversation that wrote or
+found what it judges. A start that a provider refuses is made again, fresh, with
+the whole prompt.
+
 Git write tasks use independent worktrees, including when `max_worktrees`
 is 1. Integration requires the original Git branch and HEAD. Workers start
 from the caller's working tree as it was at dispatch, uncommitted edits
@@ -9299,15 +9332,17 @@ up to 10000), `verify_fix_rounds` (0..=20, default 3),
 `pause_after_planning` (default false), `checks_run_by_daemon` (default
 false, true for a Factory item; true: the daemon runs command checks itself,
 once per tree, under the session sandbox of the verifier's provider, else of
-the run's other providers), `explore_on_miss` and
+the run's other providers), `planner_picks_repos` (default false, true for a
+Factory item; the plan names the other repositories that must change, see
+"Changes to the plan"), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
 5), `explore_rounds` (0..=20, default 4), `depth` (`quick` | `standard` |
 `deep`, default `standard`), `turn_budgets` (`{planner, plan_reviewer,
-builder, verifier, reviewer, summary}` seconds, each `null` = the depth's
-default and `0` = none; Standard: 600, 300, 1200, 480, 480, 180; Quick has no
-plan reviewer and a 900 s builder; Deep doubles), `run_budget_secs` and
-`run_budget_tokens` (`null` = the depth's default: 1 h / 3 h / 8 h and 5 M /
-20 M / 60 M fresh tokens; `0` = none), `question_auto_answer_secs` (`null` or
+builder, verifier, reviewer, summary}` seconds, each `null` or `0` = unknown:
+how long you expect one turn to take; it ends nothing, a longer turn is asked
+about, see "What runs long"), `run_budget_secs` and
+`run_budget_tokens` (seconds of work and fresh tokens after which the run
+pauses; `null` or `0` = none), `question_auto_answer_secs` (`null` or
 `0` = wait for the person, the default; a number of seconds lets the lead
 answer after it; a run with `delegate_questions_to_ai` answers at once), `max_checks_per_task` (checks an agent has to judge that the plan may give one task; `null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
 most 100): a preset's standing checks, each `{title, detail?, kind, priority,
@@ -9327,16 +9362,20 @@ verification and review batches respect `thread_max_linked_open`.
 A token budget serializes unsettled turns. Completed workers release their
 linked slots and keep their receipts across retries.
 The role keys are `planner`, `plan_reviewer`, `implementer`, `task_reviewer`,
-`lens_reviewer`, `skeptic`, `fixer`, `summarizer` and `verifier` (runs as a
-skeptic agent; an empty pick falls back to `skeptic`). Session mode is `new`
+`lens_reviewer`, `skeptic`, `fixer`, `summarizer`, `verifier` (runs as a
+skeptic agent; an empty pick falls back to `skeptic`), `scanner` (the `scan`
+steps; an empty pick falls back to `planner`) and `collector` (the
+`collect_facts` step, runs as a scanner agent; an empty pick takes the lighter
+model of the planner's provider when that is known and enabled, for Claude
+`claude-sonnet-5-6`, else falls back to `planner`). Session mode is `new`
 (default) or `reuse`. Steps carry `key`, `title`, `kind`, `enabled`,
 `skippable`, `delegate_to_ai`, `multi_model`, `budget_secs`, and
 `description`. Kinds are `plan`, `plan_review`, `scan`, `task_list`,
 `implement`, `task_review`, `summary`, `full_review`, `verify_findings`,
 `fix_loop`, `final_summary`, and `verify_gate`. `default_step_budget_secs` and
-each step's `budget_secs` take 0..=604800 seconds of active agent time. A step
-budget of 0 uses the default, and a default of 0 (the factory value) is
-unlimited. Built-in presets still at the old factory 600 s budgets are lifted to
+each step's `budget_secs` take 0..=604800 seconds of active agent time: how
+long one turn of the step is expected to take, 0 = unknown. No turn is ended by
+them. Built-in presets still at the old factory 600 s budgets are lifted to
 0 on startup and after a state restore; any other value is kept. Resuming a run
 started under the 600 s default lifts its unfinished 600 s steps the same way.
 
@@ -9362,16 +9401,54 @@ include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,
 `heavy_lock_queue_depth`, `resources`, `wall_secs` (seconds the run worked:
 running with no blocking question open; waiting on a person, paused and
 parked time do not count), `budget_hits`, `budget_base_wall_secs` and
-`budget_base_tokens` (the usage at the last budget hit; `null` before one)
-and `budget_exhausted_agents`.
+`budget_base_tokens` (the usage at the last budget hit; `null` before one),
+`budget_near`, `expected_secs` (how long the run is expected to work by its
+depth: 1 h / 3 h / 8 h; `null` when a time budget is set), `expected_passed`
+(the run has told that it works longer; nothing paused), `spent[]` (`FlowSpend`:
+what the settled agents used, per step and role: `{step_id, role, agents,
+fresh_input, cache_write, cache_write_1h, cache_read, output, model_calls,
+first_context, peak_context}`; an agent row names its `step_id` and what its
+conversation `began` with: `fresh`, `continued` or `forked`) and
+`budget_exhausted_agents` (only builds that ended turns by the clock wrote it).
 
-**Governed runs.** Beside the step loop the daemon enforces each role's turn
-budget: at 80% the agent's thread gets a wrap-up note, at 100% a stop-and-
-report note (the agent is listed in `budget_exhausted_agents`; a builder's
-integrated task then gets one `Follow-up: …` task), and a builder, plan
-reviewer or summarizer still running at 150% is ended with a stand-in report
-for its turn, keeping its folder, and the run continues (a plan review that
-times out lets the plan proceed with a note). Reaching the run budget parks
+**What runs long.** No check, query, command or turn has a time limit.
+`run.waits[]` (`FlowWait`) lists what the run waits for now, and what it
+waited for with a decision: `{id, owner, key, kind, what, agent_id, task_id,
+started_at, ended_at, expected_secs, expected_from, asked_at, facts, last_line,
+asks_person, look_again_secs, needed, answers[]}`. `kind` is `command` (a check's
+command Otto runs), `turn` (an agent's turn) or `tool` (the command, query or
+tool an agent waits for). `expected_secs` comes from evidence and is null when
+unknown: an earlier attempt of the run, its starting tree, earlier runs in the
+folder, or a check's `expected_secs` with `expected_why` (the plan's estimate and
+its reason). Something clearly over that time, or without output and CPU, gets a
+question (`asked_at`, `facts`): to the lead with `delegate_questions_to_ai`, else
+to the person (`asks_person`). `answers[]` holds `{word, reason, how,
+look_again_minutes, by, at, elapsed_secs, last_line}` and `needed` is true when
+the run cannot go on without it (`without` then runs it again). A person decides
+with `POST …/waits/{wait_id}/answer`, also before anybody asked. `word` is `wait`, `look`,
+`again` or `without`, `by` a user id, `ai` or `otto`. No answer means that it goes
+on, and the next question comes later than the last. A check stopped with
+`without`, or decided only by another command that passed in its place, becomes
+`skipped` with a decision whose note starts `Not verified: `, never `passed`.
+`facts`, `last_line`, the reasons and the `what` of a `tool` are for whoever may
+open the run's threads, like the command of a permission request.
+
+**Changes to the plan.** With `planner_picks_repos` a person picks one
+repository and the plan adds the others, at the start or while the run is open;
+each works on its own branch in its own worktree. The candidates are the
+repositories the person it starts for could pick (an agent's item: only those in
+the workspace's folder), and only `FlowBranch.reason` says why one was added.
+`run.plan_changes[]` (`FlowPlanChange`) lists every change to the plan, the
+planner's choice first: `{id, status, asked_by[], user, asked_at, reason,
+evidence, waiting[], repos[], wants[], decided_at, decision, agreed_by, added[],
+edited[], dropped[], checks_added[], checks_dropped[], notes[]}`. `status` is
+`requested` (decided at the next safe point), `waiting` (for the person),
+`applied` or `refused`; `repos[]` holds `{path, name, reason, work}`.
+
+**Governed runs.** The run budget is the one limit. At four fifths of it the
+root thread is told and, when tasks have not started, the lead is asked which
+come first (a plan change `asked_by` `Otto`; `metrics.budget_near` counts the
+budgets this was told for). Reaching the run budget parks
 the run (`paused`, `error_message` starting `Budget reached:`); each Resume
 grants one full budget from the usage at that hit. By default a blocking
 question waits for the person. With `question_auto_answer_secs` set (or

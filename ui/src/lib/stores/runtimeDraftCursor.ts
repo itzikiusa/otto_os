@@ -103,6 +103,13 @@ export function getTransientComposerDraft(key: string): string {
   return transientDrafts.get(k)?.text ?? '';
 }
 
+/** `text`, typed under `from`, goes on under `to`: after the draft that waits there, if any. */
+export function moveTransientComposerDraft(from: string, to: string, text: string): string {
+  const waiting = getTransientComposerDraft(to);
+  transientDrafts.delete(normalizeKey(from));
+  return waiting && text && waiting !== text ? `${waiting}\n\n${text}` : text || waiting;
+}
+
 export function getTransientComposerMode(key: string): InteractionMode | undefined {
   return transientDrafts.get(normalizeKey(key))?.mode;
 }

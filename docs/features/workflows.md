@@ -216,9 +216,10 @@ thread has **settled** (`ThreadStepRunner` in
    work, nothing queued, no request waiting on a person, and no busy
    sub-thread the agent opened, at any depth (`runtime/unattended.rs`).
    After background work ends the agent gets 10 s to start its own follow-up
-   turn. Background work may keep a finished turn open for at most 45 minutes;
-   past that the step fails ("background work was still running at the
-   limit").
+   turn. When only background work is left for 45 minutes, the agent is asked
+   whether it still needs it; it stops the work or ends its turn and waits on.
+   It is asked again after twice the time, and so on. Otto stops nothing itself,
+   and the reply is not the step's answer. A step timeout you set still counts.
 4. **The handoff file.** When the thread settles and the step's `.md` (§7) is
    missing, the engine sends one more turn — "You did not write <path>. Write
    it now; nothing else." — and then takes what is there: the file, else the
@@ -2512,7 +2513,7 @@ are **append-only** — never edit or renumber an existing one.
 | Step log: `thread of <step> was removed — started a fresh one` | A `continue_from` step ran after retention removed the earlier step's thread (a retry days later). It ran on a new thread with the step files as its context. |
 | A step failed: "could not resume the conversation of the earlier step" | The provider could not resume the thread this step continues. **Retry from here** on the earlier step so both run again, or switch the step to **New thread**. |
 | An agent reports "a workflow step may have 4 open sub-threads at once" | The step's agent tried to open a fifth sub-thread. It closes one (`otto.thread_close`) or does that part itself; raise nothing — the cap is fixed. |
-| A step failed: "background work was still running at the limit" | The agent ended its turn with background work that ran past 45 minutes. Have the step stop what it starts, or run that work as a `script` step. |
+| A step stays open after its turn ended | It waits for background work the agent left running, for example a dev server. After 45 minutes the agent is asked whether it still needs it. Stop the work in the step's thread, or set a step timeout. |
 | A `git_checkout` step left a repository unresolved | It never guesses: no open PR (or more than one) matched the `pr` / `pr_branch` input or the Jira key. The candidates are in the step file and `repos.json`; start the run with `pr` set. |
 | A `script` step: "exit code N" / "timed out after 900 s" | The command failed or ran past its time limit. The last lines are in the error, everything in `<step>.log` under **Files**. `command not found` usually means the tool is not on your login shell's `PATH`. |
 | `post_review_comments` posted nothing | The review was local (no PR in `prs.json`), incomplete, or every finding was already on the PR. The step's output and the **Delivered** card say which. |

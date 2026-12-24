@@ -18,6 +18,12 @@ const PLAN: Step = (
     Plan,
     "Analyze requirements, inspect the repository, and produce a detailed plan.",
 );
+const FACTS: Step = (
+    crate::engine::FACTS_STEP,
+    "Collect Facts",
+    Scan,
+    "Look up what the code, its history, the production settings, database, logs and tickets say, with proof for each fact.",
+);
 const PLAN_REVIEW: Step = (
     "plan_review",
     "Plan Review",
@@ -154,7 +160,7 @@ const BUILTINS: &[Builtin] = &[
         description: "End-to-end feature delivery: plan and plan review, a blueprint with a verification checklist, parallel worktree implementation, verification with evidence, lens review and a verified fix loop.",
         icon: "sparkle",
         shortcut: "/feat",
-        steps: &[PLAN, PLAN_REVIEW],
+        steps: &[FACTS, PLAN, PLAN_REVIEW],
         instructions: "",
     },
     Builtin {
@@ -164,7 +170,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Measure a baseline, optimize in parallel, and verify measured before-and-after results.",
         icon: "zap",
         shortcut: "/perf",
-        steps: &[PERF_SCAN, RECORD],
+        steps: &[FACTS, PERF_SCAN, RECORD],
         instructions: "",
     },
     Builtin {
@@ -194,7 +200,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Reproduce a bug, verify its root cause, implement a fix and regression test, and review both.",
         icon: "bug",
         shortcut: "/bugfix",
-        steps: &[REPRO, PLAN_REVIEW],
+        steps: &[FACTS, REPRO, PLAN_REVIEW],
         instructions: "",
     },
     Builtin {
@@ -204,7 +210,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Review the blast radius, record what the code does, partition independent changes, and verify every recorded case still matches.",
         icon: "split",
         shortcut: "/refactor",
-        steps: &[PLAN, PLAN_REVIEW, RECORD],
+        steps: &[FACTS, PLAN, PLAN_REVIEW, RECORD],
         instructions: "",
     },
     Builtin {
@@ -214,7 +220,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Record what the original does, port it one unit at a time behind the same interface, and finish only when every recorded case matches the port.",
         icon: "swap",
         shortcut: "/port",
-        steps: &[PLAN, PLAN_REVIEW, RECORD],
+        steps: &[FACTS, PLAN, PLAN_REVIEW, RECORD],
         instructions: PORT,
     },
     Builtin {
@@ -264,7 +270,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Chase a measured target ordinary tuning will not reach: attribute the cost, build ranked bets in parallel, keep only measured wins, and replan on a miss.",
         icon: "target",
         shortcut: "/moonshot",
-        steps: &[MOONSHOT_SCAN],
+        steps: &[FACTS, MOONSHOT_SCAN],
         instructions: "",
     },
 ];
@@ -526,14 +532,8 @@ pub(crate) fn unknown_key(patch: &Value, applied: &FlowPresetConfig) -> Result<O
 /// The budgets and caps a depth implies when the preset leaves them unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DepthDefaults {
-    pub planner: u64,
-    pub plan_reviewer: u64,
-    pub builder: u64,
-    pub verifier: u64,
-    pub reviewer: u64,
-    pub summary: u64,
-    pub run_secs: u64,
-    pub run_tokens: u64,
+    /// How long such a run is expected to work. It ends nothing.
+    pub expected_secs: u64,
     pub checks_per_task: usize,
     pub verify_fix_rounds: u32,
     pub review_fix_iterations: u32,
@@ -545,41 +545,20 @@ pub(crate) fn depth_defaults(depth: FlowDepth) -> DepthDefaults {
     match depth {
         // One lead, no plan reviewers, the standard gate, one review pass.
         FlowDepth::Quick => DepthDefaults {
-            planner: 10 * MIN,
-            plan_reviewer: 0,
-            builder: 15 * MIN,
-            verifier: 8 * MIN,
-            reviewer: 8 * MIN,
-            summary: 3 * MIN,
-            run_secs: 60 * MIN,
-            run_tokens: 5_000_000,
+            expected_secs: 60 * MIN,
             checks_per_task: 2,
             verify_fix_rounds: 1,
             review_fix_iterations: 1,
         },
         FlowDepth::Standard => DepthDefaults {
-            planner: 10 * MIN,
-            plan_reviewer: 5 * MIN,
-            builder: 20 * MIN,
-            verifier: 8 * MIN,
-            reviewer: 8 * MIN,
-            summary: 3 * MIN,
-            run_secs: 3 * 60 * MIN,
-            run_tokens: 20_000_000,
+            expected_secs: 3 * 60 * MIN,
             checks_per_task: 4,
             verify_fix_rounds: 2,
             review_fix_iterations: 2,
         },
-        // Every reviewer and pass, each still time-boxed.
+        // Every reviewer and pass.
         FlowDepth::Deep => DepthDefaults {
-            planner: 20 * MIN,
-            plan_reviewer: 15 * MIN,
-            builder: 40 * MIN,
-            verifier: 15 * MIN,
-            reviewer: 15 * MIN,
-            summary: 5 * MIN,
-            run_secs: 8 * 60 * MIN,
-            run_tokens: 60_000_000,
+            expected_secs: 8 * 60 * MIN,
             checks_per_task: 8,
             verify_fix_rounds: 3,
             review_fix_iterations: 3,
@@ -588,30 +567,34 @@ pub(crate) fn depth_defaults(depth: FlowDepth) -> DepthDefaults {
 }
 
 impl FlowPresetConfig {
-    /// The turn budget of `role` in seconds; 0 = none.
-    pub(crate) fn turn_budget(&self, role: AgentRole) -> u64 {
-        let d = depth_defaults(self.depth);
+    /// How long the person expects a turn of `role` to take, in seconds, when
+    /// they said so. It ends no turn: the lead is asked about a longer one.
+    pub(crate) fn turn_expected(&self, role: AgentRole) -> Option<u64> {
         let b = &self.turn_budgets;
-        match role {
-            AgentRole::Planner | AgentRole::Scanner => b.planner.unwrap_or(d.planner),
-            AgentRole::PlanReviewer => b.plan_reviewer.unwrap_or(d.plan_reviewer),
-            AgentRole::Implementer | AgentRole::Fixer => b.builder.unwrap_or(d.builder),
-            AgentRole::Skeptic => b.verifier.unwrap_or(d.verifier),
-            AgentRole::TaskReviewer | AgentRole::LensReviewer => b.reviewer.unwrap_or(d.reviewer),
-            AgentRole::Summarizer | AgentRole::Conductor => b.summary.unwrap_or(d.summary),
-        }
+        let secs = match role {
+            AgentRole::Planner | AgentRole::Scanner => b.planner,
+            AgentRole::PlanReviewer => b.plan_reviewer,
+            AgentRole::Implementer | AgentRole::Fixer => b.builder,
+            AgentRole::Skeptic => b.verifier,
+            AgentRole::TaskReviewer | AgentRole::LensReviewer => b.reviewer,
+            AgentRole::Summarizer | AgentRole::Conductor => b.summary,
+        };
+        secs.filter(|s| *s > 0)
     }
 
-    /// The run's wall-time budget in seconds; 0 = none.
+    /// The run's wall-time budget in seconds, when somebody set one; 0 = none.
     pub(crate) fn run_budget_secs(&self) -> u64 {
-        self.run_budget_secs
-            .unwrap_or(depth_defaults(self.depth).run_secs)
+        self.run_budget_secs.unwrap_or(0)
     }
 
-    /// The run's fresh-token budget; 0 = none.
+    /// The run's fresh-token budget, when somebody set one; 0 = none.
     pub(crate) fn run_budget_tokens(&self) -> u64 {
-        self.run_budget_tokens
-            .unwrap_or(depth_defaults(self.depth).run_tokens)
+        self.run_budget_tokens.unwrap_or(0)
+    }
+
+    /// How long a run without a time budget is expected to work.
+    pub(crate) fn expected_secs(&self) -> Option<u64> {
+        (self.run_budget_secs() == 0).then(|| depth_defaults(self.depth).expected_secs)
     }
 
     /// Seconds before the lead answers a blocking question; `None` = never
@@ -645,7 +628,7 @@ pub(crate) fn shape_for_depth(config: &mut FlowPresetConfig) {
     config.extra_planners.clear();
     for step in &mut config.steps {
         step.multi_model = false;
-        if step.kind == PlanReview {
+        if step.kind == PlanReview || step.key == crate::engine::FACTS_STEP {
             step.enabled = false;
         }
     }
@@ -864,14 +847,15 @@ mod tests {
     #[test]
     fn a_layer_moves_a_role_whole_and_names_its_unknown_keys() {
         let base = FlowPresetConfig {
-            roles: FlowRoles {
+            roles: Box::new(FlowRoles {
                 planner: FlowRoleAssignment {
                     provider: Some("claude".into()),
                     model: Some("opus".into()),
                     effort: Some("high".into()),
+                    account_id: None,
                 },
                 ..FlowRoles::default()
-            },
+            }),
             ..FlowPresetConfig::default()
         };
         let moved = serde_json::json!({"roles":{"planner":{"provider":"codex"}}});
@@ -922,6 +906,13 @@ mod tests {
             (quick.verify_fix_rounds, quick.review_fix_iterations),
             (1, 1)
         );
+        let facts = |c: &FlowPresetConfig| {
+            c.steps[0].key == crate::engine::FACTS_STEP && c.steps[0].enabled
+        };
+        assert!(
+            facts(&base) && !facts(&quick),
+            "a small change looks up nothing"
+        );
         let own = serde_json::json!({"depth":"quick","verify_fix_rounds":7});
         let own = apply_layer(&base, &own).unwrap();
         assert_eq!((own.verify_fix_rounds, own.review_fix_iterations), (7, 1));
@@ -931,15 +922,15 @@ mod tests {
 
     #[test]
     fn refactor_perf_and_port_record_behaviour_before_the_blueprint() {
-        let record = crate::engine::RECORD_STEP;
+        let (record, facts) = (crate::engine::RECORD_STEP, crate::engine::FACTS_STEP);
         let (refactor, steps) = head("refactor-migration");
-        assert_eq!(steps, ["plan", "plan_review", record]);
+        assert_eq!(steps, [facts, "plan", "plan_review", record]);
         assert!(refactor.config.instructions.is_empty());
         let (perf, steps) = head("performance-optimization");
-        assert_eq!(steps, ["perf_scan", record]);
+        assert_eq!(steps, [facts, "perf_scan", record]);
         assert!(perf.config.capture_before_after);
         let (port, steps) = head("port-language");
-        assert_eq!(steps, ["plan", "plan_review", record]);
+        assert_eq!(steps, [facts, "plan", "plan_review", record]);
         assert_eq!(
             (
                 port.name.as_str(),
@@ -974,8 +965,11 @@ mod tests {
             ("Record Behaviour", Scan, false)
         );
         // Moonshot and the rest keep their steps.
-        assert_eq!(head("moonshot").1, ["moonshot_scan"]);
-        assert_eq!(head("feature-implementation").1, ["plan", "plan_review"]);
+        assert_eq!(head("moonshot").1, [facts, "moonshot_scan"]);
+        assert_eq!(
+            head("feature-implementation").1,
+            [facts, "plan", "plan_review"]
+        );
         validate(&port.config).unwrap();
     }
 }

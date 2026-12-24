@@ -24,7 +24,7 @@
   import { agentProviders, defaultAgentProvider, displayProvider, orderThreadHarnesses, providerReadiness, runtimeBaselineCaps, topLevelProviders } from '../../lib/providers';
   import { isImmediateSlashCommand, parseInteractiveSlashInput, type ComposerSlashCommand } from '../../lib/slashActions';
   import { auth } from '../../lib/stores/auth.svelte';
-  import { composerViewState, getTransientComposerDraft, getTransientComposerMode, saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
+  import { composerViewState, getTransientComposerDraft, getTransientComposerMode, moveTransientComposerDraft, saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
   import type { ComposerFile } from '../../lib/stores/runtimeDrafts.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { STAGE_SLASH_COMMANDS } from './newThreadMenus';
@@ -58,7 +58,7 @@
   const ModelPicker = lazyComponent(() => import('../../lib/components/ModelPickerPopover.svelte'));
 
   let {
-    cwd, pickerStart = '', draftKey, defaultOf = null, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, rememberScope,
+    cwd, pickerStart = '', draftKey, draftChoice, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, rememberScope,
     accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange, onfactory, flows = [],
   }: RuntimeStartComposerProps = $props();
 
@@ -106,18 +106,17 @@
   const viewStateArg = $derived({ key: draftKey, hasText: prompt.length > 0 });
   const stageExtrasByKey = new Map<string, StageAttachments>();
   const canTerminal = $derived(allowTerminal && runtime && !runtimeOnly && !councilOn);
-  let hydratedKey = '';
-  let hydratedOf: string | null = null;
-  $effect(() => hydrateDraft(draftKey, defaultOf));
-  function hydrateDraft(nextKey: string, of: string | null = null): void {
-    const settled = of !== null && of === hydratedOf;
-    hydratedOf = of;
+  let hydratedKey = '', hydratedChoice: string | undefined, hydratedText = '';
+  $effect(() => hydrateDraft(draftKey, draftChoice));
+  function hydrateDraft(nextKey: string, choice: string | undefined): void {
+    const settling = choice !== undefined && choice === hydratedChoice && untrack(() => !busy);
+    hydratedChoice = choice;
     if (nextKey !== hydratedKey) {
       const prevKey = hydratedKey;
-      // Only the default folder settled: the text being typed moves along.
-      if (settled && prevKey && untrack(() => prompt || files.picked.length || files.pending) && !getTransientComposerDraft(nextKey)) {
-        saveTransientComposerDraft(prevKey, '');
-        hydratedKey = nextKey;
+      if (prevKey && settling && untrack(() => prompt !== hydratedText || files.context.length || files.picked.length || files.pending)) {
+        prompt = moveTransientComposerDraft(prevKey, nextKey, untrack(() => prompt));
+        stageExtrasByKey.delete(prevKey);
+        [hydratedKey, hydratedText] = [nextKey, ''];
         return;
       }
       // Persist outgoing project draft, @file context chips, and attachments to its own key BEFORE switching (#25).
@@ -133,6 +132,7 @@
       const saved = getTransientComposerDraft(nextKey) ?? '';
       const mode = getTransientComposerMode(nextKey);
       if (mode) interactionMode = mode;
+      hydratedText = saved;
       if (prevKey || (saved && !untrack(() => prompt))) prompt = saved;
       if (prevKey) {
         files = stageExtrasByKey.get(nextKey) ?? newAttachments();
@@ -143,7 +143,7 @@
   $effect(() => {
     const key = draftKey, val = prompt;
     if (key && key === hydratedKey) saveTransientComposerDraft(key, val, undefined, interactionMode);
-    onpromptchange?.(val);
+    onpromptchange?.(val, !!(files.context.length || files.picked.length || files.pending));
   });
   const displayProv = $derived(displayProvider(provider, auth.meta));
   const agentLabel = $derived.by(() => {

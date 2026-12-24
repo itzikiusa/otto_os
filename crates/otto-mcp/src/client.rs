@@ -22,14 +22,18 @@
 //! sessions. An op takes an idle parked session; when every opened session is
 //! busy it waits up to [`BUSY_WAIT`] for one (most ops are far shorter than a
 //! spawn), then opens a second parked session in a free slot, and queues with a deadline when
-//! all slots are busy. No operation opens more than these two sessions.
+//! all slots are busy. A tool call has no limit of its own; one that runs
+//! longer than [`SLOT_HOLD`] goes on outside its slot (at most
+//! [`LONG_CALLS`] per server), so it never keeps others from the server.
 //! Two concurrent `gateway_call`s to one `npx` server used to pay a fresh
 //! 1–3 s spawn for the second; now it reuses the first session or the second
 //! slot. `health` is always one-shot (it probes that the server can START).
 //! Children are `kill_on_drop`.
 //!
-//! Hard caps mirror the inward server: 20 s per op, 1 MiB body. Redaction/row-cap
-//! of results happens in the service layer.
+//! Hard caps mirror the inward server: 20 s per op except a tool call, 1 MiB
+//! body. A tool call ends with its answer, with its server or connection, or
+//! when its caller gives it up: the server is then told (`InFlight`).
+//! Redaction/row-cap of results happens in the service layer.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -48,16 +52,20 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 /// Bytes of a stdio server's stderr kept for diagnostics ([`StderrTail`]).
 const STDERR_TAIL_BYTES: usize = 4096;
+/// The limit of opening a session, listing tools and a ping. A tool call has
+/// none: what it does may take as long as it needs.
 const OP_TIMEOUT: Duration = Duration::from_secs(20);
-/// The whole-call budget a CALLER of the gateway (`POST /mcp/gateway/invoke`,
-/// the stdio bridge) must allow one downstream `tools/call`: up to
-/// [`OP_TIMEOUT`] in the session-slot queue, another for a cold `open` (spawn +
-/// `initialize`, common after the 5-minute idle TTL), another for the call
-/// itself, plus a margin. Kept next to `OP_TIMEOUT` so the two cannot drift: a
-/// caller that gave up first dropped the handler mid-call, marked the audit row
-/// failed while a mutating downstream tool could still run, and the agent
-/// retried the write (integrations-4-01).
-pub const GATEWAY_CALL_TIMEOUT: Duration = Duration::from_secs(3 * OP_TIMEOUT.as_secs() + 5);
+/// How long a tool call keeps its session slot. After that the slot is free
+/// for the next op and the call goes on with its transport.
+const SLOT_HOLD: Duration = Duration::from_secs(10);
+/// Calls per server that may go on outside a slot. Past it a long call keeps
+/// its slot, and other calls wait for their turn.
+const LONG_CALLS: usize = 8;
+/// How long a server has to end a call its caller gave up, before its process
+/// is killed.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// The error of an op that found every session in use.
+pub(crate) const BUSY: &str = "MCP server busy; try again";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Parked (reusable) sessions per client: a second one serves sustained
 /// two-way parallelism without a spawn per call; more would only keep idle
@@ -118,6 +126,8 @@ struct StdioIo {
     stdin: ChildStdin,
     reader: BufReader<ChildStdout>,
     stderr: StderrTail,
+    /// A request is being written: the server has not seen all of it.
+    writing: bool,
 }
 
 /// The last [`STDERR_TAIL_BYTES`] a stdio server wrote to stderr, drained by
@@ -244,6 +254,111 @@ enum OpError {
 pub struct McpClient {
     transport: Transport,
     live: [tokio::sync::Mutex<Option<Live>>; SESSION_SLOTS],
+    long_calls: tokio::sync::Semaphore,
+}
+
+/// A session with an op on it. Dropped before the op ended (its caller gave
+/// up, or its limit passed), it tells the server to stop and closes the
+/// transport: an answer nobody read must never meet the next op.
+struct InFlight<'a> {
+    live: Option<Live>,
+    transport: &'a Transport,
+    running: bool,
+}
+
+impl<'a> InFlight<'a> {
+    fn new(live: Live, transport: &'a Transport) -> Self {
+        Self {
+            live: Some(live),
+            transport,
+            running: false,
+        }
+    }
+
+    async fn run(&mut self, request: Value, limit: Option<Duration>) -> Result<Value, OpError> {
+        let Some(live) = self.live.as_mut() else {
+            return Err(OpError::Failed("the session is closed".into()));
+        };
+        self.running = true;
+        let result = run_on(live, self.transport, request, limit).await;
+        self.running = false;
+        result
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Some(live) = self.live.take().filter(|_| self.running) {
+            live.give_up(self.transport);
+        }
+    }
+}
+
+impl Live {
+    /// Tell the server that nobody waits for the newest request any more.
+    fn give_up(self, transport: &Transport) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let note = |next_id: i64| {
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                "params":{"requestId":next_id - 1,"reason":"the caller gave up"}})
+        };
+        match self {
+            Live::Stdio {
+                mut io,
+                next_id,
+                _permit,
+            } if !io.writing => {
+                rt.spawn(async move {
+                    let _permit = _permit;
+                    let _ = tokio::time::timeout(CANCEL_GRACE, async {
+                        write_line(&mut io.stdin, &note(next_id)).await?;
+                        // Read on, so that the server can write; it may go by itself.
+                        let mut rest = tokio::io::sink();
+                        let gone = tokio::io::copy(&mut io.reader, &mut rest).await;
+                        gone.map(|_| ()).map_err(|e| e.to_string())
+                    })
+                    .await;
+                });
+            }
+            Live::Stdio { .. } => {}
+            Live::Http {
+                client,
+                session_id,
+                version,
+                next_id,
+                _permit,
+            } => {
+                let Transport::Http { url, headers } = transport else {
+                    return;
+                };
+                let told = http_send(
+                    &client,
+                    url,
+                    headers,
+                    note(next_id),
+                    session_id,
+                    Some(&version),
+                    None,
+                );
+                rt.spawn(async move {
+                    let _permit = _permit;
+                    let _ = told.await;
+                });
+            }
+            Live::Sse {
+                session,
+                next_id,
+                _permit,
+            } => {
+                rt.spawn(async move {
+                    let _permit = _permit;
+                    session.notify(note(next_id)).await;
+                });
+            }
+        }
+    }
 }
 
 impl McpClient {
@@ -251,6 +366,7 @@ impl McpClient {
         Self {
             transport,
             live: std::array::from_fn(|_| tokio::sync::Mutex::new(None)),
+            long_calls: tokio::sync::Semaphore::new(LONG_CALLS),
         }
     }
 
@@ -265,8 +381,9 @@ impl McpClient {
     /// The slot an op runs on, or `None` when the admission deadline expires.
     /// Order: an idle parked session → (nothing in flight) the first free slot
     /// → wait up to [`BUSY_WAIT`] for a busy session → a free slot (a second
-    /// parked session) → wait for a slot up to the admission deadline.
-    async fn checkout(&self) -> Option<SlotGuard<'_>> {
+    /// parked session) → wait for a slot up to the admission deadline, a tool
+    /// call (`limit` = none) for as long as its caller does.
+    async fn checkout(&self, limit: Option<Duration>) -> Option<SlotGuard<'_>> {
         let mut free: Option<SlotGuard<'_>> = None;
         let mut busy: Vec<usize> = Vec::with_capacity(SESSION_SLOTS);
         for (i, slot) in self.live.iter().enumerate() {
@@ -302,16 +419,58 @@ impl McpClient {
         if let Some(slot) = waited.or(free) {
             return Some(slot);
         }
-        // Admission is bounded by the parked slots. Queue with a deadline;
-        // never spill a burst into additional server processes.
-        tokio::time::timeout(OP_TIMEOUT, async {
+        // Admission is bounded by the parked slots. Queue; never spill a
+        // burst into additional server processes.
+        let turn = async {
             tokio::select! {
                 slot = self.live[0].lock() => slot,
                 slot = self.live[1].lock() => slot,
             }
-        })
-        .await
-        .ok()
+        };
+        match limit {
+            Some(limit) => tokio::time::timeout(limit, turn).await.ok(),
+            None => Some(turn.await),
+        }
+    }
+
+    /// Keep a healthy session for the next op: in the slot it came from, or,
+    /// after a long call, in one that is empty now.
+    fn park(&self, slot: Option<SlotGuard<'_>>, mut op: InFlight<'_>) {
+        let slot = slot.or_else(|| {
+            let mut free = self.live.iter().filter_map(|s| s.try_lock().ok());
+            free.find(|g| g.is_none())
+        });
+        if let Some(mut slot) = slot {
+            *slot = op.live.take();
+        }
+    }
+
+    /// Run `request` on `op`. Without a limit (a tool call) it gives its slot
+    /// back after [`SLOT_HOLD`] and goes on.
+    async fn run<'a>(
+        &'a self,
+        slot: &mut Option<SlotGuard<'a>>,
+        op: &mut InFlight<'_>,
+        request: Value,
+        limit: Option<Duration>,
+    ) -> Result<Value, OpError> {
+        let running = op.run(request, limit);
+        if let Some(limit) = limit {
+            return tokio::time::timeout(limit, running)
+                .await
+                .unwrap_or_else(|_| Err(OpError::Failed(timeout_msg())));
+        }
+        tokio::pin!(running);
+        let _long = tokio::select! {
+            biased;
+            result = &mut running => return result,
+            long = async {
+                tokio::time::sleep(SLOT_HOLD).await;
+                self.long_calls.acquire().await
+            } => long,
+        };
+        *slot = None;
+        running.await
     }
 
     /// `tools/list` → the advertised tool objects.
@@ -383,6 +542,7 @@ impl McpClient {
             .op_checked(
                 json!({"jsonrpc":"2.0","method":"tools/call",
             "params":{"name":name,"arguments":args}}),
+                None,
                 authorize,
             )
             .await?;
@@ -414,10 +574,7 @@ impl McpClient {
     /// Health probe = an `initialize` round-trip that proves the server can
     /// start, keeping the newly verified session parked in the slot for reuse.
     pub async fn health(&self) -> Result<(), String> {
-        let mut slot = self
-            .checkout()
-            .await
-            .ok_or_else(|| "MCP server busy; try again".to_string())?;
+        let mut slot = self.checkout(Some(OP_TIMEOUT)).await.ok_or(BUSY)?;
         // Probe startup within the same process budget, replacing any prior
         // parked session and retaining the freshly verified session.
         *slot = None;
@@ -430,68 +587,61 @@ impl McpClient {
     /// parked session ([`Self::checkout`]); saturated callers queue with a
     /// deadline and never launch extra fallback transports.
     async fn op(&self, request: Value) -> Result<Value, String> {
-        self.op_checked(request, || async { Ok(()) })
+        self.op_checked(request, Some(OP_TIMEOUT), || async { Ok(()) })
             .await
             .map_err(|e| e.to_string())
     }
 
+    /// `limit`: of the wait for a session and of the op itself.
     async fn op_checked<F, Fut>(
         &self,
         request: Value,
+        limit: Option<Duration>,
         mut authorize: F,
     ) -> Result<Value, CheckedCallError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<(), String>>,
     {
-        let mut guard = self
-            .checkout()
-            .await
-            .ok_or_else(|| "MCP server busy; try again".to_string())?;
+        let mut guard = self.checkout(limit).await.ok_or_else(|| BUSY.to_string())?;
         authorize().await.map_err(CheckedCallError::Denied)?;
-        let reused = guard.is_some();
         // Own the transport outside the slot until success. Cancellation drops
         // it as well: unread responses must never leak into the next operation.
-        let mut live = match guard.take() {
+        let parked = guard.take();
+        let reused = parked.is_some();
+        let live = match parked {
             Some(live) => live,
             None => self.open().await?,
         };
         if !reused {
             authorize().await.map_err(CheckedCallError::Denied)?;
         }
-        let result = tokio::time::timeout(
-            OP_TIMEOUT,
-            run_on(&mut live, &self.transport, request.clone()),
-        )
-        .await;
-        match result {
-            Ok(Ok(value)) => {
-                *guard = Some(live);
+        let mut slot = Some(guard);
+        let mut op = InFlight::new(live, &self.transport);
+        match self.run(&mut slot, &mut op, request.clone(), limit).await {
+            Ok(value) => {
+                self.park(slot, op);
                 Ok(value)
             }
-            Ok(Err(OpError::ServerError(error))) => {
+            Err(OpError::ServerError(error)) => {
                 // Complete JSON-RPC error reply: the transport is healthy and
                 // synchronized (e.g. a legacy server rejecting `ping` with
                 // -32601 before the `tools/list` fallback), so keep it parked.
-                *guard = Some(live);
+                self.park(slot, op);
                 Err(CheckedCallError::Transport(error))
             }
-            Ok(Err(OpError::NotDelivered(error))) if reused => {
-                drop(live);
+            Err(OpError::NotDelivered(error)) if reused => {
+                drop(op);
                 authorize().await.map_err(CheckedCallError::Denied)?;
-                let mut fresh = self.open().await?;
+                let mut fresh = InFlight::new(self.open().await?, &self.transport);
                 authorize().await.map_err(CheckedCallError::Denied)?;
-                let result =
-                    tokio::time::timeout(OP_TIMEOUT, run_on(&mut fresh, &self.transport, request))
-                        .await
-                        .map_err(|_| timeout_msg())?;
-                match result {
+                match self.run(&mut slot, &mut fresh, request, limit).await {
                     Ok(value) => {
-                        *guard = Some(fresh);
+                        self.park(slot, fresh);
                         Ok(value)
                     }
                     Err(OpError::ServerError(e)) => {
-                        *guard = Some(fresh);
+                        self.park(slot, fresh);
                         Err(CheckedCallError::Transport(format!(
                             "{e} (after stale session: {error})"
                         )))
@@ -501,10 +651,9 @@ impl McpClient {
                     ),
                 }
             }
-            Ok(Err(OpError::NotDelivered(error) | OpError::Failed(error))) => {
+            Err(OpError::NotDelivered(error) | OpError::Failed(error)) => {
                 Err(CheckedCallError::Transport(error))
             }
-            Err(_) => Err(CheckedCallError::Transport(timeout_msg())),
         }
     }
 
@@ -537,7 +686,7 @@ async fn open_sse(url: &str, headers: &BTreeMap<String, String>) -> Result<Live,
     let client = http_client_for(url).await?;
     let session = SseSession::open(client, url, headers).await?;
     let message = session
-        .request(with_id(&init_request(), 1), 1)
+        .request(with_id(&init_request(), 1), 1, OP_TIMEOUT)
         .await
         .map_err(|(SseError::NotDelivered(e) | SseError::Failed(e))| format!("initialize: {e}"))?;
     if let Some(error) = message.get("error") {
@@ -678,6 +827,7 @@ async fn open_stdio(
             stdin,
             reader,
             stderr,
+            writing: false,
         }),
         next_id: 2,
         _permit: permit,
@@ -692,6 +842,10 @@ async fn open_stdio(
 /// server they named blocked a legitimate workflow (desktop apps and dev
 /// servers expose MCP on localhost) without stopping anyone. A HOSTNAME keeps
 /// the full connect-time guard, so a rebinding name still cannot pivot inward.
+/// A connection nobody answers on is closed after about five probes: the calls
+/// on it have no limit that would end them.
+const KEEPALIVE: Duration = Duration::from_secs(30);
+
 fn local_http_client() -> Result<reqwest::Client, String> {
     static LOCAL_HTTP: std::sync::OnceLock<Result<reqwest::Client, String>> =
         std::sync::OnceLock::new();
@@ -701,6 +855,10 @@ fn local_http_client() -> Result<reqwest::Client, String> {
                 // A corporate proxy cannot reach this machine's loopback/LAN.
                 .no_proxy()
                 .timeout(OP_TIMEOUT)
+                .connect_timeout(OP_TIMEOUT)
+                .tcp_keepalive(KEEPALIVE)
+                .tcp_keepalive_interval(KEEPALIVE)
+                .tcp_keepalive_retries(4)
                 .redirect(same_origin_redirects(true))
                 .build()
                 .map_err(|e| format!("http client: {e}"))
@@ -715,6 +873,10 @@ fn guarded_http_client() -> Result<reqwest::Client, String> {
         .get_or_init(|| {
             otto_netguard::guarded_client_builder()
                 .timeout(OP_TIMEOUT)
+                .connect_timeout(OP_TIMEOUT)
+                .tcp_keepalive(KEEPALIVE)
+                .tcp_keepalive_interval(KEEPALIVE)
+                .tcp_keepalive_retries(4)
                 .redirect(same_origin_redirects(false))
                 .build()
                 .map_err(|e| format!("http client: {e}"))
@@ -738,7 +900,7 @@ async fn http_client_for(url: &str) -> Result<reqwest::Client, String> {
 async fn open_http(url: &str, headers: &BTreeMap<String, String>) -> Result<Live, String> {
     let permit = transport_permit().await?;
     let client = http_client_for(url).await?;
-    let resp = http_send(&client, url, headers, init_request(), None, None)
+    let resp = http_send(&client, url, headers, init_request(), None, None, None)
         .await
         .map_err(|e| format!("initialize: {e}"))?;
     let session_id = resp
@@ -769,6 +931,7 @@ async fn open_http(url: &str, headers: &BTreeMap<String, String>) -> Result<Live
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         session_id.clone(),
         Some(&version),
+        None,
     )
     .await;
     Ok(Live::Http {
@@ -850,7 +1013,8 @@ fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
 
 /// One Streamable-HTTP POST. `version` is the negotiated protocol version,
 /// sent as `MCP-Protocol-Version` on every request after `initialize` (the
-/// 2025-06-18 transport requires it; older servers ignore it).
+/// 2025-06-18 transport requires it; older servers ignore it). `wait` replaces
+/// the client's own limit.
 fn http_send(
     client: &reqwest::Client,
     url: &str,
@@ -858,6 +1022,7 @@ fn http_send(
     body: Value,
     session: Option<String>,
     version: Option<&str>,
+    wait: Option<Duration>,
 ) -> impl std::future::Future<Output = reqwest::Result<reqwest::Response>> {
     let mut rb = client
         .post(url)
@@ -871,6 +1036,9 @@ fn http_send(
     }
     if let Some(v) = version {
         rb = rb.header("MCP-Protocol-Version", v);
+    }
+    if let Some(wait) = wait {
+        rb = rb.timeout(wait);
     }
     rb.json(&body).send()
 }
@@ -890,8 +1058,15 @@ fn with_id(request: &Value, id: i64) -> Value {
     Value::Object(m)
 }
 
-/// One request on a live session, with a fresh JSON-RPC id.
-async fn run_on(live: &mut Live, transport: &Transport, request: Value) -> Result<Value, OpError> {
+/// One request on a live session, with a fresh JSON-RPC id. `limit` is kept by
+/// the caller; without one the HTTP client's own must not end the request.
+async fn run_on(
+    live: &mut Live,
+    transport: &Transport,
+    request: Value,
+    limit: Option<Duration>,
+) -> Result<Value, OpError> {
+    let wait = limit.unwrap_or(otto_core::mcp_budgets::NO_CALL_LIMIT);
     match live {
         Live::Sse {
             session, next_id, ..
@@ -899,7 +1074,7 @@ async fn run_on(live: &mut Live, transport: &Transport, request: Value) -> Resul
             use crate::sse_transport::SseError;
             let id = *next_id;
             *next_id += 1;
-            let msg = match session.request(with_id(&request, id), id).await {
+            let msg = match session.request(with_id(&request, id), id, wait).await {
                 Ok(m) => m,
                 Err(SseError::NotDelivered(e)) => return Err(OpError::NotDelivered(e)),
                 Err(SseError::Failed(e)) => return Err(OpError::Failed(e)),
@@ -918,6 +1093,7 @@ async fn run_on(live: &mut Live, transport: &Transport, request: Value) -> Resul
                 stdin,
                 reader,
                 stderr,
+                writing,
             } = io.as_mut();
             // A child that already exited while parked never saw this request.
             if let Ok(Some(_)) = child.try_wait() {
@@ -928,10 +1104,24 @@ async fn run_on(live: &mut Live, transport: &Transport, request: Value) -> Resul
             let id = *next_id;
             *next_id += 1;
             let request = with_id(&request, id);
-            if let Err(e) = write_line(stdin, &request).await {
+            *writing = true;
+            let written = write_line(stdin, &request).await;
+            *writing = false;
+            if let Err(e) = written {
                 return Err(OpError::NotDelivered(stderr.annotate(e).await));
             }
-            match read_response_until_id(reader, Some(stdin), id).await {
+            let answer = read_response_until_id(reader, Some(stdin), id);
+            tokio::pin!(answer);
+            let answered = tokio::select! {
+                biased;
+                answered = &mut answer => answered,
+                // A child of the server may still hold its pipe open: take what
+                // the server wrote before it ended, and wait no longer.
+                _ = child.wait() => tokio::time::timeout(CANCEL_GRACE, answer)
+                    .await
+                    .unwrap_or_else(|_| Err("server process exited before responding".into())),
+            };
+            match answered {
                 Ok(msg) => {
                     if let Some(err) = msg.get("error") {
                         Err(OpError::ServerError(format!("server error: {err}")))
@@ -962,6 +1152,7 @@ async fn run_on(live: &mut Live, transport: &Transport, request: Value) -> Resul
                 request,
                 session_id.clone(),
                 Some(version),
+                Some(wait),
             )
             .await
             .map_err(|e| {
@@ -988,7 +1179,8 @@ async fn run_on(live: &mut Live, transport: &Transport, request: Value) -> Resul
                     version.clone(),
                 );
                 tokio::spawn(async move {
-                    let _ = http_send(&client, &url, &headers, reply, sid, Some(&version)).await;
+                    let _ =
+                        http_send(&client, &url, &headers, reply, sid, Some(&version), None).await;
                 });
             };
             let msg = parse_http_message_answering(resp, id, &answer)
@@ -1329,11 +1521,6 @@ async fn read_until_id<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn gateway_call_budget_covers_queue_open_and_call() {
-        assert!(GATEWAY_CALL_TIMEOUT >= OP_TIMEOUT * 3 + Duration::from_secs(5));
-    }
-
     #[tokio::test]
     async fn newline_free_response_stops_at_cap() {
         use tokio::io::AsyncWriteExt;
@@ -1557,14 +1744,22 @@ mod tests {
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("http://{address}/mcp");
-        let resp = http_send(&client, &url, &BTreeMap::new(), init_request(), None, None)
-            .await
-            .unwrap();
+        let resp = http_send(
+            &client,
+            &url,
+            &BTreeMap::new(),
+            init_request(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let (c2, u2) = (client.clone(), url.clone());
         let answer = move |reply: Value| {
             let (c, u) = (c2.clone(), u2.clone());
             tokio::spawn(async move {
-                let _ = http_send(&c, &u, &BTreeMap::new(), reply, None, None).await;
+                let _ = http_send(&c, &u, &BTreeMap::new(), reply, None, None, None).await;
             });
         };
         let msg = tokio::time::timeout(
@@ -1644,6 +1839,7 @@ mod tests {
             &format!("http://{origin_addr}/mcp"),
             &headers,
             init_request(),
+            None,
             None,
             None,
         )
@@ -2041,8 +2237,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("spawns");
         let client = stdio_client_with(&[("SPAWNS", log.display().to_string())]);
-        let first = client.checkout().await.unwrap();
-        let second = client.checkout().await.unwrap();
+        let first = client.checkout(None).await.unwrap();
+        let second = client.checkout(None).await.unwrap();
         let allowed = std::sync::atomic::AtomicBool::new(true);
         let args = json!({});
         let call = client.call_tool_checked("echo", &args, || async {
@@ -2261,10 +2457,13 @@ mod tests {
         r#"
 [ -n "$SPAWNS" ] && echo x >> "$SPAWNS"
 while IFS= read -r line; do
+  [ -n "$LOG" ] && printf '%s\n' "$line" >> "$LOG"
   id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -n 1 | cut -d: -f2)
   case "$line" in
     *'"initialize"'*) printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"mock","version":"1"}}}\n' ;;
     *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"echo","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"name":"hang"'*) sleep 20 & echo "pid $$" >> "$LOG" ;;
+    *'"name":"slow"'*) while [ ! -e "$RELEASE" ]; do sleep 0.05; done; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[],"isError":false}}\n' "$id" ;;
     *'"tools/call"'*) [ -n "$CALLS" ] && echo x >> "$CALLS"; [ -n "$CALL_SLEEP" ] && sleep "$CALL_SLEEP"; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}\n' "$id"; [ -n "$EXIT_AFTER_CALL" ] && exit 0 ;;
     *'"ping"'*) if [ -n "$PING_REJECT" ]; then printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"; else printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"; fi ;;
     *'"notifications/initialized"'*) : ;;
@@ -2398,6 +2597,206 @@ done
             assert!(a.is_ok() && b.is_ok());
         }
         assert_eq!(spawns(&log), 2, "two parked sessions serve every round");
+    }
+
+    /// Three hours on the callers' clock, with real sockets and pipes.
+    async fn hours_pass() {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3 * 3600)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// Wait until the log at `path` holds `n` lines with `text`.
+    async fn logged(path: &std::path::Path, text: &str, n: usize) {
+        for _ in 0..200 {
+            let log = std::fs::read_to_string(path).unwrap_or_default();
+            if log.matches(text).count() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{text:?} was not logged {n} times");
+    }
+
+    // A tool call has no limit, and long ones never keep others out.
+    #[tokio::test]
+    async fn long_calls_finish_and_leave_the_server_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, release) = (dir.path().join("log"), dir.path().join("release"));
+        let c = std::sync::Arc::new(stdio_client_with(&[
+            ("LOG", log.display().to_string()),
+            ("RELEASE", release.display().to_string()),
+        ]));
+        let mut long = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let c = c.clone();
+            long.spawn(async move { c.call_tool("slow", &json!({})).await });
+        }
+        logged(&log, "\"slow\"", 2).await;
+        hours_pass().await;
+        logged(&log, "\"slow\"", 3).await;
+        hours_pass().await;
+        let other = c.call_tool("echo", &json!({})).await;
+        assert!(other.is_ok_and(|r| !r.is_error));
+        assert_eq!(c.list_tools().await.unwrap().len(), 1);
+        assert_eq!(long.len(), 3);
+        assert!(long.try_join_next().is_none(), "nothing cut them");
+        std::fs::write(&release, "").unwrap();
+        while let Some(done) = long.join_next().await {
+            assert!(!done.unwrap().unwrap().is_error);
+        }
+        assert!(c.has_live_session());
+    }
+
+    // More long calls than may run at once wait for their turn, not for a clock.
+    #[tokio::test]
+    async fn a_call_waits_for_its_turn_however_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, release) = (dir.path().join("log"), dir.path().join("release"));
+        let c = std::sync::Arc::new(stdio_client_with(&[
+            ("LOG", log.display().to_string()),
+            ("RELEASE", release.display().to_string()),
+        ]));
+        let mut long = tokio::task::JoinSet::new();
+        for _ in 0..LONG_CALLS + SESSION_SLOTS + 1 {
+            let c = c.clone();
+            long.spawn(async move { c.call_tool("slow", &json!({})).await });
+        }
+        for started in 1..=(LONG_CALLS + SESSION_SLOTS) / 2 {
+            logged(&log, "\"slow\"", started * 2).await;
+            hours_pass().await;
+        }
+        let sent = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("\"slow\"")
+                .count()
+        };
+        assert_eq!(sent(), LONG_CALLS + SESSION_SLOTS, "one waits");
+        let limit = Some(Duration::from_millis(50));
+        assert!(c.checkout(limit).await.is_none(), "every session is in use");
+        std::fs::write(&release, "").unwrap();
+        while let Some(done) = long.join_next().await {
+            assert!(!done.unwrap().unwrap().is_error);
+        }
+        assert_eq!(sent(), LONG_CALLS + SESSION_SLOTS + 1);
+    }
+
+    #[tokio::test]
+    async fn a_killed_server_ends_the_call_and_it_is_not_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let c = std::sync::Arc::new(stdio_client_with(&[("LOG", log.display().to_string())]));
+        c.call_tool("echo", &json!({})).await.unwrap();
+        let call = tokio::spawn({
+            let c = c.clone();
+            async move { c.call_tool("hang", &json!({})).await }
+        });
+        logged(&log, "pid ", 1).await;
+        let text = std::fs::read_to_string(&log).unwrap();
+        let pid = text.lines().find_map(|l| l.strip_prefix("pid ")).unwrap();
+        let killed = Command::new("kill").args(["-9", pid]).status().await;
+        assert!(killed.unwrap().success());
+        let ended = tokio::time::timeout(Duration::from_secs(10), call).await;
+        let error = ended.expect("the call ends").unwrap().err().unwrap();
+        assert!(error.contains("exited"), "{error}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches("\"hang\"").count(), 1, "it may have run");
+        assert!(c.call_tool("echo", &json!({})).await.is_ok());
+    }
+
+    // Its caller went away: the server hears it, and nothing keeps running.
+    #[tokio::test]
+    async fn a_call_given_up_is_cancelled_at_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let c = std::sync::Arc::new(stdio_client_with(&[("LOG", log.display().to_string())]));
+        let call = tokio::spawn({
+            let c = c.clone();
+            async move { c.call_tool("hang", &json!({})).await }
+        });
+        logged(&log, "\"hang\"", 1).await;
+        call.abort();
+        logged(&log, "notifications/cancelled", 1).await;
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains(r#""requestId":2"#), "{text}");
+        assert!(!c.has_live_session(), "its transport is not used again");
+        assert!(c.call_tool("echo", &json!({})).await.is_ok());
+    }
+
+    /// A Streamable HTTP server: `slow` answers after hours, `dies` closes the
+    /// connection, everything it is sent lands in the returned log.
+    async fn http_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use axum::response::IntoResponse;
+        let seen = std::sync::Arc::<std::sync::Mutex<Vec<Value>>>::default();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |axum::Json(m): axum::Json<Value>| {
+            log.lock().unwrap().push(m.clone());
+            async move {
+                match m.pointer("/params/name").and_then(Value::as_str) {
+                    Some("slow") => hours_pass().await,
+                    Some("hang") => std::future::pending().await,
+                    Some("dies") => {
+                        let body = futures_util::stream::iter([
+                            Ok(": working\n\n".to_string()),
+                            Err(std::io::Error::other("gone")),
+                        ]);
+                        let head = [("content-type", "text/event-stream")];
+                        return (head, axum::body::Body::from_stream(body)).into_response();
+                    }
+                    _ => {}
+                }
+                match m["method"].as_str() {
+                    Some("initialize") => axum::Json(handshake(&m)).into_response(),
+                    _ if m.get("id").is_none() => axum::http::StatusCode::ACCEPTED.into_response(),
+                    _ => axum::Json(json!({"jsonrpc":"2.0","id":m["id"],"result":{"content":[]}}))
+                        .into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn an_http_call_has_no_limit_and_ends_with_its_connection() {
+        let (url, seen) = http_server().await;
+        let c = std::sync::Arc::new(McpClient::new(Transport::Http {
+            url,
+            headers: BTreeMap::new(),
+        }));
+        let slow = c.call_tool("slow", &json!({})).await;
+        assert!(slow.is_ok(), "{:?}", slow.err());
+        let calls = |name: &str| {
+            let seen = seen.lock().unwrap();
+            let named = seen.iter().filter(|m| m["params"]["name"] == name);
+            named.count()
+        };
+        assert!(c.call_tool("dies", &json!({})).await.is_err());
+        assert_eq!(calls("dies"), 1, "it may have run: never sent again");
+        let call = tokio::spawn({
+            let c = c.clone();
+            async move { c.call_tool("hang", &json!({})).await }
+        });
+        while calls("hang") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        call.abort();
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let seen = seen.lock().unwrap();
+            let hang = seen.iter().find(|m| m["params"]["name"] == "hang").unwrap();
+            let told = |m: &&Value| {
+                m["method"] == "notifications/cancelled" && m["params"]["requestId"] == hang["id"]
+            };
+            if seen.iter().any(|m| told(&m)) {
+                return;
+            }
+        }
+        panic!("the server was not told");
     }
 
     #[tokio::test]

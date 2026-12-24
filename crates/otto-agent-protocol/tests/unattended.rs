@@ -18,7 +18,7 @@ use otto_agent_run::step::StepEvent;
 use otto_core::agent_runtime::{
     ApprovalDecision, Attention, AttentionKind, CreateRuntimeSessionReq, OpenPeerReq,
     ProviderTurnStatus, QuestionAnswer, RuntimeEvent, RuntimeEventBody, RuntimePromptReq,
-    RuntimeProvider, RuntimeRequestStatus, RuntimeSession,
+    RuntimeProvider, RuntimeRequestStatus, RuntimeSession, TurnItemKind,
 };
 use otto_core::cancel_signal::CancelSignal;
 use otto_core::domain::Workspace;
@@ -217,6 +217,27 @@ impl Rig {
             .unwrap()
             .id
     }
+
+    /// A thread that asks to start as a copy of `source`.
+    async fn copy(
+        &self,
+        user: &str,
+        cwd: &std::path::Path,
+        p: RuntimeProvider,
+        source: &Id,
+    ) -> Result<Id> {
+        let req = CreateRuntimeSessionReq {
+            title_auto: false,
+            provider: Some(p),
+            cwd: Some(cwd.display().to_string()),
+            title: None,
+            model: None,
+            access_mode: None,
+            meta: Some(json!({"source": "workflow", "run_id": "r1", "fork_of": source})),
+        };
+        let made = self.rt.create(&user.into(), &"w1".into(), req).await?;
+        Ok(made.id)
+    }
 }
 
 fn script(verbs: &[&str]) -> RuntimePromptReq {
@@ -349,6 +370,73 @@ async fn background_work_and_the_agents_own_turn_belong_to_the_step() {
         );
         rig.rt.shutdown().await;
     }
+}
+
+/// Work left running in the background is the agent's to judge: it is asked
+/// again and again, ever less often; nothing is stopped, and what it says to
+/// that is not the step's answer. What it says once woken is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_is_asked_about_background_work_and_its_answer_stays() {
+    for (label, p) in [
+        ("claude", RuntimeProvider::Claude),
+        ("codex", RuntimeProvider::Codex),
+    ] {
+        let rig = Rig::new(true).await;
+        let id = rig.thread(p).await;
+        let mut o = opts();
+        o.background_ask = Some(Duration::from_millis(300));
+        let started = Instant::now();
+        let verbs = ["reply started", "background 2500", "reply the result is 7"];
+        let out = rig.rt.run_turn(&id, &script(&verbs), o, |_| {}).await;
+        let out = out.unwrap();
+        assert_eq!(out.ended, Ended::Settled, "{label}");
+        assert!(started.elapsed() >= Duration::from_millis(2500), "{label}");
+        assert!(
+            out.answer.contains("result is 7"),
+            "{label}: {}",
+            out.answer
+        );
+        assert!(!out.person_turn, "{label}: Otto asked, not a person");
+        let asked = questions(&rig);
+        assert_eq!(asked.len(), 3, "{label}: after 0.3, 0.6 and 1.2 s more");
+        assert!((asked[1] - asked[0]).num_milliseconds() >= 600, "{label}");
+        assert!((asked[2] - asked[1]).num_milliseconds() >= 1200, "{label}");
+
+        // Still running when the time a person set is up: the answer from
+        // before the questions.
+        let mut o = opts();
+        o.background_ask = Some(Duration::from_millis(300));
+        o.deadline = Some(Duration::from_millis(1800));
+        let verbs = ["reply the result is 8", "background 60000"];
+        let out = rig.rt.run_turn(&id, &script(&verbs), o, |_| {}).await;
+        let out = out.unwrap();
+        assert_eq!(out.ended, Ended::Deadline, "{label}");
+        assert!(questions(&rig).len() > 3, "{label}");
+        assert!(
+            out.answer.contains("result is 8"),
+            "{label}: {}",
+            out.answer
+        );
+        let kept = rig.rt.digest(&id).await.unwrap().last_answer_excerpt;
+        assert!(!kept.is_empty() && !kept.contains("still runs"), "{kept}");
+        rig.rt.shutdown().await;
+    }
+}
+
+/// When the agent was asked about its background work.
+fn questions(rig: &Rig) -> Vec<chrono::DateTime<Utc>> {
+    let mut asked: Vec<(Id, chrono::DateTime<Utc>)> = Vec::new();
+    for e in rig.host.events.lock().unwrap().iter() {
+        let RuntimeEventBody::TurnItemUpdated { turn_item } = &e.body else {
+            continue;
+        };
+        if let TurnItemKind::UserMessage { text, .. } = &turn_item.kind {
+            if text.contains("still runs since") && !asked.iter().any(|(i, _)| *i == turn_item.id) {
+                asked.push((turn_item.id.clone(), e.ts));
+            }
+        }
+    }
+    asked.into_iter().map(|(_, at)| at).collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1158,6 +1246,34 @@ async fn a_pending_mcp_approval_card_needs_you_until_it_is_decided() {
     rig.rt.shutdown().await;
 }
 
+/// A copy the CLI refuses has no conversation: not a passing error of the
+/// provider, after which the thread could be told to go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_copy_is_a_failed_start() {
+    for provider in ["claude", "codex"] {
+        let rig = Rig::new(true).await;
+        let runner = rig.runner();
+        let (first, _) = run(&runner, rig.turn(provider, &fake(&["reply one"]))).await;
+        assert_eq!(first.error, None, "{provider}");
+        rig.rt.shutdown().await;
+        sqlx::query("UPDATE agent_runtime_sessions SET native_thread_id = 'gone' WHERE id = ?")
+            .bind(&first.thread_id)
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+        let rt = rig.again();
+        let rig = Rig { rt, ..rig };
+        let runner = rig.runner();
+        let mut copy = rig.turn(provider, &fake(&["reply two"]));
+        copy.meta["fork_of"] = json!(first.thread_id);
+        let (out, _) = run(&runner, copy).await;
+        let e = out.error.unwrap();
+        assert_eq!(e.class, StepErrorClass::Spawn, "{provider}: {}", e.message);
+        assert!(!out.reply.contains("two"), "{provider}");
+        rig.rt.shutdown().await;
+    }
+}
+
 /// A continued step whose provider cannot resume the conversation fails as
 /// `provider` — never a fresh agent that remembers nothing; a person's
 /// thread keeps today's fresh start.
@@ -1547,5 +1663,61 @@ async fn step_access_applies_to_fresh_threads_only() {
         let (out, _) = run(&runner, next).await;
         assert_eq!(out.error, None);
         assert_eq!(rig.rt.get(&id).await.unwrap().access_mode, mode);
+    }
+}
+
+/// A copy starts from the source's conversation under its own id; one that
+/// may not, or cannot, is refused and never starts without the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_starts_as_a_copy_only_of_its_own_persons_conversation() {
+    for p in [RuntimeProvider::Claude, RuntimeProvider::Codex] {
+        let rig = Rig::new(true).await;
+        let source = rig.thread(p).await;
+        let hello = script(&["reply hello"]);
+        let done = (rig.rt).run_turn(&source, &hello, opts(), |_| {}).await;
+        assert_eq!(done.unwrap().ended, Ended::Settled);
+        let native = |id: Id| {
+            let rt = rig.rt.clone();
+            async move { rt.get(&id).await.unwrap().native_thread_id }
+        };
+        let from = native(source.clone()).await.unwrap();
+        let copy = rig.copy("u1", &rig.root, p, &source).await.unwrap();
+        let done = (rig.rt).run_turn(&copy, &hello, opts(), |_| {}).await;
+        assert_eq!(done.unwrap().ended, Ended::Settled, "{p:?}");
+        let own = native(copy.clone()).await.unwrap();
+        assert_ne!(own, from, "{p:?}: its own conversation");
+        assert_eq!(native(source.clone()).await.unwrap(), from);
+        // A restart goes on with the copy, not from the source again.
+        rig.rt.shutdown().await;
+        let rt = rig.again();
+        let done = rt.run_turn(&copy, &hello, opts(), |_| {}).await;
+        assert_eq!(done.unwrap().ended, Ended::Settled, "{p:?}");
+        assert_eq!(rt.get(&copy).await.unwrap().native_thread_id, Some(own));
+        let rig = Rig { rt, ..rig };
+
+        sqlx::query("INSERT INTO users (id, username, password_hash, display_name, is_root, created_at) VALUES ('u2', 'v', 'x', 'V', 0, '')")
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+        let elsewhere = rig.root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let other = match p {
+            RuntimeProvider::Claude => RuntimeProvider::Codex,
+            _ => RuntimeProvider::Claude,
+        };
+        for (what, user, cwd, provider, fork) in [
+            ("another person", "u2", &rig.root, p, &source),
+            ("another folder", "u1", &elsewhere, p, &source),
+            ("another provider", "u1", &rig.root, other, &source),
+            ("no such thread", "u1", &rig.root, p, &"gone".to_string()),
+        ] {
+            let refused = rig.copy(user, cwd, provider, fork).await.unwrap_err();
+            let said = refused.public_message();
+            assert!(
+                said.contains("cannot start as a copy"),
+                "{p:?}, {what}: {said}"
+            );
+        }
+        rig.rt.shutdown().await;
     }
 }

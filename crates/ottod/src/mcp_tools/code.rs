@@ -125,14 +125,10 @@ impl Host for Ctx {
                     ),
                     None => (name, args),
                 };
+                let budget = super::governed_budget(full, &arguments);
                 let body = json!({"tool":full,"arguments":arguments,"profile":self.profiles,"wait_seconds":GOVERNED_WAIT_SECS});
                 let env = self
-                    .post_json_within(
-                        "/mcp/otto-tools/invoke?mode=code",
-                        &body,
-                        Duration::from_secs(GOVERNED_WAIT_SECS)
-                            + otto_core::mcp_budgets::GOVERNED_RUN_BUDGET,
-                    )
+                    .post_json_within("/mcp/otto-tools/invoke?mode=code", &body, budget)
                     .await
                     .map_err(fail)?;
                 return unpack(env);

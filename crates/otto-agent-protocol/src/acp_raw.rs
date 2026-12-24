@@ -605,8 +605,10 @@ impl AcpDriver {
                     });
                 }
             }
-            SidebandAction::UsageDelta(delta) => {
+            SidebandAction::UsageDelta(mut delta) => {
                 if !is_child_scoped {
+                    // One delta is one step of the agent's own model loop.
+                    delta.saw_call(delta.input_tokens);
                     self.ensure_autonomous_turn(step);
                     if self.state.autonomous {
                         self.state.sideband_usage.add(&delta);

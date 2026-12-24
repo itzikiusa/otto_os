@@ -2,18 +2,23 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use otto_agent_protocol::{
-    AgentRuntime,
-    step_runner::{DaemonStepHost, ThreadStepRunner},
+    AgentRuntime, OpenWork,
+    runtime::Asked,
+    step_runner::{DaemonStepHost, RESUME_FAILED, ThreadStepRunner},
 };
-use otto_agent_run::step::{StepEvent, StepRunner, StepTurn};
+use otto_agent_run::step::{StepError, StepErrorClass, StepEvent, StepRunner, StepTurn};
 use otto_core::{
     Error, Id, Result,
     agent_runtime::{
-        AttentionKind, CreateRuntimeSessionReq, OpenPeerReq, PROVIDER_SLUG_META_KEY, PromptFile,
-        PromptImage, RuntimeEventBody, RuntimeReplay, RuntimeSessionStatus, TurnItem, TurnItemKind,
-        TurnItemStatus, TurnTokenUsage,
+        ApprovalDecision, Attention, AttentionKind, AttentionVia, CreateRuntimeSessionReq,
+        FACT_COLLECTOR_META_KEY, OTTO_READS_META_KEY, OpenPeerReq, PROVIDER_SLUG_META_KEY,
+        PromptFile, PromptImage, RuntimeEventBody, RuntimeProvider, RuntimeReplay, RuntimeSession,
+        RuntimeSessionStatus, TurnItem, TurnItemKind, TurnItemStatus, TurnTokenUsage,
     },
     cancel_signal::CancelSignal,
+    economy::{
+        CACHE_META_KEY, CONTEXT_META_KEY, CacheLifetime, FORK_META_KEY, Prompt, SHARED_META_KEY,
+    },
     event::Event,
     provider::{global_default, workspace_default},
 };
@@ -26,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::engine::Ended;
 use crate::types::{AgentRole, FlowRoleAssignment, ThreadFlowRun};
 
 #[derive(Debug, Clone)]
@@ -36,12 +42,27 @@ pub struct FlowTurn {
     pub assignment: FlowRoleAssignment,
     pub cwd: PathBuf,
     pub thread: Option<Id>,
+    /// Start as a copy of this thread, under this turn's own rights.
+    pub copy_of: Option<Id>,
+    /// The context size the agent compacts its conversation at.
+    pub context_limit: u64,
     pub task_id: Option<Id>,
     pub lens: Option<String>,
     pub prompt: String,
+    /// So many bytes at the start of `prompt` every agent of the role gets.
+    pub shared_len: usize,
     pub read_only: bool,
     pub detached: bool,
     pub collect_commands: bool,
+    /// A read-only turn that gets Otto's governed tools, for reads only; the
+    /// other read-only turns get none.
+    pub otto_tools: bool,
+    /// A fact collector's turn: it answers from the folder, not from the web.
+    pub collects: bool,
+    /// The git dirs of the repositories checked out in folders of `cwd`,
+    /// which the agent sandbox lets the turn commit to. Empty when `cwd` is
+    /// inside a repository itself.
+    pub git_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,9 +73,37 @@ pub enum AgentProgress {
     Waiting(String),
     /// The wait was answered and the turn goes on.
     Resumed,
+    /// The turn waits for a permission until `Answered` names its request.
+    Asks(Box<PermissionAsk>),
+    /// Somebody answered the request, or it is gone (`allowed` unset).
+    Answered {
+        request: Id,
+        allowed: Option<bool>,
+        by: Option<Id>,
+    },
     /// What the agent is doing right now, from its timeline items
     /// (`otto_agent_protocol::live_line`; structured runtime only).
     Live(otto_core::agent_runtime::LiveLine),
+}
+
+/// A permission request of a worker.
+#[derive(Debug, Clone)]
+pub struct PermissionAsk {
+    /// The thread that asks: the worker's, or one below it.
+    pub thread: Id,
+    pub request: Id,
+    pub asked: Asked,
+    /// A governed Otto tool asks: it is answered in Otto's approvals.
+    pub elsewhere: bool,
+}
+
+/// A command a thread ran, with the time it ran in.
+#[derive(Debug, Clone)]
+pub struct RanCommand {
+    pub command: String,
+    pub output: Option<String>,
+    pub from: std::time::SystemTime,
+    pub to: std::time::SystemTime,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -74,6 +123,9 @@ pub struct AgentOutput {
     pub question: Option<String>,
     /// Commands the thread ran in this turn (collected for gate turns).
     pub commands: Vec<ObservedCommand>,
+    /// The decision that ended the turn.
+    #[serde(skip)]
+    pub told: Option<Ended>,
 }
 
 /// A command the daemon saw a thread run, with its outcome.
@@ -95,6 +147,15 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
         role: &FlowRoleAssignment,
     ) -> Result<FlowRoleAssignment>;
 
+    /// Refuse an account that is not `owner`'s, is gone, or belongs to another
+    /// provider than the role runs on.
+    async fn check_account(&self, _owner: &Id, role: &FlowRoleAssignment) -> Result<()> {
+        match role.account() {
+            Some(_) => Err(Error::Invalid("accounts are not available here".into())),
+            None => Ok(()),
+        }
+    }
+
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>>;
 
     async fn execute(
@@ -103,6 +164,22 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
         progress: mpsc::UnboundedSender<AgentProgress>,
         cancel: CancelSignal,
     ) -> Result<AgentOutput>;
+
+    /// The model of `provider` that looks up facts as well as its flagship and
+    /// costs less, when it is known and enabled.
+    async fn lighter(&self, _provider: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether a thread of `role`'s provider can start as a copy of another.
+    async fn copies(&self, _role: &FlowRoleAssignment) -> bool {
+        false
+    }
+
+    /// Whether a read-only worker of `provider` has no shell and no web access.
+    fn sealed(&self, provider: &str) -> bool {
+        provider == "claude"
+    }
 
     /// Maximum open children in a group. Detached worktrees do not use a slot.
     async fn linked_capacity(&self) -> usize {
@@ -130,6 +207,30 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
         false
     }
 
+    /// The process of thread `id`, and the command or tool it waits for.
+    async fn open_work(&self, _id: &Id) -> (Option<u32>, Option<OpenWork>) {
+        (None, None)
+    }
+
+    /// Answer permission request `request` of thread `id` for `by`: allow it
+    /// once, or deny it with `denied`, which the agent reads.
+    async fn answer_permission(
+        &self,
+        _id: &Id,
+        _request: &str,
+        _by: &str,
+        _denied: Option<&str>,
+    ) -> Result<()> {
+        Err(Error::Invalid(
+            "permission requests are not supported".into(),
+        ))
+    }
+
+    /// The commands thread `id` ran that succeeded.
+    async fn ran(&self, _id: &Id) -> Vec<RanCommand> {
+        Vec::new()
+    }
+
     async fn nudge(&self, _id: &Id) -> Result<()> {
         Ok(())
     }
@@ -147,6 +248,16 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
     ) -> Option<String> {
         None
     }
+}
+
+/// The longest usage limit a turn waits out in its place, with the agent and
+/// heavy-command places it holds: a five-hour window. A weekly one pauses the
+/// run, which shows the reset.
+const MAX_LIMIT_WAIT_HOURS: i64 = 6;
+
+fn long_wait(att: &Attention, now: chrono::DateTime<chrono::Utc>) -> bool {
+    att.kind == AttentionKind::UsageLimit
+        && (att.resets_at).is_none_or(|at| at - now > chrono::Duration::hours(MAX_LIMIT_WAIT_HOURS))
 }
 
 #[derive(Clone)]
@@ -199,6 +310,28 @@ impl RuntimeFlowExecutor {
         })
     }
 
+    fn turn_meta(&self, t: &FlowTurn, slug: &str) -> Value {
+        let mut meta = self.meta(&t.run, slug, t.read_only);
+        if t.otto_tools {
+            meta[OTTO_READS_META_KEY] = Value::Bool(true);
+        }
+        if t.collects {
+            meta[FACT_COLLECTOR_META_KEY] = Value::Bool(true);
+        }
+        // Named also when it is the default login: a linked thread would take
+        // its opener's account otherwise.
+        meta["account_id"] = json!(t.assignment.account());
+        meta[CACHE_META_KEY] = json!(CacheLifetime::of_turn(!t.read_only).word());
+        meta[CONTEXT_META_KEY] = json!(t.context_limit);
+        if t.shared_len > 0 {
+            meta[SHARED_META_KEY] = json!(Prompt::split(&t.prompt, t.shared_len).shared_id());
+        }
+        if let Some(source) = &t.copy_of {
+            meta[FORK_META_KEY] = json!(source);
+        }
+        meta
+    }
+
     async fn worker(&self, t: &FlowTurn, slug: &str) -> Result<Option<Id>> {
         if let Some(id) = &t.thread {
             return Ok(Some(id.clone()));
@@ -223,7 +356,7 @@ impl RuntimeFlowExecutor {
                     model: t.assignment.model.clone(),
                     effort: t.assignment.effort.clone(),
                     cwd: Some(t.cwd.to_string_lossy().into_owned()),
-                    meta: Some(self.meta(&t.run, slug, t.read_only)),
+                    meta: Some(self.turn_meta(t, slug)),
                 },
             )
             .await;
@@ -244,6 +377,14 @@ impl RuntimeFlowExecutor {
 
 #[async_trait]
 impl FlowAgentExecutor for RuntimeFlowExecutor {
+    async fn copies(&self, role: &FlowRoleAssignment) -> bool {
+        let slug = role.provider.as_deref().unwrap_or("claude");
+        // Not Codex, which can fork too: it keys the prompt cache by thread, so
+        // every copy pays for the shared conversation again. Measured, that
+        // took twice the new tokens of agents that read the code themselves.
+        self.runtime.resolve_runtime_provider(slug) == Some(RuntimeProvider::Claude)
+    }
+
     async fn linked_capacity(&self) -> usize {
         self.manager.thread_max_linked_open().await
     }
@@ -335,7 +476,35 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             provider: Some(provider),
             model,
             effort: role.effort.clone(),
+            account_id: role.account().cloned(),
         })
+    }
+
+    async fn check_account(&self, owner: &Id, role: &FlowRoleAssignment) -> Result<()> {
+        let Some(id) = role.account() else {
+            return Ok(());
+        };
+        let provider = role
+            .provider
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| Error::Invalid("pick the provider along with its account".into()))?;
+        self.manager.check_account(owner, provider, id).await
+    }
+
+    async fn lighter(&self, provider: &str) -> Option<String> {
+        let registry = self.manager.providers();
+        if registry.cli_family(provider) != "claude" {
+            return None;
+        }
+        let catalog = probe_provider_models_cached(&ModelProbe::for_registry(registry)).await;
+        (catalog.get(provider)?.iter())
+            .find(|option| option.id == LIGHT_CLAUDE)
+            .map(|option| option.id.clone())
+    }
+
+    fn sealed(&self, provider: &str) -> bool {
+        self.manager.providers().cli_family(provider) == "claude"
     }
 
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -410,34 +579,64 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             .as_deref()
             .unwrap_or("claude")
             .to_string();
-        // Reuse a worker thread only while it still matches this turn; a
-        // deleted, moved or differently-confined thread gets a fresh one.
+        // Reuse a worker thread only while it still matches this turn and its
+        // provider holds a conversation; a deleted, moved or
+        // differently-confined thread cannot go on.
         let reuse = match &t.thread {
             Some(id) => self.runtime.get(id).await.ok().filter(|session| {
-                session.workspace_id == t.run.workspace_id
-                    && session.created_by == t.run.created_by
-                    && session.cwd == t.cwd.to_string_lossy()
+                of_run(session, &t)
+                    && session.native_thread_id.is_some()
                     && session.meta_flag("read_only") == t.read_only
-                    && session
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta["run_id"].as_str())
-                        == Some(t.run.id.as_str())
+                    && session.meta_flag(OTTO_READS_META_KEY) == t.otto_tools
+                    && session.meta_flag(FACT_COLLECTOR_META_KEY) == t.collects
+                    && session.account_id() == t.assignment.account().map(String::as_str)
             }),
             None => None,
-        }
-        .map(|session| session.id);
+        };
+        // Only what was said is copied; the rights are this turn's own.
+        let copied = match &t.copy_of {
+            Some(id) if reuse.is_none() => self.runtime.get(id).await.ok().filter(|session| {
+                of_run(session, &t)
+                    && session.provider_slug() == slug
+                    && session.account_id() == t.assignment.account().map(String::as_str)
+                    && session.native_thread_id.is_some()
+            }),
+            _ => None,
+        };
+        let shared = Prompt::split(&t.prompt, t.shared_len);
+        let holds = reuse.as_ref().or(copied.as_ref()).map(|session| {
+            let meta = session.meta.as_ref();
+            meta.and_then(|m| m[SHARED_META_KEY].as_str())
+                .unwrap_or_default()
+                .to_string()
+        });
+        let prompt = shared.for_conversation(holds.as_deref());
+        let reuse = reuse.map(|session| session.id);
+        let copied = copied.map(|session| session.id);
+        // Not a fresh one in its place: `t.prompt` was written for an agent
+        // that remembers. The engine starts one with all it has to know.
         if t.thread.is_some() && reuse.is_none() {
-            tracing::warn!(run_id = %t.run.id, "Thread Flow worker thread changed; starting a fresh one");
+            return Ok(AgentOutput {
+                error: Some("the thread of the earlier turn cannot go on with this one".into()),
+                error_class: Some(StepErrorClass::Spawn.as_str().into()),
+                ..AgentOutput::default()
+            });
         }
         // A fresh thread gets the request's attachments with its brief; a
-        // reused one already has them.
-        let (images, files) = if reuse.is_none() {
+        // reused or copied one already has them.
+        let (images, files) = if reuse.is_none() && copied.is_none() {
             attachments(&t.run).await
         } else {
             Default::default()
         };
-        let t = FlowTurn { thread: reuse, ..t };
+        let t = FlowTurn {
+            thread: reuse,
+            copy_of: copied,
+            ..t
+        };
+        if !t.git_dirs.is_empty() {
+            self.manager.set_git_dirs(&t.cwd, t.git_dirs.clone());
+        }
         let mut new_peer = if t.thread.is_some() || t.detached {
             None
         } else {
@@ -481,9 +680,9 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             model: t.assignment.model.clone(),
             effort: t.assignment.effort.clone(),
             cwd: t.cwd.clone(),
+            meta: self.turn_meta(&t, &slug),
             title: t.label,
-            meta: self.meta(&t.run, &slug, t.read_only),
-            prompt: t.prompt,
+            prompt,
             images,
             files,
             continue_thread: thread.clone(),
@@ -499,6 +698,8 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         let execution = self.runner.run(step, tx, turn_cancel.clone());
         tokio::pin!(execution);
         let mut native_question = None;
+        // The limit a turn does not wait out, with its reset.
+        let mut limit = None;
         let mut stream_open = true;
         let outcome = loop {
             tokio::select! {
@@ -514,7 +715,24 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                             native_question = Some(att.text);
                             turn_cancel.cancel();
                         }
-                        Some(StepEvent::NeedsYou(att)) => { let _ = progress.send(AgentProgress::Waiting(att.text)); }
+                        Some(StepEvent::NeedsYou(att)) if long_wait(&att, chrono::Utc::now()) => {
+                            limit = Some(att.text);
+                            turn_cancel.cancel();
+                        }
+                        Some(StepEvent::NeedsYou(att)) => {
+                            let _ = progress.send(match (att.kind, att.thread_id, att.request_id) {
+                                (AttentionKind::Approval, Some(thread), Some(request)) => {
+                                    let elsewhere = att.via == Some(AttentionVia::Mcp);
+                                    let asked = match elsewhere {
+                                        true => None,
+                                        false => self.runtime.asked(&thread, &request).await,
+                                    };
+                                    let asked = asked.unwrap_or_else(|| Asked { shown: att.text, ..Asked::default() });
+                                    AgentProgress::Asks(Box::new(PermissionAsk { thread, request, asked, elsewhere }))
+                                }
+                                _ => AgentProgress::Waiting(att.text),
+                            });
+                        }
                         Some(StepEvent::Waiting(reason)) => { let _ = progress.send(AgentProgress::Activity(reason.text)); }
                         Some(StepEvent::Activity(activity)) => {
                             // The live line when the runtime has one, else the bare phase.
@@ -525,6 +743,10 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                         }
                         Some(StepEvent::Working) => {
                             let _ = progress.send(AgentProgress::Activity("Working".into()));
+                        }
+                        Some(StepEvent::Resumed { request_id: Some(request), answer, by }) => {
+                            let allowed = answer.map(|a| a.starts_with("approved"));
+                            let _ = progress.send(AgentProgress::Answered { request, allowed, by });
                         }
                         Some(StepEvent::Resumed { .. }) => { let _ = progress.send(AgentProgress::Resumed); }
                         Some(StepEvent::Finishing) => { let _ = progress.send(AgentProgress::Activity("Finishing".into())); }
@@ -557,9 +779,17 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                 peer.id.clear();
             }
         }
-        let outcome = outcome?;
-        let error = outcome.error.filter(|_| native_question.is_none());
+        let mut outcome = outcome?;
+        if let Some(text) = limit {
+            outcome.error = Some(StepError::new(StepErrorClass::UsageLimit, text));
+        }
+        let mut error = outcome.error.filter(|_| native_question.is_none());
+        // Its conversation is gone: only a fresh start helps, not a retry in it.
+        if let Some(e) = error.as_mut().filter(|e| e.message == RESUME_FAILED) {
+            e.class = StepErrorClass::Spawn;
+        }
         Ok(AgentOutput {
+            told: None,
             session_id: settled,
             model: outcome.model,
             usage: outcome.usage,
@@ -592,6 +822,66 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         )
         .await
         .is_ok_and(|result| result.unwrap_or(false))
+    }
+
+    async fn open_work(&self, id: &Id) -> (Option<u32>, Option<OpenWork>) {
+        self.runtime.open_work(id).await.unwrap_or_default()
+    }
+
+    async fn answer_permission(
+        &self,
+        id: &Id,
+        request: &str,
+        by: &str,
+        denied: Option<&str>,
+    ) -> Result<()> {
+        self.runtime.note_resolver(id, request, by).await;
+        match denied {
+            Some(why) => self.runtime.decline(id, request, why).await,
+            // This request only: never "for the session".
+            None => {
+                (self.runtime)
+                    .respond(id, request, ApprovalDecision::Accept)
+                    .await
+            }
+        }
+    }
+
+    async fn ran(&self, id: &Id) -> Vec<RanCommand> {
+        let items = match self.runtime.replay(id, 0).await {
+            Ok(RuntimeReplay::Snapshot { snapshot, .. }) => snapshot.turn_items,
+            Ok(RuntimeReplay::Events { events, .. }) => {
+                let mut items = std::collections::BTreeMap::new();
+                for event in events {
+                    if let RuntimeEventBody::TurnItemUpdated { turn_item } = event.body {
+                        items.insert(turn_item.id.clone(), turn_item);
+                    }
+                }
+                items.into_values().collect()
+            }
+            Err(error) => {
+                tracing::warn!(%id, %error, "reading a Thread Flow worker's commands");
+                return Vec::new();
+            }
+        };
+        let ran = |item: TurnItem| {
+            let (from, to) = (item.started_at?, item.completed_at?);
+            let ok = item.status == TurnItemStatus::Completed && item.error.is_none();
+            match item.kind {
+                TurnItemKind::CommandExecution {
+                    input,
+                    output,
+                    exit_code,
+                } if ok && succeeded(exit_code, output.as_deref()) => Some(RanCommand {
+                    command: input,
+                    output,
+                    from: from.into(),
+                    to: to.into(),
+                }),
+                _ => None,
+            }
+        };
+        items.into_iter().filter_map(ran).collect()
     }
 
     async fn nudge(&self, id: &Id) -> Result<()> {
@@ -685,6 +975,16 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
 
 /// The run's request attachments as prompt parts (images, PDFs). A file
 /// gone from disk is left out.
+/// Whether `session` is a worker of `t`'s run, in the folder `t` works in.
+fn of_run(session: &RuntimeSession, t: &FlowTurn) -> bool {
+    session.workspace_id == t.run.workspace_id
+        && session.created_by == t.run.created_by
+        && session.cwd == t.cwd.to_string_lossy()
+        && (session.meta.as_ref())
+            .and_then(|meta| meta["run_id"].as_str())
+            .is_some_and(|run| run == t.run.id)
+}
+
 async fn attachments(run: &ThreadFlowRun) -> (Vec<PromptImage>, Vec<PromptFile>) {
     use base64::Engine;
     let (mut images, mut files) = (Vec::new(), Vec::new());
@@ -736,6 +1036,10 @@ impl Drop for PeerCleanup {
 }
 
 /// The first catalog model that is not a lower tier, else the catalog's first.
+/// Tested as a fact collector. The next lighter model named a wrong origin
+/// commit and was slower on files.
+const LIGHT_CLAUDE: &str = "claude-sonnet-5-6";
+
 fn flagship_model<'a>(models: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let models: Vec<&str> = models.collect();
     let flagship = models.iter().copied().find(|id| {
@@ -824,7 +1128,19 @@ fn succeeded(exit_code: Option<i32>, output: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{flagship_model, succeeded};
+    use super::{Attention, AttentionKind, flagship_model, long_wait, succeeded};
+
+    #[test]
+    fn a_weekly_limit_pauses_the_run_and_a_five_hour_one_is_waited_out() {
+        let now = chrono::Utc::now();
+        let mut limit = Attention::new(AttentionKind::UsageLimit, "x", now);
+        limit.resets_at = Some(now + chrono::Duration::hours(5));
+        assert!(!long_wait(&limit, now));
+        limit.resets_at = Some(now + chrono::Duration::days(5));
+        assert!(long_wait(&limit, now));
+        limit.kind = AttentionKind::Approval;
+        assert!(!long_wait(&limit, now));
+    }
 
     #[test]
     fn default_selection_skips_lower_tiers_in_catalog_order() {

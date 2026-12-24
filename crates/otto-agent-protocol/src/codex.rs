@@ -139,6 +139,9 @@ pub struct CodexDriver {
     /// plan mode hands them back.
     #[serde(default)]
     developer_instructions: Option<String>,
+    /// Context limit and copy asked for at launch.
+    #[serde(skip)]
+    tuning: otto_core::economy::Tuning,
     /// Skills from `skills/list`: name → path (`/name` runs one).
     #[serde(default)]
     skills: HashMap<String, String>,
@@ -200,6 +203,7 @@ impl CodexDriver {
             plan: false,
             plan_before_start: None,
             developer_instructions: None,
+            tuning: Default::default(),
             skills: HashMap::new(),
             skills_req: None,
             effort: None,
@@ -311,11 +315,24 @@ impl CodexDriver {
         if let Some(m) = &self.model {
             params["model"] = json!(m);
         }
+        if let Some(limit) = self.tuning.context_limit {
+            params["config"] = json!({"model_auto_compact_token_limit": limit});
+        }
         let (method, params) = match &self.resume {
             Some(tid) => {
                 params["threadId"] = json!(tid);
                 params["excludeTurns"] = json!(true);
                 ("thread/resume", params)
+            }
+            // A copy of a conversation under this thread's own folder,
+            // approvals and sandbox, never the source's.
+            None if self.tuning.fork.is_some() => {
+                params["threadId"] = json!(self.tuning.fork);
+                params["excludeTurns"] = json!(true);
+                if let Some(own) = &self.developer_instructions {
+                    params["developerInstructions"] = json!(own);
+                }
+                ("thread/fork", params)
             }
             _ => ("thread/start", params),
         };
@@ -607,6 +624,9 @@ impl CodexDriver {
         // own usage. Subsequent increments are exact even if a packet was
         // skipped. Without comparable totals retain the last report alone.
         let mut usage = call.clone();
+        if self.turn_usage.is_none() {
+            usage.saw_call(call.input_tokens);
+        }
         if let Some(total) = u
             .get("total")
             .and_then(counts)
@@ -633,6 +653,7 @@ impl CodexDriver {
                         .or(call.reasoning_tokens),
                     ..Default::default()
                 });
+                usage.saw_call(call.input_tokens);
             }
             self.turn_usage = Some((total, usage.clone()));
         } else {
@@ -1155,8 +1176,12 @@ impl CodexDriver {
                     .map(|(n, _, d)| ProviderCommand::new(n, d))
                     .collect(),
             ));
-            if let Some(req) = self.queued.take() {
-                self.send_turn(step, &req);
+            // Its skills may change while the thread still opens: the prompt
+            // waits for the thread, which answers next.
+            if self.ready {
+                if let Some(req) = self.queued.take() {
+                    self.send_turn(step, &req);
+                }
             }
         } else if Some(id) == self.turn_req {
             if let Some(e) = error {
@@ -1517,6 +1542,14 @@ impl StructuredDriver for CodexDriver {
             tail_args: vec!["app-server".into()],
             env: Vec::new(),
         }
+    }
+
+    fn tune(&mut self, tuning: &otto_core::economy::Tuning) {
+        self.tuning = tuning.clone();
+    }
+
+    fn forks(&self) -> bool {
+        true
     }
 
     /// Otto's context rides `-c developer_instructions=…`; a plan-mode turn
@@ -2379,7 +2412,9 @@ mod tests {
         assert!(feed(&mut restored, packet(510, 104, 42)).events.is_empty());
         let next = feed(&mut restored, packet(520, 108, 44));
         assert!(
-            matches!(&next.events[0],DriverEvent::Usage(u) if u.input_tokens==20 && u.output_tokens==8 && u.cached_input_tokens==Some(4))
+            matches!(&next.events[0],DriverEvent::Usage(u) if u.input_tokens==20 && u.output_tokens==8 && u.cached_input_tokens==Some(4)
+                && (u.model_calls, u.first_context_tokens, u.peak_context_tokens)
+                    == (Some(2), Some(10), Some(10)))
         );
         assert!(
             matches!(&next.events[1],DriverEvent::ContextUsage(u) if u.used_tokens==14 && u.max_tokens==Some(1000))
@@ -2864,6 +2899,38 @@ mod tests {
             turn["params"]["input"],
             json!([{"type": "text", "text": "/etc/hosts?"}])
         );
+    }
+
+    /// Codex can say its skills changed while it still opens the thread, and
+    /// answer the list first: the waiting prompt has no thread to go to yet.
+    #[test]
+    fn a_skill_list_before_the_thread_does_not_send_the_waiting_prompt() {
+        for text in ["go", "/review it"] {
+            let mut d = CodexDriver::default();
+            d.start(&ctx(None, false));
+            let start = parse(&feed(&mut d, json!({"id":1,"result":{}})).writes[1]);
+            d.prompt("t", &RuntimePromptReq::of(text)).unwrap();
+            let asked = feed(&mut d, json!({"method":"skills/changed","params":{}}));
+            let list = parse(&asked.writes[0]);
+            assert_eq!(list["method"], "skills/list");
+            let listed = feed(&mut d, json!({"id":list["id"],"result":{"data":[]}}));
+            assert!(listed.writes.is_empty(), "{:?}", listed.writes);
+            assert_eq!(d.pending_dispatch(), Some("t"));
+
+            let mut writes = feed(
+                &mut d,
+                json!({"id":start["id"],"result":{"thread":{"id":"th1"},"model":"gpt"}}),
+            )
+            .writes;
+            let list = parse(&writes[0]);
+            assert_eq!(list["method"], "skills/list");
+            writes.extend(feed(&mut d, json!({"id":list["id"],"result":{"data":[]}})).writes);
+            let turns: Vec<Value> = (writes.iter().map(|w| parse(w)))
+                .filter(|w| w["method"] == "turn/start")
+                .collect();
+            assert_eq!(turns.len(), 1, "{text}: {writes:?}");
+            assert_eq!(turns[0]["params"]["threadId"], "th1");
+        }
     }
 
     #[test]

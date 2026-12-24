@@ -15,8 +15,8 @@
 //! turn after that work, if it starts one) — take the report from the
 //! file the agent wrote, or else its last answer, and close the thread (it
 //! stays in History, openable from the run and reopenable). No progress for
-//! [`RUN_NO_PROGRESS`] = stuck, with a longer allowance while background
-//! work is pending.
+//! [`RUN_NO_PROGRESS`] = stuck, unless a tool runs, with a longer allowance
+//! while background work is pending.
 
 use std::path::PathBuf;
 
@@ -247,9 +247,7 @@ fn report(
         Ended::Settled => {}
         Ended::Cancelled => return Err("stopped".into()),
         Ended::ServerRestart => return Err("exited: Otto restarted during the run".into()),
-        Ended::Deadline | Ended::NoProgress | Ended::BackgroundLimit | Ended::LoopGuard => {
-            return Err("stuck".into())
-        }
+        Ended::Deadline | Ended::NoProgress | Ended::LoopGuard => return Err("stuck".into()),
     }
     if status != Some(otto_core::agent_runtime::ProviderTurnStatus::Completed) {
         return Err(format!(

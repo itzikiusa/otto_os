@@ -53,10 +53,10 @@ impl Conn {
             req = req.query(&[("cancel_http_readonly_queries_on_client_close", "1")]);
         }
         // `max_execution_time` is a ClickHouse per-query setting (seconds,
-        // integer; 0 = unlimited — the guard in `run_tracked` ensures only
-        // positive tab timeouts reach here). Every read carries one: a query
-        // with no server-side bound kept burning the cluster after the UI had
-        // already reported the timeout (retries piled up more).
+        // integer). Every read of a person carries one: a query with no
+        // server-side bound kept burning the cluster after the UI had already
+        // reported the timeout (retries piled up more). An agent's has none,
+        // and ends when Otto hangs up.
         if let Some(secs) = server_secs {
             req = req.query(&[("max_execution_time", secs.to_string().as_str())]);
         }

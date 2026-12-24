@@ -1373,7 +1373,7 @@ the committed answer.
 
 ### `db_mcp_activity`
 
-Workspace-scoped. Emitted when an agent session calls a database tool (`otto_db_query`, `otto_query_db`, `otto_db_schema`, `otto_db_children`, `otto_db_object`), once with `status: "started"` before driver execution and once with `status: "finished"` (including bounded column names and up to 10 preview rows) or `status: "error"` afterwards.
+Workspace-scoped, and only for users with the Database View grant. Emitted when an agent session calls a database tool (`otto_db_query`, `otto_query_db`, `otto_db_schema`, `otto_db_children`, `otto_db_object`), once with `status: "started"` before driver execution and once with `status: "finished"` (including bounded column names and up to 10 preview rows, none for a Thread Flow fact collector) or `status: "error"` afterwards.
 
 ```json
 {
@@ -1937,7 +1937,9 @@ published on the streaming path, never through the internal bus.
   cost where the provider says (Claude `total_cost_usd`, ACP
   `usage_update.cost`, pi `usage.cost.total` — each the difference of a
   running total). `session_cost_usd` (Claude) is that running total itself,
-  which a resumed session goes on from; never add it up. A `dynamic_tool` item may list `image_files` (paths served
+  which a resumed session goes on from; never add it up. `model_calls` (requests to the
+  model), `first_context_tokens` (the first one's input) and `peak_context_tokens` (the largest)
+  are there where the provider reports each request (Claude, Codex, pi, Antigravity). A `dynamic_tool` item may list `image_files` (paths served
   by api.md `GET …/items/{item_id}/images/{n}`). Streaming upserts of one item arrive at most once
   per 50 ms (always the latest text). A failed tool item
   (`command_execution`, `dynamic_tool`, `web_search`, `file_change`) carries
@@ -2384,10 +2386,13 @@ workspace with the Agents View grant. A client can subscribe to that topic and m
 the full changed row for `step`, `task`, `question`, `finding`, `agent` and
 `check` (a `ThreadFlowCheck`).
 The example abbreviates the task row. The `run` payload is a lean header: the
-`ThreadFlowRun` without `prompt`, `config`, `context_digest`,
+`ThreadFlowRun` without `prompt`, `permissions`, `waits`, `config`, `context_digest`,
 `summary_markdown`, `comparison` and `metrics` (status, current step, error,
-timestamps, `directions` and `review_scores` stay); when `prompt`, `config` or `context_digest`
-changed it carries `"_clipped": true`, so clients refetch the snapshot. The `metrics` payload is `FlowRunMetrics`. The `summary`
+timestamps, `directions` and `review_scores` stay); when `prompt`, `permissions`, `waits`, `config` or
+`context_digest` changed it carries `"_clipped": true`, so clients refetch the snapshot. The
+command of a permission request is in no `permissions` event: the snapshot shows it to those who may
+read it. An agent's live line (`activity` of an `agent` row) still names the command it runs or ran
+("Running …", "Ran …"), for every viewer of the workspace. The `metrics` payload is `FlowRunMetrics`. The `summary`
 payload is
 `{summary_markdown: string | null, comparison: ComparisonMetric[] | null}`.
 The `run` header carries `outcome` (a stopped run's deterministic result, see

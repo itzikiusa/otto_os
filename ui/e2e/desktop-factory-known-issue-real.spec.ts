@@ -49,8 +49,8 @@ test('a finding accepted as a known issue reads so in Review, the Result and the
   // One reply serves every step: each reads its own part of the report. With
   // the skeptic step off a reported finding stands, and with no fix round it asks.
   const reply = {
-    goal: 'Say hello', summary: 'The README says hello.', checklist: [],
-    tasks: [{ title: 'Say hello', description: 'One line in the README.', owned_files: ['README.md'], checks: [] }],
+    goal: 'Say hello', summary: 'The README says hello.', checklist: [{ title: 'The README says hello', kind: 'command', command: 'grep -q hello README.md' }],
+    tasks: [{ title: 'Say hello', description: 'One line in the README.', owned_files: ['README.md'], checks: [0] }],
     findings: [{ title: 'The greeting has no name', severity: 'major', file_path: 'README.md', line_start: 1, line_end: 1, claim: 'It greets nobody in particular.', evidence: 'README.md:1', suggestion: 'Add a name.' }],
   };
   const flow = await json(await ctx.post(presets, { data: { workspace_id: ws, name: 'Build and review', category: 'feature', config: {
@@ -60,7 +60,7 @@ test('a finding accepted as a known issue reads so in Review, the Result and the
     instructions: `Local test only.\nOTTO_FAKE: write README.md hello\nOTTO_FAKE: reply ${JSON.stringify(reply)}`,
   } } }));
   const item = async (): Promise<FactoryItemDetail> => json(await ctx.get(`${api}/factory/items/${id}`));
-  const id = (await json(await ctx.post(`${api}/workspaces/${ws}/factory/items`, { data: { request: 'Say hello', repo_id: repo, flow_id: flow.id, autonomy: 'ask_before_ship', config: { review_fix_iterations: 0 } } }))).id as string;
+  const id = (await json(await ctx.post(`${api}/workspaces/${ws}/factory/items`, { data: { request: 'Say hello', repo_id: repo, flow_id: flow.id, autonomy: 'ask_before_ship', config: { review_fix_iterations: 0, planner_picks_repos: false } } }))).id as string;
   await page.addInitScript((w) => { localStorage.setItem('otto_workspace', w as string); localStorage.setItem('otto_firstrun_dismissed', '1'); }, ws);
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(String(e)));

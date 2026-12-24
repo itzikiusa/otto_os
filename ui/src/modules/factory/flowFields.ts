@@ -60,17 +60,17 @@ export const FIELDS: readonly FieldMeta[] = [
   { key: 'session_mode', group: 'limits', section: 'Parallel work', label: 'Agent threads', hint: 'A fresh thread per task keeps context small; reusing one keeps what it learned.', kind: 'choice', choices: [{ value: 'new', label: 'New for each task' }, { value: 'reuse', label: 'Reuse' }], def: 'new' },
   { key: 'review_fix_iterations', group: 'limits', section: 'Rounds', label: 'Review and fix rounds', hint: 'How often reviewers look again after their findings are fixed.', kind: 'count', min: 0, max: 20, zeroWord: 'no fix rounds', def: 2 },
   { key: 'verify_fix_rounds', group: 'limits', section: 'Rounds', label: 'Verify and fix rounds', hint: 'How often a failing check is retried before it asks you.', kind: 'count', min: 0, max: 20, def: 3 },
-  { key: 'depth', group: 'limits', section: 'Budgets', label: 'Depth', hint: 'Quick only lowers this flow’s numbers, Deep only raises them. Each fills in the budgets you leave empty.', kind: 'choice', choices: DEPTH_CHOICES, def: 'standard' },
-  { key: 'run_budget_secs', group: 'limits', section: 'Budgets', label: 'Time for the whole run', hint: 'The run pauses with its result when it has worked this long.', kind: 'minutes', min: 0, max: 100_000, zeroWord: 'no limit', nullable: true, def: null },
-  { key: 'run_budget_tokens', group: 'limits', section: 'Budgets', label: 'New tokens for the whole run', hint: 'Input not served from cache, plus output. The run pauses when they are used.', kind: 'tokens', min: 0, zeroWord: 'no limit', nullable: true, def: null },
+  { key: 'depth', group: 'limits', section: 'Budgets', label: 'Depth', hint: 'Quick only lowers this flow’s numbers, Deep only raises them. It also says how long a run is expected to take.', kind: 'choice', choices: DEPTH_CHOICES, def: 'standard' },
+  { key: 'run_budget_secs', group: 'limits', section: 'Budgets', label: 'Time for the whole run', hint: 'The run pauses with its result when it has worked this long. Leave empty for no limit.', kind: 'minutes', min: 0, max: 100_000, zeroWord: 'no limit', nullable: true, nullWord: 'No limit', def: null },
+  { key: 'run_budget_tokens', group: 'limits', section: 'Budgets', label: 'New tokens for the whole run', hint: 'Input not served from cache, plus output. The run pauses when they are used. Leave empty for no limit.', kind: 'tokens', min: 0, zeroWord: 'no limit', nullable: true, nullWord: 'No limit', def: null },
   { key: 'max_total_tokens', group: 'limits', section: 'Budgets', label: 'Hard token cap', hint: 'Counts every token, cached ones too. Leave empty for none.', kind: 'tokens', min: 1000, nullable: true, nullWord: 'No cap', def: null },
-  { key: 'turn_budgets.planner', group: 'limits', section: 'Time per agent turn', label: 'Planner and scanner', hint: 'How long one turn may work before it must wrap up.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'no limit', nullable: true, def: null },
-  { key: 'turn_budgets.plan_reviewer', group: 'limits', section: 'Time per agent turn', label: 'Plan reviewer', hint: 'Checks the plan against the code.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'no limit', nullable: true, def: null },
-  { key: 'turn_budgets.builder', group: 'limits', section: 'Time per agent turn', label: 'Builder and fixer', hint: 'Writes code for one task.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'no limit', nullable: true, def: null },
-  { key: 'turn_budgets.verifier', group: 'limits', section: 'Time per agent turn', label: 'Verifier and skeptic', hint: 'Runs the checks and challenges findings.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'no limit', nullable: true, def: null },
-  { key: 'turn_budgets.reviewer', group: 'limits', section: 'Time per agent turn', label: 'Reviewer', hint: 'Reviews a task or the whole change through one lens.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'no limit', nullable: true, def: null },
-  { key: 'turn_budgets.summary', group: 'limits', section: 'Time per agent turn', label: 'Summary and lead', hint: 'Writes the result and answers questions.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'no limit', nullable: true, def: null },
-  { key: 'default_step_budget_secs', group: 'limits', section: 'Time per agent turn', label: 'Time per step', hint: 'For steps that set no time of their own. A step that reaches it is stopped.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'no limit', def: 0 },
+  { key: 'turn_budgets.planner', group: 'limits', section: 'Expected time per agent turn', label: 'Planner and scanner', hint: 'How long you expect one turn to take. A longer one is asked about, never cut.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'not known', nullable: true, nullWord: 'Not known', def: null },
+  { key: 'turn_budgets.plan_reviewer', group: 'limits', section: 'Expected time per agent turn', label: 'Plan reviewer', hint: 'Checks the plan against the code.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'not known', nullable: true, nullWord: 'Not known', def: null },
+  { key: 'turn_budgets.builder', group: 'limits', section: 'Expected time per agent turn', label: 'Builder and fixer', hint: 'Writes code for one task.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'not known', nullable: true, nullWord: 'Not known', def: null },
+  { key: 'turn_budgets.verifier', group: 'limits', section: 'Expected time per agent turn', label: 'Verifier and skeptic', hint: 'Runs the checks and challenges findings.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'not known', nullable: true, nullWord: 'Not known', def: null },
+  { key: 'turn_budgets.reviewer', group: 'limits', section: 'Expected time per agent turn', label: 'Reviewer', hint: 'Reviews a task or the whole change through one lens.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'not known', nullable: true, nullWord: 'Not known', def: null },
+  { key: 'turn_budgets.summary', group: 'limits', section: 'Expected time per agent turn', label: 'Summary and lead', hint: 'Writes the result and answers questions.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'not known', nullable: true, nullWord: 'Not known', def: null },
+  { key: 'default_step_budget_secs', group: 'limits', section: 'Expected time per agent turn', label: 'Any turn of a step', hint: 'For steps that set no time of their own. A longer turn is asked about, never cut.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'not known', def: 0 },
   { key: 'min_free_disk_gb', group: 'limits', section: 'This Mac', label: 'Keep free disk space', hint: 'No new agent starts below this.', kind: 'number', min: 0, max: 100_000, unit: 'GB', def: 20 },
   { key: 'max_ram_percent', group: 'limits', section: 'This Mac', label: 'Stop adding agents at memory use', hint: 'No new agent starts above this.', kind: 'number', min: 1, max: 100, unit: '%', def: 92 },
   { key: 'use_heavy_lock', group: 'limits', section: 'This Mac', label: 'Queue heavy builds and tests', hint: 'One big build at a time; waiting does not use up an agent’s time.', kind: 'toggle', def: true },
@@ -78,6 +78,7 @@ export const FIELDS: readonly FieldMeta[] = [
   { key: 'pause_after_planning', group: 'behavior', section: 'Questions and pauses', label: 'Pause after planning', hint: 'Wait for you to read the plan and its checks before any code changes.', kind: 'toggle', def: false },
   { key: 'delegate_questions_to_ai', group: 'behavior', section: 'Questions and pauses', label: 'Let the lead answer questions', hint: 'Routine questions are answered for you. Approvals and blockers still ask you.', kind: 'toggle', def: false },
   { key: 'question_auto_answer_secs', group: 'behavior', section: 'Questions and pauses', label: 'Answer for me after', hint: 'If you have not answered by then, the lead goes with its own recommendation.', kind: 'minutes', min: 0, max: 10_080, zeroWord: 'waits for you', nullable: true, nullWord: 'Waits for you', def: null },
+  { key: 'planner_picks_repos', group: 'behavior', section: 'Code and review', label: 'The plan can add repositories', hint: 'You pick one repository; the plan adds the others that must change, each on its own branch. Work items start with this on.', kind: 'toggle', def: false },
   { key: 'read_only', group: 'behavior', section: 'Code and review', label: 'Read only', hint: 'Agents report; they change no code.', kind: 'toggle', def: false },
   { key: 'review_lenses', group: 'behavior', section: 'Code and review', label: 'Review lenses', hint: 'One reviewer looks at the change through each of these.', kind: 'custom', def: ['correctness', 'security', 'performance', 'architecture', 'tests', 'usability'] },
   { key: 'require_build_gate_before_review', group: 'behavior', section: 'Code and review', label: 'Build must pass before review', hint: 'Reviewers never look at code that does not build.', kind: 'toggle', def: true },
@@ -107,6 +108,8 @@ const metaOf = (of: string | FieldMeta): FieldMeta | undefined => (typeof of ===
 
 export const ROLE_INFO: readonly { role: FlowRole; label: string; hint: string }[] = [
   { role: 'planner', label: 'Lead and planner', hint: 'Reads the code, writes the plan and leads the run' },
+  { role: 'collector', label: 'Fact collector', hint: 'Looks up code, history, settings, data and logs before the plan' },
+  { role: 'scanner', label: 'Scanner', hint: 'Searches the code for candidates' },
   { role: 'plan_reviewer', label: 'Plan reviewer', hint: 'Challenges the plan before work starts' },
   { role: 'implementer', label: 'Builder', hint: 'Writes the code, one task each' },
   { role: 'verifier', label: 'Verifier', hint: 'Runs the checks and records the proof' },
@@ -120,12 +123,14 @@ const ROLE_LABEL = new Map(ROLE_INFO.map((r) => [r.role as string, r.label]));
 
 // ── What a depth fills in (otto-flows presets.rs `depth_defaults`) ─────────
 
-/** Seconds, tokens and counts used where the flow leaves a budget empty. */
+/** Counts used where the flow leaves them empty. */
 export const DEPTH_FILL: Record<FactoryDepth, Record<string, number>> = {
-  quick: { 'turn_budgets.planner': 600, 'turn_budgets.plan_reviewer': 0, 'turn_budgets.builder': 900, 'turn_budgets.verifier': 480, 'turn_budgets.reviewer': 480, 'turn_budgets.summary': 180, run_budget_secs: 3600, run_budget_tokens: 5_000_000, max_checks_per_task: 2 },
-  standard: { 'turn_budgets.planner': 600, 'turn_budgets.plan_reviewer': 300, 'turn_budgets.builder': 1200, 'turn_budgets.verifier': 480, 'turn_budgets.reviewer': 480, 'turn_budgets.summary': 180, run_budget_secs: 10_800, run_budget_tokens: 20_000_000, max_checks_per_task: 4 },
-  deep: { 'turn_budgets.planner': 1200, 'turn_budgets.plan_reviewer': 900, 'turn_budgets.builder': 2400, 'turn_budgets.verifier': 900, 'turn_budgets.reviewer': 900, 'turn_budgets.summary': 300, run_budget_secs: 28_800, run_budget_tokens: 60_000_000, max_checks_per_task: 8 },
+  quick: { max_checks_per_task: 2 },
+  standard: { max_checks_per_task: 4 },
+  deep: { max_checks_per_task: 8 },
 };
+/** How long a run of a depth is expected to work. It ends nothing. */
+export const DEPTH_EXPECTED_SECS: Record<FactoryDepth, number> = { quick: 3600, standard: 10_800, deep: 28_800 };
 const DEPTH_WORD: Record<FactoryDepth, string> = { quick: 'Quick', standard: 'Standard', deep: 'Deep' };
 
 // ── Words for values ──────────────────────────────────────────────────────
@@ -174,9 +179,9 @@ function listWords(key: string, v: unknown): string {
   return v == null ? 'None' : String(v);
 }
 
-function roleWords(a: { provider?: string | null; model?: string | null; effort?: string | null } | null | undefined): string {
+function roleWords(a: { provider?: string | null; model?: string | null; effort?: string | null; account_id?: string | null } | null | undefined): string {
   if (!a || (!a.provider && !a.model && !a.effort)) return 'Default';
-  return [a.provider ?? 'Default agent', a.model, a.effort].filter(Boolean).join(' · ');
+  return [a.provider ?? 'Default agent', a.model, a.effort, a.account_id && 'own account'].filter(Boolean).join(' · ');
 }
 
 /** What an empty box runs with: "3 h (Standard)", or the field's own word. */
@@ -210,7 +215,7 @@ export function fieldLabel(key: string): string {
   if (key.startsWith('roles.')) return `${ROLE_LABEL.get(key.slice(6)) ?? key.slice(6)} model`;
   const f = BY_KEY.get(key);
   if (!f) return key.replace(/_/g, ' ');
-  return key.startsWith('turn_budgets.') ? `${f.label}, time per turn` : f.label;
+  return key.startsWith('turn_budgets.') ? `${f.label}, expected time per turn` : f.label;
 }
 export function groupOf(key: string): FieldGroup {
   return BY_KEY.get(key)?.group ?? BY_KEY.get(key.split('.')[0])?.group ?? 'limits';
@@ -282,7 +287,9 @@ export function diffConfig(base: Partial<FlowPresetConfig>, edited: Partial<Flow
   let out: Obj = {};
   for (const p of changedPaths(base, edited)) {
     const v = getPath(edited, p);
-    out = withPath(out, p, p.startsWith('roles.') ? roleOf(v) : (v ?? null));
+    // The daemon merges a role field by field: an account taken out is named.
+    const own = p.startsWith('roles.') && (getPath(base, p) as Obj | null | undefined)?.account_id ? { account_id: null } : {};
+    out = withPath(out, p, p.startsWith('roles.') ? { ...own, ...(roleOf(v) as Obj) } : (v ?? null));
   }
   return out as FactoryConfigPatch;
 }

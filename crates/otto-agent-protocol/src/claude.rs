@@ -39,6 +39,14 @@ use crate::driver::{
 const MCP_NONBLOCKING: &str = "MCP_CONNECTION_NONBLOCKING";
 
 /// `permissionModeForClaudeRuntimePolicy` (`ClaudeAdapterV2.ts:2573-2620`).
+/// A request's whole input: fresh, read from the cache and written to it.
+fn input_with_cache(usage: &Value) -> u64 {
+    let n = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+    n("input_tokens")
+        .saturating_add(n("cache_read_input_tokens"))
+        .saturating_add(n("cache_creation_input_tokens"))
+}
+
 fn permission_mode(mode: RuntimeAccessMode) -> &'static str {
     match mode {
         RuntimeAccessMode::ApprovalRequired => "default",
@@ -176,6 +184,9 @@ pub struct ClaudeDriver {
     session_id: Option<String>,
     #[serde(default)]
     resumed: bool,
+    /// Cache lifetime, context limit and copy asked for at launch.
+    #[serde(skip)]
+    tuning: otto_core::economy::Tuning,
     next_req: u64,
     init_req: Option<String>,
     turn_id: Option<String>,
@@ -197,6 +208,12 @@ pub struct ClaudeDriver {
     /// The last root message's `usage` and the model that wrote it: the
     /// context it filled (a turn's `result.usage` sums every request).
     last_usage: Option<(Option<String>, Value)>,
+    /// The turn's requests so far (only its call counts), and the message of
+    /// the newest one: a message arrives once per content block.
+    #[serde(default)]
+    calls: TurnTokenUsage,
+    #[serde(default)]
+    call_message: String,
     tools: HashMap<String, Tool>,
     pending: HashMap<String, Pending>,
     /// The model / effort this process runs (switched live, as the SDK's
@@ -262,6 +279,7 @@ impl ClaudeDriver {
             fresh_session_id: uuid::Uuid::new_v4().to_string(),
             session_id: None,
             resumed: false,
+            tuning: Default::default(),
             next_req: 0,
             init_req: None,
             turn_id: None,
@@ -273,6 +291,8 @@ impl ClaudeDriver {
             recent_stream_frames: Default::default(),
             last_reply: None,
             last_usage: None,
+            calls: TurnTokenUsage::default(),
+            call_message: String::new(),
             tools: HashMap::new(),
             pending: HashMap::new(),
             model: None,
@@ -637,6 +657,11 @@ impl ClaudeDriver {
         if let Some(u) = msg.pointer("/message/usage").filter(|u| u.is_object()) {
             let model = msg.pointer("/message/model").and_then(Value::as_str);
             self.last_usage = Some((model.map(str::to_string), u.clone()));
+            let context = input_with_cache(u);
+            if context > 0 && self.call_message != mid {
+                self.calls.saw_call(context);
+                self.call_message.clone_from(&mid);
+            }
         }
         let content = msg
             .pointer("/message/content")
@@ -987,6 +1012,7 @@ impl ClaudeDriver {
         if let Some(usage) = self.context_usage(msg) {
             step.push(DriverEvent::ContextUsage(usage));
         }
+        let calls = std::mem::take(&mut self.calls);
         let total = (msg.get("total_cost_usd").and_then(Value::as_f64))
             .filter(|c| c.is_finite() && *c >= 0.0);
         if let Some(u) = msg.get("usage").filter(|u| {
@@ -1000,7 +1026,6 @@ impl ClaudeDriver {
             .any(|k| u.get(*k).and_then(Value::as_u64).is_some())
         }) {
             let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-            let cached = n("cache_read_input_tokens");
             let mut usage = TurnTokenUsage {
                 unreported: TurnTokenUsage::missing_counts(
                     u.get("input_tokens").and_then(Value::as_u64),
@@ -1008,9 +1033,7 @@ impl ClaudeDriver {
                 ),
                 cost_usd: None,
                 session_cost_usd: total,
-                input_tokens: n("input_tokens")
-                    .saturating_add(cached)
-                    .saturating_add(n("cache_creation_input_tokens")),
+                input_tokens: input_with_cache(u),
                 output_tokens: n("output_tokens"),
                 cached_input_tokens: u.get("cache_read_input_tokens").and_then(Value::as_u64),
                 cache_write_tokens: u.get("cache_creation_input_tokens").and_then(Value::as_u64),
@@ -1021,6 +1044,7 @@ impl ClaudeDriver {
                 reasoning_tokens: u
                     .pointer("/output_tokens_details/thinking_tokens")
                     .and_then(Value::as_u64),
+                ..calls
             };
             usage.cost_usd = total.and_then(|t| self.turn_cost(t, Some(&usage)));
             step.push(DriverEvent::Usage(usage));
@@ -1080,9 +1104,7 @@ impl ClaudeDriver {
         let (model, u) = self.last_usage.take()?;
         let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
         let cached = n("cache_read_input_tokens");
-        let input = n("input_tokens")
-            .saturating_add(cached)
-            .saturating_add(n("cache_creation_input_tokens"));
+        let input = input_with_cache(&u);
         let output = n("output_tokens");
         let max_tokens = model.and_then(|m| {
             msg.get("modelUsage")?
@@ -1321,7 +1343,26 @@ impl StructuredDriver for ClaudeDriver {
         }
         let mut env: Vec<(String, String)> =
             vec![("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-ts".into())];
-        match &ctx.resume {
+        if let Some(cache) = self.tuning.cache {
+            let (name, value) = cache.claude_env();
+            env.push((name.into(), value.into()));
+        }
+        if let Some(limit) = self.tuning.context_limit {
+            env.push(("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), limit.to_string()));
+        }
+        let fork = ctx
+            .resume
+            .is_none()
+            .then_some(())
+            .and(self.tuning.fork.as_ref());
+        if fork.is_some() {
+            args.extend([
+                "--fork-session".into(),
+                "--session-id".into(),
+                self.fresh_session_id.clone(),
+            ]);
+        }
+        match ctx.resume.as_ref().or(fork) {
             Some(id) => {
                 args.extend(["--resume".into(), id.clone()]);
                 // Claude Code connects MCP servers in the background; on a
@@ -1341,6 +1382,14 @@ impl StructuredDriver for ClaudeDriver {
             tail_args: Vec::new(),
             env,
         }
+    }
+
+    fn tune(&mut self, tuning: &otto_core::economy::Tuning) {
+        self.tuning = tuning.clone();
+    }
+
+    fn forks(&self) -> bool {
+        true
     }
 
     fn adopt_spec(&mut self, spec: &mut LaunchSpec) {
@@ -1382,6 +1431,10 @@ impl StructuredDriver for ClaudeDriver {
         self.access = ctx.access_mode;
         self.bypass_allowed = ctx.access_mode == RuntimeAccessMode::FullAccess;
         self.resumed = ctx.resume.is_some();
+        if !self.resumed && self.tuning.fork.is_some() {
+            // Its running total starts with what the copied conversation cost.
+            self.cost_from = CostFrom::Unknown;
+        }
         self.session_id = Some(
             ctx.resume
                 .clone()
@@ -1528,6 +1581,27 @@ impl StructuredDriver for ClaudeDriver {
         Ok(step)
     }
 
+    fn decline(&mut self, request_id: &str, why: &str) -> Result<DriverStep, DriverError> {
+        if self.asked_call(request_id).is_none() {
+            return self.respond(request_id, ApprovalDecision::Decline);
+        }
+        let p = self
+            .pending
+            .remove(request_id)
+            .ok_or_else(|| DriverError(format!("unknown request {request_id}")))?;
+        let mut result = Self::permission_result(&p, ApprovalDecision::Decline);
+        result["message"] = json!(why);
+        let mut step = DriverStep::default();
+        step.write(Self::control_success(&p.cli_request_id, result));
+        Ok(step)
+    }
+
+    fn asked_call(&self, request_id: &str) -> Option<(&str, &Value)> {
+        (self.pending.get(request_id))
+            .filter(|p| p.tool_name != "AskUserQuestion" && p.tool_name != ELICITATION)
+            .map(|p| (p.tool_name.as_str(), &p.input))
+    }
+
     fn respond_question(
         &mut self,
         request_id: &str,
@@ -1604,6 +1678,7 @@ impl StructuredDriver for ClaudeDriver {
         self.blocks.clear();
         self.last_reply = None;
         self.last_usage = None;
+        self.calls = TurnTokenUsage::default();
         self.clear_tasks();
         self.turn_id = None;
         DriverStep::default()
@@ -2273,6 +2348,15 @@ mod tests {
         let r: Value = serde_json::from_str(&s.writes[0]).unwrap();
         assert_eq!(r["response"]["response"]["behavior"], "deny");
         assert!(r["response"]["response"].get("interrupt").is_none());
+        // A reason goes back to the agent; the call is what the CLI sent.
+        feed(&mut d, ask.clone());
+        let (tool, input) = d.asked_call("claude-r1").unwrap();
+        assert_eq!((tool, &input["file_path"]), ("Write", &json!("/w/a.txt")));
+        let s = d.decline("claude-r1", "Use a full path").unwrap();
+        let r: Value = serde_json::from_str(&s.writes[0]).unwrap();
+        assert_eq!(r["response"]["response"]["behavior"], "deny");
+        assert_eq!(r["response"]["response"]["message"], "Use a full path");
+        assert!(d.asked_call("claude-r1").is_none());
         feed(&mut d, ask);
         let s = d.respond("claude-r1", ApprovalDecision::Cancel).unwrap();
         let r: Value = serde_json::from_str(&s.writes[0]).unwrap();
@@ -3248,6 +3332,16 @@ mod tests {
         let mut d = resumed(None);
         assert_eq!(costs(&mut d, 2.5), (None, Some(2.5)));
         assert_eq!(costs(&mut d, 3.0).0, Some(0.5));
+        // A copy's total starts with what the copied conversation cost.
+        let mut d = ClaudeDriver::new();
+        d.tune(&otto_core::economy::Tuning {
+            fork: Some("abc".into()),
+            ..Default::default()
+        });
+        d.start(&ctx(None));
+        ready(&mut d);
+        assert_eq!(costs(&mut d, 2.5), (None, Some(2.5)));
+        assert_eq!(costs(&mut d, 3.0).0, Some(0.5));
         // A holder adopted by a restarted app keeps its place.
         let mut adopted = ClaudeDriver::new();
         adopted.restore_state(&d.snapshot_state()).unwrap();
@@ -3263,7 +3357,7 @@ mod tests {
         let mut d = ClaudeDriver::new();
         ready(&mut d);
         d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
-        for (id, input) in [("m1", 1000), ("m2", 1500)] {
+        for (id, input) in [("m1", 1000), ("m2", 1500), ("m2", 1500)] {
             feed(
                 &mut d,
                 json!({"type":"assistant","message":{"id":id,"model":"claude-opus-5-5","content":[{"type":"text","text":"x"}],
@@ -3298,6 +3392,11 @@ mod tests {
             _ => None,
         });
         let turn = turn.expect("the turn's usage");
+        assert_eq!(turn.model_calls, Some(2), "a message is one request");
+        assert_eq!(
+            (turn.first_context_tokens, turn.peak_context_tokens),
+            (Some(181_000), Some(181_500))
+        );
         assert_eq!(turn.answered_by.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(
             (turn.cache_write_tokens, turn.cache_write_1h_tokens),

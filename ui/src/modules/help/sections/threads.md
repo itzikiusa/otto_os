@@ -64,6 +64,7 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 - Just ask: "do this with a Codex subagent and a Grok subagent". The thread's agent checks which providers and models are enabled, delegates, and is woken when each one finishes.
 - Or delegate yourself: **Delegate to…** (the people icon, or type `@cod`, `@opus`) adds provider chips; Send opens one subagent each. Their answers go to the thread's agent — tick **Answer to me only** to keep them with you.
 - A turn's subagents are one row in the timeline: provider icons, "3 subagents · 2 working", elapsed. Open it for one row each; a row opens its full answer.
+- A tool may run as long as it needs. After 45 minutes without output the thread says so once, with **Stop** next to it.
 - Under the timeline: "Waiting on 2 subagents · ‹titles› · **Stop**". **Stop** (here or the composer's) stops the thread and all its subagents.
 - **Open** puts a subagent in a tab on the right while the thread stays put; ⌘-click opens it in the main view. Settings ▸ Threads makes the main view the default on this device. Inside a subagent, the first line says whose subagent it is, with **Open parent**.
 - **Continue with another provider**: pick another agent's model on the model chip and your next message continues the same thread there, after a **Context handoff** divider that shows what was handed over.

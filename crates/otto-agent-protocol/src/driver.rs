@@ -667,6 +667,16 @@ pub trait StructuredDriver: Send + 'static {
         false
     }
 
+    /// What the session's meta asks for (cache lifetime, context limit, a copy
+    /// of another conversation); called before `launch`.
+    fn tune(&mut self, _tuning: &otto_core::economy::Tuning) {}
+
+    /// Whether this provider can start a conversation as a copy of another
+    /// ([`otto_core::economy::Tuning::fork`]).
+    fn forks(&self) -> bool {
+        false
+    }
+
     /// The host finished `launch`'s spec (context injection, MCP, sandbox):
     /// a driver may take what it delivers over the protocol out of it. Runs
     /// on a blocking thread, so it may read files.
@@ -779,6 +789,19 @@ pub trait StructuredDriver: Send + 'static {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<DriverStep, DriverError>;
+
+    /// Deny a pending request and tell the agent why, so it can go on another
+    /// way. A protocol with no place for a reason only denies.
+    fn decline(&mut self, request_id: &str, _why: &str) -> Result<DriverStep, DriverError> {
+        self.respond(request_id, ApprovalDecision::Decline)
+    }
+
+    /// The exact tool call a pending request waits on: its name and input as
+    /// the provider sent them, which is what runs when it is allowed. `None`
+    /// when the protocol does not give both.
+    fn asked_call(&self, _request_id: &str) -> Option<(&str, &serde_json::Value)> {
+        None
+    }
 
     fn respond_question(
         &mut self,

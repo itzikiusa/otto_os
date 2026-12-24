@@ -116,7 +116,8 @@ pub(super) fn record_recovery(inner: &Inner, live: &Live, st: &mut State, model:
 
 impl AgentRuntime {
     /// Retry a transient refusal once. Only confirmed loss can start a new
-    /// native conversation. An engine thread always requires an exact resume.
+    /// native conversation. An engine thread always requires an exact resume,
+    /// and so does a turn that asks for one ([`TurnOpts::exact_resume`]).
     pub(super) async fn spawn_resuming(&self, live: &Arc<Live>) -> Result<()> {
         let (already, resume) = {
             let st = live.lock();
@@ -160,7 +161,9 @@ impl AgentRuntime {
         }
         {
             let st = live.lock();
-            if otto_core::agent_runtime::is_engine_thread(st.session.meta.as_ref()) {
+            if unattended::exact_resume()
+                || otto_core::agent_runtime::is_engine_thread(st.session.meta.as_ref())
+            {
                 return Err(Error::Invalid(unattended::RESUME_REFUSED.into()));
             }
             if !conversation_missing(&st) {

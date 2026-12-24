@@ -96,6 +96,9 @@ Every built-in flow goes through the same stages:
 
 **Understand → Blueprint → Build → Verify → Review → Summary**
 
+Feature, performance, bug-fix, refactor, port and Moonshot flows start
+Understand with [Collect Facts](#collect-facts).
+
 | Stage | What happens |
 |---|---|
 | Understand | A plan, a measured baseline, a reproduction, a scope or an audit, depending on the preset. Scans read and run commands without changing your files. Feature, bug-fix and refactor flows also challenge the plan here. Refactor, port and performance flows then record what the code does now (see [Record and replay](#record-and-replay)). |
@@ -115,6 +118,36 @@ open, and built-in runs include Summary. A looping stage shows its round, such a
 With **Pause after planning** on, the run stops after the blueprint and asks
 you to review the checklist. Edit, add or drop checks, then answer
 **Continue** in Questions.
+
+### Collect Facts
+
+A plan is only as good as what it knows. Before anybody plans, the lead writes
+down what the plan depends on (at most 12 questions), and read-only collectors
+look the answers up: the files, Git history, logs and traces, the production
+settings, the database and the tickets.
+
+- **Every fact has its proof**: a line of a file, a commit, or the query with
+  its result. Otto opens each cited line and commit itself and drops a fact
+  whose quote is not there. Known secrets are masked.
+- **What a collector may do** is fixed. It changes nothing. In a
+  database it may run one statement that reads, whatever your own rules allow,
+  and never one that can show other people's queries or password hashes. No
+  clock ends a slow query. What Otto cannot parse is refused, also when it is
+  harmless; the fact is then not known.
+- **No access is no error.** A source the person cannot read is named as not
+  available, and the run goes on. Only Claude gets these tools: with another
+  provider's collector the enabled Claude does it, or the facts are missing.
+- The **fact sheet** goes to the scanners, the planner, the plan reviewer and
+  the skeptics. What the planner still does not know is looked up once more.
+  What stays unknown is an **open risk** in the plan and the summary; a default
+  in the code never stands in for the production value.
+- When the sheet has the production settings, measurements run with them beside
+  the code's defaults. The summary always says what the test setup cannot show:
+  partitions, data size, network and load.
+
+Every serious confirmed finding gets a task, or a reason that the plan reviewer
+accepts. The summary lists what was left out, why, and the expected gain. Quick
+runs skip Collect Facts, and you can turn the step off in a flow.
 
 ## Built-in presets
 
@@ -234,18 +267,24 @@ of machine time and no agent turn; the evidence says **Run by Otto · 6s**
   login shell's, so `cargo` and `npm` resolve.
 - **Where.** In the round's checkout of the tree being verified, else the
   run's folder.
-- **Limits.** 10 minutes per command, 30 for a heavy one (a workspace build,
-  a benchmark), which also waits its turn at the heavy-command lock agents
-  use. At most two light commands run at once. A timeout, a pause or a
-  cancel kills the command's whole process group. Identical commands across
-  checks run once.
+- **No time limit.** A command runs until it ends; the run shows for how long.
+  One that seems to hang is asked about (see [What runs long](#what-runs-long)).
+  A heavy one (a workspace build, a benchmark) waits its turn at the
+  heavy-command lock agents use and keeps it while it is asked about. At most
+  two light commands start at once; one that takes longer than five minutes no
+  longer counts. A decision to stop it, a pause or a cancel kills the command's
+  whole process group. Identical commands across checks run once.
 - **Output.** The first 1 KiB and the end, at most 8 KiB, with secrets
   redacted as in transcripts.
 - **Failures.** A failure goes to the builder or a fixer with the command,
   exit code and output; afterwards Otto runs only the failed checks again
   (plus passes whose tasks' files a fix changed). A failing check is also
   run once on the starting tree: if it fails there in the same way, and never
-  passed in this run, it is marked pre-existing, not charged to the change. A
+  passed in this run, it is marked pre-existing, not charged to the change.
+  Lines that look new get one short turn of a light model, because logs carry
+  times, ports and process ids: it says which of them are a new failure.
+  Without its answer they count as new, and the fixer reads that nobody judged
+  them. A
   check for something a task adds fails there too, which says nothing.
 - **Blocked.** When the command could not start (not installed), the sandbox
   denied it, or it needs network, a running service or a variable — and no
@@ -296,16 +335,18 @@ question: **Fix more** or **Accept as known issue**.
 
 ## Depth, budgets and stopped runs
 
-Every preset has a **depth**: Quick, Standard (default) or Deep. Depth sets
-the time each agent's turn gets, the run's whole budget and how many checks an
-agent has to judge a task carries (a check decided by its command is cheap and
-not counted):
+Every preset has a **depth**: Quick, Standard (default) or Deep. Depth says how
+long the run is expected to work and how many checks an agent has to judge a
+task carries (a check decided by its command is cheap and not counted):
 
-| | Planner | Plan reviewer | Builder | Verifier | Reviewer | Summary | Run | Judged checks per task |
-|---|---|---|---|---|---|---|---|---|
-| Quick | 10 min | none | 15 min | 8 min | 8 min | 3 min | 1 h · 5 M tokens | 2 |
-| Standard | 10 min | 5 min | 20 min | 8 min | 8 min | 3 min | 3 h · 20 M tokens | 4 |
-| Deep | 20 min | 15 min | 40 min | 15 min | 15 min | 5 min | 8 h · 60 M tokens | 8 |
+| | Expected time | Judged checks per task |
+|---|---|---|
+| Quick | 1 h | 2 |
+| Standard | 3 h | 4 |
+| Deep | 8 h | 8 |
+
+The expected time is no limit. A run that works longer says so once, the lead
+decides which of the tasks that have not started come first, and it goes on.
 
 The plan is fitted to that number before you are asked to approve it: repeats
 are merged, then the least important are left out and named in the Blueprint
@@ -319,17 +360,15 @@ one that checks it; the task has no checker of its own before the merge.
 
 Quick also runs one lead (no extra planners, no Plan Review step, no
 blueprint coverage reviewer), one fix round and one review pass. Any value
-can be set on the preset (`turn_budgets`, `run_budget_secs`,
-`run_budget_tokens`, `max_checks_per_task`; `0` turns one off).
+can be set on the preset (`run_budget_secs`, `run_budget_tokens`,
+`max_checks_per_task`).
 
-- **Turn budgets.** At 80% the agent is told to wrap up; at 100% to stop and
-  report what is left. A builder that ran out gets one smaller follow-up
-  task once its work is integrated. A builder, plan reviewer or summarizer
-  still running at 150% is ended; its work stays in its folder and the run
-  goes on (a timed-out plan review lets the plan proceed with a note).
-- **Run budget.** Only the time the run works counts: time it waits for
+- **Run budget.** A run pauses at a time or token budget only when you set one,
+  on the run, its preset or in the Factory's settings. Only the time the run works counts: time it waits for
   your answer, or is paused, does not. When it is reached the run is parked
-  with "Budget reached" and its result. Resume grants one full budget more.
+  with "Budget reached" and its result, everything saved. Resume grants one
+  full budget more. At four fifths of it the run says so, and the lead decides
+  which of the tasks that have not started come first. Empty or 0 is no budget.
 - **Questions.** A blocking question waits for you. A preset or run can set
   `question_auto_answer_secs`: the question then shows "auto-answers in N
   min" and the lead answers with its recommended option after that time,
@@ -339,14 +378,48 @@ can be set on the preset (`turn_budgets`, `run_budget_secs`,
   production, credentials or secrets, always waits for you, whatever its
   options say. You can still override an answer with a direction.
 - **Stopped runs.** A stop Resume can fix (the checkout of a run from
-  before own branches moved, a provider limit, a missing tool, a stalled or
-  timed-out agent, a budget) parks the run and says what Resume will do;
+  before own branches moved, a provider limit, a missing tool, a budget) parks the run and says what Resume will do;
   everything is kept. Other errors fail it. Either way the run shows a
   **result**: what was asked, the tasks integrated and the files changed,
   checks passed / failed / pending, what was not done with each task's state
   and fix rounds, where the work is (the run's branch and worktree, or your
   checkout for read-only and older runs), heavy-lock waits, why it stopped
   and the next action.
+
+### What runs long
+
+The budget you set for the whole run is the only time limit. A slow test suite, a query of several
+minutes or a long turn is normal and is never cut. What seems to hang is asked
+about while it goes on running, and somebody decides:
+
+- **When.** Otto compares the time with what it knows: an earlier attempt of
+  this run, the same command on the starting tree, earlier runs in this folder,
+  else the planner's estimate with its reason. Unknown stays unknown. It also
+  looks at the output and the CPU time of the processes. Something past its
+  expected time that shows neither for four minutes (twelve for an agent that
+  only thinks) gets a question; something that works gets one much later, at
+  three times its expected time, or after an hour when nobody knows it.
+- **Who.** The lead when the run delegates its questions, else you. You may
+  also decide before anybody asks.
+- **What.** Keep waiting, with the time to look again; look closer (the
+  processes and where they stand) and then decide; stop it and run it again,
+  also as another command; or stop it and go on without it. A check that is
+  given up reads **Not verified** with the reason and is never counted as
+  passed. When only another command passed in its place, that is not verified
+  either; when that one fails, the check fails.
+- **No answer** cuts nothing. The same question comes back with growing gaps,
+  and "look again in 30 minutes" also holds after a restart. A command that
+  was stopped before says so the next time, with the last line it printed.
+- **Meanwhile** the other tasks and checks go on. Only a heavy command keeps
+  the others of its kind waiting; the question says how many.
+
+The run page shows all of it: **Overview** has what runs now and what ran long
+before, **Questions** has what waits for you, and a work item shows the same
+question as a gate. A round of fixes in Verify starts when the round's commands
+have ended, so a slow one holds that round back.
+
+A database query an agent runs through Otto counts as alive while its server
+says so. Stopping it ends it on the server.
 
 ## The run's own branch
 
@@ -376,7 +449,8 @@ the summary run there.
   is committed as `wip: Otto flow leftovers` and the worktree is removed. The
   branch is never deleted. Resume re-attaches the worktree, or checks the
   branch out again if it was removed.
-- **Several repositories** get one branch and worktree each.
+- **Several repositories** get one branch and worktree each
+  ([how the plan adds them](#several-repositories)).
 - Read-only flows (reviews) keep reading your checkout as it is, uncommitted
   edits included. Runs started before own branches worked in the checkout and
   keep its old guard ("This run started before flows worked on their own
@@ -411,6 +485,23 @@ lists the changed files. Once created, the Summary links the pull request.
 One pull request per run, or per repository (below).
 
 ## Several repositories
+
+**From one repository.** With `planner_picks_repos` on (**The plan can add
+repositories**; off for a flow, on for a Factory item) you start in one
+repository and the plan names the others that must change. An agent only
+proposes: Otto takes a repository when the person the run works for could have
+picked it, it is still the same folder, and it has a commit; anything else is
+left out with a note. At most 12 are added. Read-only flows, Moonshot, Security
+Review and flows that record behaviour first stay in one repository.
+
+**While the run is open** the plan can change as well. An agent that finds
+something missing asks for a repository, a task or a check in its result, at
+most ten times in a run. The lead decides all open requests in one turn between
+two tasks. Dropping a task, or dropping or weakening a check, also needs the
+plan reviewer, and your own checks only you can change. Every change stays on
+the run (`plan_changes`) with who asked, what was decided and what it did.
+
+**From a folder of repositories.**
 
 Start a flow in a folder that is not itself a repository but holds several
 side by side (services, up to three folders down) and it works over all of
@@ -781,8 +872,29 @@ questions recovered from interrupted turns. The conductor reads earlier
 decisions, and the following turns receive its answer. One shared question
 gets one decision. While AI is deciding, the question appears in Questions
 without an answer form. Otto asks you if no usable answer is available.
-Explicit planning stops, human checks, unresolved failures and permissions
-still require your decision. A direction never counts as approval.
+Explicit planning stops, human checks and unresolved failures still require
+your decision. A direction never counts as approval.
+
+**Permission requests.** Agents run without permission prompts, but their CLI
+still asks for a command its own safety check cannot clear. With **Let AI
+answer questions** on, Otto decides these without you where it is safe:
+
+1. A fixed check in Otto reads the command. Only a command that reads, or that
+   changes files in the task's own worktree or in a temporary folder the agent
+   made itself, goes on. A path that is not certain (a variable, `cd` and a
+   wildcard, a script, `xargs`) is denied, and the agent is told to write it
+   in full. The check knows the plain spellings of a command, on purpose:
+   what it does not know goes on to the AI or to you.
+2. An AI of another role, never the one that asks, allows it once or denies it
+   with a reason. The agent reads the reason and goes on.
+
+Everything else waits for you: pushing and publishing, other systems, databases
+and containers, credentials, Git's own data (a worktree shares it with your
+repository), any path outside those folders, work that is not committed, and
+whatever the AI cannot judge in time. So does every request when the option is
+off. Only Claude Code tells Otto the exact command, so requests of other CLIs
+always wait for you. The time an agent waits is not counted as work. What you write when you stop a
+run at a request stays with that request.
 
 ### The history
 
@@ -867,29 +979,47 @@ For example, `cargo test -p my_crate --lib` can run independently while
 the project's `heavy.sh` uses the wrapper's own queue. Its wait is internal
 to that process. Otto reports its own lock waits separately.
 
+**What agents share.** Most tokens of a run are input that several agents read
+again. A run saves them where the result stays the same:
+
+- The prompts of one role start with the same bytes. An agent that goes on in
+  a conversation, or starts as a copy of one, is not sent that part again.
+- When three or more agents read the same code, one of them reads it first and
+  judges nothing. The others start as copies of that conversation. Only Claude
+  Code does this: a copy on Codex cannot use the cache of the conversation it
+  came from and costs more than a fresh start, and the other CLIs cannot copy.
+- A fix, or a second look at one, goes on in its own earlier conversation while
+  that costs less than a fresh one. Above 250,000 tokens (200,000 for a role
+  that writes no code), a fresh agent starts from a short handover.
+- Reviewers read again only what changed, and a skeptic gets only the fields it
+  needs.
+
+Who judges work never starts from the conversation that made it. A copy or a
+continued conversation has the permissions of its new role, never those of the
+one it came from. A role can run on one of your own accounts of its provider;
+copies are made only within one account.
+
 Checks with the same command share a verifier turn. Large integrated
 checklists can run independent batches in parallel on copies of one Git
 tree. Each batch publishes its results as it finishes. Shared work follows
 the local batches. The daemon schedules whole verifier turns and cannot
 intercept arbitrary shell commands an agent starts. The API can also lease
 the shared slot for an active flow agent. Lock wait is reported separately
-and extends the wall-clock time available for a turn without spending its
-active-time budget. Each step sets an active-time
-allowance for its workers. A step with a zero budget in the API inherits the
-preset default. Each parallel worker has its own active-time allowance.
+and does not count as a turn's working time.
 
 The watchdog samples free space on the workspace and scratch volumes and
 checks host RAM. It pauses an active flow when free disk falls below the
 configured floor or RAM use exceeds the ceiling. CPU load is displayed.
-The default thresholds are 20 GB free and 92% RAM use. Quiet workers get a
-progress check before cancellation. A reported foreground command counts as
-activity and still consumes its active-time allowance.
+The default thresholds are 20 GB free and 92% RAM use. A quiet
+worker gets a progress check after ten minutes and is shown as stalled after
+twenty; being quiet never ends it.
 
 ## REST, WebSocket and MCP
 
 - **REST** provides preset CRUD, workspace run listing and start, snapshots,
   pause/resume/cancel/skip, run guidance and rethink
-  (`POST /thread-flows/{run_id}/directions`), question answers, task updates, checks (add with
+  (`POST /thread-flows/{run_id}/directions`), question answers, decisions about
+  what runs long (`POST /thread-flows/{run_id}/waits/{wait_id}/answer`, a person's own), task updates, checks (add with
   `POST /thread-flows/{run_id}/checks`; edit, mark not relevant, reopen or
   decide with `PATCH /thread-flows/{run_id}/checks/{cid}`), evidence files
   (`GET /thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}`), the

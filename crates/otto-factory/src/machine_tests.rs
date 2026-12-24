@@ -66,6 +66,9 @@ pub(crate) fn snap(status: RunStatus) -> FlowRunSnapshot {
             worktree_path: None,
             branches: Vec::new(),
             branch_notice: None,
+            plan_changes: Vec::new(),
+            permissions: Vec::new(),
+            waits: Vec::new(),
         },
         steps,
         tasks: Vec::new(),
@@ -193,6 +196,153 @@ fn a_blocking_question_raises_a_question_gate_and_needs_you() {
     // Once resolved it is never raised again.
     let settled: HashSet<String> = ["question:q1".to_string()].into();
     assert!(wanted_gates(&facts, &s, &marks, &settled).is_empty());
+}
+
+fn permission(id: &str, status: &str) -> FlowPermission {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "request_id": id, "thread_id": "t", "agent_id": "a",
+        "asked_by": "Build · task", "command": format!("rm -rf /w/dist\n/w/{}", "x".repeat(400)),
+        "reason": "Dangerous rm operation", "status": status, "why": "It holds 1 file",
+        "holds": [{"path": "/w/dist", "files": 1, "bytes": 5, "uncommitted": 1}],
+        "asked_at": Utc::now() - chrono::Duration::seconds(9),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_waiting_permission_is_a_gate_with_the_whole_command_and_never_running() {
+    let mut s = snap(RunStatus::Running);
+    at_step(&mut s, "implement");
+    s.run.permissions = vec![permission("p", "waiting"), permission("q", "deciding")];
+    let wanted = wanted_gates(&ItemFacts::default(), &s, &HashMap::new(), &HashSet::new());
+    assert_eq!(kinds(&wanted), [GateKind::Permission]);
+    let gate = &wanted[0];
+    assert!(gate.body.contains(&s.run.permissions[0].command));
+    assert!(gate.body.contains("Dangerous rm operation"));
+    assert!(
+        gate.body
+            .contains("/w/dist: 1 file, 5 bytes, 1 with uncommitted work")
+    );
+    let ids: Vec<_> = gate.actions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["allow", "deny", "deny_note", "stop"]);
+    let stored = [StoredGate {
+        id: "g".into(),
+        key: gate.key.clone(),
+        kind: gate.kind,
+        stage: gate.stage,
+        title: gate.title.clone(),
+        status: GateStatus::Open,
+    }];
+    let d = derive(&ItemFacts::default(), &s, &stored);
+    assert_eq!(d.state, FactoryState::NeedsYou);
+    assert!(d.waiting_on.unwrap().contains("permission"));
+    // The status and the history are for every reader: no command.
+    assert!(d.now.starts_with("Permission needed: "), "{}", d.now);
+    assert!(!d.now.contains("rm -rf"), "{}", d.now);
+    // One answered in Otto's approvals has no answer here.
+    s.run.permissions[0].elsewhere = true;
+    let wanted = wanted_gates(&ItemFacts::default(), &s, &HashMap::new(), &HashSet::new());
+    assert_eq!(wanted[0].actions.len(), 1);
+}
+
+fn wait(kind: &str, needed: bool) -> FlowWait {
+    serde_json::from_value(serde_json::json!({
+        "id": "w", "owner": "a", "key": "k", "kind": kind, "what": "sleep 600",
+        "started_at": Utc::now(), "asks_person": true, "needed": needed,
+        "facts": "Running for 61 min, expected: unknown.",
+    }))
+    .unwrap()
+}
+
+#[test]
+fn what_runs_long_is_a_gate_that_asks_again_after_keep_waiting() {
+    let mut s = snap(RunStatus::Running);
+    at_step(&mut s, "implement");
+    s.run.waits = vec![wait("tool", false)];
+    let gates = |s: &FlowRunSnapshot, settled: &HashSet<String>| {
+        wanted_gates(&ItemFacts::default(), s, &HashMap::new(), settled)
+    };
+    let first = gates(&s, &HashSet::new());
+    assert_eq!(kinds(&first), [GateKind::Wait]);
+    let ids = |g: &WantedGate| g.actions.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(&first[0]),
+        ["wait", "look", "again", "again_how", "without", "stop"]
+    );
+    assert!(first[0].body.contains("sleep 600") && first[0].body.contains("61 min"));
+    assert!(!first[0].title.contains("sleep"), "every reader sees it");
+    let stored = [StoredGate {
+        id: "g".into(),
+        key: first[0].key.clone(),
+        kind: first[0].kind,
+        stage: first[0].stage,
+        title: first[0].title.clone(),
+        status: GateStatus::Open,
+    }];
+    let d = derive(&ItemFacts::default(), &s, &stored);
+    assert_eq!(d.state, FactoryState::NeedsYou);
+    assert!(d.waiting_on.unwrap().contains("runs long"));
+
+    // Decided, it is not raised again until it is asked again.
+    let settled: HashSet<String> = [first[0].key.clone()].into();
+    s.run.waits[0].asks_person = false;
+    s.run.waits[0].answers = vec![FlowWaitAnswer {
+        word: WaitWord::Wait,
+        reason: "It is big".into(),
+        how: String::new(),
+        look_again_minutes: None,
+        by: "u".into(),
+        at: Utc::now(),
+        elapsed_secs: 3_660,
+        last_line: String::new(),
+    }];
+    assert!(gates(&s, &settled).is_empty());
+    s.run.waits[0].asks_person = true;
+    assert_eq!(gates(&s, &settled).len(), 1);
+    let names = HashMap::from([("u".to_string(), "Dana".to_string())]);
+    let log = mapping::wait_log(&s, &names);
+    assert_eq!(log[0].by_name.as_deref(), Some("Dana"));
+    assert!(
+        log[0]
+            .text
+            .starts_with("Kept waiting: sleep 600\nWhy: It is big")
+    );
+
+    // The build gate's own command cannot be left out.
+    s.run.waits = vec![wait("command", true)];
+    let ids = ids(&gates(&s, &HashSet::new())[0]);
+    assert_eq!(ids, ["wait", "look", "again", "stop"]);
+}
+
+#[test]
+fn every_permission_decision_is_in_the_history() {
+    let mut s = snap(RunStatus::Running);
+    for (id, status, by) in [
+        ("1", "allowed", "ai"),
+        ("2", "denied", "otto"),
+        ("3", "denied", "u"),
+        ("4", "waiting", ""),
+    ] {
+        let mut p = permission(id, status);
+        if !by.is_empty() {
+            p.decided_by = Some(by.into());
+            p.decided_at = Some(Utc::now());
+        }
+        s.run.permissions.push(p);
+    }
+    let names = HashMap::from([("u".to_string(), "Dana".to_string())]);
+    let log = mapping::permission_log(&s, &names);
+    let by: Vec<_> = log
+        .iter()
+        .map(|l| (l.by.as_str(), l.by_name.as_deref()))
+        .collect();
+    assert_eq!(by, [("agent", None), ("otto", None), ("you", Some("Dana"))]);
+    for entry in &log {
+        assert!(entry.text.contains(&s.run.permissions[0].command));
+        assert!(entry.text.contains("Dangerous rm operation"));
+        assert!(entry.text.contains("What was there: /w/dist: 1 file"));
+        assert!(entry.text.contains("Waited: 9 s"), "{}", entry.text);
+    }
 }
 
 #[test]
@@ -942,9 +1092,11 @@ fn a_plan_is_shown_whole_and_a_huge_one_ends_on_a_line() {
     let mut s = snap(RunStatus::WaitingInput);
     let row = "| `src/cli.js` | parse the flag |\n";
     let table = row.repeat(300);
-    s.steps[0].output_summary = Some(table.clone());
+    let plan = s.steps.iter().position(|x| x.step_key == "plan");
+    let plan = plan.unwrap();
+    s.steps[plan].output_summary = Some(table.clone());
     assert_eq!(crate::mapping::plan(&s).approach, Some(table));
-    s.steps[0].output_summary = Some(row.repeat(3_000));
+    s.steps[plan].output_summary = Some(row.repeat(3_000));
     let cut = crate::mapping::plan(&s).approach.unwrap();
     assert!(cut.len() < 66_000);
     let (kept, note) = cut.rsplit_once("\n\n").unwrap();

@@ -1109,6 +1109,7 @@ POST /factory/items/{id}/control
 POST /factory/items/{id}/directions
 POST /factory/items/{id}/gates/{gate_id}
 POST /factory/items/{id}/pull-request
+POST /factory/items/{id}/repositories
 POST /findings/{id}/accept	ws editor (Git) · — · Finding (open → accepted)
 POST /findings/{id}/approve	ws editor (Git) · {decision, note?} · Finding — decision ∈ approve\|reject; approve clears the gate (open → accepted), reject → false_positive (and declines its still-draft comment, like false-positive)
 POST /findings/{id}/false-positive	ws editor (Git) · {reason?} · Finding (→ false_positive); declines its still-draft comment like waive
@@ -1526,6 +1527,7 @@ POST /thread-flows/{run_id}/directions
 POST /thread-flows/{run_id}/findings
 POST /thread-flows/{run_id}/pull-request
 POST /thread-flows/{run_id}/questions/{qid}/answer
+POST /thread-flows/{run_id}/waits/{wait_id}/answer
 POST /ui/commands/{id}/progress	same as UI2 · {note?, awaiting_human?:bool} · 204 — awaiting_human extends the deadline to now + 120 s, never past dispatch + 150 s
 POST /ui/commands/{id}/result	**human credential** (Exempt from the feature table; see below) + header X-Otto-Ui-Conn: <conn_id> · {ok:true, result:{…}} or {ok:false, error:{code, message}} (≤ 1 MiB) · 204; 404 unknown / finished / cancelled command; 403 wrong user or connection
 POST /usage/ccusage-check	root · {days?} · CcusageCheck (opt-in npx ccusage cross-check)

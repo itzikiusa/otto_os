@@ -23,9 +23,9 @@ use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::{Column as _, Connection as _, Executor as _, Row, TypeInfo};
 
-use crate::driver::Driver;
+use crate::driver::{Driver, Probe};
 use crate::drivers::sql_common::{
-    acquire_error, assemble_bulk_graph, float_to_json, BulkCol, BulkFk, BulkRel,
+    acquire_error, assemble_bulk_graph, float_to_json, with_room, BulkCol, BulkFk, BulkRel,
 };
 use crate::export::{ExportCounts, ExportFormat, ExportSink};
 use crate::split::{split_statements, SqlDialect, StatementSpan};
@@ -883,7 +883,8 @@ impl Driver for PostgresDriver {
             .and_then(Value::as_bool)
             == Some(true)
         {
-            return governed_read(&self.pool(cfg).await?, req, token).await;
+            let pool = with_room(self.pool(cfg).await?, POOL_MAX_CONNECTIONS, req);
+            return governed_read(&pool, req, token).await;
         }
         let text = req.statement.trim();
         if text.is_empty() {
@@ -987,6 +988,29 @@ impl Driver for PostgresDriver {
         };
         let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel).await;
         Ok(())
+    }
+
+    async fn probe(&self, cfg: &ResolvedConfig, handle: &QueryHandle) -> Option<Probe> {
+        let QueryHandle::PostgresBackendPid(pid) = handle else {
+            return None;
+        };
+        let pool = self.pools.get_ready(&cfg.cache_key())?;
+        let ask = async {
+            let mut conn = pool.acquire().await.ok()?;
+            let row = sqlx::query(
+                "SELECT pg_postmaster_start_time()::text, EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE pid = $1 AND state = 'active')",
+            )
+            .bind(pid)
+            .fetch_one(&mut *conn)
+            .await
+            .ok()?;
+            Some(Probe {
+                server: row.try_get(0).ok()?,
+                running: row.try_get(1).ok()?,
+            })
+        };
+        tokio::time::timeout(CANCEL_TIMEOUT, ask).await.ok()?
     }
 
     /// Structured query plan via `EXPLAIN (FORMAT JSON)`. Postgres returns the
@@ -1896,8 +1920,18 @@ fn governed_begin_sql(schema: Option<&str>, timeout_ms: Option<u64>) -> String {
     let mut sql = String::with_capacity(96);
     sql.push_str("BEGIN READ ONLY; ");
     sql.push_str(&search_path_sql(schema));
-    if let Some(ms) = timeout_ms.filter(|ms| *ms > 0) {
-        let _ = write!(sql, "; SET LOCAL statement_timeout = {ms}");
+    match timeout_ms {
+        // Nothing of Otto's ends it, so the server looks whether Otto is still
+        // there. Older servers do not know the setting, Windows refuses it.
+        Some(0) => sql.push_str(
+            "; SELECT set_config(name, '10s', true) FROM pg_settings \
+             WHERE name = 'client_connection_check_interval' \
+             AND version() !~* 'windows|mingw|visual c'",
+        ),
+        Some(ms) => {
+            let _ = write!(sql, "; SET LOCAL statement_timeout = {ms}");
+        }
+        None => {}
     }
     sql
 }
@@ -3295,9 +3329,13 @@ mod tests {
             )
         );
         assert_eq!(
-            governed_begin_sql(None, Some(0)),
+            governed_begin_sql(None, None),
             "BEGIN READ ONLY; RESET search_path"
         );
+        let unlimited = governed_begin_with_pid_sql(None, Some(0));
+        assert!(!unlimited.contains("statement_timeout"), "{unlimited}");
+        assert!(unlimited.contains("client_connection_check_interval"));
+        assert!(unlimited.ends_with("; SELECT pg_backend_pid()"));
     }
 
     #[test]

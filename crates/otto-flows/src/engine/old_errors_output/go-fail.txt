@@ -1,0 +1,22 @@
+--- FAIL: TestOther (0.00s)
+    a_test.go:7: Price(3) = 6, want 7
+--- FAIL: TestAddsUp (0.00s)
+    a_test.go:13: Price(2) = 4, want 5
+--- FAIL: TestPanics (0.00s)
+panic: assignment to entry in nil map [recovered, repanicked]
+
+goroutine 36 [running]:
+testing.tRunner.func1.2({0x100e227c0, 0x100e5d0e0})
+	/opt/homebrew/Cellar/go/1.27.3/libexec/src/testing/testing.go:2125 +0x1a0
+testing.tRunner.func1()
+	/opt/homebrew/Cellar/go/1.27.3/libexec/src/testing/testing.go:2128 +0x2c8
+panic({0x100e227c0?, 0x100e5d0e0?})
+	/opt/homebrew/Cellar/go/1.27.3/libexec/src/runtime/panic.go:859 +0x120
+demo.TestPanics(0x4aa2ee1546c8?)
+	/work/tree/a_test.go:19 +0x34
+testing.tRunner(0x4aa2ee1546c8, 0x100e3f720)
+	/opt/homebrew/Cellar/go/1.27.3/libexec/src/testing/testing.go:2195 +0xc4
+created by testing.(*T).Run in goroutine 1
+	/opt/homebrew/Cellar/go/1.27.3/libexec/src/testing/testing.go:2260 +0x3b8
+FAIL	demo	0.009s
+FAIL

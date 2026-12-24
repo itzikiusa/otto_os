@@ -15,9 +15,9 @@ export interface RuntimeStartComposerProps {
   pickerStart?: string;
   /** The unsent text survives a reload under this key. */
   draftKey: string;
-  /** The workspace whose default folder `cwd` is; null once a folder was picked.
-   *  A default that settles late (repositories still loading) keeps the draft. */
-  defaultOf?: string | null;
+  /** What the person chose the text's place by. While it stays the same, a new
+   *  `draftKey` is the page settling, and what they typed goes along. */
+  draftChoice?: string;
   /** A narrow column (an embed): denser, chips shrink to icons. */
   compact?: boolean;
   /** Only agents that run a structured thread and are installed (embeds). */
@@ -47,8 +47,8 @@ export interface RuntimeStartComposerProps {
   /** Text to open with, replacing the box ("Continue with this answer"); `onprefilled` takes it. */
   prefill?: string | null;
   onprefilled?: () => void;
-  /** Notify the host when the prompt text changes (e.g. worktree branch preview). */
-  onpromptchange?: (text: string) => void;
+  /** Notify the host when the prompt text (e.g. worktree branch preview) or whether files are attached changes. */
+  onpromptchange?: (text: string, attached: boolean) => void;
   /** Offer "Send to Factory…" in the + menu (Threads): the draft moves to a new work item. */
   onfactory?: (draft: { request: string; attachments: ComposerFile[] }) => void;
   /** Flow shortcuts for the `/` popup's "Send to Factory" group. */

@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use otto_core::Result;
+use chrono::Utc;
+use otto_core::cancel_signal::CancelSignal;
+use otto_core::{Id, Result};
 use serde_json::Value;
 
 use super::Stage;
@@ -20,6 +22,103 @@ use crate::types::*;
 
 /// The Record step's key: a Scan step the engine runs as [`Stage::record`].
 pub(crate) const RECORD_STEP: &str = "record_cases";
+
+/// Whether the Record step runs beside the scan the run is at.
+pub(super) fn beside(snap: &FlowRunSnapshot) -> bool {
+    let at = |id: &Id| snap.steps.iter().position(|s| &s.id == id);
+    (snap.run.current_step_id.as_ref().and_then(at))
+        .and_then(|scan| snap.steps.get(scan + 1))
+        .is_some_and(|next| {
+            next.step_key == RECORD_STEP
+                && matches!(next.status, StepStatus::Running | StepStatus::WaitingInput)
+        })
+}
+
+/// The Record step while it runs beside the scan before it. It reads the
+/// request and the code, not what the scan finds, so it need not wait for it.
+#[derive(Default)]
+pub(super) struct Recorder {
+    turn: tokio::task::JoinSet<()>,
+    cancel: CancelSignal,
+}
+
+impl Recorder {
+    /// Start recording when `scan` is a scan with the Record step right after
+    /// it. A step that follows a plan waits for the plan it records for.
+    pub(super) async fn start_beside(&mut self, scan: &Stage<'_>) -> Result<()> {
+        let next = scan.step.step_order + 1;
+        if scan.spec.kind != StepKind::Scan
+            || scan.spec.key == RECORD_STEP
+            || (scan.run.config.steps.get(next)).is_none_or(|s| s.key != RECORD_STEP)
+        {
+            return Ok(());
+        }
+        let step = (scan.service.store)
+            .change(&scan.run.id, |snap, _| {
+                if !scan.live(snap) || snap.run.status != RunStatus::Running {
+                    return Ok(None);
+                }
+                let planned = (snap.steps.iter())
+                    .zip(&snap.run.config.steps)
+                    .any(|(s, spec)| {
+                        spec.kind == StepKind::Plan && s.status == StepStatus::Completed
+                    });
+                let step = &mut snap.steps[next];
+                if planned || matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
+                    return Ok(None);
+                }
+                step.status = StepStatus::Running;
+                step.started_at.get_or_insert_with(Utc::now);
+                Ok(Some(step.clone()))
+            })
+            .await?;
+        let Some(step) = step else {
+            return Ok(());
+        };
+        let (service, run) = (scan.service.clone(), scan.run.clone());
+        let (repo, cancel) = (scan.repo.clone(), self.cancel.clone());
+        let run_cancel = scan.cancel.clone();
+        self.turn.spawn(async move {
+            let stage = Stage {
+                service: &service,
+                run: &run,
+                step: &step,
+                spec: &run.config.steps[next],
+                repo: &repo,
+                cancel: &cancel,
+                deciding: otto_core::keyed_lock::KeyedLocks::new(),
+            };
+            let recording = Box::pin(stage.record());
+            tokio::pin!(recording);
+            let recorded = tokio::select! {
+                recorded = &mut recording => recorded,
+                () = run_cancel.cancelled() => {
+                    cancel.cancel();
+                    recording.await
+                }
+            };
+            // The step itself tries again after the scan and reports.
+            if let Err(error) = recorded {
+                tracing::warn!(run_id = %run.id, %error, "recording behaviour beside the scan");
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        !self.turn.is_empty()
+    }
+
+    pub(super) async fn finished(&mut self) {
+        while self.turn.join_next().await.is_some() {}
+    }
+
+    pub(super) async fn stop(&mut self) {
+        self.cancel.cancel();
+        self.finished().await;
+    }
+}
+
 /// The recorder's folder in its checkout: `cases.jsonl` and `recording/`.
 const FOLDER: &str = ".otto-flow-recording";
 
@@ -42,7 +141,16 @@ impl Stage<'_> {
         let bench = self.run.config.speedup_target.is_some()
             || crate::presets::category(&self.run.preset_id) == PresetCategory::Performance;
         let ottod = self.service.ottod.to_string_lossy();
-        let prompt = record_prompt(&ottod, bench);
+        let prompt = format!(
+            "{}\n{}\n{}",
+            record_prompt(&ottod, bench),
+            match bench && self.knows_settings().await? == Some(true) {
+                true =>
+                    "Record each hot-path case with the code defaults and, where the program takes the setting, once more with the production value the fact sheet gives.",
+                false => "",
+            },
+            self.prior_summaries().await?
+        );
         let call = Call::new(AgentRole::Scanner, "record", &prompt)
             .gate(Some(&cwd))
             .write()
@@ -227,7 +335,7 @@ fn record_prompt(ottod: &str, bench: bool) -> String {
     };
     format!(
         "RECORD BEHAVIOUR BEFORE THE CHANGE. Write your files only inside {FOLDER}/ in your working directory and change no tracked source file; building the program is fine.\n\
-         1. From the plan above, choose the entry points whose behaviour must not change.{timing}\n\
+         1. From the request and the plan below, if there is one, choose the entry points whose behaviour must not change.{timing}\n\
          2. Write {FOLDER}/cases.jsonl, one JSON object per line: {{\"name\": unique, \"cmd\": shell command, \"stdin\"?: string, \"timeout_secs\"?: number, \"compare_stderr\"?: bool}}. Cover normal, edge and error inputs. Each case runs as sh -c <cmd> in the working directory (the checkout root), not in {FOLDER}/, and must be deterministic (no clocks, random values, absolute temporary paths or network) and fast, and exercise the code through a process boundary: the program's CLI, a test runner invocation, a small harness script that calls the unit on listed inputs and prints the results, or an HTTP call to a service the case starts. Record results that stay the same when tests are added (a test runner's exit code and the failures it prints), never output that lists the tests themselves: a verbose listing breaks the replay as soon as a test is added. Every case must work from a fresh checkout of the tree with nothing built: when the program has to be built, the subject or the case builds it, e.g. `go run .`, `cargo run -q --release --` or a launcher script that builds first. Write `{{subject}}` in cmd where the program under test is invoked; it stands for the --subject value. Helper scripts go in {FOLDER}/harness/ (the record command copies them into the recording) and cases call them as {{recording}}/harness/<file>, unquoted: Otto quotes the folder.\n\
          3. Run exactly: {} cases record --out {FOLDER}/recording{runs} {FOLDER}/cases.jsonl (add --subject '<the command that runs the program now>' after --out when cases use {{subject}}). Run it on its own, as one command with nothing before or after it (no &&, ;, cd, heredoc or script around it): Otto accepts the recording only from a record command it sees run alone. It must exit 0 and print OTTO_METRIC cases_recorded=<n>; fix the cases until it does. A case it reports unstable is left out of replay: make it deterministic or drop it.\n\
          Return {{summary, cases: the number recorded, subject: the command that runs the original, replay_subject: only when the result will be run by a different command than the original (a port to another language) the command that will run it, else null, speedup_target: the speedup the request asks for as a number, else null}}. \

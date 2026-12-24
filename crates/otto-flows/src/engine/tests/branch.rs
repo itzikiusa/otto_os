@@ -214,6 +214,62 @@ async fn a_resumed_run_checks_its_branch_out_again() {
     repo.attach(&svc.worktrees).await.unwrap();
 }
 
+/// An item started over while its stopped run still cuts its branch: both ask
+/// for one name.
+#[tokio::test]
+async fn runs_that_cut_the_same_branch_at_once_get_one_each() {
+    let fs = tempfile::tempdir().unwrap();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    for round in 0..3 {
+        let name = format!("factory/{round}");
+        let cut = (0..4).map(|n| {
+            let path = fs.path().join(format!("wt-{round}-{n}"));
+            let (repo, name) = (&repo, &name);
+            async move { crate::branch::create(repo, &path, name, "HEAD").await }
+        });
+        let made = futures_util::future::join_all(cut).await;
+        let mut names: Vec<String> = made.into_iter().map(|m| m.unwrap()).collect();
+        names.sort();
+        let next = |n: &str| format!("{name}{n}");
+        assert_eq!(names, ["", "-2", "-3", "-4"].map(next));
+    }
+}
+
+/// As when Git LFS has no credentials: the branch can be made, its files not.
+#[tokio::test]
+async fn a_checkout_that_fails_says_why_and_leaves_no_branch() {
+    let fs = tempfile::tempdir().unwrap();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    std::fs::write(repo.join(".gitattributes"), "a.txt filter=big\n").unwrap();
+    sh(&repo, &["add", "."]).await;
+    sh(&repo, &["commit", "-qm", "filter"]).await;
+    sh(&repo, &["config", "filter.big.required", "true"]).await;
+    sh(&repo, &["config", "filter.big.smudge", "false"]).await;
+    let branches = ["for-each-ref", "--format=%(refname:short)", "refs/heads"];
+    let before = sh(&repo, &branches).await;
+    let path = fs.path().join("wt");
+    let cut = || crate::branch::create(&repo, &path, "factory/one", "HEAD");
+    for _ in 0..2 {
+        let error = cut().await.unwrap_err().public_message();
+        assert!(error.contains("filter"), "{error}");
+        assert_eq!(sh(&repo, &branches).await, before);
+    }
+    // A folder in the way is not ours to clear.
+    let full = fs.path().join("full");
+    std::fs::create_dir(&full).unwrap();
+    std::fs::write(full.join("mine.txt"), "x").unwrap();
+    let made = crate::branch::create(&repo, &full, "factory/one", "HEAD").await;
+    assert!(made.is_err());
+    assert_eq!(sh(&repo, &branches).await, before);
+    assert!(full.join("mine.txt").exists());
+
+    sh(&repo, &["config", "filter.big.smudge", "cat"]).await;
+    assert_eq!(cut().await.unwrap(), "factory/one");
+    assert!(path.join("a.txt").exists());
+}
+
 #[tokio::test]
 async fn a_caller_named_branch_gets_a_suffix_when_taken_and_a_bad_name_is_refused() {
     let executor = MockFlowExecutor::new(|_, _| json!({"summary":"done"}));
@@ -274,6 +330,9 @@ fn a_run_from_before_own_branches_still_renders() {
         worktree_path: None,
         branches: vec![],
         branch_notice: None,
+        plan_changes: vec![],
+        permissions: Vec::new(),
+        waits: Vec::new(),
     })
     .unwrap();
     for key in [

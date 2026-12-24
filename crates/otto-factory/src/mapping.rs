@@ -38,6 +38,99 @@ pub fn questions(snap: &FlowRunSnapshot, names: &HashMap<String, String>) -> Vec
         .collect()
 }
 
+/// Each decided permission request: who decided what, on which command, why,
+/// and what an allowed delete held.
+pub fn permission_log(
+    snap: &FlowRunSnapshot,
+    names: &HashMap<String, String>,
+) -> Vec<FactoryLogEntry> {
+    (snap.run.permissions.iter())
+        .filter_map(|p| {
+            let at = p.decided_at?;
+            let who = p.decided_by.as_deref();
+            let (by, name) = match who {
+                Some(BY_AI) => ("agent", None),
+                Some(BY_RULE) | None => ("otto", None),
+                Some(id) => ("you", names.get(id).cloned()),
+            };
+            let verb = match (p.status, who) {
+                (PermissionStatus::Allowed, Some(BY_AI)) => "Allowed once by an AI of another role",
+                (PermissionStatus::Allowed, _) => "Allowed once",
+                (PermissionStatus::Denied, Some(BY_AI)) => "Denied by an AI of another role",
+                (PermissionStatus::Denied, Some(BY_RULE)) => "Denied by Otto's own check",
+                (PermissionStatus::Denied, _) => "Denied",
+                _ => "Permission request withdrawn",
+            };
+            let waited = p.waited_ms(at) / 1000;
+            // Blank for a reader who may not open the thread.
+            let mut text = match p.command.as_str() {
+                "" => verb.to_string(),
+                command => format!("{verb}: {command}"),
+            };
+            for (label, value) in [
+                ("Asked by", Some(p.asked_by.as_str())),
+                ("Why its CLI asked", p.reason.as_deref()),
+                ("Why", Some(p.why.as_str())),
+            ] {
+                if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                    text += &format!("\n{label}: {value}");
+                }
+            }
+            let held = crate::machine::held(p);
+            if !held.is_empty() {
+                text += &format!("\nWhat was there: {}", held.join("; "));
+            }
+            text += &format!("\nWaited: {waited} s");
+            Some(FactoryLogEntry {
+                at,
+                by: by.into(),
+                by_name: name,
+                text,
+                stage: crate::machine::permission_stage(snap, p),
+            })
+        })
+        .collect()
+}
+
+/// Each decision about something that ran long: who decided what, after how
+/// long, and why.
+pub fn wait_log(snap: &FlowRunSnapshot, names: &HashMap<String, String>) -> Vec<FactoryLogEntry> {
+    let told = |w: &FlowWait, a: &FlowWaitAnswer| {
+        let (by, by_name) = match a.by.as_str() {
+            BY_AI => ("agent", None),
+            BY_RULE => ("otto", None),
+            id => ("you", names.get(id).cloned()),
+        };
+        let verb = match a.word {
+            WaitWord::Wait => "Kept waiting",
+            WaitWord::Look => "Looked closer",
+            WaitWord::Again => "Stopped and tried again",
+            WaitWord::Without => "Went on without it",
+        };
+        // Blank for a reader who may not open the thread.
+        let mut text = match w.what.as_str() {
+            "" => verb.to_string(),
+            what => format!("{verb}: {what}"),
+        };
+        for (label, value) in [("Why", &a.reason), ("Instead", &a.how)] {
+            if !value.trim().is_empty() {
+                text += &format!("\n{label}: {value}");
+            }
+        }
+        text += &format!("\nIt had run for {} s", a.elapsed_secs);
+        FactoryLogEntry {
+            at: a.at,
+            by: by.into(),
+            by_name,
+            text,
+            stage: crate::machine::wait_stage(snap, w),
+        }
+    };
+    (snap.run.waits.iter())
+        .flat_map(|w| w.answers.iter().map(move |a| told(w, a)))
+        .collect()
+}
+
 pub fn task_status(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Pending => "pending",
@@ -266,7 +359,7 @@ pub fn findings(snap: &FlowRunSnapshot, marks: &HashMap<String, Mark>) -> Vec<Fa
         .collect()
 }
 
-fn agent_stage(a: &ThreadFlowAgent) -> FactoryStage {
+pub(crate) fn agent_stage(a: &ThreadFlowAgent) -> FactoryStage {
     match a.role {
         AgentRole::Planner | AgentRole::PlanReviewer | AgentRole::Scanner => FactoryStage::Spec,
         AgentRole::Conductor => FactoryStage::Plan,
@@ -387,13 +480,20 @@ pub fn cost(snap: &FlowRunSnapshot) -> FactoryCost {
 }
 
 pub fn pr_ref(snap: &FlowRunSnapshot, draft: bool) -> Option<FactoryPrRef> {
-    snap.run.pull_requests.first().map(|p| FactoryPrRef {
+    let opened = &snap.run.pull_requests;
+    // The item's own mark is from before each pull request had one.
+    let draft = draft && opened.len() == 1;
+    opened.first().map(|p| one_pr(p, draft))
+}
+
+pub fn one_pr(p: &FlowPullRequest, draft: bool) -> FactoryPrRef {
+    FactoryPrRef {
         number: p.number,
         url: p.url.clone(),
         // Otto does not follow the PR after opening it in slice 1.
-        state: if draft { "draft" } else { "open" }.into(),
+        state: if draft || p.draft { "draft" } else { "open" }.into(),
         title: p.title.clone(),
-    })
+    }
 }
 
 /// The known issues: accepted findings and skipped checks.
@@ -532,12 +632,23 @@ fn tested(snap: &FlowRunSnapshot) -> Vec<String> {
         .filter(|c| c.status == CheckStatus::Passed)
         .collect();
     passed.sort_by_key(|c| (c.priority as u8, c.seq));
+    // The run's only repository lies in a folder of its own, which whoever
+    // reads its pull request does not have.
+    let folder = match snap.run.branches.as_slice() {
+        [only] if !only.repo.is_empty() => Some(only.repo.as_str()),
+        _ => None,
+    };
     let mut lines: Vec<(Option<&str>, String)> = Vec::new();
     for c in passed {
         // A planned command that an agent only read about did not run.
         let read = c.kind == CheckKind::Inspect || c.evidence.last().is_some_and(honest::judged);
         // A one-line command worth typing; a script is told by its title.
-        let command = (c.command.as_deref().filter(|_| !read).map(str::trim))
+        let command = (c.command.as_deref().filter(|_| !read))
+            .map(|c| {
+                folder
+                    .map_or(c, |f| otto_flows::factory_hooks::out_of_folder(f, c))
+                    .trim()
+            })
             .filter(|_| matches!(c.kind, CheckKind::Command | CheckKind::Metric))
             .filter(|s| !s.is_empty() && s.len() <= 80 && !s.contains(['\n', '`']));
         let title = c.title.trim().trim_end_matches('.');

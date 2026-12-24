@@ -113,12 +113,12 @@ for (const kind of ['checkout', 'branch']) {
 test('a pending worktree suggestion cannot move the next send to a previous folder', async () => {
   const base = deferred<string>();
   const s = componentFunctions(stage, ['suggestWorktree', 'chooseNewWorktree', 'setCwd'], {
-    stageDraftKey: 'ws:a', pickedCwd: '/a', repo: { id: 'a' }, worktree: null, newWt: null,
+    draftChoice: 'ws:/a', pickedCwd: '/a', repo: { id: 'a' }, worktree: null, newWt: null,
     pendingSetup: null, wtError: null, wtProgress: null, cwdError: '', worktreeBase: () => base.promise,
   });
   const start = s.suggestWorktree();
   s.setCwd('/b');
-  s.stageDraftKey = 'ws:b';
+  s.draftChoice = 'ws:/b';
   base.resolve('main');
   await start;
   const staleSuggestion = s.newWt;

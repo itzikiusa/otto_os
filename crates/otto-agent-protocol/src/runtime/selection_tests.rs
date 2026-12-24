@@ -580,6 +580,7 @@ async fn the_queue_is_capped() {
         origin: TurnOrigin::User,
         interrupting: false,
         stalled_after: None,
+        silence: Default::default(),
     });
     let queued = RuntimePromptReq {
         delivery: Some(PromptDelivery::Queue),

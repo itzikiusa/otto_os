@@ -18,8 +18,8 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 /// The longest a session's event stream may stay open (pooled sessions are
-/// reaped idle long before; this only bounds a forgotten one).
-const STREAM_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+/// reaped idle long before; this only bounds a forgotten one, never a call).
+const STREAM_LIFETIME: Duration = otto_core::mcp_budgets::NO_CALL_LIMIT;
 /// Cap on one event's data (a response body), as the other transports cap a body.
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
@@ -115,9 +115,16 @@ impl SseSession {
         })
     }
 
-    /// Send request `msg` (carrying `id`) and wait for its response on the stream.
-    pub(crate) async fn request(&self, msg: Value, id: i64) -> Result<Value, SseError> {
-        let (tx, rx) = oneshot::channel();
+    /// Send request `msg` (carrying `id`) and wait for its response on the
+    /// stream. A server may hold the POST open until it has answered there, so
+    /// it gets `wait`, not the client's own limit.
+    pub(crate) async fn request(
+        &self,
+        msg: Value,
+        id: i64,
+        wait: Duration,
+    ) -> Result<Value, SseError> {
+        let (tx, mut rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if self.closed.load(Ordering::Acquire) {
@@ -129,14 +136,25 @@ impl SseSession {
             pending: &self.pending,
             id,
         };
-        post(&self.client, &self.endpoint, &self.headers, &msg).await?;
-        rx.await
-            .map_err(|_| SseError::Failed("event stream closed before the response".into()))
+        let closed = || SseError::Failed("event stream closed before the response".into());
+        let sent = post(
+            &self.client,
+            &self.endpoint,
+            &self.headers,
+            &msg,
+            Some(wait),
+        );
+        tokio::select! {
+            biased;
+            answer = &mut rx => return answer.map_err(|_| closed()),
+            sent = sent => sent?,
+        }
+        rx.await.map_err(|_| closed())
     }
 
     /// A notification (no response expected).
     pub(crate) async fn notify(&self, msg: Value) {
-        let _ = post(&self.client, &self.endpoint, &self.headers, &msg).await;
+        let _ = post(&self.client, &self.endpoint, &self.headers, &msg, None).await;
     }
 }
 
@@ -145,6 +163,7 @@ async fn post(
     endpoint: &reqwest::Url,
     headers: &BTreeMap<String, String>,
     msg: &Value,
+    wait: Option<Duration>,
 ) -> Result<(), SseError> {
     let mut rb = client
         .post(endpoint.clone())
@@ -152,6 +171,9 @@ async fn post(
         .json(msg);
     for (k, v) in headers {
         rb = rb.header(k.as_str(), v.as_str());
+    }
+    if let Some(wait) = wait {
+        rb = rb.timeout(wait);
     }
     let resp = rb.send().await.map_err(|e| {
         if e.is_connect() {
@@ -301,7 +323,7 @@ async fn read_stream(
                 if let Some(url) = endpoint.clone() {
                     let (client, headers) = (client.clone(), headers.clone());
                     tokio::spawn(async move {
-                        let _ = post(&client, &url, &headers, &reply).await;
+                        let _ = post(&client, &url, &headers, &reply, None).await;
                     });
                 }
                 continue;
@@ -402,6 +424,7 @@ mod tests {
                 &url,
                 &BTreeMap::new(),
                 &Value::Null,
+                None,
             )
             .await;
             assert_eq!(

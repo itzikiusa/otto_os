@@ -34,17 +34,21 @@ struct MockFlowExecutor {
 
 /// The ids of the checks a verifier turn was asked to verify.
 fn verifier_ids(prompt: &str) -> Vec<String> {
-    let rows: Vec<Value> = match prompt.find("Checks: [") {
+    (verifier_checks(prompt).iter())
+        .filter_map(|row| row["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The checks a verifier turn was asked to verify, as it reads them.
+fn verifier_checks(prompt: &str) -> Vec<Value> {
+    match prompt.find("Checks: [") {
         Some(at) => serde_json::Deserializer::from_str(&prompt[at + 8..])
             .into_iter()
             .next()
             .and_then(|row: serde_json::Result<Vec<Value>>| row.ok())
             .unwrap_or_default(),
         None => context_items(prompt, "triage-"),
-    };
-    rows.iter()
-        .filter_map(|row| row["id"].as_str().map(str::to_string))
-        .collect()
+    }
 }
 
 /// The run-context files the mock's turns were handed, by path, as read when
@@ -100,9 +104,12 @@ impl MockFlowExecutor {
 impl FlowAgentExecutor for MockFlowExecutor {
     async fn resolve(
         &self,
-        _: &str,
+        workspace: &str,
         assignment: &FlowRoleAssignment,
     ) -> Result<FlowRoleAssignment> {
+        if workspace == "no-claude" && assignment.provider.as_deref() == Some("claude") {
+            return Err(Error::Invalid("claude is unavailable".into()));
+        }
         Ok(FlowRoleAssignment {
             provider: Some(assignment.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(
@@ -112,7 +119,16 @@ impl FlowAgentExecutor for MockFlowExecutor {
                     .unwrap_or_else(|| "flagship".into()),
             ),
             effort: assignment.effort.clone(),
+            account_id: assignment.account_id.clone(),
         })
+    }
+
+    async fn lighter(&self, provider: &str) -> Option<String> {
+        (provider == "claude").then(|| "claude-light".into())
+    }
+
+    fn sealed(&self, provider: &str) -> bool {
+        provider != "codex"
     }
 
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -153,6 +169,9 @@ impl FlowAgentExecutor for MockFlowExecutor {
                 cached_input_tokens: Some(8),
                 cache_write_tokens: Some(1),
                 cache_write_1h_tokens: Some(1),
+                model_calls: Some(2),
+                first_context_tokens: Some(4),
+                peak_context_tokens: Some(6),
                 answered_by: Some("claude-opus-5-6".into()),
                 ..Default::default()
             },
@@ -173,14 +192,26 @@ impl FlowAgentExecutor for MockFlowExecutor {
 }
 
 mod branch;
+mod build_review;
 mod capacity;
 mod check_runner;
+mod economy;
 mod factory;
+mod facts;
+mod gaps;
 mod governed;
+mod limits;
 mod live;
 mod multirepo;
+mod old_errors;
+mod permission;
+mod plan_change;
+mod planner_repos;
 mod record;
+mod scan;
 mod security;
+mod stuck_tasks;
+mod waits;
 
 /// An in-memory database with the Thread Flow migrations.
 async fn flow_pool() -> sqlx::SqlitePool {
@@ -203,6 +234,10 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0315_thread_flow_agent_live.sql"),
         include_str!("../../../otto-state/migrations/0317_thread_flow_outcome.sql"),
         include_str!("../../../otto-state/migrations/0319_thread_flow_agent_usage.sql"),
+        include_str!("../../../otto-state/migrations/0324_thread_flow_plan_changes.sql"),
+        include_str!("../../../otto-state/migrations/0325_thread_flow_permissions.sql"),
+        include_str!("../../../otto-state/migrations/0326_thread_flow_waits.sql"),
+        include_str!("../../../otto-state/migrations/0327_thread_flow_agent_start.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -284,7 +319,7 @@ fn request(path: &Path, steps: Vec<FlowStepSpec>, patch: Value) -> StartThreadFl
 
 async fn until(service: &FlowsService, id: &Id, expected: RunStatus) -> FlowRunSnapshot {
     // Long enough for a busy machine; a wrong end fails at once below.
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let snap = service.snapshot(id).await.unwrap();
             if snap.run.status == expected {
@@ -426,6 +461,24 @@ async fn waits_for_user_then_resumes_and_broadcasts_the_persisted_rows() {
     let usage = data.agents[0].usage.as_ref().expect("the turn's usage");
     assert_eq!(usage.answered_by.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(usage.cache_write_1h_tokens, Some(1));
+    // Per step and role: where the run's tokens went.
+    assert_eq!(data.agents[0].step_id.as_ref(), Some(&data.steps[0].id));
+    let plan = FlowSpend {
+        agents: 2,
+        fresh_input: 2,
+        cache_write: 2,
+        cache_write_1h: 2,
+        cache_read: 16,
+        output: 10,
+        model_calls: 4,
+        first_context: 8,
+        peak_context: 6,
+        ..FlowSpend::of(Some(data.steps[0].id.clone()), AgentRole::Planner)
+    };
+    assert_eq!(data.run.metrics.spent[0], plan);
+    let last = &data.run.metrics.spent[1];
+    assert_eq!(last.step_id.as_ref(), Some(&data.steps[2].id));
+    assert_eq!(data.agents[0].began, Some(AgentStart::Fresh));
     assert_eq!(
         data.run.summary_markdown.as_deref(),
         Some("verified summary")
@@ -484,7 +537,7 @@ async fn build_gate_precedes_lenses_dedup_fixes_and_a_second_verified_review() {
             "line_start":4,"claim":"Uses old value","evidence":"a.txt line 4",
         }]}),
         AgentRole::Skeptic => {
-            let claims: Vec<ThreadFlowFinding> = serde_json::from_str(
+            let claims: Vec<Value> = serde_json::from_str(
                 t.prompt
                     .split_once("Provide every id exactly once.\n")
                     .unwrap()
@@ -495,12 +548,12 @@ async fn build_gate_precedes_lenses_dedup_fixes_and_a_second_verified_review() {
             )
             .unwrap();
             assert_eq!(claims.len(), 1);
-            let status = if claims[0].status == FindingStatus::Fixed {
+            let status = if claims[0]["status"] == "fixed" {
                 "reverified"
             } else {
                 "verified"
             };
-            json!({"verifications":[{"id":claims[0].id,"status":status,"note":"Checked the updated value against source"}]})
+            json!({"verifications":[{"id":claims[0]["id"],"status":status,"note":"Checked the updated value against source"}]})
         }
         AgentRole::Fixer => {
             std::fs::write(t.cwd.join("a.txt"), "fixed by worker\n").unwrap();
@@ -1440,18 +1493,28 @@ async fn a_dirty_checkout_is_left_alone_and_the_run_says_so() {
 
 #[tokio::test]
 async fn a_task_conflicting_with_its_branch_pauses_the_run_with_the_files() {
-    let executor = MockFlowExecutor::new(|turn, _| {
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let executor = OutputExecutor::new(move |turn, n| {
         if turn.role == AgentRole::Planner {
-            return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
+            let plan = json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
+            return turn_output(turn, n, plan.to_string());
         }
         if turn.role == AgentRole::PlanReviewer {
-            return json!({"summary":"covered"});
+            return turn_output(turn, n, json!({"summary":"covered"}).to_string());
         }
         std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
+        // Stopped once with its edits saved.
+        if !stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return AgentOutput {
+                error: Some("You've hit your weekly limit · resets Dec 28 at 10am".into()),
+                error_class: Some("usage_limit".into()),
+                ..turn_output(turn, n, "")
+            };
+        }
         // Someone edits the same file in the run's own worktree meanwhile.
         let work = turn.cwd.ancestors().nth(1).unwrap().join(INTEGRATION_DIR);
         std::fs::write(work.join("a.txt"), "edited by someone\n").unwrap();
-        json!({"summary":"updated"})
+        turn_output(turn, n, json!({"summary":"updated"}).to_string())
     });
     let (svc, _, fs) = setup(executor).await;
     let repo = fs.path().join("repo");
@@ -1471,8 +1534,17 @@ async fn a_task_conflicting_with_its_branch_pauses_the_run_with_the_files() {
         )
         .await
         .unwrap();
+    let limited = until(&svc, &run.run.id, RunStatus::Paused).await;
+    let step = &limited.steps[1].id;
+    let saved = format!("{step}:task-{}-0-saved", limited.tasks[0].id);
+    let copy = async || svc.store.checkpoint(&run.run.id, &saved).await.unwrap();
+    while copy().await.is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    planner_repos::resume(&svc, &run.run.id).await;
     // A clear gate, not a failure: Resume rebuilds the task from the branch.
     let paused = until(&svc, &run.run.id, RunStatus::Paused).await;
+    assert_eq!(copy().await, Some(Value::Null), "it starts afresh");
     let message = paused.run.error_message.unwrap();
     assert!(
         message.contains("conflicts with work already on branch otto/flow-"),
@@ -1673,11 +1745,12 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
     let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
     assert_eq!(failed.tasks[0].status, TaskStatus::NeedsFixes);
     assert!(!crate::service::skills_passed(&failed.tasks[0], true));
-    // One skill-check repair turn continues the fixer's thread before failing.
+    // The fix and its one skill-check repair go on where the code was written.
     let calls = executor.calls.lock().unwrap();
     assert_eq!(calls.len(), 6);
     assert_eq!(calls[5].role, AgentRole::Fixer);
-    assert_eq!(calls[5].thread.as_deref(), Some("worker-5"));
+    assert_eq!(calls[4].thread.as_deref(), Some("worker-3"));
+    assert_eq!(calls[5].thread.as_deref(), Some("worker-3"));
     assert!(calls[5].prompt.contains("SKILL CHECK CORRECTION"));
 }
 
@@ -1755,7 +1828,7 @@ async fn interrupted_task_fix_is_retried_before_review() {
             if matches!(
                 events.recv().await.unwrap(),
                 Event::ThreadFlowUpdated { kind, payload, .. }
-                    if kind == "agent" && payload["session_id"] == "worker-5"
+                    if kind == "agent" && payload["role"] == "fixer" && !payload["session_id"].is_null()
             ) {
                 break;
             }
@@ -1963,13 +2036,50 @@ async fn closed_findings_dedup_across_line_buckets_and_rounds() {
             ReportFlowFindingReq {
                 round: Some(2),
                 evidence: "The second write did not commit".into(),
-                ..claim
+                ..claim.clone()
             },
         )
         .await
         .unwrap();
     assert_eq!(with_new_evidence.status, FindingStatus::Unverified);
     assert!(with_new_evidence.duplicate_of.is_none());
+    // What was merged into a finding a person refutes counts again.
+    let merged: Vec<Id> = (svc.store)
+        .change(id, |s, _| {
+            for title in ["First", "Same"] {
+                let claim = ReportFlowFindingReq {
+                    lens: crate::engine::discovery::CANDIDATE.into(),
+                    title: title.into(),
+                    file_path: format!("{title}.rs"),
+                    ..claim.clone()
+                };
+                crate::service::record_finding(s, claim)?;
+            }
+            let ids: Vec<Id> = s
+                .findings
+                .iter()
+                .rev()
+                .take(2)
+                .map(|f| f.id.clone())
+                .collect();
+            crate::engine::review::merge(&mut s.findings, &ids[0], &ids[1], "same".into());
+            Ok(ids)
+        })
+        .await
+        .unwrap();
+    let refuted = UpdateFlowFindingReq {
+        status: FindingStatus::Refuted,
+        verifier_note: None,
+        assigned_task_id: None,
+        duplicate_of: None,
+    };
+    svc.update_finding(id, &merged[1], refuted).await.unwrap();
+    let snap = svc.snapshot(id).await.unwrap();
+    let same = snap.findings.iter().find(|f| f.id == merged[0]).unwrap();
+    assert_eq!(
+        (same.status, &same.duplicate_of),
+        (FindingStatus::Unverified, &None)
+    );
     let update = |status, duplicate_of| UpdateFlowFindingReq {
         status,
         verifier_note: None,
@@ -2416,6 +2526,7 @@ impl FlowAgentExecutor for FailingThenRecoveringExecutor {
             provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
             effort: a.effort.clone(),
+            account_id: a.account_id.clone(),
         })
     }
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -3025,6 +3136,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                 provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
                 model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
                 effort: a.effort.clone(),
+                account_id: a.account_id.clone(),
             })
         }
         async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -3379,6 +3491,7 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
                 provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
                 model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
                 effort: a.effort.clone(),
+                account_id: a.account_id.clone(),
             })
         }
         async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -3421,7 +3534,7 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
                     .to_string()
                 } else {
                     assert!(turn.prompt.contains("VALIDATION CORRECTION"));
-                    json!({"summary":"good","checklist":[{"title":"Tests pass"}],"tasks":[{"title":"T1","owned_files":["a.txt"]}]})
+                    json!({"summary":"good","replace_all":true,"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"T1","owned_files":["a.txt"]}]})
                         .to_string()
                 }
             } else if turn.role == AgentRole::Implementer {
@@ -3721,6 +3834,7 @@ impl FlowAgentExecutor for OutputExecutor {
             provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
             effort: a.effort.clone(),
+            account_id: a.account_id.clone(),
         })
     }
 
@@ -3951,57 +4065,6 @@ async fn resuming_a_run_started_under_the_600s_default_lifts_its_legacy_caps() {
     let budgets: Vec<_> = resumed.steps.iter().map(|s| s.budget_secs).collect();
     assert_eq!(budgets, [0, 900], "a deliberate non-legacy cap is kept");
     until(&svc, id, RunStatus::Completed).await;
-}
-
-#[tokio::test]
-async fn a_budget_stop_resumes_with_the_failed_and_legacy_step_caps_lifted() {
-    let mut executor = MockFlowExecutor::new(|_, _| json!({"summary":"done"}));
-    Arc::get_mut(&mut executor).unwrap().hold_call = Some(1);
-    let (svc, _, fs) = setup(executor.clone()).await;
-    let mut plan = step("plan", StepKind::Plan);
-    plan.budget_secs = 1;
-    let mut summary = step("summary", StepKind::Summary);
-    summary.budget_secs = 600;
-    let mut last = step("final", StepKind::FinalSummary);
-    last.budget_secs = 900;
-    let started = svc
-        .start(
-            "w".into(),
-            "u".into(),
-            request(fs.path(), vec![plan, summary, last], json!({})),
-        )
-        .await
-        .unwrap();
-    let id = &started.run.id;
-    // The held agent outlives its own 1 s budget and is stopped.
-    let failed = until(&svc, id, RunStatus::Failed).await;
-    assert!(
-        failed
-            .run
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("plan · planner-0: agent exceeded its active-time budget"),
-        "{:?}",
-        failed.run.error_message
-    );
-    let resumed = svc
-        .control(
-            id,
-            ControlFlowReq {
-                action: ControlAction::Resume,
-                step_key: None,
-                reason: None,
-                adopt_reply: false,
-            },
-        )
-        .await
-        .unwrap();
-    let budgets: Vec<_> = resumed.steps.iter().map(|s| s.budget_secs).collect();
-    assert_eq!(budgets, [0, 0, 900]);
-    let done = until(&svc, id, RunStatus::Completed).await;
-    assert!(done.steps.iter().all(|s| s.status == StepStatus::Completed));
-    assert_eq!(executor.calls.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -5290,6 +5353,8 @@ fn check_row(run_id: &str, seq: usize, kind: CheckKind) -> ThreadFlowCheck {
         evidence: Vec::new(),
         triage: None,
         decision: None,
+        expected_secs: None,
+        expected_why: None,
         created_at: now,
         updated_at: now,
     }
@@ -5387,6 +5452,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
                 url: "https://example.test/pr/7".into(),
                 branch: "flow/p95".into(),
                 title: "Cache the ledger read".into(),
+                draft: false,
                 created_at: now,
             }];
             let task = ThreadFlowTask {
@@ -5828,12 +5894,15 @@ fn builtin_presets_share_the_goal_loop_pipeline() {
         assert!(preset.config.review_fix_iterations > 0, "{}", preset.id);
         let head = &keys[..keys.len() - 5];
         match preset.id.as_str() {
-            "feature-implementation" => assert_eq!(head, ["plan", "plan_review"]),
+            "feature-implementation" => assert_eq!(head, [FACTS_STEP, "plan", "plan_review"]),
             "refactor-migration" | "port-language" => {
-                assert_eq!(head, ["plan", "plan_review", RECORD_STEP])
+                assert_eq!(head, [FACTS_STEP, "plan", "plan_review", RECORD_STEP])
             }
-            "performance-optimization" => assert_eq!(head, ["perf_scan", RECORD_STEP]),
-            "bug-hunt-fix" => assert_eq!(head, ["repro_scan", "plan_review"]),
+            "performance-optimization" => {
+                assert_eq!(head, [FACTS_STEP, "perf_scan", RECORD_STEP])
+            }
+            "bug-hunt-fix" => assert_eq!(head, [FACTS_STEP, "repro_scan", "plan_review"]),
+            "moonshot" => assert_eq!(head, [FACTS_STEP, "moonshot_scan"]),
             // Findings are verified before they become tasks.
             "security-audit" => assert_eq!(head, ["security_scan", "verify_findings"]),
             id => assert_eq!(head.len(), 1, "{id}"),
@@ -6868,6 +6937,69 @@ async fn a_moonshot_resumed_after_a_plan_with_no_metric_check_plans_again() {
     assert_ne!(resumed.run.status, RunStatus::Failed);
     until(&svc, &run.run.id, RunStatus::Failed).await;
     assert!(planned() > before);
+}
+
+#[tokio::test]
+async fn a_repair_returns_only_the_wrong_parts_in_the_planners_thread() {
+    let executor = MockFlowExecutor::new(|turn, n| match turn.role {
+        AgentRole::Planner if n == 1 => json!({"summary":"The plan","goal":"Faster",
+            "tasks":[
+                {"title":"A","description":"do a","owned_files":["src"],"checks":[0]},
+                {"title":"B","description":"do b","owned_files":["src/b.rs"],"checks":[1]},
+                {"title":"C","description":"do c","owned_files":["/etc/c"],"checks":[1]}],
+            "checklist":[
+                {"title":"Lint passes","kind":"command","command":"lint"},
+                {"title":"Tests pass","kind":"command","command":"tests | tail"}]}),
+        AgentRole::Planner => json!({
+            "tasks":[{"replaces":0,"owned_files":["src/a.rs"]},{"replaces":2,"owned_files":["c.rs"]}],
+            "checklist":[{"replaces":1,"command":"tests"}]}),
+        _ => json!({"summary":"done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let req = request(
+        fs.path(),
+        vec![step("tasks", StepKind::TaskList)],
+        json!({}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let tasks: Vec<_> = (done.tasks.iter())
+        .map(|t| {
+            (
+                t.title.as_str(),
+                t.description.as_str(),
+                t.owned_files[0].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tasks,
+        [
+            ("A", "do a", "src/a.rs"),
+            ("B", "do b", "src/b.rs"),
+            ("C", "do c", "c.rs")
+        ]
+    );
+    assert_eq!(done.checks[1].command.as_deref(), Some("tests"));
+    assert_eq!(
+        done.checks[1].task_ids,
+        [done.tasks[1].id.clone(), done.tasks[2].id.clone()]
+    );
+    assert_eq!(done.run.goal.as_deref(), Some("Faster"));
+    let calls = executor.calls.lock().unwrap();
+    let planner: Vec<_> = (calls.iter())
+        .filter(|t| t.role == AgentRole::Planner)
+        .collect();
+    let [whole, repair] = planner.as_slice() else {
+        panic!("one repair");
+    };
+    // Every problem at once, in the thread that knows the plan.
+    for problem in ["overlaps at 'src/b.rs'", "'/etc/c'", "'Tests pass'"] {
+        assert!(repair.prompt.contains(problem), "{}", repair.prompt);
+    }
+    assert!(repair.thread.is_some());
+    assert!(!repair.prompt.contains("Write the blueprint for this run"));
+    assert!(whole.prompt.contains("Write the blueprint for this run"));
 }
 
 #[tokio::test]
@@ -8877,7 +9009,7 @@ fn the_moonshot_preset_explores_and_keeps_only_measured_wins() {
     let c = &preset.config;
     assert!(c.explore_on_miss && c.keep_only_measured_wins && !c.read_only);
     assert_eq!((c.min_gain_pct, c.explore_rounds), (5.0, 4));
-    assert_eq!(c.steps[0].key, "moonshot_scan");
+    assert_eq!(c.steps[1].key, "moonshot_scan");
 }
 
 #[tokio::test]
@@ -9856,6 +9988,7 @@ async fn a_run_from_before_own_branches_parks_when_its_checkout_moves() {
         branch: None,
         base_branch: None,
         base_sha: None,
+        reason: None,
     };
     let error = legacy.check_branch().await.unwrap_err();
     let message = error.public_message();

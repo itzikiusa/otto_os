@@ -6,7 +6,7 @@
 // repositories from anywhere, an item's own flow and settings, the preview
 // ("How it will run"), workspace settings with a start queue, and the flow
 // runs Factory did not start.
-import type { FlowDepth, FlowPresetConfig, FlowRole, FlowRoleAssignment, FlowRunStatus, FlowStepKind } from './thread-flows';
+import type { FlowDepth, FlowPresetConfig, FlowRole, FlowRoleAssignment, FlowRunStatus, FlowSpend, FlowStepKind, FlowWait } from './thread-flows';
 import type { PromptImage } from './agent-runtime/sessions';
 
 export type FactoryStage = 'spec' | 'plan' | 'build' | 'verify' | 'review' | 'ship' | 'deploy';
@@ -193,6 +193,32 @@ export interface FactoryItemDetail extends FactoryItemSummary {
   /** Whether a pull request can be opened now and, when not, why (no remote,
    *  no account, not in Git, not finished, open already). */
   pull_request?: { can_open: boolean; reason: string | null };
+  /** One entry per repository a finished run changed, the picked one first. */
+  pr_repos?: FactoryPrRepo[];
+  /** What its run waits for now, and what was decided about it before. */
+  waits?: FlowWait[];
+  /** How long its run should work, in seconds; it stops nothing. */
+  expected_secs?: number | null;
+  /** What its agents used, per step and role. */
+  spent?: FlowSpend[];
+}
+
+/** A repository the item's run changed, and its pull request. */
+export interface FactoryPrRepo {
+  /** Its folder in the run; '' when the run worked inside it. */
+  repo: string;
+  name: string;
+  can_open: boolean;
+  reason: string | null;
+  pr: FactoryPrRef | null;
+}
+
+/** `POST /factory/items/{id}/repositories`: `repo_id` or `path`. */
+export interface AddFactoryRepositoryReq {
+  repo_id?: string;
+  path?: string;
+  /** What to do there; the lead reads it. */
+  note?: string;
 }
 
 export interface FactoryFlowRef {
@@ -218,7 +244,7 @@ export interface FactoryStageInfo {
   retry_reason?: string | null;
 }
 
-export type FactoryGateKind = 'question' | 'approve_plan' | 'finding' | 'check_decision' | 'open_pr' | 'resume' | 'conflict' | 'limit';
+export type FactoryGateKind = 'question' | 'approve_plan' | 'finding' | 'check_decision' | 'permission' | 'wait' | 'open_pr' | 'resume' | 'conflict' | 'limit';
 export interface FactoryGateAction {
   id: string;
   label: string;
@@ -233,7 +259,7 @@ export interface FactoryGate {
   kind: FactoryGateKind;
   title: string;
   body: string;
-  ref: { type: 'question' | 'finding' | 'check' | 'pr'; id: string } | null;
+  ref: { type: 'question' | 'finding' | 'check' | 'permission' | 'wait' | 'pr'; id: string } | null;
   actions: FactoryGateAction[];
   status: 'open' | 'resolved' | 'expired';
   created_at: string;
@@ -417,6 +443,8 @@ export interface FactoryPullRequestReq {
   body: string;
   draft: boolean;
   head_guard: string;
+  /** The repository's folder in a run that changed several (required there). */
+  repo?: string;
 }
 
 // ── Repositories ─────────────────────────────────────────────────────────
@@ -466,6 +494,8 @@ export interface FactoryPreviewLimits {
   verify_fix_rounds: number;
   run_budget_secs: number | null;
   run_budget_tokens: number | null;
+  /** How long the run is expected to work; null when a time budget is set. */
+  expected_secs?: number | null;
   max_total_tokens: number | null;
   reasons: string[];
 }

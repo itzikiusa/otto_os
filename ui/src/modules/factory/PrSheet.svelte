@@ -5,6 +5,7 @@
   // these block opening) and WHO sees it, and the
   // button names the action. Driven by GET /pull-request/preview; the submit
   // carries `head_guard` so a branch that moved since the preview is refused.
+  import { untrack } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Switch from '../../lib/components/Switch.svelte';
@@ -17,7 +18,14 @@
   import Notice from '../../lib/components/Notice.svelte';
   import { keyAt } from '../../lib/eachKeys';
 
-  let { item, onclose }: { item: FactoryItemDetail; onclose: () => void } = $props();
+  interface Props {
+    item: FactoryItemDetail;
+    /** The repository's folder in a run that changed several. */
+    repo?: string;
+    onclose: () => void;
+  }
+  let { item, repo = '', onclose }: Props = $props();
+  const several = $derived((item.pr_repos?.length ?? 0) > 1);
   const uid = $props.id();
   let preview = $state.raw<FactoryPrPreview | null>(null);
   let error = $state<string | null>(null);
@@ -33,7 +41,7 @@
     loading = true;
     error = null;
     try {
-      const p = await factoryApi.previewFactoryPr(item.id);
+      const p = await factoryApi.previewFactoryPr(item.id, repo);
       preview = p;
       title = p.title;
       body = p.body;
@@ -43,17 +51,20 @@
       loading = false;
     }
   }
-  $effect(() => { void load(); });
+  // Once: a live update of the item must not replace what the person typed.
+  untrack(() => void load());
 
   async function submit(e: SubmitEvent): Promise<void> {
     e.preventDefault();
     if (!preview?.can_open || busy || !title.trim()) return;
+    const to = repo;
     busy = true;
     failure = null;
     try {
-      const d = await factoryApi.openFactoryPr(item.id, { title: title.trim(), body, draft, head_guard: preview.head_guard });
+      const d = await factoryApi.openFactoryPr(item.id, { title: title.trim(), body, draft, head_guard: preview.head_guard, ...(to ? { repo: to } : {}) });
       factory.put(d);
-      toasts.success(d.pr ? `Opened pull request #${d.pr.number}` : 'Pull request opened');
+      const pr = d.pr_repos?.length ? d.pr_repos.find((r) => r.repo === to)?.pr : d.pr;
+      toasts.success(pr ? `Opened pull request #${pr.number}` : 'Pull request opened');
       onclose();
     } catch (err) {
       failure = prFailure(loadErrorText(err));
@@ -70,6 +81,7 @@
         <section class="sec">
           <h3 class="h">Where it goes</h3>
           <p class="line"><span dir="ltr">{preview.repository}</span> · <code class="mono" dir="ltr">{preview.base} ← {preview.head}</code></p>
+          {#if several}<p class="line dim">This run changed several repositories. This pull request holds only what changed here; the description is about the whole run, so edit it to fit.</p>{/if}
         </section>
         <section class="sec">
           <h3 class="h">What is sent</h3>
@@ -117,6 +129,7 @@
   .sec { display: flex; flex-direction: column; gap: var(--sp-3); }
   .h { margin: 0; font-size: var(--fs-s); font-weight: 600; color: var(--text-dim); }
   .line { margin: 0; font-size: var(--fs-m); overflow-wrap: anywhere; }
+  .dim { color: var(--text-dim); font-size: var(--fs-s); }
   .files { list-style: none; margin: var(--sp-2) 0 0; padding: 0; font-size: var(--fs-s); display: flex; flex-direction: column; gap: var(--sp-1); overflow-wrap: anywhere; }
   details { font-size: var(--fs-m); }
   .warn { padding: var(--sp-4) var(--sp-5); border-radius: var(--radius-m); background: var(--warning-soft); font-size: var(--fs-s); }

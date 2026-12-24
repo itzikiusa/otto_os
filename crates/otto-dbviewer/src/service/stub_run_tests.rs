@@ -138,6 +138,11 @@ impl Driver for Stub {
         if s.contains("slow") {
             std::future::pending::<()>().await;
         }
+        if s.contains("lost") {
+            return Err(Error::Upstream(
+                "error communicating with database: broken pipe".into(),
+            ));
+        }
         if s.contains("'x'") {
             return Err(Error::Upstream(
                 "Incorrect integer value: 'x' for column 'v'".into(),
@@ -148,6 +153,19 @@ impl Driver for Stub {
             Engine::Clickhouse => QueryResult::empty(),
             _ => affected(n),
         })
+    }
+    async fn run_tracked(
+        &self,
+        cfg: &ResolvedConfig,
+        req: &QueryRequest,
+        token: &CancelToken,
+    ) -> Result<QueryResult> {
+        token.set(QueryHandle::MysqlConnId(1));
+        self.run(cfg, req).await
+    }
+    async fn cancel(&self, _: &ResolvedConfig, _: &QueryHandle) -> Result<()> {
+        self.ran.lock().unwrap().push("cancel".into());
+        Ok(())
     }
     async fn completion(
         &self,
@@ -820,4 +838,40 @@ async fn a_reviewed_change_sends_the_same_schema_change_as_a_run() {
         .unwrap();
     assert!(stub.ran.lock().unwrap().iter().any(|s| s == script));
     assert_eq!(*told.lock().unwrap(), [expected]);
+}
+
+/// A write of an agent has no limit. Once nobody waits for it, it ends on the
+/// server; when its answer is lost it is never sent again.
+#[tokio::test]
+async fn an_agents_write_ends_with_its_caller_and_is_never_repeated() {
+    let (fx, stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let req = |statement: &str, limit: Option<u64>| QueryRequest {
+        timeout_ms: limit,
+        ..serde_json::from_value(json!({"statement": statement})).unwrap()
+    };
+    let slow = "UPDATE t SET v = 'slow'";
+    for (limit, cancelled) in [(None, 0), (Some(0), 2)] {
+        stub.ran.lock().unwrap().clear();
+        let (svc, conn, user) = (fx.svc.clone(), conn.clone(), fx.user.clone());
+        let req = req(slow, limit);
+        let call = tokio::spawn(async move { svc.run(&conn, &user, &req).await });
+        while !stub.ran.lock().unwrap().iter().any(|s| s == slow) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        call.abort();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let ran = stub.ran.lock().unwrap().clone();
+        let cancels = ran.iter().filter(|s| *s == "cancel").count();
+        assert_eq!(cancels, cancelled, "{limit:?}");
+    }
+
+    stub.ran.lock().unwrap().clear();
+    let lost = req("UPDATE t SET v = 'lost'", Some(0));
+    let error = fx.svc.run(&conn, &fx.user, &lost).await.unwrap_err();
+    assert!(
+        error.to_string().contains("nobody knows whether"),
+        "{error}"
+    );
+    let ran = stub.ran.lock().unwrap().clone();
+    assert_eq!(ran.iter().filter(|s| s.contains("lost")).count(), 1);
 }

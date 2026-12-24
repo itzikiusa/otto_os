@@ -20,17 +20,22 @@ export function resetFromText(text: string, now: number, completedAt?: string | 
   if (epoch) return Number(epoch[1]) * 1000;
   const iso = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))\b/.exec(text);
   if (iso && !Number.isNaN(Date.parse(iso[1]))) return Date.parse(iso[1]);
-  const rel = /(?:try again|retry) in\s+((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,and]*)+)/i.exec(text);
+  const rel = /(?:try again|retry|resets) in\s+((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])[\s,and]*)+)/i.exec(text);
   if (rel) {
     let ms = 0;
-    for (const m of rel[1].matchAll(/(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi)) {
+    for (const m of rel[1].matchAll(/(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi)) {
       const n = Number(m[1]);
       const u = m[2].toLowerCase();
       ms += n * (u.startsWith('d') ? 86_400_000 : u.startsWith('h') ? 3_600_000 : u.startsWith('m') ? 60_000 : 1000);
     }
     return ms > 0 ? now + ms : null;
   }
-  const clock = /(?:resets?|try again)(?: at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i.exec(text);
+  // Claude's weekly limit names the day first: "resets Dec 28, 10am", "resets Mon 10:00".
+  const named = /resets?(?: at)?\s+([a-z]{3,9})\.?(?:\s+(\d{1,2})\b(?!:|\s*[ap]m))?(?:,|\s+at\b)?(?=\s)/i.exec(text);
+  const day = named ? namedDay(named[1], named[2], now) : null;
+  const clock = /(?:resets?|try again)(?: at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i.exec(
+    day && named ? `resets${text.slice(named.index + named[0].length)}` : text,
+  );
   if (clock) {
     let h = Number(clock[1]);
     const mi = Number(clock[2] ?? 0);
@@ -39,12 +44,33 @@ export function resetFromText(text: string, now: number, completedAt?: string | 
     if (ap === 'pm' && h < 12) h += 12;
     if (ap === 'am' && h === 12) h = 0;
     if (h > 23 || mi > 59) return null;
-    const d = new Date(now);
+    const d = new Date(day?.at ?? now);
     d.setHours(h, mi, 0, 0);
-    if (d.getTime() <= now) d.setDate(d.getDate() + 1);
+    if (d.getTime() <= now) d.setDate(d.getDate() + (day?.again ?? 1));
     return d.getTime();
   }
   return null;
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+/** The day "Dec 28" or "Mon" names from `now`, and the days after which it comes again. */
+function namedDay(word: string, date: string | undefined, now: number): { at: number; again: number } | null {
+  const key = word.slice(0, 3).toLowerCase();
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  const weekday = WEEKDAYS.indexOf(key);
+  if (weekday >= 0 && !date) {
+    d.setDate(d.getDate() + ((7 + weekday - d.getDay()) % 7));
+    return { at: d.getTime(), again: 7 };
+  }
+  const month = MONTHS.indexOf(key);
+  if (month < 0 || !date) return null;
+  const today = d.getTime();
+  d.setMonth(month, Number(date));
+  if (d.getTime() < today) d.setFullYear(d.getFullYear() + 1);
+  return { at: d.getTime(), again: 0 };
 }
 
 /** A named account must never resume on a different login's reset. Wait

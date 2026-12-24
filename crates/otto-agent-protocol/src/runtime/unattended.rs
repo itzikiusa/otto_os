@@ -27,10 +27,45 @@ pub const AUTO_TURN_GRACE: Duration = Duration::from_secs(10);
 /// An engine thread's provider could not resume its conversation: the step
 /// fails rather than going on with an agent that remembers nothing.
 pub const RESUME_REFUSED: &str = "the agent could not resume its earlier conversation";
-/// Background work a settled step may still wait on, at most.
-pub const BACKGROUND_LIMIT: Duration = Duration::from_secs(45 * 60);
+tokio::task_local! {
+    /// [`TurnOpts::exact_resume`] of the prompt being sent.
+    static EXACT_RESUME: bool;
+}
+/// Only background work ran for this long: the agent is asked whether it still
+/// needs it, then again after twice the time, and so on. It decides.
+pub const BACKGROUND_ASK: Duration = Duration::from_secs(45 * 60);
+/// How that question ends. The turn it starts is not the step's answer.
+const BACKGROUND_QUESTION: &str =
+    "If you need its result, end your turn and you are woken when it ends. If not, stop it now.";
+
+pub(super) fn exact_resume() -> bool {
+    EXACT_RESUME.try_with(|exact| *exact).unwrap_or(false)
+}
+
+/// The turn `item` started by asking [`BACKGROUND_QUESTION`].
+pub(super) fn background_question(item: &TurnItem) -> Option<&Id> {
+    match &item.kind {
+        TurnItemKind::UserMessage { text, .. } if text.ends_with(BACKGROUND_QUESTION) => {
+            item.turn_id.as_ref()
+        }
+        _ => None,
+    }
+}
+
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
 const ACTIVE_STREAM_WINDOW: Duration = Duration::from_secs(120);
+
+/// A command or tool an agent waits for.
+#[derive(Debug, Clone)]
+pub struct OpenWork {
+    /// `None`: a shell command.
+    pub tool: Option<String>,
+    /// The command, or the tool's input; known secrets are masked.
+    pub what: String,
+    /// What it printed so far, when the provider passes it on.
+    pub output: Option<String>,
+    pub since: chrono::DateTime<chrono::Utc>,
+}
 
 /// How a wait may end early.
 #[derive(Clone)]
@@ -39,13 +74,16 @@ pub struct TurnOpts {
     /// The step's hard budget (an unanswered wait included).
     pub deadline: Option<Duration>,
     /// No provider progress for this long ends the wait, except while a
-    /// request waits on a person or background work runs.
+    /// request waits on a person or a tool or background work runs.
     pub no_progress: Option<Duration>,
-    /// Background-only budget. `Duration::MAX` leaves it to the caller.
-    pub background_limit: Duration,
+    /// [`BACKGROUND_ASK`]; `None`: the caller looks after background work.
+    pub background_ask: Option<Duration>,
     /// A pre-admitted machine place for the spawn this turn may need (a
     /// dormant or closed thread respawning); claimed by the spawn.
     pub permit: Option<String>,
+    /// The prompt is for an agent that remembers: refuse it, as for an engine
+    /// thread, when the provider lost the conversation.
+    pub exact_resume: bool,
 }
 
 impl TurnOpts {
@@ -54,15 +92,10 @@ impl TurnOpts {
             cancel,
             deadline: None,
             no_progress: None,
-            background_limit: BACKGROUND_LIMIT,
+            background_ask: Some(BACKGROUND_ASK),
             permit: None,
+            exact_resume: false,
         }
-    }
-
-    /// Use `None` when the caller owns the background-work budget.
-    pub fn with_background_limit(mut self, limit: Option<Duration>) -> Self {
-        self.background_limit = limit.unwrap_or(Duration::MAX);
-        self
     }
 }
 
@@ -77,7 +110,6 @@ pub enum Ended {
     Cancelled,
     Deadline,
     NoProgress,
-    BackgroundLimit,
     /// The sub-thread reply loop guard held a reply back: a person must send it.
     LoopGuard,
     /// A daemon restart cut the thread's turn off (it was not held).
@@ -132,6 +164,30 @@ fn restart_cut(st: &State, since: u32) -> bool {
         .is_some_and(|t| t.ordinal > since && t.id == cut)
 }
 
+/// What a pending approval asks ([`AgentRuntime::asked`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Asked {
+    /// The tool and its input: exactly what runs when it is allowed. `None`
+    /// when the provider does not give both. The input may hold a secret:
+    /// never store or show it.
+    pub call: Option<(String, serde_json::Value)>,
+    /// All of it, for a person to read; secrets the thread knows are masked.
+    pub shown: String,
+    /// It holds a secret the thread knows.
+    pub secret: bool,
+    /// Why the provider asks, in its own words.
+    pub reason: Option<String>,
+}
+
+/// A tool call in words: the whole command, or the tool and what it is given.
+fn call_text(tool: &str, input: &serde_json::Value) -> String {
+    match (input["command"].as_str(), input["file_path"].as_str()) {
+        (Some(command), _) => command.to_string(),
+        (None, Some(path)) => format!("{tool} {path}"),
+        _ => format!("{tool} {input:#}"),
+    }
+}
+
 /// One request waiting on a person: `(thread, request)` and what to show.
 struct Wait {
     key: (Id, Id),
@@ -144,6 +200,8 @@ struct Look {
     turn: bool,
     dispatching: bool,
     background: bool,
+    /// A turn here or below runs a tool.
+    tool: bool,
     /// A queued message that will go out (not one held by the loop guard).
     ready_queue: bool,
     held_wake: bool,
@@ -155,6 +213,7 @@ struct Look {
     descendants_busy: bool,
     /// A sub-thread below runs background work with no turn of its own.
     background_below: bool,
+    turn_below: bool,
     waits: Vec<Wait>,
     descendants: Vec<(Id, Arc<Live>)>,
     /// The step's sub-agents (`Subagent` items of its turns), by start.
@@ -303,7 +362,8 @@ impl AgentRuntime {
             }
             st.proj.next_turn_ordinal
         };
-        otto_core::heap(|| self.prompt_with(id, req)).await?;
+        let sent = otto_core::heap(|| self.prompt_with(id, req));
+        EXACT_RESUME.scope(opts.exact_resume, sent).await?;
         otto_core::heap(|| self.settle(id, since, opts, on, true)).await
     }
 
@@ -373,6 +433,7 @@ impl AgentRuntime {
         let mut last_report: Option<(Instant, Instant)> = None;
         let mut sideband_after: Option<u64> = None;
         let mut background_since: Option<Instant> = None;
+        let mut asked = 0u32;
         let ended = loop {
             if restart_cut(&root.lock(), since) {
                 break Ended::ServerRestart;
@@ -483,8 +544,14 @@ impl AgentRuntime {
                 break Ended::Cancelled;
             }
             let background = look.background || look.background_below;
-            let background_now = background && !look.turn;
-            background_since = background_now.then(|| background_since.unwrap_or(now));
+            let alone =
+                background && !waiting && !(look.turn || look.turn_below || look.ready_queue);
+            background_since = alone.then(|| background_since.unwrap_or(now));
+            asked = if background { asked } else { 0 };
+            let ask_at = opts
+                .background_ask
+                .map(|d| d.saturating_mul(1 << asked.min(16)))
+                .and_then(|d| background_since?.checked_add(d));
             let mut next: Vec<(Instant, Ended)> = Vec::new();
             if let Some(d) = opts.deadline {
                 next.push((started + d, Ended::Deadline));
@@ -492,12 +559,9 @@ impl AgentRuntime {
             if let (Some(d), Some(at), false) = (
                 opts.no_progress,
                 look.last_activity,
-                look.pending || background || waiting,
+                look.pending || background || waiting || look.tool,
             ) {
                 next.push((at + d, Ended::NoProgress));
-            }
-            if let Some(t) = background_since.and_then(|t| t.checked_add(opts.background_limit)) {
-                next.push((t, Ended::BackgroundLimit));
             }
             // Only a wake-up: once past, the grace is `settled`'s to judge,
             // and it must not hide a limit that is due behind it.
@@ -510,11 +574,18 @@ impl AgentRuntime {
             if let Some((_, e)) = next.first().filter(|(t, _)| *t <= now) {
                 break *e;
             }
+            if ask_at.is_some_and(|t| t <= now) {
+                // Not sent (its own turn began, no process): the same time again.
+                asked += u32::from(self.ask_about_background(id, &watched).await);
+                background_since = None;
+                continue;
+            }
             let timer = next
                 .first()
                 .map(|(t, _)| *t)
                 .into_iter()
                 .chain(heartbeat_due)
+                .chain(ask_at)
                 .min();
             tokio::select! {
                 _ = futures_util::future::select_all(wakes.iter_mut().map(|w| w.as_mut())) => {}
@@ -529,10 +600,6 @@ impl AgentRuntime {
         };
         match ended {
             Ended::Settled | Ended::LoopGuard | Ended::ServerRestart => {}
-            // A sub-thread's background work counts too: stop it all.
-            Ended::BackgroundLimit => {
-                let _ = otto_core::heap(|| self.stop_family(id, true)).await;
-            }
             _ => {
                 let _ = self.interrupt(id).await;
             }
@@ -542,6 +609,34 @@ impl AgentRuntime {
         out.waited_on = waited_on;
         out.sub_threads = self.sub_thread_use(id).await;
         Ok(out)
+    }
+
+    /// Asks the step's agent about the background work left in `family` (its
+    /// thread and the ones below); whether the question went out.
+    async fn ask_about_background(&self, id: &Id, family: &[Arc<Live>]) -> bool {
+        let now = Utc::now();
+        let mut text = String::new();
+        for live in family {
+            for t in live
+                .lock()
+                .session
+                .background_tasks
+                .iter()
+                .filter(|t| !t.stopping)
+            {
+                let minutes = (now - t.started_at).num_minutes();
+                text += &format!("`{}` still runs since {minutes} min.\n", t.label);
+            }
+        }
+        if text.is_empty() {
+            return false;
+        }
+        let req = RuntimePromptReq::of(&(text + BACKGROUND_QUESTION));
+        let sent = otto_core::heap(|| self.prompt_with(id, &req)).await;
+        if let Err(e) = &sent {
+            tracing::debug!(session = %id, "not asked about its background work: {e}");
+        }
+        sent.is_ok()
     }
 
     /// The thread and its open agent-opened descendants, as they are now.
@@ -558,6 +653,7 @@ impl AgentRuntime {
                     .as_ref()
                     .is_some_and(|p| p.driver.pending_dispatch().is_some());
             look.background = !st.session.background_tasks.is_empty();
+            look.tool = silence::busy(&st);
             (look.ready_queue, look.held_wake) = queue_state(&st);
             look.pending = has_pending(&st);
             look.last_activity = Some(st.last_provider_activity());
@@ -622,7 +718,9 @@ impl AgentRuntime {
                         look.descendants_busy = true;
                     }
                     look.background_below |= background && !turn;
+                    look.turn_below |= turn;
                     look.held_wake |= held;
+                    look.tool |= silence::busy(&st);
                     look.last_activity = look.last_activity.max(Some(st.last_provider_activity()));
                     look.background_ended = look.background_ended.max(st.background_ended_idle_at);
                     // A sub-thread's question goes to its opener's agent first:
@@ -676,7 +774,19 @@ impl AgentRuntime {
                 usage.add(u);
             }
         }
-        let last = turns.last().copied();
+        // What it said about its background work is no answer of the step.
+        let asked: Vec<&Id> = st
+            .proj
+            .items
+            .values()
+            .filter_map(background_question)
+            .collect();
+        let work: Vec<&ProviderTurn> = turns
+            .iter()
+            .copied()
+            .filter(|t| !asked.contains(&&t.id))
+            .collect();
+        let last = work.last().copied();
         let failure = last.and_then(|t| {
             st.proj
                 .items
@@ -705,14 +815,14 @@ impl AgentRuntime {
                 .collect::<Vec<_>>()
                 .join("\n\n")
         };
-        let answer = turns
+        let answer = work
             .iter()
             .rev()
             .map(|t| answer_of(t))
             .find(|a| !a.is_empty())
             .unwrap_or_default();
         let wakes = live.wake_turns.lock().unwrap_or_else(|e| e.into_inner());
-        let person_turn = turns
+        let person_turn = work
             .iter()
             .any(|t| t.ordinal > since + 1 && t.origin.is_user() && !wakes.contains(&t.id));
         SettledTurn {
@@ -821,6 +931,91 @@ impl AgentRuntime {
                     && matches!(item.kind, TurnItemKind::CommandExecution { .. })
             })
         }))
+    }
+
+    /// The agent process of `id`, and the command or tool its turn has waited
+    /// for longest (work it left in the background when there is no other).
+    pub async fn open_work(&self, id: &Id) -> Result<(Option<u32>, Option<OpenWork>)> {
+        let live = self.live(id).await?;
+        let st = live.lock();
+        let Some(proc) = st.proc.as_ref() else {
+            return Ok((None, None));
+        };
+        let turn = st.turn.as_ref().map(|t| &t.id);
+        let tool = (st.proj.items.values())
+            .filter(|i| i.turn_id.as_ref() == turn && i.status == TurnItemStatus::Running)
+            .filter_map(|i| {
+                let (tool, what, output) = match &i.kind {
+                    TurnItemKind::CommandExecution { input, output, .. } => {
+                        (None, input.clone(), output.clone())
+                    }
+                    TurnItemKind::DynamicTool {
+                        tool_name,
+                        input,
+                        output,
+                        ..
+                    } => (Some(tool_name.clone()), input.to_string(), output.clone()),
+                    _ => return None,
+                };
+                Some(OpenWork {
+                    tool,
+                    what,
+                    output,
+                    since: i.started_at.unwrap_or(i.updated_at),
+                })
+            })
+            .min_by_key(|w| w.since);
+        // Beside a turn that works it is nothing the agent waits for.
+        let background = || {
+            if turn.is_some() {
+                return None;
+            }
+            let tasks = st.session.background_tasks.iter();
+            let task = tasks.min_by_key(|t| t.started_at)?;
+            Some(OpenWork {
+                tool: (task.kind != "command").then(|| task.kind.clone()),
+                what: task.label.clone(),
+                output: None,
+                since: task.started_at,
+            })
+        };
+        let mut work = tool.or_else(background);
+        if let Some(work) = &mut work {
+            mask::mask_str(&mut work.what, &st.secrets);
+            mask::mask_opt(&mut work.output, &st.secrets);
+        }
+        Ok((Some(proc.pid), work))
+    }
+
+    /// What pending approval `request_id` asks; `None` when it is no longer
+    /// pending.
+    pub async fn asked(&self, id: &Id, request_id: &str) -> Option<Asked> {
+        let live = self.live(id).await.ok()?;
+        let st = live.lock();
+        (st.proj.requests.get(request_id)).filter(|r| r.status == RuntimeRequestStatus::Pending)?;
+        let item = (st.proj.request_items.get(request_id)).and_then(|i| st.proj.items.get(i))?;
+        let TurnItemKind::ApprovalRequest { prompt, reason, .. } = &item.kind else {
+            return None;
+        };
+        let call = st.proc.as_ref().and_then(|proc| {
+            let native = proc.request_ids.native(request_id).ok()?;
+            let (tool, input) = proc.driver.asked_call(native)?;
+            Some((tool.to_string(), input.clone()))
+        });
+        let text = match &call {
+            Some((tool, input)) => call_text(tool, input),
+            None => prompt.clone().or(item.title.clone()).unwrap_or_default(),
+        };
+        let mut shown = text.clone();
+        mask::mask_str(&mut shown, &st.secrets);
+        let mut reason = reason.clone();
+        mask::mask_opt(&mut reason, &st.secrets);
+        Some(Asked {
+            call,
+            secret: shown != text,
+            shown,
+            reason,
+        })
     }
 
     /// Whether this thread or an open descendant has active work. A streaming

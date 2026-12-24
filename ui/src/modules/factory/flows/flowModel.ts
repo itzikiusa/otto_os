@@ -26,7 +26,6 @@ import type {
 } from '../../../lib/api/types';
 import type { IconName } from '../../../lib/components/Icon.svelte'; import { getCollator } from '../../../lib/intlCache.ts';
 import { plural } from '../../../lib/plural.ts'; import { safeJsonClone } from '../../../lib/safeJson.ts';
-
 /** A badge tone; each maps to one token pair in FlowBadge.svelte. */
 export type Tone = 'neutral' | 'info' | 'warning' | 'accent' | 'danger' | 'success' | 'muted';
 export interface StatusMeta {
@@ -145,6 +144,8 @@ export function runIsLive(status: FlowRunStatus): boolean {
 
 export const FLOW_ROLES: readonly { role: FlowRole; label: string }[] = [
   { role: 'planner', label: 'Planner' },
+  { role: 'collector', label: 'Fact collector' },
+  { role: 'scanner', label: 'Scanner' },
   { role: 'plan_reviewer', label: 'Plan reviewer' },
   { role: 'implementer', label: 'Implementer' },
   { role: 'task_reviewer', label: 'Task reviewer' },
@@ -155,7 +156,7 @@ export const FLOW_ROLES: readonly { role: FlowRole; label: string }[] = [
   { role: 'summarizer', label: 'Summarizer' },
 ];
 
-const ROLE_LABEL: Record<string, string> = { conductor: 'Conductor', scanner: 'Scanner', ...Object.fromEntries(FLOW_ROLES.map((r) => [r.role, r.label])) };
+const ROLE_LABEL: Record<string, string> = { conductor: 'Conductor', ...Object.fromEntries(FLOW_ROLES.map((r) => [r.role, r.label])) };
 /** The checklist verifier runs as a skeptic agent; its jobs (`Verify · verifier-…`,
  *  `triage-…`, a metric's `baseline-…` / `…-measure` / `…-combined`) say it is the verifier. */
 export function isVerifierAgent(a: { role: string; label: string }): boolean {
@@ -353,7 +354,7 @@ export type MonitorTab = 'overview' | 'checklist' | 'tasks' | 'agents' | 'questi
 export function monitorAlerts(s: FlowRunSnapshot, seen: number | undefined): { checks: number; questions: number; newFindings: number; ended: boolean } {
   return {
     checks: (s.checks ?? []).filter(needsYou).length,
-    questions: s.questions.filter((q) => q.status === 'open' && q.blocking !== false).length,
+    questions: s.questions.filter((q) => q.status === 'open' && q.blocking !== false).length + (s.run.waits ?? []).filter((w) => w.asks_person && !w.ended_at).length,
     newFindings: Math.max(0, s.findings.length - (seen ?? 0)),
     ended: !runIsLive(s.run.status),
   };

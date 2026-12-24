@@ -12,7 +12,7 @@ use otto_core::event::Event;
 use otto_server::ServerCtx;
 use serde_json::{json, Value};
 
-use super::live_resources::{drain, subscribe, Socket};
+use super::live_resources::{drain, drain_of, subscribe, subscribe_to, Socket};
 
 struct Daemon {
     _temp: tempfile::TempDir,
@@ -423,6 +423,57 @@ async fn a_page_that_missed_the_finish_can_read_the_activity() {
     assert_eq!(got[0]["status"], "finished");
     let (status, _) = d.call(&d.outsider_tok, "GET", &path, None).await;
     assert!(status == 403 || status == 404, "{status}");
+}
+
+/// What an agent reads in a database is for who may open that database's page.
+#[tokio::test]
+async fn an_agents_queries_are_told_only_with_the_database_grant() {
+    let event = |workspace_id: &str, session: Option<&str>| Event::DbMcpActivity {
+        workspace_id: workspace_id.into(),
+        connection_id: "c".into(),
+        session_id: session.map(Into::into),
+        session_title: None,
+        activity_id: "a".into(),
+        tool: "otto_db_query".into(),
+        sql: Some("SELECT name FROM customers".into()),
+        node: None,
+        status: "finished".into(),
+        row_count: Some(1),
+        duration_ms: Some(20),
+        columns: vec!["name".into()],
+        rows_preview: vec![vec![json!("Dana Example")]],
+        error: None,
+        ts: "2026-12-22T00:00:00Z".into(),
+    };
+    for (feature, sees) in [(Feature::Agents, false), (Feature::Database, true)] {
+        let d = Daemon::start().await;
+        d.grant_member(feature).await;
+        let topic = "db_mcp_activity";
+        let mut root = subscribe_to(d.addr, &d.root_tok, topic).await;
+        let mut member = subscribe_to(d.addr, &d.member_tok, topic).await;
+        d.ctx.events.send(event(&d.ws, None)).unwrap();
+        let quiet = Duration::from_millis(1100);
+        assert_eq!(drain_of(&mut root, quiet, topic).await.len(), 1);
+        let told = drain_of(&mut member, quiet, topic).await;
+        assert_eq!(!told.is_empty(), sees, "{feature:?}: {told:?}");
+        // Without a workspace, a session is its own person's.
+        let scratch = otto_core::domain::SCRATCH_WORKSPACE_ID;
+        d.ctx.workspaces.ensure_scratch("/").await.unwrap();
+        for (id, owner) in [("mine", &d.member.id), ("theirs", &d.root.id)] {
+            sqlx::query("INSERT INTO sessions (id, workspace_id, created_by, kind, provider, title, status, cwd, created_at, last_active_at) VALUES (?, ?, ?, 'agent', 'claude', 't', 'running', '/', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')")
+                .bind(id)
+                .bind(scratch)
+                .bind(owner)
+                .execute(&d.ctx.pool)
+                .await
+                .unwrap();
+        }
+        for (session, own) in [(Some("mine"), true), (Some("theirs"), false), (None, false)] {
+            d.ctx.events.send(event(scratch, session)).unwrap();
+            let told = drain_of(&mut member, quiet, topic).await;
+            assert_eq!(!told.is_empty(), sees && own, "{feature:?} {session:?}");
+        }
+    }
 }
 
 #[tokio::test]

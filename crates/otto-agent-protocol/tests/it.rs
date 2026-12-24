@@ -9,6 +9,8 @@
 mod acp_live;
 #[path = "driver_state.rs"]
 mod driver_state;
+#[path = "economy.rs"]
+mod economy;
 #[path = "fake_script.rs"]
 mod fake_script;
 #[path = "held_restart.rs"]

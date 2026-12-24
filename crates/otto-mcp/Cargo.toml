@@ -34,5 +34,7 @@ hex = { workspace = true }
 sqlx = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 tempfile = { workspace = true }

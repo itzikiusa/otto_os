@@ -226,6 +226,7 @@
         <div class="field">
           <span class="field-label">Repository</span>
           <RepoPicker {workspaceId} value={f.repo} start={root} disabled={off} describedby={repoWrong ? `${uid}-rw` : undefined} onchange={(r) => { f.repo = r; f.base = ''; handover = null; }} />
+          {#if !repoWrong && !noGit && f.repo && asked.preview && config?.planner_picks_repos && !config.read_only}<p class="ni-plain" data-testid="factory-repo-hint">Only the one you start from. The plan adds others when the work needs them.</p>{/if}
           {#if repoWrong}<p class="field-error ni-wrong" id="{uid}-rw" use:announceShown={{ text: repoWrong, assertive: true }} data-testid="factory-repo-problem">{repoWrong}</p>{/if}
         </div>
         {#if noGit}
