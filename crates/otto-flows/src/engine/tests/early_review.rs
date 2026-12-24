@@ -26,13 +26,13 @@ fn limits(n: usize) -> Value {
     json!({"review_lenses": ["correctness"], "max_worktrees": n, "max_parallel_agents": n})
 }
 
-fn finding(file: &str) -> Value {
+pub(super) fn finding(file: &str) -> Value {
     json!({"lens": "correctness", "severity": "major", "title": format!("Wrong {file}"),
         "file_path": file, "line_start": 1, "claim": "keeps the old value", "evidence": format!("{file}:1")})
 }
 
 /// Confirms every claim, and every fix.
-fn judged(turn: &FlowTurn) -> Value {
+pub(super) fn judged(turn: &FlowTurn) -> Value {
     if !turn.prompt.contains("Independently validate") {
         return json!({"summary": "checked"});
     }
@@ -310,11 +310,13 @@ async fn a_mockup_does_not_hold_up_the_review_of_its_repository() {
     assert!(read[0].prompt.contains("Leave the mockups in it out."));
 }
 
+type Held = fn(&FlowTurn) -> bool;
+
 /// Paused and restarted while a lens reads, while its claims are judged or
 /// while they are fixed: the review goes on there, and nothing is done twice.
 #[tokio::test]
 async fn a_restart_during_a_review_in_build_goes_on_where_it_was() {
-    let cases: [(AgentRole, fn(&FlowTurn) -> bool); 3] = [
+    let cases: [(AgentRole, Held); 3] = [
         (AgentRole::LensReviewer, |t| {
             t.role == AgentRole::LensReviewer
         }),

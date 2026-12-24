@@ -179,7 +179,6 @@ impl Stage<'_> {
                 clip(&json!(presets).to_string(), 20_000)
             )
         };
-        let limit = self.check_limit();
         let plan = self.plans_too(&snap);
         if let Some(step) = plan {
             // That step's line is for the person, not for the planner.
@@ -197,61 +196,8 @@ impl Stage<'_> {
                 "the facts that are known, what is risky or still open, each point of the plan review with its answer, and what of the plan was changed or dropped and why",
             )
         };
-        let split = if quick {
-            String::new()
-        } else {
-            // The tasks of a moonshot are bets, each measured by itself.
-            let one = if self.run.config.keep_only_measured_wins {
-                "TASKS:"
-            } else {
-                ONE_TASK
-            };
-            let reviewed = (snap.steps.iter().zip(&self.run.config.steps)).any(|(step, spec)| {
-                step.step_order < self.step.step_order
-                    && spec.enabled
-                    && spec.kind == StepKind::PlanReview
-            });
-            let questions = if reviewed {
-                String::new()
-            } else {
-                format!(
-                    " Nobody reviewed the plan, so answer these yourself, in notes: {PLAN_QUESTIONS}"
-                )
-            };
-            format!("{one} {TASK_TEXT}{questions}\n")
-        };
-        let rules = if quick {
-            let first = if plan.is_some() {
-                "The plan is yours to write too: read the code the request touches and its callers, and find the repository's own test, build and lint commands (never assume them). summary is the plan a person approves: the approach, the files that change and any risk, in at most 12 short lines of Markdown, with nothing the tasks or checks already say."
-            } else {
-                "summary: one or two sentences."
-            };
-            let measured = match crate::presets::category(&self.run.preset_id) {
-                PresetCategory::Performance => METRICS,
-                _ if self.run.config.capture_before_after => METRICS,
-                _ => "",
-            };
-            format!(
-                "QUICK: this is a small change. Be brief and say each thing once. {first} Use one task unless parts are truly independent; its description is what to do, in a few sentences.\n\
-                 Checklist: one check for each thing the request asks for, the edge or error case most likely to break, one for existing behaviour that must stay as it is, and the full test suite. Usually 3 to 7 in all; do not split one behaviour over several. Leave out every field that adds nothing to the title, and leave method and why_judgment out. {READABLE}\n\
-                 {limit}\n\
-                 Each check must fail if the work were broken. Selected skills ({skills}): one check for each rule that applies, with skill set to its name. {measured} A change to a web page or an API gets one ui or api check of it (an api check's requests go to {{{{base_url}}}}, each with an assertion); a command-line tool's output is a command check, never a terminal capture."
-            )
-        } else {
-            format!(
-                "Write the checklist (at most 200 checks) from these sources:\n\
-             1. The acceptance criteria in the request.\n\
-             2. Proper behaviour in general: the repository builds and its existing tests and linters pass. Find the commands in the repository (manifests, AGENTS.md, scripts); never assume them.\n\
-             Check required tool versions against the baseline inventory. Fresh workers do not inherit shell exports. When a non-default interpreter is required, put the observed absolute executable or environment prefix directly in the command. Never invent a path or alter the test selection. Use a repository-provided heavy.sh for shared builds only when appropriate, never for all work.\n\
-             3. Each selected skill ({skills}): what that skill says a correct result must satisfy. Set skill to its name.\n\
-             4. When the change has a graphical or web surface or an API, at least one visible check (a command-line tool has none: its output is a command check, never a terminal capture): ui, with what to capture and, in how, which page and state to show, what the repository can run to capture it (Playwright, its end-to-end harness, or whatever drives that surface) and, for a web page, how to save a self-contained HTML snapshot of it (the page's DOM in that state with inline CSS and images as data URIs), or human with the steps to look when nothing can capture it; or api, preferably as requests on {{{{base_url}}}}, each with at least one assertion such as its status (a request without one is refused; the daemon runs them through its API client) and, in how, how to start the service locally on a given port; else a command that sends the request and exits non-zero when a field is wrong.\n\
-             5. {METRICS}\n\
-             {limit}\n\
-             Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images or an HTML snapshot), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
-             Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
-             {COVERAGE}\n{READABLE}\n{LADDER}"
-            )
-        };
+        let split = self.split_rule(&snap);
+        let rules = self.checklist_rules(plan.is_some(), &skills);
         let gaps = self.gap_rules(&snap).await?;
         let head = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
@@ -578,6 +524,73 @@ impl Stage<'_> {
             self.notify_waiting(&[PAUSE_QUESTION]).await;
         }
         self.after_planning(summary).await
+    }
+
+    /// How the blueprint divides the work and what each task's text says.
+    fn split_rule(&self, snap: &FlowRunSnapshot) -> String {
+        let quick = self.run.config.depth == FlowDepth::Quick;
+        if quick {
+            String::new()
+        } else {
+            // The tasks of a moonshot are bets, each measured by itself.
+            let one = if self.run.config.keep_only_measured_wins {
+                "TASKS:"
+            } else {
+                ONE_TASK
+            };
+            let reviewed = (snap.steps.iter().zip(&self.run.config.steps)).any(|(step, spec)| {
+                step.step_order < self.step.step_order
+                    && spec.enabled
+                    && spec.kind == StepKind::PlanReview
+            });
+            let questions = if reviewed {
+                String::new()
+            } else {
+                format!(
+                    " Nobody reviewed the plan, so answer these yourself, in notes: {PLAN_QUESTIONS}"
+                )
+            };
+            format!("{one} {TASK_TEXT}{questions}\n")
+        }
+    }
+
+    /// What the blueprint's checklist holds; `plans_too` when it is the plan
+    /// as well.
+    fn checklist_rules(&self, plans_too: bool, skills: &str) -> String {
+        let quick = self.run.config.depth == FlowDepth::Quick;
+        let limit = self.check_limit();
+        if quick {
+            let first = if plans_too {
+                "The plan is yours to write too: read the code the request touches and its callers, and find the repository's own test, build and lint commands (never assume them). summary is the plan a person approves: the approach, the files that change and any risk, in at most 12 short lines of Markdown, with nothing the tasks or checks already say."
+            } else {
+                "summary: one or two sentences."
+            };
+            let measured = match crate::presets::category(&self.run.preset_id) {
+                PresetCategory::Performance => METRICS,
+                _ if self.run.config.capture_before_after => METRICS,
+                _ => "",
+            };
+            format!(
+                "QUICK: this is a small change. Be brief and say each thing once. {first} Use one task unless parts are truly independent; its description is what to do, in a few sentences.\n\
+                 Checklist: one check for each thing the request asks for, the edge or error case most likely to break, one for existing behaviour that must stay as it is, and the full test suite. Usually 3 to 7 in all; do not split one behaviour over several. Leave out every field that adds nothing to the title, and leave method and why_judgment out. {READABLE}\n\
+                 {limit}\n\
+                 Each check must fail if the work were broken. Selected skills ({skills}): one check for each rule that applies, with skill set to its name. {measured} A change to a web page or an API gets one ui or api check of it (an api check's requests go to {{{{base_url}}}}, each with an assertion); a command-line tool's output is a command check, never a terminal capture."
+            )
+        } else {
+            format!(
+                "Write the checklist (at most 200 checks) from these sources:\n\
+             1. The acceptance criteria in the request.\n\
+             2. Proper behaviour in general: the repository builds and its existing tests and linters pass. Find the commands in the repository (manifests, AGENTS.md, scripts); never assume them.\n\
+             Check required tool versions against the baseline inventory. Fresh workers do not inherit shell exports. When a non-default interpreter is required, put the observed absolute executable or environment prefix directly in the command. Never invent a path or alter the test selection. Use a repository-provided heavy.sh for shared builds only when appropriate, never for all work.\n\
+             3. Each selected skill ({skills}): what that skill says a correct result must satisfy. Set skill to its name.\n\
+             4. When the change has a graphical or web surface or an API, at least one visible check (a command-line tool has none: its output is a command check, never a terminal capture): ui, with what to capture and, in how, which page and state to show, what the repository can run to capture it (Playwright, its end-to-end harness, or whatever drives that surface) and, for a web page, how to save a self-contained HTML snapshot of it (the page's DOM in that state with inline CSS and images as data URIs), or human with the steps to look when nothing can capture it; or api, preferably as requests on {{{{base_url}}}}, each with at least one assertion such as its status (a request without one is refused; the daemon runs them through its API client) and, in how, how to start the service locally on a given port; else a command that sends the request and exits non-zero when a field is wrong.\n\
+             5. {METRICS}\n\
+             {limit}\n\
+             Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images or an HTML snapshot), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
+             Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
+             {COVERAGE}\n{READABLE}\n{LADDER}"
+            )
+        }
     }
 
     /// The repositories the blueprint's tasks may work in, when the folder holds

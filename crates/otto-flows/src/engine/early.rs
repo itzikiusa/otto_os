@@ -7,11 +7,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::future::{BoxFuture, join_all};
 use otto_core::event::Event;
-use otto_core::{Id, Result};
+use otto_core::{Error, Id, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
@@ -30,6 +31,9 @@ use crate::types::*;
 pub(super) fn early_key(id: &str) -> String {
     format!("early-check-{id}")
 }
+
+/// How often the checks look whether a repository's review is over.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1_000 });
 
 /// The jobs that judge what the lenses found during Build.
 pub(super) const JUDGES: &str = "early-verify-";
@@ -144,9 +148,22 @@ impl Stage<'_> {
         let checks = async {
             let mut tried = HashSet::new();
             while !over.load(Ordering::Acquire) {
-                match otto_core::heap(|| self.early_round(&mut tried)).await {
-                    Ok(true) => continue,
-                    Ok(false) => {}
+                let round = async {
+                    let read = self.being_reviewed().await?;
+                    let found = otto_core::heap(|| self.early_round(&mut tried, &read)).await?;
+                    Ok::<_, Error>((found, read))
+                };
+                match round.await {
+                    Ok((true, _)) => continue,
+                    // Its review ends without a word here: look again.
+                    Ok((false, read)) if !read.is_empty() => {
+                        tokio::select! {
+                            () = ended.notified() => {}
+                            _ = self.cancel.sleep(LOOK) => {}
+                        }
+                        continue;
+                    }
+                    Ok((false, _)) => {}
                     // Verify runs them all the same.
                     Err(error) => {
                         tracing::warn!(run_id = %self.run.id, %error, "checking finished repositories during Build");
@@ -160,7 +177,9 @@ impl Stage<'_> {
 
     /// Verify the checks whose repositories are finished; false when there is
     /// none. Each is `tried` once: what Otto cannot decide waits for Verify.
-    async fn early_round(&self, tried: &mut HashSet<Id>) -> Result<bool> {
+    /// `read`: the repositories whose review is not over. What it finds is
+    /// fixed first, so that a suite does not run on code about to change.
+    async fn early_round(&self, tried: &mut HashSet<Id>, read: &BTreeSet<String>) -> Result<bool> {
         let ready: Vec<ThreadFlowCheck> = (self.service.store)
             .change(&self.run.id, |snap, _| {
                 if !self.live(snap) || snap.run.status != RunStatus::Running {
@@ -182,6 +201,7 @@ impl Stage<'_> {
                     return Ok(Vec::new());
                 }
                 busy.extend(held);
+                busy.extend(read.iter().cloned());
                 let now = Utc::now();
                 let mut ready = Vec::new();
                 for c in &mut snap.checks {
@@ -491,6 +511,22 @@ impl Stage<'_> {
         })
     }
 
+    /// The repositories with finished work that a review still has to read, or
+    /// is reading now.
+    async fn being_reviewed(&self) -> Result<BTreeSet<String>> {
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let mut read = BTreeSet::new();
+        if self.reviews_early(&snap) {
+            for rel in self.repo.repos.keys() {
+                let state = self.reviewed(rel).await?;
+                if state.open.is_some() || !self.built(rel, &snap, &state).is_empty() {
+                    read.insert(rel.clone());
+                }
+            }
+        }
+        Ok(read)
+    }
+
     /// The finished work in repository `rel` that no review covers yet.
     fn built(&self, rel: &str, snap: &FlowRunSnapshot, state: &Reviewed) -> BTreeSet<String> {
         (snap.tasks.iter())
@@ -533,10 +569,10 @@ impl Stage<'_> {
             return Ok(false);
         }
         if let Some(fix) = self.fix_found(rel, unverified).await? {
-            if self.when_runnable().await?.is_none()
-                || !otto_core::heap(|| self.run_task(&fix, true, false)).await?
-                || !self.record_fixed(open.round).await?
-            {
+            let fixed = self.when_runnable().await?.is_some()
+                && otto_core::heap(|| self.run_task(&fix, true, false)).await?
+                && self.record_fixed(open.round).await?;
+            if !fixed {
                 return Ok(false);
             }
         }

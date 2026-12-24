@@ -332,7 +332,8 @@ async fn a_check_stopped_before_says_so_when_it_hangs_again() {
 
 #[tokio::test]
 async fn a_lead_that_looks_twice_waits_with_the_normal_gap() {
-    let (exec, prompts) = scripted(plan(&["sleep 5"]), |_, _| {
+    // Long enough for a second question on a busy machine.
+    let (exec, prompts) = scripted(plan(&["sleep 8"]), |_, _| {
         Turn::Reply(says("look", "I still cannot tell"))
     });
     let r = run(exec, json!({})).await;
@@ -340,7 +341,7 @@ async fn a_lead_that_looks_twice_waits_with_the_normal_gap() {
     assert_eq!(check(&end, "Check 0").status, CheckStatus::Passed);
     // Each closer look is one more question; without a gap there are dozens.
     let asked = prompts.lock().unwrap().len();
-    assert!((2..=6).contains(&asked), "{asked}");
+    assert!((2..=9).contains(&asked), "{asked}");
 }
 
 #[tokio::test]

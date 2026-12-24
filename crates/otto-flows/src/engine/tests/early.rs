@@ -1,5 +1,6 @@
 //! Checks of the whole change verified while other repositories are still built.
 use super::check_runner::TestHost;
+use super::early_review::{finding, judged};
 use super::planner_repos::{ASKS, Runs, by, folders, repos_at, started, text};
 use super::*;
 use crate::service::StartBy;
@@ -49,6 +50,17 @@ async fn run(checks: &[(&str, &str, &[usize])]) -> Run {
 
 /// [`run`], whose first task asks for more in `web` when `asks`.
 async fn run_asking(checks: &[(&str, &str, &[usize])], asks: bool) -> Run {
+    let steps = vec![
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+        step("verify", StepKind::VerifyGate),
+        step("summary", StepKind::FinalSummary),
+    ];
+    run_in(steps, checks, asks).await
+}
+
+/// [`run_asking`] in `steps`. A lens that reads `api` first finds a.txt wrong.
+async fn run_in(steps: Vec<FlowStepSpec>, checks: &[(&str, &str, &[usize])], asks: bool) -> Run {
     let paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let (known, log) = (paths.clone(), Arc::new(Mutex::new(PathBuf::new())));
     let at = log.clone();
@@ -111,6 +123,10 @@ async fn run_asking(checks: &[(&str, &str, &[usize])], asks: bool) -> Run {
                 }
                 json!({"summary": "built"})
             }
+            AgentRole::LensReviewer if turn.label.ends_with("lens-1-correctness-api") => {
+                json!({"summary": "read", "findings": [finding("api/a.txt")]})
+            }
+            AgentRole::Skeptic => judged(turn),
             _ => json!({"summary": "done"}),
         }
     });
@@ -124,15 +140,8 @@ async fn run_asking(checks: &[(&str, &str, &[usize])], asks: bool) -> Run {
     paths.lock().unwrap().clone_from(&repos);
     let file = fs.path().join("ran.log");
     log.lock().unwrap().clone_from(&file);
-    let steps = vec![
-        step("tasks", StepKind::TaskList),
-        step("implement", StepKind::Implement),
-        step("verify", StepKind::VerifyGate),
-        step("summary", StepKind::FinalSummary),
-    ];
     let by: StartBy = by(&repos);
-    let config =
-        json!({"checks_run_by_daemon": true, "max_worktrees": 3, "max_parallel_agents": 3});
+    let config = json!({"checks_run_by_daemon": true, "max_worktrees": 3, "max_parallel_agents": 3, "review_lenses": ["correctness"]});
     let id = started(&svc, &repos[0], steps, config, by).await;
     Run {
         svc,
@@ -291,4 +300,28 @@ async fn a_fix_in_one_repository_does_not_run_the_suite_of_another_again() {
     let last = check(&end, "suite").evidence.last().unwrap();
     assert!(last.passed && last.round > 1, "{last:?}");
     assert!(last.summary.contains("earlier"), "{}", last.summary);
+}
+
+/// The suite of a finished repository waits for its review, and then runs once,
+/// on what the review's fix left; the other repository is still built.
+#[tokio::test]
+async fn a_suite_runs_once_after_the_review_of_its_repository() {
+    let steps = vec![
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+        step("verify", StepKind::VerifyGate),
+        step("fix", StepKind::FixLoop),
+    ];
+    let suite = ("suite", "cd api && grep -q . a.txt", &[][..]);
+    let r = run_in(steps, &[suite], false).await;
+    let mid = r
+        .when("the suite passed", |s| {
+            check(s, "suite").status == CheckStatus::Passed
+        })
+        .await;
+    assert!(building(&mid), "web is still being built");
+    assert_eq!(mid.findings[0].status, FindingStatus::Fixed);
+    let end = r.end().await;
+    assert_eq!(check(&end, "suite").status, CheckStatus::Passed);
+    assert_eq!(r.ran("suite"), 1);
 }
