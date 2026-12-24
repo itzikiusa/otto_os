@@ -21,6 +21,8 @@ use serde_json::Value;
 
 #[path = "access_batch.rs"]
 pub(crate) mod access_batch;
+#[cfg(test)]
+mod given_up_tests;
 mod multirun;
 
 use crate::export::ExportFormat as PathFormat;
@@ -1148,8 +1150,10 @@ async fn run_query(
     let auth_ctx = auth.as_ref().map(|Extension(a)| a);
     let track = is_agent_auth(auth_ctx);
     if track {
-        // No limit but the one it asks for, as over `mcp-query`.
+        // No limit but the one it asks for, as over `mcp-query`. Without an id
+        // it ends with the request: nobody could stop it later.
         req.timeout_ms.get_or_insert(0);
+        req.query_id = None;
     }
     let sql_preview: Option<String> = if track {
         Some(req.statement.chars().take(4096).collect())
@@ -1181,7 +1185,17 @@ async fn run_query(
     } else {
         None
     };
-    let result = match ctx.db().run_with_snapshot(&snap, &user.id, &req).await {
+    let mut given_up = activity_id.as_ref().map(|(aid, _)| GivenUp {
+        ctx: ctx.clone(),
+        auth: auth_ctx.cloned(),
+        conn: conn.clone(),
+        event: Some(stopped(aid, "otto_query_db", &sql_preview, &node_path)),
+    });
+    let ran = ctx.db().run_with_snapshot(&snap, &user.id, &req).await;
+    if let Some(given_up) = &mut given_up {
+        given_up.event = None;
+    }
+    let result = match ran {
         Ok(res) => {
             if let Some((aid, _)) = activity_id {
                 let (row_count, duration_ms, columns, rows_preview) = query_result_preview(&res);
@@ -1408,6 +1422,26 @@ struct GivenUp {
     event: Option<McpDbEvent>,
 }
 
+fn stopped(
+    aid: &str,
+    tool: &'static str,
+    sql: &Option<String>,
+    node: &Option<String>,
+) -> McpDbEvent {
+    McpDbEvent {
+        activity_id: aid.to_string(),
+        tool,
+        sql: sql.clone(),
+        node: node.clone(),
+        status: "error",
+        row_count: None,
+        duration_ms: None,
+        columns: Vec::new(),
+        rows_preview: Vec::new(),
+        error: Some("stopped: the agent no longer waits for it".into()),
+    }
+}
+
 impl Drop for GivenUp {
     fn drop(&mut self) {
         let (Some(event), Ok(runtime)) = (self.event.take(), tokio::runtime::Handle::try_current())
@@ -1471,23 +1505,11 @@ async fn mcp_query(
         },
     )
     .await;
-    let stopped = McpDbEvent {
-        activity_id: aid.clone(),
-        tool: "otto_db_query",
-        sql: sql_preview.clone(),
-        node: node_path.clone(),
-        status: "error",
-        row_count: None,
-        duration_ms: None,
-        columns: Vec::new(),
-        rows_preview: Vec::new(),
-        error: Some("stopped: the agent no longer waits for it".into()),
-    };
     let mut given_up = GivenUp {
         ctx: ctx.clone(),
         auth: auth_ctx.cloned(),
         conn: conn.clone(),
-        event: Some(stopped),
+        event: Some(stopped(&aid, "otto_db_query", &sql_preview, &node_path)),
     };
     let result = ctx.db().run_read_only(&id, &user.id, &qreq).await;
     given_up.event = None;

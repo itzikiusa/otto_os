@@ -1748,6 +1748,8 @@ anything actually stopped. Without a native handle (mongosh scripts, Mongo write
 Redis) the detached run is aborted instead (`aborted`); after a native cancel the
 run gets a short grace period to end on its own (`cancelled`) before it is
 aborted. A mongosh script also honours the request's `timeout_ms`.
+An agent's credential cannot use a `query_id`: it is ignored, and the query ends
+on the server with the request that asked for it.
 
 **MySQL local-file commands.** `LOAD DATA LOCAL INFILE` and `LOAD XML LOCAL
 INFILE` use the existing root-only host-file permission, even on legacy
