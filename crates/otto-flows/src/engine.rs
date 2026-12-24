@@ -17,6 +17,7 @@ mod check_runner;
 mod depth;
 mod directions;
 mod discovery;
+mod early;
 mod facts;
 mod gaps;
 mod governor;

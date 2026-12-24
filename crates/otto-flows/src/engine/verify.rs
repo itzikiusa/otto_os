@@ -45,6 +45,9 @@ pub(super) struct Scope {
     /// A task's own verification: its base tree, and the files it owns. A
     /// failure with only errors the base has, in other files, waits for Verify.
     base: Option<(String, Vec<String>)>,
+    /// Asked while other repositories are still built: only what Otto's own
+    /// run settles is recorded, the rest waits for Verify.
+    early: bool,
 }
 
 /// What one verification established for one check.
@@ -84,22 +87,7 @@ impl Stage<'_> {
             Some(value) => serde_json::from_value(value)?,
             None => 1,
         };
-        // A pass or failure of a task's own verification is not final: the
-        // integrated tree is verified again.
-        self.service
-            .store
-            .change(&self.run.id, |snap, _| {
-                for c in snap.checks.iter_mut().filter(|c| {
-                    c.kind != CheckKind::Human
-                        && matches!(c.status, CheckStatus::Passed | CheckStatus::Failed)
-                        && c.evidence.last().is_some_and(|e| e.round == 0)
-                }) {
-                    c.status = CheckStatus::Pending;
-                    c.updated_at = Utc::now();
-                }
-                Ok(())
-            })
-            .await?;
+        self.settle_early().await?;
         loop {
             let snap = self.service.store.snapshot(&self.run.id).await?;
             if !self.live(&snap) || super::plan_change::open(&snap.run) {
@@ -304,7 +292,7 @@ impl Stage<'_> {
 
     /// One verification of `pending` in a detached checkout of the current
     /// tree, recorded once: a result for a check edited meanwhile is dropped.
-    async fn verify_round(
+    pub(super) async fn verify_round(
         &self,
         scope: &Scope,
         pending: Vec<ThreadFlowCheck>,
@@ -402,6 +390,14 @@ impl Stage<'_> {
         });
         if !otto.await? {
             return Ok(false);
+        }
+        if scope.early {
+            pending.clear();
+            // Verify asks the person, and tells an old failure from a new one.
+            verdicts.retain(|(_, v, ..)| {
+                let blocked = v.otto.as_ref().is_some_and(|o| o.blocked.is_some());
+                v.passed || !(blocked || v.preexisting || untouched)
+            });
         }
         for (chunk, (shared, batch)) in batches(&pending, checkout.is_some()).iter().enumerate() {
             // A long queue can outlive a person's edits. Leave changed rows
@@ -578,6 +574,9 @@ impl Stage<'_> {
                     {
                         checkpoint(out, &self.key(&ran_tree_key(&c.id)), stamp);
                     }
+                    if scope.early {
+                        checkpoint(out, &super::early::early_key(&c.id), &stamp);
+                    }
                     let given_up = verdict.otto.as_ref().and_then(|o| o.given_up.clone());
                     c.status = if verdict.passed {
                         CheckStatus::Passed
@@ -651,18 +650,9 @@ impl Stage<'_> {
     ) -> Result<bool> {
         let command =
             |c: &ThreadFlowCheck| c.command.as_deref().unwrap_or_default().trim().to_string();
-        // A replay check runs `ottod cases` against the recorded original:
-        // its verifier keeps it, and a command an agent wrote after the plan,
-        // which the person who read the plan did not see.
-        let runnable = |c: &ThreadFlowCheck| {
-            c.kind == CheckKind::Command
-                && c.requests.is_empty()
-                && !matches!(c.source.as_str(), "record" | BY_AGENT)
-                && !command(c).is_empty()
-        };
         let heavy = |c: &ThreadFlowCheck| super::scheduling::shared(c, stamp.is_some());
         let mut jobs = Vec::new();
-        for c in pending.iter().filter(|c| runnable(c)) {
+        for c in pending.iter().filter(|c| otto_runs(c)) {
             let asked = (self.service.store)
                 .checkpoint(&self.run.id, &asked_again_key(&c.id))
                 .await?;
@@ -684,7 +674,7 @@ impl Stage<'_> {
         let on_base = (self.service.worktrees.join(&self.run.id))
             .join(format!("base-{}", folder_of(&scope.tag)));
         let mut decided = HashSet::new();
-        for c in pending.iter().filter(|c| runnable(c)) {
+        for c in pending.iter().filter(|c| otto_runs(c)) {
             let Some(r) = ran.get(&command(c)) else {
                 continue;
             };
@@ -858,6 +848,7 @@ impl Stage<'_> {
                                 )),
                                 None => None,
                             },
+                            early: false,
                         };
                         let snap = self.service.store.snapshot(&self.run.id).await?;
                         if !otto_core::heap(|| self.verify_round(&scope, sent.clone(), &snap))
@@ -970,6 +961,7 @@ impl Stage<'_> {
             stamp: Some(base.to_string()),
             revert: true,
             base: None,
+            early: false,
         };
         otto_core::heap(|| self.verify_round(&scope, flagged, &snap)).await
     }
@@ -1395,8 +1387,29 @@ impl Scope {
             stamp: None,
             revert: false,
             base: None,
+            early: false,
         }
     }
+
+    /// `checks` on the current tree, before Verify.
+    pub(super) fn early(checks: &[ThreadFlowCheck]) -> Result<Self> {
+        Ok(Self {
+            tag: format!("early-{}", digest(checks)?),
+            early: true,
+            ..Self::round(1)
+        })
+    }
+}
+
+/// Whether Otto runs the command of `c` itself. A replay check runs
+/// `ottod cases` against the recorded original: its verifier keeps it, and a
+/// command an agent wrote after the plan, which the person who read the plan
+/// did not see.
+pub(super) fn otto_runs(c: &ThreadFlowCheck) -> bool {
+    c.kind == CheckKind::Command
+        && c.requests.is_empty()
+        && !matches!(c.source.as_str(), "record" | BY_AGENT)
+        && !c.command.as_deref().unwrap_or_default().trim().is_empty()
 }
 
 /// The verdict of Otto's own run of a check's command.

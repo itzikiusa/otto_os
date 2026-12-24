@@ -1117,7 +1117,8 @@ impl Stage<'_> {
             repo.check_branch().await?;
         }
         let concurrent = self.linked_parallel_agents().await.min(worktrees.max(1));
-        let pending = tasks.into_iter().map(|task| async move {
+        let ended = &tokio::sync::Notify::new();
+        let build = |task: ThreadFlowTask| async move {
             if review || (reviewed && under_review(&task)) {
                 return otto_core::heap(|| self.review_task(&task.id)).await;
             }
@@ -1133,8 +1134,14 @@ impl Stage<'_> {
                 return Ok(true);
             }
             otto_core::heap(|| self.review_task(&task.id)).await
+        };
+        let pending = tasks.into_iter().map(|task| async move {
+            let out = build(task).await;
+            ended.notify_one();
+            out
         });
-        super::scheduling::run(pending, concurrent).await
+        otto_core::heap(|| self.beside_build(ended, super::scheduling::run(pending, concurrent)))
+            .await
     }
 
     pub(super) async fn run_task(&self, id: &Id, fix: bool, review_later: bool) -> Result<bool> {

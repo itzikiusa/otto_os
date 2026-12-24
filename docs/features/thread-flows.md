@@ -251,6 +251,13 @@ of machine time and no agent turn; the evidence says **Run by Otto · 6s**
   this same code". Only Otto's own runs count, never what an agent says it
   ran. A failed check is always run again, and so are **Fix it** and a
   reopened check.
+- **Finished repositories are checked during Build.** In a run over several
+  repositories, once every task in one is done, Otto runs its command checks
+  while the others are still built, so a problem shows early. Verify keeps the
+  result when nothing in the repositories of that check changed since: a pass
+  stands, a failure goes straight to its fix. A check that names a repository
+  still being built, and everything only a verifier agent or you can judge,
+  waits for Verify.
 - **Its own temp folder.** Each command gets a private `TMPDIR`, removed when
   it ends, so agents and checks running beside it cannot delete its files.
 - **Not what an agent wrote later.** A command an agent added or changed after

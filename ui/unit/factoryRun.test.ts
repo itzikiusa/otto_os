@@ -45,6 +45,15 @@ test('a round over the whole change counts its rounds, on the stage it is in', (
   assert.equal(stageAttempt(null, item('verify'), 'verify'), null);
 });
 
+test('a check that failed while other tasks are built is no new attempt until it is worked on', () => {
+  const failed = check('a', 'The tests pass', { status: 'failed', attempts: 1, rounds_allowed: 3, task_ids: ['t', 'fix'], evidence: [ev(1, false)] });
+  const web = { id: 'web', status: 'in_progress', fix_attempts: 0 };
+  const building = run([failed], [{ id: 't', status: 'done', fix_attempts: 0 }, web] as never);
+  assert.equal(stageAttempt(building, item('build'), 'build'), null);
+  const fixing = run([failed], [{ id: 't', status: 'done', fix_attempts: 0 }, { id: 'fix', status: 'in_progress', fix_attempts: 0 }] as never);
+  assert.equal(attemptLine(stageAttempt(fixing, item('build'), 'build')!), 'Attempt 2 of 3, because check “The tests pass” failed');
+});
+
 test('Verify has results before it began when tasks ran their own checks', () => {
   assert.equal(earlyResults([{ status: 'pending' }] as never), null);
   assert.equal(earlyResults([{ status: 'failed' }, { status: 'failed' }] as never), '2 of 2 checks failing so far');
