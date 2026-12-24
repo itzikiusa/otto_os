@@ -1444,6 +1444,10 @@ impl StructuredDriver for ClaudeDriver {
         self.access = ctx.access_mode;
         self.bypass_allowed = ctx.access_mode == RuntimeAccessMode::FullAccess;
         self.resumed = ctx.resume.is_some();
+        if !self.resumed && self.tuning.fork.is_some() {
+            // Its running total starts with what the copied conversation cost.
+            self.cost_from = CostFrom::Unknown;
+        }
         self.session_id = Some(
             ctx.resume
                 .clone()
@@ -3339,6 +3343,16 @@ mod tests {
         // Nothing recorded (an older build, a session from elsewhere): the
         // turn is priced by its tokens, and the next one by the difference.
         let mut d = resumed(None);
+        assert_eq!(costs(&mut d, 2.5), (None, Some(2.5)));
+        assert_eq!(costs(&mut d, 3.0).0, Some(0.5));
+        // A copy's total starts with what the copied conversation cost.
+        let mut d = ClaudeDriver::new();
+        d.tune(&otto_core::economy::Tuning {
+            fork: Some("abc".into()),
+            ..Default::default()
+        });
+        d.start(&ctx(None));
+        ready(&mut d);
         assert_eq!(costs(&mut d, 2.5), (None, Some(2.5)));
         assert_eq!(costs(&mut d, 3.0).0, Some(0.5));
         // A holder adopted by a restarted app keeps its place.
