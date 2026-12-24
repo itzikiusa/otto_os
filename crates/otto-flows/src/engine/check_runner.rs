@@ -203,8 +203,16 @@ impl Runner<'_> {
                 None => distinct.push((command, heavy)),
             }
         }
-        let (heavy, light): (Vec<_>, Vec<_>) = distinct.into_iter().partition(|(_, h)| *h);
         let stop = &stop;
+        let mut out = HashMap::new();
+        // What the others need first: they fail in a checkout without it.
+        let (first, distinct): (Vec<_>, Vec<_>) =
+            distinct.into_iter().partition(|(c, _)| installs(c));
+        for (command, heavy) in first {
+            let ran = otto_core::heap(|| self.one(&command, heavy, stop)).await?;
+            out.insert(command, ran);
+        }
+        let (heavy, light): (Vec<_>, Vec<_>) = distinct.into_iter().partition(|(_, h)| *h);
         let light = join_all(light.into_iter().map(|(command, _)| async move {
             let slot = tokio::select! {
                 slot = LIGHT.acquire() => slot,
@@ -238,7 +246,6 @@ impl Runner<'_> {
             out
         };
         let (light, heavy) = tokio::join!(light, heavy);
-        let mut out = HashMap::new();
         for (command, ran) in light.into_iter().chain(heavy) {
             out.insert(command, ran?);
         }
@@ -463,9 +470,44 @@ pub(crate) fn blocked(code: i32, output: &str, sandboxed: bool) -> Option<String
     None
 }
 
+/// Whether `command` only installs what a project's other commands need.
+fn installs(command: &str) -> bool {
+    let Some((argv, _)) = super::review::resource_args(command) else {
+        return false;
+    };
+    let program = argv[0].rsplit('/').next().unwrap_or_default();
+    let mut words = (argv.iter().skip(1).map(String::as_str)).filter(|a| !a.starts_with('-'));
+    let words = (words.next(), words.next());
+    match program {
+        "npm" => matches!(words.0, Some("ci" | "install" | "i")),
+        "pnpm" | "bun" => matches!(words.0, Some("install" | "i")),
+        "yarn" => matches!(words.0, None | Some("install")),
+        "npx" => words == (Some("playwright"), Some("install")),
+        "go" => words == (Some("mod"), Some("download")),
+        "cargo" => words.0 == Some("fetch"),
+        "pip" | "pip3" | "poetry" | "bundle" | "composer" => words.0 == Some("install"),
+        "uv" => words.0 == Some("sync"),
+        _ => false,
+    }
+}
+
+/// An install that passed on this tree left nothing in a new checkout of it:
+/// it runs again when another command still does.
+fn install_again(out: &mut HashMap<String, Ran>, todo: &mut Vec<(String, bool)>) {
+    if todo.is_empty() {
+        return;
+    }
+    let again: Vec<String> = out.keys().filter(|c| installs(c)).cloned().collect();
+    for command in again {
+        out.remove(&command);
+        todo.push((command, false));
+    }
+}
+
 /// Whether a failure says the project's dependencies are not installed: a
-/// tool the shell cannot find, or a package (not a file of the project) that
-/// does not resolve. Doubt goes to the verifier, whose own run then decides.
+/// tool the shell cannot find, a package (not a file of the project) that
+/// does not resolve, or a browser its test runner has not downloaded. Doubt
+/// goes to the verifier, whose own run then decides.
 fn needs_setup(code: i32, output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     let package = |marker: &str| {
@@ -477,6 +519,9 @@ fn needs_setup(code: i32, output: &str) -> bool {
         || package("cannot find module '")
         || package("cannot find package '")
         || package("no module named '")
+        || lower.contains("npx canceled due to missing packages")
+        || lower.contains("cannot find package '/") && lower.contains("/node_modules/")
+        || lower.contains("executable doesn't exist at") && lower.contains("playwright install")
 }
 
 /// Changed files between trees `from` and `to`, relative to `cwd`.
@@ -569,6 +614,7 @@ impl Stage<'_> {
             todo.push((command.to_string(), job.heavy));
         }
         todo.retain(|(command, _)| !out.contains_key(command));
+        install_again(&mut out, &mut todo);
         if todo.is_empty() {
             return Ok(Pass::Ran(out));
         }
@@ -1019,12 +1065,92 @@ mod tests {
             1,
             "ModuleNotFoundError: No module named 'pytest'"
         ));
+        assert!(needs_setup(
+            1,
+            "npm error npx canceled due to missing packages and no YES option: [\"prettier@3.0.0\"]"
+        ));
+        assert!(needs_setup(
+            1,
+            "Error: Cannot find package '/repo/node_modules/playwright/index.js' imported from /repo/verify.mjs"
+        ));
+        assert!(needs_setup(
+            1,
+            "browserType.launch: Executable doesn't exist at /cache/chrome\nPlease run: npx playwright install"
+        ));
         assert!(!needs_setup(1, "Error: Cannot find module './cli.js'"));
         assert!(!needs_setup(
             1,
             "Error: Cannot find module '/repo/src/cli.js'"
         ));
         assert!(!needs_setup(1, "test failed: 404 not found"));
+    }
+
+    #[test]
+    fn installs_are_told_from_other_commands() {
+        for yes in [
+            "npm ci",
+            "cd web && env \"PATH=/opt/bin:$PATH\" npm ci",
+            "pnpm install --frozen-lockfile",
+            "yarn",
+            "go mod download",
+            "npx playwright install chromium",
+        ] {
+            assert!(installs(yes), "{yes}");
+        }
+        for no in [
+            "npm test",
+            "yarn build",
+            "go test ./...",
+            "npm run install-check",
+            "npm ci && npm test",
+            "npx prettier --check install",
+        ] {
+            assert!(!installs(no), "{no}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_install_ends_before_the_commands_that_need_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let npm = dir.path().join("npm");
+        std::fs::write(&npm, "#!/bin/sh\nsleep 0.4\ntouch installed\n").unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = Runner {
+            path: Some(format!("{}:/usr/bin:/bin", dir.path().display())),
+            ..runner(dir.path())
+        };
+        let ran = run(
+            &r,
+            &[
+                ("test -f installed", false),
+                ("test -f installed && true", true),
+                ("npm ci", false),
+            ],
+        )
+        .await;
+        assert_eq!(ran.len(), 3);
+        assert!(ran.values().all(|r| r.passed), "{ran:?}");
+    }
+
+    #[test]
+    fn a_fresh_checkout_installs_again_for_what_still_runs() {
+        let passed = |command: &str| {
+            let ran = Ran {
+                command: command.into(),
+                passed: true,
+                ..Ran::default()
+            };
+            (command.to_string(), ran)
+        };
+        let mut out = HashMap::from([passed("npm ci"), passed("npm run lint")]);
+        let mut todo = Vec::new();
+        install_again(&mut out, &mut todo);
+        assert!(todo.is_empty() && out.len() == 2, "nothing left to run");
+        todo.push(("npm test".to_string(), false));
+        install_again(&mut out, &mut todo);
+        assert!(todo.contains(&("npm ci".to_string(), false)), "{todo:?}");
+        assert!(!out.contains_key("npm ci") && out.contains_key("npm run lint"));
     }
 
     #[tokio::test]
