@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { seedInsights } from './insightsSeed';
 import { expectNoHorizontalOverflow } from './helpers';
+import { enforceAppPolicy } from './ide-preview-fixtures';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Insights → Reports, against the isolated daemon with synthetic reports
@@ -79,6 +80,7 @@ test('reports: list/detail, key findings, action plan, filter, markdown and sand
 
   // HTML: sandboxed (scripts yes, same-origin never) — the report's own
   // script finds localStorage out of reach.
+  await enforceAppPolicy(page);
   await page.getByRole('button', { name: 'HTML', exact: true }).click();
   const frame = page.locator('iframe.r-frame');
   await expect(frame).toBeVisible();

@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expectNoHorizontalOverflow } from './helpers';
-import { bootPreviewIde, previewShot, treeFile, type PreviewSeed } from './ide-preview-fixtures';
+import { bootPreviewIde, enforceAppPolicy, previewShot, treeFile, type PreviewSeed } from './ide-preview-fixtures';
 
 // IDE editor preview (desktop): the owner opened README.md in the IDE and got
 // only its source. The Editor | Editor and preview | Preview trio at the end of
@@ -107,6 +107,7 @@ test('README previews rendered: trio, Markdown features, live Split without savi
 test('HTML runs sandboxed without Otto’s origin; JSON tree; images and SVG as images', async ({ page }) => {
   test.setTimeout(150_000);
   await bootPreviewIde(page);
+  await enforceAppPolicy(page);
 
   await openFile(page, 'index.html');
   await expect(mode(page, 'source')).toHaveAttribute('aria-pressed', 'true');

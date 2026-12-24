@@ -26,6 +26,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { safeJsonParseObject } from '../../lib/safeJson';
   import { buildHtmlPreviewDoc, htmlUsesScripts } from '../../lib/render/previewText';
+  import { isolatedPage } from '../../lib/render/isolatedPage';
   import { htmlSandboxFor } from '../../lib/components/filePreviewKind';
   import type { DesignArtifact } from '../../lib/api/types';
   import DeviceFrame, { type DeviceKind } from '../../lib/design/DeviceFrame.svelte';
@@ -257,6 +258,16 @@
   }
 </script>
 
+{#snippet page(cls: string, style?: string)}
+  {#if htmlScripts}
+    {#key htmlSrc}
+      <iframe class={cls} {style} title={artifact.title} sandbox={htmlSandboxFor(true)} use:isolatedPage={{ page: htmlSrc }}></iframe>
+    {/key}
+  {:else}
+    <iframe class={cls} {style} title={artifact.title} sandbox={htmlSandboxFor(false)} srcdoc={htmlSrc}></iframe>
+  {/if}
+{/snippet}
+
 <div class="stage" class:split={hasSourcePane} class:compact>
   <div class="view" data-testid="design-stage">
     {#if artifact.format === 'otto-site'}
@@ -281,20 +292,12 @@
         <!-- Fit: render at a 1280px desktop viewport and scale it into the pane,
              so a page reads as a page (not reflowed to the pane’s width). -->
         <div class="fit" bind:clientWidth={fitW} bind:clientHeight={fitH}>
-          <iframe
-            class="doc scaled"
-            title={artifact.title}
-            sandbox={htmlSandboxFor(htmlScripts)}
-            srcdoc={htmlSrc}
-            style:width={`${FIT_W}px`}
-            style:height={`${Math.ceil(fitH / fitScale)}px`}
-            style:transform={`scale(${fitScale})`}
-          ></iframe>
+          {@render page('doc scaled', `width:${FIT_W}px;height:${Math.ceil(fitH / fitScale)}px;transform:scale(${fitScale})`)}
           {#if !compact}<span class="fit-label">Desktop · {FIT_W} px · {Math.round(fitScale * 100)}%</span>{/if}
         </div>
       {:else}
         <DeviceFrame {device}>
-          <iframe class="doc" title={artifact.title} sandbox={htmlSandboxFor(htmlScripts)} srcdoc={htmlSrc}></iframe>
+          {@render page('doc')}
         </DeviceFrame>
       {/if}
     {:else if shown.kind === 'svg'}

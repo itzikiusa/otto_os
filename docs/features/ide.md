@@ -1193,8 +1193,9 @@ IDE and `⌘K` opens the app's command bar, so a `⌘K V` chord can't exist.
   `allow-same-origin`, so it can't reach Otto's DOM, storage or API token and
   can't navigate the app. A strict CSP blocks every network fetch except
   `https:`/`data:` images, styles and fonts. Scripts are **off** by default;
-  **Enable for this file** adds `allow-scripts` for that file until the
-  window closes (inline scripts only; the CSP still blocks fetches). Relative
+  **Scripts: On** adds `allow-scripts` for that file and remembers it. The
+  page's inline scripts then run in an isolated frame with no network at all,
+  `https:` images, styles and fonts included. Relative
   files (images, CSS, JS next to the page) aren't loaded, and the bar says
   so. The frame keeps a white page in either theme, so a page's own colours
   stay its author's.

@@ -6,6 +6,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { api } from '../../lib/api/client';
+  import { isolatedPage } from '../../lib/render/isolatedPage';
   import type { FsRead } from '../../lib/api/types';
   import { frameDocument, localPath, readFileInput, type FileInput, type LocalDocument } from './localFile';
 
@@ -33,26 +34,7 @@
   });
 
   const hostFile = $derived(typeof input === 'string' && !nativeBrowserAvailable);
-  function interactive(node: HTMLIFrameElement, content: string) {
-    // srcdoc inherits the main document's CSP. Use the isolated preview
-    // asset for trusted scripts. File bytes never enter a URL or storage.
-    const key = crypto.getRandomValues(new Uint32Array(4)).join('-');
-    const timeout = setTimeout(() => { error = 'Couldn’t start the interactive preview. Reload the file and try again.'; }, 12000);
-    function dispose() {
-      clearTimeout(timeout);
-      window.removeEventListener('message', receive);
-    }
-    function receive(e: MessageEvent) {
-      if (e.source !== node.contentWindow || e.origin !== 'null' || e.data?.previewReady !== key || !e.ports[0]) return;
-      dispose();
-      e.ports[0].postMessage(content);
-      e.ports[0].close();
-    }
-    window.addEventListener('message', receive);
-    const origin = location.protocol === 'tauri:' ? 'otto-preview://localhost' : '';
-    node.src = `${origin}/file-preview.html#${key}`;
-    return { destroy: dispose };
-  }
+  const notStarted = () => { error = 'Couldn’t start the interactive preview. Reload the file and try again.'; };
 
   async function readPath(address: string, signal: AbortSignal) {
     if (!nativeBrowserAvailable) {
@@ -156,7 +138,7 @@
     {:else if !source && (file.kind === 'HTML' || file.kind === 'Markdown')}
       {#key `${scripts}:${file.kind === 'Markdown' ? scheme : 'html'}`}
         {#if scripts}
-          <iframe sandbox="allow-scripts" title={`${file.name} preview`} referrerpolicy="no-referrer" use:interactive={frameDocument(frame, true, false)}></iframe>
+          <iframe sandbox="allow-scripts" title={`${file.name} preview`} referrerpolicy="no-referrer" use:isolatedPage={{ page: frameDocument(frame, true, false), onfail: notStarted }}></iframe>
         {:else}
         <iframe
           class:markdown={file.kind === 'Markdown'}

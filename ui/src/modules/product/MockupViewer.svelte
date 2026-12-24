@@ -5,7 +5,9 @@
   //     IMAGE, never inlined — avoids SVG-borne script execution).
   //   • html (text/html) → sandboxed <iframe srcdoc={content}>; sandbox does NOT
   //     include allow-scripts by default. A per-mockup "Enable interactivity"
-  //     toggle adds allow-scripts and shows a visible warning.
+  //     toggle adds allow-scripts (never allow-same-origin: the frame can't reach
+  //     the daemon or cookies), loads the page through lib/render/isolatedPage.ts
+  //     where its scripts can run, and shows a visible warning.
   //   • mermaid (text/vnd.mermaid or *.mmd) → mermaid.render() → SVG STRING, then
   //     embedded inside a SANDBOXED iframe srcdoc (NOT inlined into the parent
   //     DOM, since mermaid input is agent/user-controlled).
@@ -13,6 +15,7 @@
   // exactly over the mockup.
   import { announceShown } from '../../lib/announce.svelte';
   import { onMount } from 'svelte';
+  import { isolatedPage } from '../../lib/render/isolatedPage';
   import { renderMermaid } from '../../lib/render/mermaid';
   import { authedBlobUrl, authedText } from '../../lib/api/client';
   import { toasts } from '../../lib/toast.svelte';
@@ -186,12 +189,6 @@
     }
   }
 
-  // Sandbox string for the HTML iframe. Without interactivity it is the bare
-  // sandbox="" (most restrictive: scripts, forms, popups, same-origin all off).
-  // With interactivity, only allow-scripts is added (still no allow-same-origin,
-  // so the frame stays in an opaque origin and cannot reach the daemon/cookies).
-  const htmlSandbox = $derived(allowScripts ? 'allow-scripts' : '');
-
   onMount(() => {
     // No-op; kept for symmetry / future hooks.
   });
@@ -231,12 +228,13 @@
         <!-- SVG and raster images both render as an image (never inlined). -->
         <img class="mockup-img" src={imgUrl} alt={attachment.filename} />
       {:else if kind === 'html' && htmlContent !== null}
-        <iframe
-          class="mockup-frame"
-          title={attachment.filename}
-          sandbox={htmlSandbox}
-          srcdoc={htmlContent}
-        ></iframe>
+        {#if allowScripts}
+          {#key htmlContent}
+            <iframe class="mockup-frame" title={attachment.filename} sandbox="allow-scripts" use:isolatedPage={{ page: htmlContent }}></iframe>
+          {/key}
+        {:else}
+          <iframe class="mockup-frame" title={attachment.filename} sandbox="" srcdoc={htmlContent}></iframe>
+        {/if}
       {:else if kind === 'mermaid' && mermaidSvg !== null}
         <!-- Mermaid SVG embedded inside a sandboxed iframe (never inlined). -->
         <iframe

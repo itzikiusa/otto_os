@@ -16,5 +16,7 @@
       document.close();
     };
     window.parent.postMessage({ previewReady: location.hash.slice(1) }, '*', [channel.port2]);
+    // A page that reads its own address must not find the key there.
+    try { history.replaceState(null, '', location.pathname); } catch { /* it stays */ }
   }
 </script>
