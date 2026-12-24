@@ -530,7 +530,10 @@ async fn agent_rewrite(service: &FlowsService, snap: &FlowRunSnapshot, md: &str)
         cwd: snap.run.cwd.clone().into(),
         thread: None,
         copy_of: None,
-        context_limit: super::reuse::context_limit(AgentRole::Summarizer),
+        context_limit: super::reuse::context_limit(
+            AgentRole::Summarizer,
+            &snap.run.config.roles.summarizer,
+        ),
         task_id: None,
         lens: None,
         prompt,

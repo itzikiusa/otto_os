@@ -995,6 +995,9 @@ again. A run saves them where the result stays the same:
   judges nothing. The others start as copies of that conversation. Only Claude
   Code does this: a copy on Codex cannot use the cache of the conversation it
   came from and costs more than a fresh start, and the other CLIs cannot copy.
+- A conversation is compacted at 200,000 tokens, or 250,000 for a role that
+  writes code. On a Claude model with a window of a million tokens it is
+  600,000, or 400,000 for a role that writes code.
 - A fix, or a second look at one, goes on in its own earlier conversation while
   that costs less than a fresh one. Above 250,000 tokens (200,000 for a role
   that writes no code), a fresh agent starts from a short handover.

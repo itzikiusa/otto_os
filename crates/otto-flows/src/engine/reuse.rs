@@ -90,12 +90,44 @@ pub(super) fn neutral(agent: &ThreadFlowAgent) -> bool {
     agent.role == AgentRole::Conductor && job.starts_with(SHARED_CONTEXT)
 }
 
-/// The context size a role's conversation is compacted at. What it wrote is in
-/// its folder by then, so nothing is lost with the older messages.
-pub(super) fn context_limit(role: AgentRole) -> u64 {
-    match role {
-        AgentRole::Implementer | AgentRole::Fixer => 250_000,
-        _ => 200_000,
+/// The context size a role's conversation is compacted at. What a builder wrote
+/// is in its folder by then. Who only reads has nothing but the conversation:
+/// what it read is lost with the older messages and is read again, so it gets
+/// the most room where the model has it.
+pub(super) fn context_limit(role: AgentRole, assignment: &FlowRoleAssignment) -> u64 {
+    match (role, wide(assignment)) {
+        (AgentRole::Implementer | AgentRole::Fixer, true) => 400_000,
+        (AgentRole::Implementer | AgentRole::Fixer, false) => 250_000,
+        (_, true) => 600_000,
+        (_, false) => 200_000,
+    }
+}
+
+/// Whether the assigned model has a window of 1,000,000 tokens. A provider only
+/// tells at the end of a turn, so the name decides, and a model this does not
+/// know is not wide. A name without a version is its family's newest model.
+fn wide(assignment: &FlowRoleAssignment) -> bool {
+    if assignment.provider.as_deref().unwrap_or("claude") != "claude" {
+        return false;
+    }
+    let Some(model) = assignment.model.as_deref() else {
+        return false;
+    };
+    let model = model.trim().to_ascii_lowercase();
+    if model.ends_with("[1m]") {
+        return true;
+    }
+    let mut parts = model.trim_start_matches("claude-").split('-');
+    let family = parts.next().unwrap_or_default();
+    if !matches!(family, "fable" | "mythos" | "opus" | "sonnet" | "haiku") {
+        return false;
+    }
+    let mut number = || parts.next().and_then(|n| n.parse::<u32>().ok());
+    match (number(), number()) {
+        (None, _) => model.trim_start_matches("claude-") == family,
+        // A dated name (-4-20250514) has no minor version.
+        (Some(4), minor) => family != "haiku" && minor.is_some_and(|m| (6..100).contains(&m)),
+        (Some(major), _) => (5..100).contains(&major),
     }
 }
 

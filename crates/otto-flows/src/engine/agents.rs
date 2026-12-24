@@ -1283,6 +1283,7 @@ impl Stage<'_> {
             None
         };
         let git_dirs = self.git_dirs(&cwd).await;
+        let context_limit = reuse::context_limit(job.role, &assignment);
         let prompt: Prompt = prompt.into();
         let turn = FlowTurn {
             run: snap.run,
@@ -1292,7 +1293,7 @@ impl Stage<'_> {
             cwd,
             thread,
             copy_of,
-            context_limit: reuse::context_limit(job.role),
+            context_limit,
             task_id: job.task.cloned(),
             lens: job.lens.map(str::to_string),
             shared_len: prompt.shared().len(),
