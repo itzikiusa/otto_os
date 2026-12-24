@@ -152,6 +152,11 @@ mod tests {
         use otto_assistant::policy::collector_refuses;
         assert!(collector_refuses("search_issues").is_none());
         assert!(collector_refuses("api_list").is_some());
+        // A connection may be named: the bridge asks for its id first.
+        assert!(otto_assistant::policy::collector_route(
+            "GET",
+            "/api/v1/refs/resolve"
+        ));
         // Every tool it has reads, and gets through the route guard.
         for bare in otto_assistant::policy::COLLECTOR_TOOLS {
             let spec = (crate::mcp_outward::otto_tool_specs().into_iter())
