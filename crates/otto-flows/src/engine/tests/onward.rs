@@ -6,14 +6,14 @@ use crate::engine::facts::{FACTS_STEP, SHEET};
 
 /// A plan, its review and its blueprint; one fact when a turn asks for it.
 fn script(turn: &FlowTurn, _: usize) -> Value {
-    if turn.prompt.contains("# Collector: files") {
+    if turn.prompt.contains("# Collector: git history") {
         return json!({"answers": [{"q": 1, "not_found": [], "facts": [
             {"fact": "OLDFACT the file holds base", "proof": "a.txt:1", "quote": "base"}
         ]}], "conflicts": []});
     }
     if turn.prompt.contains("FACT QUESTIONS") {
         return json!({"summary": "asked", "collect": [
-            {"collector": "files", "input": "the save action", "questions": ["Where is it saved?"]}
+            {"collector": "git", "input": "the save action", "questions": ["Where is it saved?"]}
         ]});
     }
     match turn.role {
@@ -102,10 +102,12 @@ fn last<'a>(calls: &'a [FlowTurn], job: &str) -> &'a FlowTurn {
 #[tokio::test]
 async fn the_blueprint_goes_on_in_the_planners_conversation_with_only_what_is_new() {
     let mut steps = steps();
+    // The scan waits for the facts, so the plan has them all.
+    steps.insert(0, step("scan", StepKind::Scan));
     steps.insert(0, step(FACTS_STEP, StepKind::Scan));
-    // Questions, collector, plan; the plan review is stopped, and the sheet
-    // has one more fact when the run goes on.
-    let (end, calls) = ran_on(steps, json!({}), Some(4), |_, sheet| {
+    // Questions, collector, scan, plan; the plan review is stopped, and the
+    // sheet has one more fact when the run goes on.
+    let (end, calls) = ran_on(steps, json!({}), Some(5), |_, sheet| {
         let facts = sheet["sections"][0]["answers"][0]["facts"]
             .as_array_mut()
             .unwrap();
@@ -115,7 +117,7 @@ async fn the_blueprint_goes_on_in_the_planners_conversation_with_only_what_is_ne
     })
     .await;
     let (plan, blueprint) = (last(&calls, "planner-0"), last(&calls, "task-list"));
-    assert_eq!(blueprint.thread.as_deref(), Some("worker-3"));
+    assert_eq!(blueprint.thread.as_deref(), Some("worker-4"));
     let row = (end.agents.iter().rev()).find(|a| a.label.ends_with("· task-list"));
     assert_eq!(row.unwrap().began, Some(AgentStart::Continued));
     // The same first bytes, which a conversation that has them is not sent.

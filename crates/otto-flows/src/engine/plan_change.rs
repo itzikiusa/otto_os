@@ -604,7 +604,7 @@ impl Stage<'_> {
     }
 
     /// What the open requests mean for task `id`, which has not started.
-    fn hold(&self, snap: &FlowRunSnapshot, id: &Id) -> Hold {
+    fn hold_on(&self, snap: &FlowRunSnapshot, id: &Id) -> Hold {
         if !open(&snap.run) {
             return Hold::Free;
         }
@@ -644,7 +644,7 @@ impl Stage<'_> {
 
     /// Task `id` may not start now: the lead first decides what the plan becomes.
     pub(super) fn held(&self, snap: &FlowRunSnapshot, id: &Id) -> bool {
-        self.hold(snap, id) != Hold::Free
+        self.hold_on(snap, id) != Hold::Free
     }
 
     /// Wait while the lead decides a request that may be about any task. It is
@@ -654,7 +654,7 @@ impl Stage<'_> {
             let snap = self.service.store.snapshot(&self.run.id).await?;
             if !self.live(&snap)
                 || snap.run.status != RunStatus::Running
-                || self.hold(&snap, id) != Hold::Undecided
+                || self.hold_on(&snap, id) != Hold::Undecided
                 || self.cancel.sleep(LOOK).await
             {
                 return Ok(());
@@ -756,7 +756,7 @@ impl Stage<'_> {
         };
         let job = format!("plan-change-{}", first.id);
         let snap = store.snapshot(&self.run.id).await?;
-        let (holds, decision) = match self.settle(&job, &batch, &snap, false, false).await {
+        let (holds, decision) = match self.decided_on(&job, &batch, &snap, false, false).await {
             Ok(None) => return Ok(()),
             Ok(Some(settled)) => {
                 let lines = self.lines(&snap, &settled);
@@ -849,7 +849,7 @@ impl Stage<'_> {
         // join, and the blueprint plans the rest.
         let planning = self.unplanned(&snap);
         let Some(mut settled) = self
-            .settle(&job, &batch, &snap, planning, rethink.is_some())
+            .decided_on(&job, &batch, &snap, planning, rethink.is_some())
             .await?
         else {
             return Ok(false);
@@ -874,7 +874,7 @@ impl Stage<'_> {
 
     /// The lead's answer to `batch` with the agreement it needs from the plan
     /// reviewer. `None` when the run stopped.
-    async fn settle(
+    async fn decided_on(
         &self,
         job: &str,
         batch: &[FlowPlanChange],

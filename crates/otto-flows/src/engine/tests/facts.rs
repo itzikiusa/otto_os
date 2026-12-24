@@ -433,7 +433,9 @@ async fn a_codex_collector_never_gets_the_otto_tools() {
                 "{}",
                 turn.label
             );
-            assert_eq!(turn.collects, collector(turn).is_some(), "{}", turn.label);
+            // The one that reads Git has a shell, so it is no sealed collector.
+            let sealed = collector(turn).is_some_and(|who| who != "git");
+            assert_eq!(turn.collects, sealed, "{}", turn.label);
         }
         let of = |who: &str| {
             calls
@@ -465,16 +467,16 @@ fn a_second_look_stands_first_in_its_section() {
     };
     let mut sheet = Sheet::default();
     sheet.join(section("old?", &"x".repeat(200_000)));
-    sheet.join(section("again?", "FOUND"));
+    sheet.join(section("again?", "FIRST"));
     let (text, whole) = sheet.fitted(32_000);
-    assert!(text.contains("again?") && text.contains("FOUND"));
+    assert!(text.contains("again?") && text.contains("FIRST"));
     assert!(!whole && text.len() < 40_000);
     // The same question again: what was found before stays.
     sheet.join(section("again?", "NEWER"));
     let nothing = json!({"collector": "settings", "missing": "no access", "answers": [{"question": "again?", "not_found": ["x"]}]});
     sheet.join(serde_json::from_value(nothing).unwrap());
     let (text, _) = sheet.fitted(32_000);
-    assert!(text.contains("NEWER") && !text.contains("FOUND"), "{text}");
+    assert!(text.contains("NEWER") && !text.contains("FIRST"), "{text}");
     assert!(!text.contains("no access"), "{text}");
 }
 

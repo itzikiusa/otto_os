@@ -418,7 +418,7 @@ async fn a_stop_while_closing_the_gaps_keeps_the_plan_they_are_for() {
     let (svc, _, fs) = setup(executor).await;
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
-    let req = request(&repo, steps()[..2].to_vec(), json!({}));
+    let req = request(&repo, steps()[..2].to_vec(), json!({"depth": "deep"}));
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     until(&svc, &id, RunStatus::Paused).await;
     super::planner_repos::resume(&svc, &id).await;
@@ -697,7 +697,8 @@ async fn a_repository_added_while_the_gaps_are_closed_is_planned() {
         step("implement", StepKind::Implement),
         step("summary", StepKind::FinalSummary),
     ];
-    let id = started(&svc, &repos[0], steps, json!({}), by(&repos[..1])).await;
+    let deep = json!({"depth": "deep"});
+    let id = started(&svc, &repos[0], steps, deep, by(&repos[..1])).await;
     until(&svc, &id, RunStatus::Paused).await;
     let web = text(&repos[1]);
     svc.add_repository(&id, &"u".to_string(), &web, "Show it there")
