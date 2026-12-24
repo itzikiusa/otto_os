@@ -219,12 +219,19 @@ impl Stage<'_> {
                 continue;
             };
             let root = super::at(Path::new(&self.run.cwd), rel);
-            let lines = crate::token_opt::changed_lines(&root, rel, &base, &end).await?;
+            let lines = match crate::token_opt::changed_lines(&root, rel, &base, &end).await {
+                Ok(lines) => format!("\nThe lines it changed (read these first):\n{lines}"),
+                // Git may have dropped an old attempt's trees; the branch has the work.
+                Err(error) => {
+                    tracing::warn!(run_id = %self.run.id, %error, attempt, "handing over an attempt without its lines");
+                    String::new()
+                }
+            };
             let report = (read("").await?)
                 .and_then(|v| v["report"]["summary"].as_str().map(str::to_string))
                 .unwrap_or_default();
             return Ok(format!(
-                "\nWhat the worker before you did is on the branch. Its report: {}\nThe lines it changed (read these first):\n{lines}",
+                "\nWhat the worker before you did is on the branch. Its report: {}{lines}",
                 crate::token_opt::clip(&report, 3000)
             ));
         }

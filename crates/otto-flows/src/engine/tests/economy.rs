@@ -12,6 +12,8 @@ struct Sized {
     refuses: bool,
     /// Nor does one that goes on in a thread.
     forgets: bool,
+    /// Loses the tree the first attempt started from, once it was reviewed.
+    prunes: std::sync::OnceLock<Arc<FlowsService>>,
     mine: &'static str,
 }
 
@@ -22,6 +24,7 @@ impl Sized {
             peak,
             refuses: false,
             forgets: false,
+            prunes: std::sync::OnceLock::new(),
             mine: "work",
         }
     }
@@ -68,6 +71,20 @@ impl FlowAgentExecutor for Sized {
     ) -> Result<AgentOutput> {
         let copy = turn.copy_of.is_some();
         let went_on = turn.thread.is_some();
+        if let Some(svc) = self
+            .prunes
+            .get()
+            .filter(|_| turn.role == AgentRole::TaskReviewer)
+        {
+            let write = |snap: &mut FlowRunSnapshot, out: &mut _| {
+                for step in &snap.steps {
+                    let key = format!("{}:task-{}-0-base", step.id, snap.tasks[0].id);
+                    crate::service::checkpoint(out, &key, json!("0".repeat(39) + "1"));
+                }
+                Ok(())
+            };
+            svc.store.change(&turn.run.id, write).await?;
+        }
         let mut out = self.inner.execute(turn, progress, cancel).await?;
         out.usage.peak_context_tokens = Some(self.peak);
         if (copy && self.refuses) || (went_on && self.forgets) {
@@ -216,13 +233,14 @@ async fn a_copy_that_does_not_come_up_starts_fresh_with_the_whole_prompt() {
 
 /// One task whose review asks for a change once.
 async fn fixed(peak: u64) -> (Vec<FlowTurn>, FlowRunSnapshot) {
-    fixed_on(peak, json!({}), |_| {}).await
+    fixed_on(peak, json!({}), |_| {}, false).await
 }
 
 async fn fixed_on(
     peak: u64,
     patch: Value,
     set: impl Fn(&mut Sized),
+    prunes: bool,
 ) -> (Vec<FlowTurn>, FlowRunSnapshot) {
     let mut executor = Sized::new(peak, |t, n| match t.role {
         AgentRole::Planner => build_review::plan(&["user.txt"]),
@@ -238,6 +256,9 @@ async fn fixed_on(
     set(&mut executor);
     let executor = Arc::new(executor);
     let (svc, _, fs) = setup(executor.clone()).await;
+    if prunes {
+        let _ = executor.prunes.set(svc.clone());
+    }
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
     let req = request(&repo, build_review::steps(), patch);
@@ -292,7 +313,7 @@ async fn a_conversation_that_grew_too_large_hands_over_what_it_did() {
 async fn a_conversation_that_is_gone_never_fails_the_run() {
     for mode in ["new", "reuse"] {
         let patch = json!({"session_mode": mode});
-        let (calls, end) = fixed_on(90_000, patch, |e| e.forgets = true).await;
+        let (calls, end) = fixed_on(90_000, patch, |e| e.forgets = true, false).await;
         let fixers: Vec<_> = (calls.iter())
             .filter(|t| t.role == AgentRole::Fixer)
             .collect();
@@ -310,6 +331,24 @@ async fn a_conversation_that_is_gone_never_fails_the_run() {
         assert!(!prompt.contains("You worked on this before"));
         assert_eq!(end.tasks[0].status, TaskStatus::Done);
     }
+}
+
+/// After a long pause Git may have dropped the trees of the attempt before.
+#[tokio::test]
+async fn a_handoff_without_its_lines_still_hands_over_the_report() {
+    let (calls, end) = fixed_on(300_000, json!({}), |_| {}, true).await;
+    let fix = &calls[2];
+    assert!(
+        fix.prompt.contains("I changed the greeting"),
+        "{}",
+        fix.prompt
+    );
+    assert!(
+        !fix.prompt.contains("The lines it changed"),
+        "{}",
+        fix.prompt
+    );
+    assert_eq!(end.tasks[0].status, TaskStatus::Done);
 }
 
 /// Every full round reads the code as it is now, not as it was before the fix.
