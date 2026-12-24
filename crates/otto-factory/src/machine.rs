@@ -1031,9 +1031,13 @@ fn stage_status(
     }
     let settled =
         |s: &&ThreadFlowStep| matches!(s.status, StepStatus::Completed | StepStatus::Skipped);
-    // Its table shows them: a task's own checks run while it is built.
+    // A task's own checks also run while it is built: what fails there is
+    // still being worked on, and Verify has not started.
     let failed = |c: &ThreadFlowCheck| c.status == CheckStatus::Failed && !c.evidence.is_empty();
-    if stage == FactoryStage::Verify && !steps.iter().all(settled) && snap.checks.iter().any(failed)
+    if stage == FactoryStage::Verify
+        && current >= stage
+        && !steps.iter().all(settled)
+        && snap.checks.iter().any(failed)
     {
         return StageStatus::Failing;
     }

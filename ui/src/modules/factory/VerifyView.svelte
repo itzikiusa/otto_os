@@ -37,7 +37,7 @@
   {#if early}<p class="rule" data-testid="verify-early">These ran inside their tasks. The whole change is checked again once it is built.</p>{/if}
   {#if failing.length}
     <section aria-label="Why it failed" data-testid="verify-why">
-      <h2 class="h">Why it failed</h2>
+      <h2 class="h">{early ? 'Failing so far' : 'Why it failed'}</h2>
       <ul class="a-list">{#each failing as c (c.id)}<li><span class="a-n" dir="auto">{c.title}</span><span dir="auto">{c.why}</span></li>{/each}</ul>
     </section>
   {/if}
