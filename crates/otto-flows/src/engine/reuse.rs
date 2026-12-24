@@ -85,7 +85,7 @@ pub(super) fn may_share(from: AgentRole, to: AgentRole) -> bool {
 }
 
 /// The thread of a shared context: facts only, no judgement of any role.
-fn neutral(agent: &ThreadFlowAgent) -> bool {
+pub(super) fn neutral(agent: &ThreadFlowAgent) -> bool {
     let job = agent.label.rsplit(" · ").next().unwrap_or_default();
     agent.role == AgentRole::Conductor && job.starts_with(SHARED_CONTEXT)
 }

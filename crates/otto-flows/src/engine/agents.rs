@@ -1179,9 +1179,11 @@ impl Stage<'_> {
                     }
                     let mut agent = agent.clone();
                     let mut from = origin.clone();
+                    // A shared context is read again because the code changed.
                     if matches!(from, Origin::Fresh)
                         && self.run.config.session_mode == SessionMode::Reuse
                         && !job.delta_only
+                        && !reuse::neutral(&agent)
                     {
                         from = reuse::reusable_thread(&agent, &s.agents).into();
                     }
