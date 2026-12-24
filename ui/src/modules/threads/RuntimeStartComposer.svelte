@@ -143,7 +143,7 @@
   $effect(() => {
     const key = draftKey, val = prompt;
     if (key && key === hydratedKey) saveTransientComposerDraft(key, val, undefined, interactionMode);
-    onpromptchange?.(val);
+    onpromptchange?.(val, !!(files.context.length || files.picked.length || files.pending));
   });
   const displayProv = $derived(displayProvider(provider, auth.meta));
   const agentLabel = $derived.by(() => {

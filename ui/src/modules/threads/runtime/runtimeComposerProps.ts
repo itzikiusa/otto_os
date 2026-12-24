@@ -47,8 +47,8 @@ export interface RuntimeStartComposerProps {
   /** Text to open with, replacing the box ("Continue with this answer"); `onprefilled` takes it. */
   prefill?: string | null;
   onprefilled?: () => void;
-  /** Notify the host when the prompt text changes (e.g. worktree branch preview). */
-  onpromptchange?: (text: string) => void;
+  /** Notify the host when the prompt text (e.g. worktree branch preview) or whether files are attached changes. */
+  onpromptchange?: (text: string, attached: boolean) => void;
   /** Offer "Send to Factory…" in the + menu (Threads): the draft moves to a new work item. */
   onfactory?: (draft: { request: string; attachments: ComposerFile[] }) => void;
   /** Flow shortcuts for the `/` popup's "Send to Factory" group. */

@@ -59,6 +59,7 @@
   let wtProgress = $state<string | null>(null);
   let wtError = $state<string | null>(null);
   let liveDraft = $state('');
+  let attached = $state(false);
   let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string, restoreFrom?: string): void; handoff(): { request: string; attachments: ComposerFile[] } | null } | null>(null);
   /** A send is under way (worktree, folder check, the start). */
   let launching = $state(false);
@@ -108,10 +109,20 @@
       homePath,
     }),
   );
-  const cwd = $derived(pickedCwd ?? fallback.path);
+  // The default follows the last thread only while threads and repositories
+  // load, and never once something here was made for it: an agent at work in
+  // another folder must not take what a person typed there.
+  let held = $state<Record<string, string>>({});
+  const scope = $derived(`${scratchActive}:${targetWs}`);
+  const foldersLoaded = $derived(!!runtimeThreads.loaded[targetWs] && (scratchActive || (!git.loading && git.reposLoadedFor === ws.currentId)));
+  $effect(() => {
+    if (held[scope] || fallback.path === '~' || !(foldersLoaded || liveDraft.trim() || attached || newWt)) return;
+    held[scope] = fallback.path;
+  });
+  const cwd = $derived(pickedCwd ?? held[scope] ?? fallback.path);
   const cleanCwd = $derived(cwd.trim().replace(/\/+$/, ''));
   const stageDraftKey = $derived(`threads-stage:${targetWs}:${cleanCwd}`);
-  // A folder nobody picked still moves while the page loads (last project, threads, repos).
+  // A folder nobody picked can still move while the page loads (last project, threads, repos).
   const draftChoice = $derived(useScratch ? `scratch:${pickedCwd ?? ''}` : `${ws.currentId ?? ''}:${pickedCwd ?? ''}`);
   const onWorktree = $derived(worktree !== null && worktree.path.replace(/\/+$/, '') === cleanCwd);
   const repo = $derived(onWorktree ? worktree!.repo : threadRepos.repoFor(cleanCwd, targetWs));
@@ -514,7 +525,7 @@
       onescape={escape}
       prefill={threads.draftText}
       onprefilled={() => (threads.draftText = null)}
-      onpromptchange={(t) => (liveDraft = t)}
+      onpromptchange={(t, files) => ([liveDraft, attached] = [t, files])}
       flows={flowCommands}
       onfactory={ws.currentId ? (d) => void toFactory(d) : undefined}
     >
