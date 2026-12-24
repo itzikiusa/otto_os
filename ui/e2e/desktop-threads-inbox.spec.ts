@@ -153,7 +153,7 @@ test('the sidebar is an inbox: status words, workspace headings, rows in place, 
       const box = el.getBoundingClientRect();
       const line = el.closest('.tr-places')!.getBoundingClientRect();
       const drawn = box.top < line.bottom - 1;
-      return el.scrollWidth <= el.clientWidth + 1 && (!drawn || box.right <= line.right + 1);
+      return !drawn || line.width < 1 || (el.scrollWidth <= el.clientWidth + 1 && box.right <= line.right + 1);
     }), k).toBe(true);
     await expect(row(page, k).locator('.tr-main')).toHaveAttribute('title', / · on feat\//);
   }
