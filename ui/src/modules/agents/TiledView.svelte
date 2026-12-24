@@ -54,11 +54,16 @@
   const MAX_LIVE_TILES = MAX_PANES;
   const TILE_SCROLLBACK = EMBED_SCROLLBACK;
 
-  // All workspaces selected above the list: their sessions are tiles too.
+  // The tiles are the current workspace's, whatever the list shows. With
+  // ⋯ → Tiles from all workspaces the others' sessions are tiles too.
+  const everyWorkspace = $derived(agentsInboxState.preferences.tileAllWorkspaces && ws.workspaces.length > 1);
   $effect(() => {
-    if (ws.multiWorkspaceScope && !ws.otherWsLoaded) untrack(() => void ws.refreshOtherSessions());
+    if (!everyWorkspace) return;
+    ws.otherWsWanted++;
+    untrack(() => { if (!ws.otherWsFresh()) void ws.refreshOtherSessions(); });
+    return () => void ws.otherWsWanted--;
   });
-  const allOrdered = $derived(applyTileOrder([...ws.mainSessions, ...(ws.multiWorkspaceScope ? ws.otherAgentSessions : []), ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder));
+  const allOrdered = $derived(applyTileOrder([...ws.mainSessions, ...(everyWorkspace ? ws.otherAgentSessions : []), ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder));
   const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
   let threadFilters = $state.raw<Awaited<ReturnType<typeof startThreadFeeds>> | null>(null);
   $effect(() => {

@@ -70,10 +70,10 @@ export async function openView(page: Page, name: string): Promise<void> {
   await expect(tab).toHaveAttribute('aria-selected', 'true');
 }
 
-/** Run one action from the sync button's arrow. */
-export async function pickSync(page: Page, name: string): Promise<void> {
-  await page.locator('.git-header').getByRole('button', { name: 'Sync options', exact: true }).click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name, exact: true }).click();
+/** Fetch, Pull or Push (Publish) from the page's second row. */
+export async function pickSync(page: Page, name: 'Fetch' | 'Pull' | 'Push' | 'Publish'): Promise<void> {
+  const verb = name === 'Publish' ? 'push' : name.toLowerCase();
+  await page.locator(`.git-bar [data-verb="${verb}"]`).click();
 }
 
 const pickFrom = async (page: Page, button: string, name: string | RegExp): Promise<void> => {
@@ -93,15 +93,14 @@ export async function pickCommit(page: Page, name: 'Commit only' | 'Commit and p
   await page.getByRole('menuitem', { name }).click();
 }
 
-/** History comes first on every device. Open Changes from its first row and
- *  verify the commit card starts with the changes included and no generated draft. */
+/** History comes first on every device. Open Changes and verify the commit card starts with the changes included and no generated draft. */
 export async function openChangesAndDraft(page: Page): Promise<void> {
   await expect(page.locator('.rv-tabs [role="tab"][aria-selected="true"]')).toHaveText('History', { timeout: 15_000 });
   const wip = page.locator('.wip-row');
   await expect(wip).toContainText('2 uncommitted files', { timeout: 15_000 });
   await expect(page.locator('.graph-row[data-sha]').first()).toBeVisible();
   await expect(page.locator('.wip-panel')).toHaveCount(0);
-  await wip.click();
+  await openView(page, 'Changes');
   const view = page.locator('.rv-tabs [role="tab"][aria-selected="true"]');
   await expect(view).toContainText('Changes', { timeout: 15_000 });
   const card = page.getByTestId('commit-card');

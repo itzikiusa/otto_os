@@ -1,7 +1,8 @@
 <script lang="ts">
   import { formatDateTime } from '../../../lib/intlCache';
   // The body of History's Detail pane (arch-1-09: split out of GraphView.svelte):
-  // the selected commit's header (sha, refs, subject, author, the "on <branch>"
+  // the WIP staging panel when the working-tree row is selected, otherwise the
+  // selected commit's header (sha, refs, subject, author, the "on <branch>"
   // hint) over its summary-first diff. GraphView owns the pane (DetailPane:
   // its title, Close and width) and the selection (graphSelection.svelte.ts).
   import type { CommitInfo, RepoStatusResp } from '../../../lib/api/types';
@@ -14,6 +15,7 @@
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import WipPanel from '../WipPanel.svelte';
   import GraphCommitDiff from '../graph-commit-diff.svelte';
   import RefChip from './RefChip.svelte';
   import { forgeOf, linkIssues } from '../forgeLinks';
@@ -23,6 +25,11 @@
   interface Props {
     repoId: string;
     status: RepoStatusResp;
+    onstatus: (s: RepoStatusResp) => void;
+    onresolve?: () => void;
+    /** The pane is a sheet (a phone, a narrow tablet): the WIP list opens no diff by itself. */
+    compact: boolean;
+    wipSelected: boolean;
     selectedSha: string | null;
     selectedCommit: CommitInfo | null;
     /** The selected commit's ref chips (GraphView's `chipsFor`). */
@@ -36,10 +43,15 @@
     onresume: () => void;
     onfiletools: (e: MouseEvent, path: string) => void;
     oncommitmenu?: (e: MouseEvent, commit: CommitInfo) => void;
+    oncommitted: (sha: string) => void;
   }
   let {
     repoId,
     status,
+    onstatus,
+    onresolve,
+    compact,
+    wipSelected,
     selectedSha,
     selectedCommit,
     chips,
@@ -51,6 +63,7 @@
     onresume,
     onfiletools,
     oncommitmenu,
+    oncommitted,
   }: Props = $props();
 
   const repo = $derived(git.allRepos.find((r) => r.id === repoId) ?? git.repos.find((r) => r.id === repoId) ?? null);
@@ -101,7 +114,12 @@
 </script>
 
 <div class="detail-panel">
-  {#if selectedSha === null}
+  {#if wipSelected}
+    <!-- Every change counts as included (the message is drafted only on request), the first
+         file's diff opens beside the list (an inline pane). The pane's Close
+         closes it. -->
+    <WipPanel {repoId} {status} {onstatus} {oncommitted} {onresolve} remote={!!repo?.remote_url} selectFirst={!compact} includeAll />
+  {:else if selectedSha === null}
     <div class="detail-empty">
       <span class="detail-empty-label">COMMIT</span>
       <span class="dim detail-empty-hint">select a commit</span>
@@ -173,6 +191,7 @@
     flex-direction: column;
     background: var(--surface);
   }
+  .detail-panel > :global(.wip-panel) { flex: 1; height: auto; }
   .detail-empty {
     display: flex;
     flex-direction: column;

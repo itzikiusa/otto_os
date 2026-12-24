@@ -19,6 +19,7 @@ export interface GraphSidebarState {
 export interface GraphUiState {
   scrollTop?: number;
   selectedSha?: string | null;
+  wipSelected?: boolean;
   summaryOnly?: boolean;
   sidebarState?: GraphSidebarState;
 }
@@ -81,6 +82,7 @@ export const graphCache = {
     const merged: GraphSnapshot = {
       scrollTop: prev?.scrollTop,
       selectedSha: prev?.selectedSha,
+      wipSelected: prev?.wipSelected,
       summaryOnly: prev?.summaryOnly,
       sidebarState: prev?.sidebarState,
       ...snap,

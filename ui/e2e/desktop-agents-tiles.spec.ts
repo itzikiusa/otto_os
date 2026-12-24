@@ -1,8 +1,8 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 
-// Tiles: with "All workspaces" the grid holds the sessions of every workspace,
-// and a tile's header keeps to title, workspace, state, ⋯ and End.
+// Tiles hold the current workspace's sessions, whatever the list shows; the
+// page's ⋯ can add every workspace's. A tile's header keeps to title, workspace, state, ⋯ and End.
 let ctx: APIRequestContext;
 let base = '';
 let mine = '';
@@ -40,14 +40,31 @@ test.afterEach(async () => {
   await ctx?.dispose();
 });
 
-test('All workspaces tiles the sessions of every workspace, and using one stays in yours', async ({ page }) => {
+/** The page's ⋯ → Tiles from all workspaces. */
+async function toggleAllTiles(page: Page, was: boolean): Promise<void> {
+  await page.getByRole('button', { name: 'Agents actions', exact: true }).click();
+  const item = page.getByRole('menuitemcheckbox', { name: /^Tiles from all workspaces/ });
+  await expect(item).toHaveAttribute('aria-checked', String(was));
+  await item.click();
+  await page.keyboard.press('Escape');
+}
+
+test('tiles are the current workspace’s even when the list shows all; ⋯ adds the others, and using one stays in yours', async ({ page }) => {
   const virdis = tile(page, ids.Virdis);
+  // The list has every workspace; the grid only this one.
+  await expect(row(page, ids.Virdis)).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator('.tile-slot')).toHaveCount(2);
+  await expect(virdis).toHaveCount(0);
+
+  await toggleAllTiles(page, false);
   await expect(virdis).toHaveCount(1, { timeout: 20_000 });
   await virdis.scrollIntoViewIfNeeded();
   // Over the live budget a tile is a placeholder first: a click attaches it.
-  if (await virdis.locator('.tile-placeholder').count()) await virdis.locator('.tile-placeholder').click();
   const pane = virdis.locator('.pane');
-  await expect(pane).toBeVisible({ timeout: 20_000 });
+  await expect(async () => {
+    if (!(await pane.isVisible())) await virdis.locator('.tile-placeholder').click({ timeout: 1_000 });
+    await expect(pane).toBeVisible({ timeout: 3_000 });
+  }).toPass({ timeout: 20_000 });
   await expect(pane.locator('.pane-head')).toContainText('Tile wallet');
   await pane.locator('.pane-body').click();
   await expect(row(page, ids.Virdis)).toHaveClass(/selected/);
@@ -68,7 +85,12 @@ test('All workspaces tiles the sessions of every workspace, and using one stays 
   await expect(row(page, ids.Evani)).toHaveClass(/selected/);
   await expect(row(page, ids.Virdis)).not.toHaveClass(/selected/);
 
+  // The choice is the tiles' own: it outlives a reload and the list's scope.
   await page.getByTestId('agents-scope').getByRole('button', { name: 'Tile harbor' }).click();
+  await expect(virdis).toHaveCount(1);
+  await page.reload();
+  await expect(virdis).toHaveCount(1, { timeout: 30_000 });
+  await toggleAllTiles(page, true);
   await expect(virdis).toHaveCount(0);
   await expect(page.locator('.tile-slot')).toHaveCount(2);
 });

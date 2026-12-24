@@ -308,16 +308,16 @@ test('agentsInboxState reads localStorage once per key, not on every preferences
 });
 
 test('parseAgentsInboxPreferences defaults hideThreads to false and preserves legacy preferences', () => {
-  assert.deepEqual(parseAgentsInboxPreferences(null), { groupBy: 'workspace', collapsed: [], hideThreads: false });
-  assert.deepEqual(parseAgentsInboxPreferences('{not-json'), { groupBy: 'workspace', collapsed: [], hideThreads: false });
+  assert.deepEqual(parseAgentsInboxPreferences(null), { groupBy: 'workspace', collapsed: [], hideThreads: false, tileAllWorkspaces: false });
+  assert.deepEqual(parseAgentsInboxPreferences('{not-json'), { groupBy: 'workspace', collapsed: [], hideThreads: false, tileAllWorkspaces: false });
   assert.deepEqual(
     parseAgentsInboxPreferences(JSON.stringify({ groupBy: 'status', collapsed: ['ws-1', 42] })),
-    { groupBy: 'status', collapsed: ['ws-1'], hideThreads: false },
+    { groupBy: 'status', collapsed: ['ws-1'], hideThreads: false, tileAllWorkspaces: false },
     'legacy saved JSON without hideThreads defaults hideThreads to false',
   );
   assert.deepEqual(
-    parseAgentsInboxPreferences(JSON.stringify({ groupBy: 'none', collapsed: ['ws-a'], hideThreads: true })),
-    { groupBy: 'none', collapsed: ['ws-a'], hideThreads: true },
+    parseAgentsInboxPreferences(JSON.stringify({ groupBy: 'none', collapsed: ['ws-a'], hideThreads: true, tileAllWorkspaces: false })),
+    { groupBy: 'none', collapsed: ['ws-a'], hideThreads: true, tileAllWorkspaces: false },
   );
   assert.equal(parseAgentsInboxPreferences(JSON.stringify({ hideThreads: 'yes' })).hideThreads, false);
   assert.equal(agentsInboxPrefsKey('u-42'), 'otto_agents_inbox:u-42');
@@ -354,6 +354,7 @@ test('agentsInboxState persists hideThreads per signed-in user alongside groupBy
     groupBy: 'status',
     collapsed: ['ws-old'],
     hideThreads: true,
+    tileAllWorkspaces: false,
   });
 
   // Switching signed-in users isolates preferences per user.
@@ -375,6 +376,7 @@ test('agentsInboxState persists hideThreads per signed-in user alongside groupBy
     groupBy: 'status',
     collapsed: ['ws-old'],
     hideThreads: false,
+    tileAllWorkspaces: false,
   });
 });
 

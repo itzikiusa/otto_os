@@ -156,27 +156,28 @@ test('an unreachable ref says so and leaves the selection alone', async () => {
   assert.equal(sel.revealBusy, '');
 });
 
-test('on a phone a second click deselects, and clearing drops the selection (the push itself is ListDetail\'s)', () => {
+test('on a phone a second click deselects, and WIP selects and clears (the push itself is ListDetail\'s)', () => {
   const { sel, commits } = selection({ mobile: true });
   sel.selectCommit(commits[1]);
   assert.equal(sel.diffSha, 's1');
   sel.selectCommit(commits[1]);
   assert.equal(sel.selectedSha, null);
   assert.equal(sel.diffSha, null);
-  sel.selectCommit(commits[2]);
-  assert.equal(sel.selectedSha, 's2');
-  assert.equal(sel.diffSha, 's2');
+  sel.selectWip();
+  assert.equal(sel.wipSelected, true);
   sel.clearSelection();
-  assert.equal(sel.selectedSha, null);
-  assert.equal(sel.diffSha, null);
+  assert.equal(sel.wipSelected, false);
 });
 
-test('closing the detail pane hands focus to the row it described', () => {
+test('closing the detail pane hands focus to the row it described (the WIP row for WIP)', () => {
   const { sel, log, commits } = selection();
   sel.selectCommit(commits[7]);
   sel.closeDetail();
   assert.equal(sel.selectedSha, null);
-  assert.deepEqual(log, ['focus s7']);
+  sel.selectWip();
+  sel.closeDetail();
+  assert.equal(sel.wipSelected, false);
+  assert.deepEqual(log, ['focus s7', 'focus null']);
 });
 
 test('the viewport focuses that row once rendered, else the WIP row, else the scroller', async () => {
@@ -205,14 +206,15 @@ test('G-069: a slow jump that finishes after a newer click does not move the gra
   assert.ok(!log.includes('scroll s40'), log.join(', '));
 });
 
-test('closing the detail supersedes a slow commit jump: the pane stays closed', async () => {
+test('opening a worktree supersedes a slow commit jump and keeps the file list visible', async () => {
   const { sel, host, log } = selection();
   let release!: (v: boolean) => void;
   host.loadUntil = () => new Promise<boolean>((r) => { release = r; });
   const jump = sel.revealSha('s40', 'old-tag');
-  sel.clearSelection();
+  sel.selectWip();
   release(true);
   await jump;
+  assert.equal(sel.wipSelected, true);
   assert.equal(sel.selectedSha, null);
   assert.ok(!log.includes('scroll s40'));
 });

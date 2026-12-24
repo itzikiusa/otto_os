@@ -7,6 +7,12 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.17
+
+- **Git actions are one click again.** The repositories have the top row. The row under it has the branch, the views and a button for each action: **Fetch**, **Pull** and **Push** with their counts, **New branch**, **Stash** and **Pop**. The arrow beside **Pull** has merge, rebase and fast-forward only. **More actions → Customize view** chooses which buttons stay.
+- **Local changes open on the graph.** Choose the first row of History, such as **3 uncommitted files**, to see the files, their diffs and the commit card beside the graph. **Open in Changes** shows them full width, and the **Changes** tab is still there.
+- **Tiles show one workspace.** **Tiles** in Agents hold the sessions of the current workspace, also when the list shows all of them. **Agents actions → Tiles from all workspaces** adds the others, and Otto remembers the choice.
+
 #### 0.8.6-rc.16
 
 - **Twelve pages and the sidebar redesigned.** Home, Agents, Threads, Personal agents, Workflows, Git, IDE, Vault, API, MCP, Connections and Usage put what you came for first and move the rest one click away. Everything they could do is still there, and old links still open the right place.

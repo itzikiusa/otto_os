@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { openPage } from './helpers';
-import { pickDiffOption } from './git-commit-card-fixture';
+import { openView, pickDiffOption } from './git-commit-card-fixture';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Hunk / line staging on the WIP panel (R3, desktop-browser only).
@@ -74,7 +74,7 @@ async function openWipFile(page: Page, name: string, path: string) {
   // Pick hunks leaves every file out, so single hunks can be included.
   const wipRow = page.locator('.wip-row');
   await expect(wipRow).toBeVisible({ timeout: 15_000 });
-  await wipRow.click();
+  await openView(page, 'Changes');
   const panel = page.locator('.wip-panel');
   await expect(panel).toBeVisible();
   // The first file's diff opened with the panel (each seed has one file).

@@ -266,13 +266,10 @@ test('R1-031: dropping the last stash in the browser disables Pop', async ({ pag
   await stubForge(page);
   await openPage(page, 'git/' + a.id + '/changes');
   await expect(page.locator('.wip-panel')).toBeVisible({ timeout: 30_000 });
-  // Pop is in ⋯ unless Customize view keeps it on the row.
-  const pop = page.getByRole('menuitem', { name: /^Pop\b/ });
+  const pop = page.locator('.git-bar [data-verb="pop"]');
   const stashes = page.locator('.git-bar').getByRole('button', { name: 'Stashes' });
   await expect(stashes).toBeEnabled({ timeout: 30_000 });
-  await page.locator('.git-header .ph-more').click();
   await expect(pop).toBeEnabled();
-  await page.keyboard.press('Escape');
   await stashes.click();
   await page.getByRole('menuitem', { name: /Browse stashes/ }).click();
   const browser = page.getByRole('dialog', { name: 'Stashes' });
@@ -281,7 +278,6 @@ test('R1-031: dropping the last stash in the browser disables Pop', async ({ pag
   await expect(page.getByText('Stash dropped')).toBeVisible({ timeout: 15_000 });
   await page.keyboard.press('Escape');
   await expect(stashes).toHaveCount(0);
-  await page.locator('.git-header .ph-more').click();
   await expect(pop).toBeDisabled();
 });
 
@@ -337,15 +333,14 @@ test('UX-G1: open repo tabs shrink instead of sitting cut at the header edge; th
   });
   expect(cut, 'tabs cut at the strip edge').toEqual([]);
   const bar = page.locator('.git-bar');
-  await expect(page.getByTestId('git-sync')).toBeInViewport();
-  await expect(page.locator('.git-header').getByRole('button', { name: 'Sync options' })).toBeInViewport();
-  for (const v of ['New branch', 'Stash']) await expect(bar.getByRole('button', { name: v, exact: true }), 'every verb keeps its label at 1440 px').toHaveText(v);
+  for (const v of ['Fetch', 'Pull', 'Push']) await expect(bar.getByRole('button', { name: v, exact: true }), 'every verb keeps its label at 1440 px').toHaveText(new RegExp(v));
+  for (const v of ['New branch', 'Stash', 'Pop']) await expect(bar.getByRole('button', { name: v, exact: true })).toBeInViewport();
   await page.screenshot({ path: test.info().outputPath('git-tabs-light.png') });
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.screenshot({ path: test.info().outputPath('git-tabs-dark.png') });
 });
 
-test('Git header matrix: the sync button and its arrow, ⋯, Focus, +, the branch button, the views and the active repo name are never clipped (1440/1280/1100 × right panel × 1/4 tabs × a long branch)', async ({ page }) => {
+test('Git header matrix: every verb, ⋯, Focus, +, the branch button, the views and the active repo name are never clipped (1440/1280/1100 × right panel × 1/4 tabs × a long branch)', async ({ page }) => {
   test.setTimeout(180_000);
   const repos = [];
   for (const n of ['payments-gateway-service', 'customer-onboarding-portal', 'wallet-ledger-reconciliation', 'bo_common_ui']) repos.push(await seedCardRepo('hdr-' + n));
@@ -366,16 +361,17 @@ test('Git header matrix: the sync button and its arrow, ⋯, Focus, +, the branc
         }, [panel, repos.slice(0, tabs).map((r) => r.id), active] as const);
         await page.reload();
         const bar = page.locator('.git-bar');
-        const sync = page.getByTestId('git-sync');
-        await expect(sync).toBeVisible({ timeout: 30_000 });
-        await expect(bar.locator('.switch-branch')).toBeVisible();
+        await expect(bar.locator('.switch-branch')).toBeVisible({ timeout: 30_000 });
+        // Narrower than this the verbs are in ⋯ and the row keeps the branch and the views.
+        const pane = (await bar.boundingBox())!.width;
+        await expect(bar.locator('[data-verb="fetch"]')).toHaveCount(pane >= 740 ? 1 : 0);
         await page.waitForTimeout(400); // ui-guards: allow — the header's fit settles over a frame or two
         // The active repo stays a named tab, and Focus and + stay whole (R2-001).
         const repo = page.locator('.git-header .git-tablist .git-tab.active');
         await expect(repo, what + ': the active repo is named').toContainText('hdr-payments-gateway-service');
         const shown = await repo.evaluate((el) => { const n = el.querySelector<HTMLElement>('.git-tab-name')!; return { w: n.clientWidth, full: n.scrollWidth }; });
         expect(shown.w, what + ': the active repo name is readable (' + shown.w + ' of ' + shown.full + ' px)').toBeGreaterThanOrEqual(Math.min(shown.full, 64));
-        const targets = [sync, page.locator('.git-header').getByRole('button', { name: 'Sync options' }), bar.locator('.switch-branch'), ...(await bar.getByRole('tab').all()), page.locator('.git-header .ph-more'), page.locator('.git-header .git-focus'), page.locator('.git-header .git-tab-new'), repo];
+        const targets = [...(await bar.locator('[data-verb]').all()), ...(await bar.getByRole('button', { name: 'Pull options' }).all()), ...(await bar.getByRole('tab').all()), page.locator('.git-header .ph-more'), page.locator('.git-header .git-focus'), page.locator('.git-header .git-tab-new'), repo];
         // …and "+N" with the repos that don't fit, whenever it shows.
         if (await page.getByTestId('git-tabs-overflow').isVisible()) targets.push(page.getByTestId('git-tabs-overflow'));
         for (const t of targets) {

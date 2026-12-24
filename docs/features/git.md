@@ -38,22 +38,27 @@ it shows a landing page — a repo list plus the **Add repository** flow. Open
 repos and the active tab **persist across app restarts** (stored in the UI's git
 store via `localStorage`).
 
-On desktop, the top row holds Focus, the repository tabs and one **sync button**.
-Its label is the branch's next step:
+On desktop there are two rows. The top row is for repositories: Focus, the
+repository tabs and when the open one was last fetched. The row underneath is
+for the open repository: the branch button, the views, and a button for each
+action.
 
-- **Publish** when the branch has no upstream.
-- **Pull 3** when there are incoming commits. They come before outgoing ones.
-- **Push 2** when there are only outgoing commits.
-- **Fetch** when the branch matches its last known upstream, or can't sync.
+- **Fetch** asks the remote for news.
+- **Pull ↓3** brings in the incoming commits. The arrow beside it pulls once with
+  merge, rebase or fast-forward only.
+- **Push ↑2** sends the outgoing commits. It reads **Publish** when the branch has
+  no upstream, and is highlighted when nothing is left to commit.
+- **New branch**, **Stash** and **Pop**. The arrow at the end lists every stash.
 
-The arrow beside it holds the other sync actions, including the pull modes.
-While one runs, the arrow becomes **Cancel**.
+While Fetch, Pull or Push runs, **Cancel** appears beside them. An action that
+can't run now is dimmed, and its tooltip says why.
 
-The row underneath has the branch button, the views, **New branch** and **Stash**.
 Choose the branch button to switch branches. **More actions → Customize view**
-lets you choose which commands stay on the row. As the panel narrows, commands
-move to **More actions**. Turn off **More actions → Compact view** for roomier
-branches, history, changes and file rows. This choice is saved on the device.
+lets you choose which actions stay on the row; the others are in **More
+actions**. As the panel narrows, buttons drop their words and keep their icon
+and count. In a phone-width panel they move to **More actions**. Turn off **More
+actions → Compact view** for roomier branches, history, changes and file rows.
+This choice is saved on the device.
 
 Each repository tab has **Changes**, **History**, **Pull requests** and **Review**.
 New tabs open on the **History** graph even when there are uncommitted
@@ -66,9 +71,12 @@ and narrow screens, tap a commit to open the details sheet.
   return to the checked-out commit. In the Branches filter, press ↓ to focus
   the first result, then Enter to preview a branch. Esc clears the filter.
 - Open **Changes** to stage, review or commit. Its tab shows how many files
-  changed. The first row in History, such as **3 uncommitted files**, opens it
-  too, as does a `#/git/<repo>/changes` link.
-  With three or more changes, press `/` in the file list to filter by path or
+  changed. A `#/git/<repo>/changes` link opens it too.
+- Or stay on the graph: choose the first row in History, such as **3 uncommitted
+  files**. The files, their diffs and the commit card open beside the graph, and
+  the new commit is selected when you commit. **Open in Changes** shows the same
+  files full width. On a phone or in a narrow window the row opens Changes.
+- With three or more changes, press `/` in the file list to filter by path or
   change type. Press ↓ to focus the first matching file. **Commit options →
   Include shown** adds matching files to the commit. Already included files stay included
   even when filtered out. **Show all** or Esc in the field clears the filter.
@@ -104,11 +112,10 @@ a shell may act on pasted lines immediately.
 | Thing | Location |
 |---|---|
 | Git page (repo tabs + landing) | `ui/src/modules/git/GitPage.svelte`, `GitTabs.svelte` |
-| Sync button and its next step | `ui/src/modules/git/GitSyncButton.svelte`, `syncStep.ts` (actions in `GitToolbar.svelte`) |
-| Branch button, New branch and Stash | `ui/src/modules/git/GitRepoBar.svelte` |
+| Branch button and the action buttons of the second row | `ui/src/modules/git/GitRepoBar.svelte` (the actions run in `GitToolbar.svelte`, through `gitToolbarHandle.ts`) |
 | One repo (Changes / History / Pull requests / Review) | `ui/src/modules/git/RepoView.svelte` |
 | Stage/commit/discard panel | `ui/src/modules/git/WipPanel.svelte` |
-| Commit graph + branch chips + context menus | `ui/src/modules/git/GraphView.svelte` (the shell: wiring and the windowed commit rows); `ui/src/modules/git/graph/RefSidebar.svelte` + `RefSideLists.svelte` (refs tree: branches, tags, stashes, worktrees, submodules, drag-to-merge via `refDrag.svelte.ts`); `graph/CommitDetailPane.svelte` (commit header + diff); `graph/RefPopover.svelte` + `refPopoverState.svelte.ts` (the "▾ +N" ref popover, viewport-clamped); `graph/RefChip.svelte` (one ref chip); `graph/graphData.svelte.ts` (refs, paged history, side lists, refresh) + `graphSync.svelte.ts` (auto-fetch re-sync, throttled background reload); `graph/graphRefIndex.svelte.ts` (chip classification, HEAD, lane names, landed marks); `graph/graphViewport.svelte.ts` (lane layout, row window, jump-to-commit); `graph/graphSelection.svelte.ts` (selection, deferred diff, reveal, deep link); `graph/graphActions.svelte.ts` (checkout, branch / tag / stash / worktree / submodule actions, pull, rebase); `graph/graphMenus.ts` (the commit / branch / tag / stash / worktree / submodule menus) |
+| Commit graph + branch chips + context menus | `ui/src/modules/git/GraphView.svelte` (the shell: wiring and the windowed commit rows); `ui/src/modules/git/graph/RefSidebar.svelte` + `RefSideLists.svelte` (refs tree: branches, tags, stashes, worktrees, submodules, drag-to-merge via `refDrag.svelte.ts`); `graph/CommitDetailPane.svelte` (the uncommitted files, or a commit's header + diff); `graph/FileToolPane.svelte` (file history, blame, compare); `graph/RefPopover.svelte` + `refPopoverState.svelte.ts` (the "▾ +N" ref popover, viewport-clamped); `graph/RefChip.svelte` (one ref chip); `graph/graphData.svelte.ts` (refs, paged history, side lists, refresh) + `graphSync.svelte.ts` (auto-fetch re-sync, throttled background reload); `graph/graphRefIndex.svelte.ts` (chip classification, HEAD, lane names, landed marks); `graph/graphViewport.svelte.ts` (lane layout, row window, jump-to-commit); `graph/graphSelection.svelte.ts` (selection, deferred diff, reveal, deep link); `graph/graphActions.svelte.ts` (checkout, branch / tag / stash / worktree / submodule actions, pull, rebase); `graph/graphMenus.ts` (the commit / branch / tag / stash / worktree / submodule menus) |
 | Diff rendering | `ui/src/modules/git/DiffViewer.svelte` |
 | Create-PR sheet | `ui/src/modules/git/CreatePr.svelte` |
 | PR list / PR detail | `ui/src/modules/git/PrList.svelte`, `PrDetail.svelte` |
@@ -550,7 +557,7 @@ whenever there is a destination; the hint under the message says so. Otto checks
 remote and destination again before a regular push. If they changed, review
 the updated target and retry. After a commit, History opens with the new commit selected and shows
 **Create pull request** or **Open pull request** when available. Push and
-Publish are on the sync button. For a partial commit, choose **Leave this part
+Publish are on the row above. For a partial commit, choose **Leave this part
 out** on a hunk. To start from nothing, choose **Pick hunks** in the diff's ⋯, then
 **Include this part** on the hunks you want. If leaving a part out fails, the
 staging goes back to what it was before you clicked and the error is shown.

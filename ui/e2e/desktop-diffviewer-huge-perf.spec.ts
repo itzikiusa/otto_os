@@ -258,7 +258,7 @@ test('WIP diff of a 40k-line rewrite: large-file gate, windowed rows, capped hun
   await page.goto(`/#/git/${repoId}/graph`);
   await expect(page.locator('.rv-tabs')).toBeVisible({ timeout: 15_000 });
   const wipRow = page.locator('.wip-row');
-  // Open Changes from History.
+  // Open the files beside History.
   await expect(wipRow).toContainText('uncommitted file', { timeout: 15_000 });
   await wipRow.click();
   const panel = page.locator('.wip-panel');
