@@ -6861,6 +6861,12 @@ async fn unattestable_check_commands_get_a_repair_with_the_reason() {
         .filter(|t| t.role == AgentRole::Planner)
         .collect();
     assert_eq!(planner.len(), 2);
+    // The first turn is told the form that passes, so most plans need no repair.
+    assert!(planner[0].prompt.contains(tasks::ONE_COMMAND));
+    let form = tasks::ONE_COMMAND.split('`').nth(1).unwrap();
+    let form = form.replace("<folder>", "api");
+    assert!(review::attestable(&form), "{form}");
+    assert!(!review::attestable("cd api && export A=b && go test ./..."));
     let repair = &planner[1].prompt;
     for lack in [
         "'Prints totals' (command) lacks one command Otto can attest",

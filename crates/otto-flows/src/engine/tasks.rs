@@ -38,13 +38,16 @@ const OLD_ERRORS_RULE: &str = " When a check fails, run the one command that sho
 pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).
 pub(super) const MAX_CHECKS: usize = 200;
-/// How the blueprint asks for a mockup, a design or a screen.
-pub(crate) const MOCKUPS: &str = "MOCKUPS AND SCREENS: a task that makes a mockup, a design or a screen starts from the product as it is now. \
-     Its description names the screen the feature lives on and how a person gets there; its read_first names the current components, design tokens, game or product art and similar screens to build from; when the screen belongs to a product in another repository, name that repository. \
-     It shows the whole page around the feature, real-looking content, every state that matters, and phone and desktop. Never ask for a bare or generic page. \
-     Give it an inspect or ui check that puts it beside the current product and fails when it looks like another product or leaves the feature unclear; a check that only proves the page opens is not enough. \
-     Each product (a site, a back office) is a task of its own, in a folder of its own, so that they are built at the same time. \
-     Ask for the pages, their states and one picture of each beside the current product; no comparison tools, reference files or test suites for a mockup unless the person asked for them.";
+/// The one form of a check's command that Otto takes.
+pub(crate) const ONE_COMMAND: &str = "one command whose exit code is the verdict, in the form `cd <folder> && env NAME=value program args` (cd and env only when it needs them; one with export, a pipe, ;, ||, a newline or a second && is refused)";
+/// How the blueprint asks for a mockup, and for a real screen.
+pub(crate) const MOCKUPS: &str = "MOCKUPS: a mockup lets a person see how the feature will look, how it behaves and what its user goes through. It is there to understand the feature, not a first version of the screen, above all when the request builds only the backend. \
+     Plan one self-contained HTML file for each product (a site, a back office), each a task of its own in a folder of its own, so that they are built at the same time. \
+     It looks good and belongs to today's product: the description names the screen the feature lives on and how a person gets there, read_first names the few components, design tokens and pictures to borrow from, and when the product is in another repository, that repository. \
+     It shows the whole page around the feature with real-looking content, the main path a user can click through and the few states that explain the feature, on desktop and phone. \
+     Leave out what only the real screen needs: input validation, rare cases, clean code, a pixel-exact copy. No scripts, tests, comparison pictures or documents beside it, unless the person asked for them. \
+     Give each mockup one check and no more, an inspect check: opened on desktop and phone, it looks like part of the product, and a newcomer understands the feature, its behaviour and its user's steps from it. A repository that changes only by a mockup gets no build, lint, type or test checks. \
+     A task that builds a real screen starts from the current product in the same way, and covers all its states.";
 /// The answers to a file a task changed outside its list.
 pub(crate) const ALLOW_FILES: &str = "Allow the change";
 pub(crate) const RETRY_WITHOUT: &str = "Retry the task without it";
@@ -204,7 +207,7 @@ impl Stage<'_> {
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
              tasks: [{{title (short, in the imperative: it becomes the commit subject), description (what to do and how to test it), owned_files: [string], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
-             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it, expected_minutes: how long the command takes, only when something in the repository or the fact sheet tells (it is no limit), expected_why: what tells}}], \
+             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: {ONE_COMMAND}, how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it, expected_minutes: how long the command takes, only when something in the repository or the fact sheet tells (it is no limit), expected_why: what tells}}], \
              preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
              {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\

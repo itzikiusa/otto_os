@@ -68,6 +68,7 @@ pub(crate) const QUALITY: &str = "QUALITY BAR: the person expects top-level work
      Anything a person will look at (a screen, a mockup, a document) belongs visibly to that product and is complete enough to understand the feature from it alone. \
      Before you return, look at your result as the person who will use it, improve what you would not be proud of, and say in the summary what is still weak. \
      When you review, work that meets the letter of the task but not this bar is a finding: say what better looks like. \
+     A mockup has a bar of its own: it looks right, and a person understands from it how the feature behaves and what its user goes through. Stop when it does. What only the real screen needs (validation, rare cases, exact spacing, its code) is never a finding on a mockup and never a reason for another round. \
      This asks for depth, not size: stay within the request, and add no unasked features or abstractions.";
 /// For a turn that goes on in its earlier conversation about the task.
 const GOES_ON: &str = "\nYou worked on this before, in this conversation. The branch has moved since and others may have changed files: look at the changes (git diff, git log) before you rely on what you read, and read again only those parts.";
