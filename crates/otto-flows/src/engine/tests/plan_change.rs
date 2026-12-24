@@ -680,6 +680,8 @@ async fn a_persons_rethink_edits_and_drops_tasks_and_adds_a_check() {
     let executor = Runs::new(|turn, _| {
         if deciding(turn) {
             assert!(turn.label.contains("rethink-"), "{}", turn.label);
+            // A mockup asked for here is cut as well as one in the blueprint.
+            assert!(turn.prompt.contains(super::tasks::MOCKUPS));
             let id = |title| row(turn, "change-tasks", title)["id"].clone();
             let mine = row(turn, "change-checks", "Mine");
             assert_eq!(mine["only_a_person_changes_it"], true);

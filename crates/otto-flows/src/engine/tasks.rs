@@ -42,7 +42,9 @@ pub(super) const MAX_CHECKS: usize = 200;
 pub(crate) const MOCKUPS: &str = "MOCKUPS AND SCREENS: a task that makes a mockup, a design or a screen starts from the product as it is now. \
      Its description names the screen the feature lives on and how a person gets there; its read_first names the current components, design tokens, game or product art and similar screens to build from; when the screen belongs to a product in another repository, name that repository. \
      It shows the whole page around the feature, real-looking content, every state that matters, and phone and desktop. Never ask for a bare or generic page. \
-     Give it an inspect or ui check that puts it beside the current product and fails when it looks like another product or leaves the feature unclear; a check that only proves the page opens is not enough.";
+     Give it an inspect or ui check that puts it beside the current product and fails when it looks like another product or leaves the feature unclear; a check that only proves the page opens is not enough. \
+     Each product (a site, a back office) is a task of its own, in a folder of its own, so that they are built at the same time. \
+     Ask for the pages, their states and one picture of each beside the current product; no comparison tools, reference files or test suites for a mockup unless the person asked for them.";
 /// The answers to a file a task changed outside its list.
 pub(crate) const ALLOW_FILES: &str = "Allow the change";
 pub(crate) const RETRY_WITHOUT: &str = "Retry the task without it";

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::agents::{Call, wait_for_human};
 use super::plan_words;
 use super::repos::{self, RepoDraft};
-use super::tasks::{MAX_CHECKS, standing, task_context, valid_drafts};
+use super::tasks::{MAX_CHECKS, MOCKUPS, standing, task_context, valid_drafts};
 use super::{
     CheckDraft, PlannedTask, QuestionDraft, Repo, RepoCheckpoint, Report, Stage, StageChoices,
     TaskDraft, cut, digest, null_as_default,
@@ -777,6 +777,7 @@ impl Stage<'_> {
              stages: {{build: bool, task_review: bool, review: bool}}, true to bring back a stage the plan dropped}}}}. Leave out every field that does not change.\n\
              Rules: finished work stays; an edit of a task somebody worked on becomes a task that follows it. Every new task gets a check that fails when its work is missing. Tasks run at the same time unless their files overlap: then in board order. Split a task by editing it to keep one part and adding the others. \
              Dropping or changing a check, or dropping a task, needs a reviewer's agreement: give the evidence that it is wrong, never that it is hard to pass. Never skip or disable a test, push, publish, deploy, or touch production or credentials.\n\
+             {MOCKUPS}\n\
              {stuck}{repos}Tasks: {tasks}\nChecklist: {checks}"
         ))
     }
