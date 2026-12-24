@@ -854,8 +854,7 @@ Known limits:
 - When Claude is stopped so early that it writes no interrupt, the session reads Working until its terminal has been silent for 2 minutes.
 - An Antigravity command left over from an interrupted turn counts again once a later turn has ended, for as long as the screen lists it.
 - A question stays until the session's next turn, also when you have dealt with it elsewhere.
-- Otto follows Claude to its new conversation after `/clear`, but not after Claude's own `/resume`: working and finished still show, but a plain question asked there is missed.
-- After a daemon restart, a question Claude asked before `/clear` can show again until the next turn.
+- Otto follows Claude to its new conversation after `/clear` and after Claude's own `/resume`, from the record Claude keeps of each running process (`<config dir>/sessions/<pid>.json`). A Claude version without that record is followed after `/clear` only. The session itself keeps the conversation it was started with: when it is suspended and resumed, that one opens.
 
 ### Sessions survive daemon restarts
 

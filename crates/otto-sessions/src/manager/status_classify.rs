@@ -37,7 +37,10 @@ use otto_core::Id;
 use otto_pty::PtyHandle;
 use otto_state::SessionsRepo;
 
-use super::child_agents::{with_children, AgentsRunning, ChildProbe, Settle, CHILD_SETTLE};
+use super::child_agents::{
+    started_at, with_children, AgentsRunning, ChildProbe, Settle, CHILD_SETTLE,
+};
+use super::claude_record::ClaudeRecord;
 use super::{read_tail, SessionManager, REAP_UNRESUMABLE_GRACE, WORKING_WINDOW};
 use crate::attention::{Waiting, WaitingKind};
 use crate::screen::{
@@ -93,7 +96,7 @@ pub(super) const QUIET_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A turn end reaches the transcript and Otto's hook together. A hook this much
 /// newer than the transcript's own turn mark is about a turn the file never
-/// got (Claude moved to another one, e.g. with its own `/resume`), so its
+/// got (Claude moved to another one, and Otto could not follow), so its
 /// question is an old one.
 const QUESTION_HOOK_LAG: Duration = Duration::from_secs(10);
 
@@ -364,6 +367,13 @@ pub(super) struct TranscriptProbe {
     pub session: Session,
     roots: otto_transcript::roots::TranscriptRoots,
     pub repo: SessionsRepo,
+    /// Claude: names the conversation the process is in.
+    pub record: Option<ClaudeRecord>,
+    asked_record: Option<Instant>,
+    /// What the record and the `/clear` hook said last. The one that says
+    /// something new is followed.
+    recorded: Option<String>,
+    cleared_to: Option<String>,
     path: Option<PathBuf>,
     next_locate: Instant,
     last_probe: Option<Instant>,
@@ -391,6 +401,10 @@ impl TranscriptProbe {
             session,
             roots,
             repo,
+            record: None,
+            asked_record: None,
+            recorded: None,
+            cleared_to: None,
             path: None,
             next_locate: Instant::now(),
             last_probe: None,
@@ -406,18 +420,44 @@ impl TranscriptProbe {
     /// moves to another transcript on `/clear`; from another CLI's session the
     /// hook is not its own.
     fn heed(&mut self, hooks: &HookMarks, now: Instant) {
-        let cleared_to = hooks.cleared_to.as_ref();
-        if let Some(to) = cleared_to.filter(|_| self.family == "claude") {
-            if self.session.provider_session_id.as_ref() != Some(to) {
-                self.session.provider_session_id = Some(to.clone());
-                self.forget_file();
-                self.next_locate = now;
+        if self.family == "claude" && hooks.cleared_to != self.cleared_to {
+            self.cleared_to.clone_from(&hooks.cleared_to);
+            if let Some(to) = hooks.cleared_to.clone() {
+                self.move_to(to, now);
             }
         }
         // The new file appears with the first prompt: a turn mark newer than
         // the last lookup is worth another one before [`LOCATE_RETRY`] is up.
         let moved = |t: TurnMark| t.at + LOCATE_RETRY > self.next_locate;
         if self.path.is_none() && hooks.turn.is_some_and(moved) {
+            self.next_locate = now;
+        }
+    }
+
+    /// Follow Claude to the conversation its process is in now.
+    async fn follow_record(&mut self, pty_moved: bool, now: Instant) {
+        let Some(record) = self.record.clone() else {
+            return;
+        };
+        let lately = |t: Instant| now.saturating_duration_since(t) < QUIET_PROBE_INTERVAL;
+        if !pty_moved && self.asked_record.is_some_and(lately) {
+            return;
+        }
+        self.asked_record = Some(now);
+        let said = tokio::task::spawn_blocking(move || record.conversation()).await;
+        let Some(id) = said.ok().flatten() else {
+            return;
+        };
+        if self.recorded.as_ref() != Some(&id) {
+            self.recorded = Some(id.clone());
+            self.move_to(id, now);
+        }
+    }
+
+    fn move_to(&mut self, id: String, now: Instant) {
+        if self.session.provider_session_id.as_ref() != Some(&id) {
+            self.session.provider_session_id = Some(id);
+            self.forget_file();
             self.next_locate = now;
         }
     }
@@ -437,6 +477,7 @@ impl TranscriptProbe {
     fn look_now(&mut self, now: Instant) {
         self.next_locate = self.next_locate.min(now);
         self.last_probe = None;
+        self.asked_record = None;
     }
 
     async fn mark(&mut self, pty_moved: bool, clock: Clock) -> Option<TurnMark> {
@@ -658,6 +699,7 @@ impl Judge {
         let transcript = match self.transcript.as_mut() {
             Some(p) => {
                 p.heed(hooks, now);
+                p.follow_record(r.moved, now).await;
                 p.mark(r.moved, clock).await
             }
             None => None,
@@ -821,12 +863,14 @@ impl StatusClassifier {
         manager.turn_marks.remove(&session.id);
         let family = manager.cli_family(&session.provider);
         let transcript = reports_turns(&family).then(|| {
-            TranscriptProbe::new(
-                family.clone(),
-                session.clone(),
-                manager.repo.clone(),
-                manager.transcript_roots_for(session),
-            )
+            let roots = manager.transcript_roots_for(session);
+            let pid = handle.pid().filter(|_| family == "claude");
+            let record =
+                pid.map(|pid| ClaudeRecord::new(roots.claude_dirs(), pid, started_at(&handle)));
+            TranscriptProbe {
+                record,
+                ..TranscriptProbe::new(family.clone(), session.clone(), manager.repo.clone(), roots)
+            }
         });
         let children = manager.child_probe(&family, session, &handle, adopted);
         Self {
@@ -1419,6 +1463,65 @@ pub(super) mod tests {
             p.heed(&cleared, Instant::now());
             assert_eq!(p.session.provider_session_id.as_deref(), followed);
             assert_eq!(p.path.is_none(), followed.is_some(), "{family}");
+        }
+    }
+
+    /// Claude's own `/resume` leaves the conversation the row was started with,
+    /// which may never get a file. Its agents write beside the other one.
+    #[tokio::test]
+    async fn agents_started_after_claudes_own_resume_keep_the_session_working() {
+        use std::io::Write;
+        let config = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize("/tmp").unwrap();
+        let project = otto_transcript::roots::encode_cwd(&cwd.to_string_lossy());
+        let project = config.path().join("projects").join(project);
+        let records = config.path().join("sessions");
+        std::fs::create_dir_all(project.join("before/subagents")).unwrap();
+        std::fs::create_dir_all(&records).unwrap();
+        let clock = Clock::read();
+        let stamp = chrono::DateTime::<chrono::Utc>::from(clock.wall).to_rfc3339();
+        let line = |role: &str, text: &str, stop: Option<&str>| {
+            serde_json::json!({"type": role, "timestamp": stamp, "message":
+                {"role": role, "content": [{"type": "text", "text": text}], "stop_reason": stop}})
+        };
+        let mut parent = std::fs::File::create(project.join("before.jsonl")).unwrap();
+        writeln!(parent, "{}", line("user", "go", None)).unwrap();
+        writeln!(
+            parent,
+            "{}",
+            line("assistant", "Started.", Some("end_turn"))
+        )
+        .unwrap();
+        let agent = project.join("before/subagents/agent-a1.jsonl");
+        std::fs::write(agent, format!("{}\n", line("user", "go", None))).unwrap();
+
+        let mut p = probe("claude", config.path()).await;
+        p.path = None;
+        p.session.provider_session_id = Some("started-with".into());
+        p.roots = otto_transcript::roots::TranscriptRoots::default()
+            .with_custom_claude_config_dir("test", config.path());
+        let since = clock.wall - Duration::from_secs(60);
+        p.record = Some(ClaudeRecord::new(p.roots.claude_dirs(), 42, since));
+        let children = ChildProbe::new("claude", p.session.clone(), p.repo.clone(), since, false);
+        let mut judge = Judge::new("claude", Some(p), children);
+        let reading = Reading {
+            current: Idle,
+            moved: true,
+            last_input: None,
+            last_enter: None,
+            quiet_for: Duration::ZERO,
+            burst: false,
+            touched: true,
+        };
+        let screen = ScreenTracker::default();
+        let started = clock.wall.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        for (id, status, agents) in [("started-with", Idle, 0), ("before", Working, 1)] {
+            let record = serde_json::json!({"pid": 42, "sessionId": id,
+                "startedAt": started.as_millis() as u64});
+            std::fs::write(records.join("42.json"), record.to_string()).unwrap();
+            let hooks = HookMarks::default();
+            let v = judge.decide(&reading, &screen, &hooks, clock).await;
+            assert_eq!((v.status, v.agents.shown), (status, agents), "{id}");
         }
     }
 

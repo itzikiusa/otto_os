@@ -359,7 +359,7 @@ impl ChildFiles {
 
 /// When the process behind `handle` started. A held one may be older than this
 /// daemon.
-fn started_at(handle: &PtyHandle) -> SystemTime {
+pub(super) fn started_at(handle: &PtyHandle) -> SystemTime {
     let held = handle
         .holder()
         .map(|h| h.started_at_ms)
