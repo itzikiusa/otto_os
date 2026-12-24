@@ -551,26 +551,29 @@ test('WipPanel.followDraft stores draftTick so unmount can clear it mid-draft', 
 
 // ── 10. GitToolbar noRemote guard in pullMenu ────────────────────────────────
 
-test('GitToolbar.pullMenu refuses to open when noRemote is true', () => {
+test('GitToolbar.pullMenu refuses to open when noRemote is true, and reads the default mode first', async () => {
   let shown = 0;
-  const anchor = {};
+  const read: string[] = [];
+  const anchor = { isConnected: true };
   const s = componentFunctions(git('GitToolbar.svelte'), ['pullMenu'], {
     noRemote: true,
-    inHeader: true,
-    busy: '',
-    detached: false,
-    NO_REMOTE: 'Add a remote first',
-    ctxMenu: { showAt: (target: unknown) => { assert.equal(target, anchor); shown++; } },
+    repoId: 'A',
+    loadPullMode: async (id: string) => { read.push(id); },
+    ctxMenu: { showAt: (target: unknown) => { assert.equal(target, anchor); assert.deepEqual(read, ['A']); shown++; } },
     pullModeItems: () => [],
-    syncItems: () => [],
-    doFetch() {},
-    doPull() {},
   });
-  s.pullMenu({ currentTarget: anchor });
+  await s.pullMenu({ currentTarget: anchor });
   assert.equal(shown, 0);
+  assert.deepEqual(read, []);
 
   s.noRemote = false;
-  s.pullMenu({ currentTarget: anchor });
+  await s.pullMenu({ currentTarget: anchor });
+  assert.equal(shown, 1);
+
+  // Another repository was opened while the mode was read.
+  const late = s.pullMenu({ currentTarget: anchor });
+  s.repoId = 'B';
+  await late;
   assert.equal(shown, 1);
 });
 

@@ -37,7 +37,7 @@ export interface GitToolbarHandle {
   fetch: () => void;
   pull: () => void;
   /** Pull once with another mode. */
-  pullMenu: (e: MouseEvent) => void;
+  pullMenu: (e: MouseEvent) => Promise<void>;
   push: () => void;
   /** Reads what Push would send, for its tooltip. */
   peekPush: () => void;
