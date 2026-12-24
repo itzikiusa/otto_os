@@ -850,7 +850,12 @@ async fn steps_in_order(
         let one_step = crate::presets::one_step_plan(&snap.run.config);
         let ran = match one_step {
             Some((plan, _)) if plan == index => Some(depth::ONE_STEP.to_string()),
-            _ => otto_core::heap(|| stage.run()).await?,
+            _ => {
+                // Named as a box: a step nests too deep for the compiler otherwise.
+                let step: futures_util::future::BoxFuture<'_, Result<Option<String>>> =
+                    otto_core::heap(|| stage.run());
+                step.await?
+            }
         };
         let Some(summary) = ran else {
             return Ok(());

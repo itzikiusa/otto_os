@@ -16,6 +16,18 @@ fn agreeing(turn: &FlowTurn) -> bool {
     turn.prompt.contains("REVIEW A PLAN CHANGE")
 }
 
+/// A lens of the Review step. Build had the repository read before it, and
+/// `whole()` lets the step read all of it again.
+fn in_review(turn: &FlowTurn) -> bool {
+    turn.role == AgentRole::LensReviewer && turn.label.starts_with("review")
+}
+
+/// Every review round reads all of the change, not only what is new in it.
+fn whole(rounds: u32) -> Value {
+    json!({"review_lenses": ["correctness"], "review_fix_iterations": rounds,
+        "delta_only_rereviews": false})
+}
+
 fn count(executor: &MockFlowExecutor, which: impl Fn(&FlowTurn) -> bool) -> usize {
     (executor.calls.lock().unwrap().iter())
         .filter(|t| which(t))
@@ -267,9 +279,57 @@ async fn a_reviewers_finding_returns_the_run_to_build() {
                 write_owned(turn);
                 json!({"summary": "built"})
             }
-            AgentRole::LensReviewer if !turn.prompt.contains("b.txt") => {
+            AgentRole::LensReviewer if in_review(turn) && !turn.prompt.contains("b.txt") => {
                 json!({"summary": "r", "findings": [], "plan_change": {
                     "reason": "Nothing writes b", "evidence": "grep b.txt", "tasks": ["Write b"], "checks": ["b is there"],
+                }})
+            }
+            _ => json!({"summary": "done", "repos": [], "findings": []}),
+        }
+    });
+    let (svc, fs, id) = one_repo(&executor, reviewed(), whole(1)).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(
+        titles(&end),
+        [("One", TaskStatus::Done), ("Two", TaskStatus::Done)]
+    );
+    assert!(landed(fs.path().join("app/b.txt")).is_ok());
+    // Built once each, then verified and reviewed again: each time once at the
+    // end of Build and once in the Review step.
+    assert_eq!(count(&executor, |t| t.role == AgentRole::Implementer), 2);
+    assert_eq!(count(&executor, in_review), 2);
+    assert_eq!(count(&executor, |t| t.role == AgentRole::LensReviewer), 4);
+    assert_eq!(end.run.current_iteration, 4);
+    // A task without a check of its own got one, and nothing is left open.
+    let read = check(&end, "Two");
+    assert_eq!(read.kind, CheckKind::Inspect);
+    assert!(end.checks.iter().all(|c| c.status == CheckStatus::Passed));
+    assert!(end.steps.iter().all(|s| s.status == StepStatus::Completed));
+    let change = only(&end, PlanChangeStatus::Applied);
+    assert_eq!(change.wants, ["Task: Write b", "Check: b is there"]);
+}
+
+/// What a lens misses while the repository is reviewed in Build is built there,
+/// before anything is verified.
+#[tokio::test]
+async fn a_finding_of_the_review_during_build_adds_to_the_build() {
+    let executor = Runs::new(|turn, _| {
+        if deciding(turn) {
+            // Its own checks passed; the change is not verified as a whole yet.
+            assert_eq!(row(turn, "change-checks", "One works")["status"], "passed");
+            return json!({"summary": "The other half is missing", "change": {
+                "tasks": [{"title": "Two", "description": "d", "owned_files": ["b.txt"]}],
+            }});
+        }
+        match turn.role {
+            AgentRole::Planner if turn.label.contains("task-list") => plan(&[("One", "a.txt")]),
+            AgentRole::Implementer => {
+                write_owned(turn);
+                json!({"summary": "built"})
+            }
+            AgentRole::LensReviewer if turn.label.contains("lens-1-") => {
+                json!({"summary": "r", "findings": [], "plan_change": {
+                    "reason": "Nothing writes b", "evidence": "grep b.txt", "tasks": ["Write b"],
                 }})
             }
             _ => json!({"summary": "done", "repos": [], "findings": []}),
@@ -283,17 +343,12 @@ async fn a_reviewers_finding_returns_the_run_to_build() {
         [("One", TaskStatus::Done), ("Two", TaskStatus::Done)]
     );
     assert!(landed(fs.path().join("app/b.txt")).is_ok());
-    // Built once each, then verified and reviewed again.
     assert_eq!(count(&executor, |t| t.role == AgentRole::Implementer), 2);
+    // What it added is read as well; then the Review step has nothing new.
     assert_eq!(count(&executor, |t| t.role == AgentRole::LensReviewer), 2);
-    assert_eq!(end.run.current_iteration, 2);
-    // A task without a check of its own got one, and nothing is left open.
-    let read = check(&end, "Two");
-    assert_eq!(read.kind, CheckKind::Inspect);
+    assert_eq!(count(&executor, in_review), 0);
     assert!(end.checks.iter().all(|c| c.status == CheckStatus::Passed));
-    assert!(end.steps.iter().all(|s| s.status == StepStatus::Completed));
-    let change = only(&end, PlanChangeStatus::Applied);
-    assert_eq!(change.wants, ["Task: Write b", "Check: b is there"]);
+    only(&end, PlanChangeStatus::Applied);
 }
 
 #[tokio::test]
@@ -379,7 +434,9 @@ async fn an_open_fix_keeps_its_edits_when_the_plan_goes_back_to_build() {
         let fixes = turn.prompt.contains("Evidence: e");
         match turn.role {
             AgentRole::Planner if turn.label.contains("task-list") => plan(&[("One", "a.txt")]),
-            AgentRole::LensReviewer if !std::mem::replace(&mut *found.lock().unwrap(), true) => {
+            AgentRole::LensReviewer
+                if in_review(turn) && !std::mem::replace(&mut *found.lock().unwrap(), true) =>
+            {
                 json!({"summary": "r", "findings": [{"title": "Wrong", "file_path": "app/a.txt", "line_start": 1, "severity": "blocker", "claim": "c", "evidence": "e", "lens": "correctness"}]})
             }
             AgentRole::LensReviewer => json!({"summary": "r", "findings": []}),
@@ -429,8 +486,7 @@ async fn an_open_fix_keeps_its_edits_when_the_plan_goes_back_to_build() {
             _ => json!({"summary": "done", "repos": [], "approved": true}),
         }
     });
-    let lens = json!({"review_lenses": ["correctness"], "review_fix_iterations": 2});
-    let (svc, fs, id) = one_repo(&executor, reviewed(), lens).await;
+    let (svc, fs, id) = one_repo(&executor, reviewed(), whole(2)).await;
     for _ in 0..6000 {
         if entered.load(SeqCst) {
             break;
@@ -502,7 +558,7 @@ async fn a_finding_whose_fix_is_given_up_is_not_forgotten() {
             match turn.role {
                 AgentRole::Planner if turn.label.contains("task-list") => plan(&[("One", "a.txt")]),
                 AgentRole::LensReviewer
-                    if !std::mem::replace(&mut *found.lock().unwrap(), true) =>
+                    if in_review(turn) && !std::mem::replace(&mut *found.lock().unwrap(), true) =>
                 {
                     json!({"summary": "r", "findings": [{"title": "Wrong", "file_path": "app/a.txt", "line_start": 1, "severity": "blocker", "claim": "c", "evidence": "e", "lens": "correctness"}]})
                 }
@@ -538,8 +594,7 @@ async fn a_finding_whose_fix_is_given_up_is_not_forgotten() {
                 _ => json!({"summary": "done", "repos": [], "approved": true}),
             }
         });
-        let lens = json!({"review_lenses": ["correctness"], "review_fix_iterations": 2});
-        let (svc, fs, id) = one_repo(&executor, reviewed(), lens).await;
+        let (svc, fs, id) = one_repo(&executor, reviewed(), whole(2)).await;
         opened(&fixing).await;
         let req = DirectFlowReq {
             message: "Write b too".into(),
@@ -817,7 +872,8 @@ async fn a_check_is_dropped_only_when_the_reviewer_agrees_and_never_a_standing_o
 
 #[tokio::test]
 async fn an_edited_check_and_a_pass_whose_files_change_are_verified_again() {
-    let executor = Runs::new(|turn, _| {
+    let asked = Mutex::new(false);
+    let executor = Runs::new(move |turn, _| {
         if deciding(turn) {
             let checks = context_items(&turn.prompt, "change-checks");
             let id =
@@ -840,14 +896,15 @@ async fn an_edited_check_and_a_pass_whose_files_change_are_verified_again() {
                 write_owned(turn);
                 json!({"summary": "built"})
             }
-            AgentRole::LensReviewer if !turn.prompt.contains("One more") => {
+            AgentRole::LensReviewer
+                if in_review(turn) && !std::mem::replace(&mut *asked.lock().unwrap(), true) =>
+            {
                 json!({"summary": "r", "findings": [], "plan_change": {"reason": "a is half done", "tasks": ["Finish a"]}})
             }
             _ => json!({"summary": "done", "repos": [], "findings": []}),
         }
     });
-    let lens = json!({"review_lenses": ["correctness"]});
-    let (svc, _fs, id) = one_repo(&executor, reviewed(), lens).await;
+    let (svc, _fs, id) = one_repo(&executor, reviewed(), whole(1)).await;
     let end = until(&svc, &id, RunStatus::Completed).await;
     let rounds = |title: &str| {
         (check(&end, title).evidence.iter())

@@ -103,7 +103,7 @@ Understand with [Collect Facts](#collect-facts).
 |---|---|
 | Understand | A plan, a measured baseline, a reproduction, a scope or an audit, depending on the preset. Scans read and run commands without changing your files. Feature, bug-fix and refactor flows also challenge the plan here. Refactor, port and performance flows then record what the code does now (see [Record and replay](#record-and-replay)). |
 | Blueprint | The planner goes on in its own conversation. The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
-| Build | One task for each repository, with its tests. A repository is split only when the parts have nothing in common; a mockup is a task of its own. Tasks run in worktrees and are merged into your folder by the files each task owns. |
+| Build | One task for each repository, with its tests. A repository is split only when the parts have nothing in common; a mockup is a task of its own. Tasks run in worktrees and are merged into your folder by the files each task owns. When a Review step follows, the reviewers read each repository as soon as its tasks are done, and what they find is fixed before Build ends. |
 | Verify | Every open check is verified with evidence. Failing checks go back to agents to fix, a few rounds at most, then to you. |
 | Review | Reviewers look at the change through the lenses that fit it, a second agent confirms each finding, and fixers fix the confirmed ones (notes stay for you). Then the checklist is verified again. |
 | Summary | The final report, and the offer to open a pull request. |
@@ -335,6 +335,11 @@ once, before the summary.
 The run continues once no check needs a decision and no blocking question is
 open. **N need you** on the run page counts checks that need you together
 with open questions, and opens the checklist first.
+
+In Git, the reviewers already read each finished repository during Build. The
+Review step then reads only what changed since and what crosses repositories;
+with nothing new it only settles the open findings. One fix task takes all
+findings of a repository, and repositories are fixed side by side.
 
 Review stops after a round with no confirmed blocker or major finding, often
 round 1. Confirmed minor findings from that round get one fix pass and no

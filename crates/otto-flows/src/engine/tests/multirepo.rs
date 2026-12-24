@@ -7,7 +7,7 @@ use super::*;
 /// A folder that is not a repository, holding two service repositories
 /// (each with the caller's staged and unstaged edit of `user.txt`) and a
 /// loose compose file.
-async fn two_services(base: &Path) -> PathBuf {
+pub(super) async fn two_services(base: &Path) -> PathBuf {
     let folder = base.join("services");
     for service in ["svc-a", "svc-b"] {
         fixture_repo(&folder.join(service)).await;
@@ -225,16 +225,17 @@ async fn tasks_in_two_repositories_integrate_apart_and_checks_see_both() {
     assert_eq!(repos, ["svc-b", "svc-a"]);
 }
 
-/// A review problem that spans both repositories comes back as one finding
-/// per repository; each gets its own fix task in that repository, told the
+/// A problem that spans both repositories, which the review after Build looks
+/// for, comes back as one finding per repository; each gets its own fix task in that repository, told the
 /// other part is its sibling's, and each finding is fixed by its own task.
 #[tokio::test]
 async fn a_finding_across_repositories_is_fixed_by_one_task_per_repository() {
+    let found = std::sync::atomic::AtomicBool::new(false);
     let executor = Arc::new(MockFlowExecutor {
         calls: Mutex::new(Vec::new()),
         hold_call: None,
         auto_verify: false,
-        script: Box::new(|turn, _| {
+        script: Box::new(move |turn, _| {
             if turn.prompt.contains("VERIFY THESE CHECKS") {
                 let checks: Vec<_> = verifier_ids(&turn.prompt)
                     .into_iter()
@@ -262,12 +263,16 @@ async fn a_finding_across_repositories_is_fixed_by_one_task_per_repository() {
                     std::fs::write(turn.cwd.join(service).join(file), "worker change\n").unwrap();
                     json!({"summary":"built"})
                 }
-                AgentRole::LensReviewer if turn.label.contains("lens-1-") => json!({"findings":[
+                AgentRole::LensReviewer
+                    if turn.label.starts_with("fix") && !found.swap(true, Ordering::SeqCst) =>
+                {
+                    json!({"findings":[
                     {"lens":"correctness","severity":"minor","title":"Amounts disagree","file_path":"svc-a/a.txt","line_start":1,
                      "claim":"svc-a sends cents; svc-b's part is its own finding","evidence":"line 1"},
                     {"lens":"correctness","severity":"minor","title":"Amounts disagree","file_path":"svc-b/b.txt","line_start":1,
                      "claim":"svc-b reads units; svc-a's part is its own finding","evidence":"line 1"}
-                ],"score":8,"score_note":"one cross-service mismatch"}),
+                ],"score":8,"score_note":"one cross-service mismatch"})
+                }
                 AgentRole::LensReviewer => json!({"findings":[]}),
                 AgentRole::Skeptic => {
                     let verifications: Vec<_> = extract_skeptic_findings(&turn.prompt)
@@ -310,13 +315,16 @@ async fn a_finding_across_repositories_is_fixed_by_one_task_per_repository() {
     let calls = executor.calls.lock().unwrap().clone();
     let lens = calls
         .iter()
-        .find(|t| t.role == AgentRole::LensReviewer)
+        .find(|t| t.role == AgentRole::LensReviewer && t.label.starts_with("fix"))
         .unwrap();
-    assert!(
-        lens.prompt.contains("one finding per repository"),
-        "{}",
-        lens.prompt
-    );
+    for told in [
+        "one finding per repository",
+        "Each repository was reviewed on its own while the run was built.",
+        "In svc-a (paths below are inside it):",
+        "In svc-b (paths below are inside it):",
+    ] {
+        assert!(lens.prompt.contains(told), "{told}: {}", lens.prompt);
+    }
     let fixes: Vec<_> = (end.tasks.iter())
         .filter(|t| t.title.starts_with("Fix review findings"))
         .collect();

@@ -526,6 +526,9 @@ async fn a_cause_another_task_should_remove_is_judged_after_the_build() {
     let calls = executor.calls.lock().unwrap();
     let fixes = |t: &&FlowTurn| t.role == AgentRole::Fixer && t.prompt.contains("Loud");
     assert_eq!(calls.iter().filter(fixes).count(), 1, "{:?}", done.tasks);
+    // A planned task that takes up a finding is read like any other.
+    let read = |t: &FlowTurn| t.role == AgentRole::LensReviewer && t.label.starts_with("implement");
+    assert!(calls.iter().any(read));
 }
 
 /// A correction that is the whole new plan and does not say so is taken as

@@ -135,18 +135,19 @@ fn context(agent: &ThreadFlowAgent) -> Option<u64> {
     agent.usage.as_ref()?.peak_context_tokens
 }
 
-/// The last conversation about this task that `role` may go on in, when that
+/// The last conversation about one of `tasks` that `role` may go on in, when that
 /// is cheaper than a fresh one. It works in `cwd`: elsewhere it could not go on.
 pub(super) fn earlier(
     role: AgentRole,
-    task: &Id,
+    tasks: &[Id],
     assignment: &FlowRoleAssignment,
     cwd: Option<&Path>,
     history: &[ThreadFlowAgent],
     cache: CacheLifetime,
 ) -> Option<Id> {
-    let last = (history.iter().rev())
-        .find(|a| a.task_id.as_ref() == Some(task) && may_share(a.role, role))?;
+    let last = (history.iter().rev()).find(|a| {
+        a.task_id.as_ref().is_some_and(|t| tasks.contains(t)) && may_share(a.role, role)
+    })?;
     let idle = Utc::now() - last.finished_at?;
     // The row of a provider's default model names the model it turned out to be.
     let same = last.status == AgentStatus::Done
@@ -199,7 +200,40 @@ pub(super) fn reusable_thread(agent: &ThreadFlowAgent, history: &[ThreadFlowAgen
     })
 }
 
+/// The checkpoint naming the task that built what fix `id` is to fix.
+pub(super) fn built_by(id: &str) -> String {
+    format!("fix-of:{id}")
+}
+
 impl Stage<'_> {
+    /// The task that built what `id`, the fix of a review's findings, fixes.
+    pub(super) async fn builder_of(&self, id: &str) -> Result<Option<Id>> {
+        let saved = (self.service.store)
+            .checkpoint(&self.run.id, &built_by(id))
+            .await?;
+        Ok(saved.and_then(|v| v.as_str().map(Into::into)))
+    }
+
+    /// The tasks whose conversation a worker of `id` may go on in: its own, and
+    /// for a fix those of the task that wrote the code and its earlier fixes.
+    pub(super) async fn line_of(&self, snap: &FlowRunSnapshot, id: &Id) -> Result<Vec<Id>> {
+        let mut line = vec![id.clone()];
+        let Some(builder) = self.builder_of(id).await? else {
+            return Ok(line);
+        };
+        let fixes: std::collections::BTreeSet<&Id> = (snap.findings.iter())
+            .filter_map(|f| f.assigned_task_id.as_ref())
+            .filter(|fix| *fix != id)
+            .collect();
+        for fix in fixes {
+            if self.builder_of(fix).await?.as_ref() == Some(&builder) {
+                line.push(fix.clone());
+            }
+        }
+        line.push(builder);
+        Ok(line)
+    }
+
     /// The conversation `expected` readers of this commit start as a copy of:
     /// one agent reads the files most of them need, once. Too few readers use
     /// one that is there and do not have one made. `None` when a copy is
@@ -332,7 +366,7 @@ mod tests {
     fn before(role: AgentRole, history: &[ThreadFlowAgent]) -> Option<Id> {
         let who = FlowRoleAssignment::default();
         let cwd = Some(Path::new("/w"));
-        earlier(role, &"t".into(), &who, cwd, history, CacheLifetime::Long)
+        earlier(role, &["t".into()], &who, cwd, history, CacheLifetime::Long)
     }
 
     #[test]

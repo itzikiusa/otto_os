@@ -250,7 +250,13 @@ impl Stage<'_> {
         let assignment = self.assigned(job);
         if let (Some(_), Some(task)) = (job.handoff, job.task) {
             let cache = CacheLifetime::of_turn(job.write);
-            let earlier = reuse::earlier(job.role, task, &assignment, job.cwd, &snap.agents, cache);
+            // The fix of a finding goes on where the code was written.
+            let line = match job.write {
+                true => self.line_of(snap, task).await?,
+                false => vec![task.clone()],
+            };
+            let earlier =
+                reuse::earlier(job.role, &line, &assignment, job.cwd, &snap.agents, cache);
             return Ok(earlier.into());
         }
         let alone = job.write || job.cwd.is_some() || job.otto_tools || job.collects();
@@ -772,6 +778,28 @@ impl Stage<'_> {
             .collect()
     }
 
+    /// The kind of work `job` is: Build also has reviewers, and those who fix
+    /// what they found.
+    fn method(&self, job: &Call<'_>, snap: &FlowRunSnapshot) -> StepKind {
+        if self.spec.kind != StepKind::Implement {
+            return self.spec.kind;
+        }
+        let fixes = || {
+            (snap.findings.iter())
+                .any(|f| job.task.is_some() && f.assigned_task_id.as_ref() == job.task)
+        };
+        match job.role {
+            AgentRole::TaskReviewer => StepKind::TaskReview,
+            AgentRole::LensReviewer => StepKind::FullReview,
+            AgentRole::Skeptic if job.key.starts_with(super::early::JUDGES) => {
+                StepKind::VerifyFindings
+            }
+            AgentRole::Skeptic => StepKind::VerifyGate,
+            AgentRole::Fixer if fixes() => StepKind::FixLoop,
+            _ => StepKind::Implement,
+        }
+    }
+
     /// What every agent of the role gets comes first and is the same bytes for
     /// all of them; the step, the task and what is known by now follow.
     fn prompt(&self, job: &Call<'_>, snap: &FlowRunSnapshot, facts: &str) -> Prompt {
@@ -800,8 +828,13 @@ impl Stage<'_> {
         let scope = if task_scoped {
             String::new()
         } else if job.delta_only {
+            // A lens judges the change against what was asked for.
+            let request = match job.role {
+                AgentRole::LensReviewer => format!("Request: {}\n", self.run.prompt),
+                _ => String::new(),
+            };
             format!(
-                "Instructions: {}\nReview only the supplied changes or claims and their direct callers.\n",
+                "{request}Instructions: {}\nReview only the supplied changes or claims and their direct callers.\n",
                 self.run.instructions
             )
         } else {
@@ -866,7 +899,7 @@ impl Stage<'_> {
             } else {
                 crate::playbooks::playbook(
                     crate::presets::category(&self.run.preset_id),
-                    self.spec.kind,
+                    self.method(job, snap),
                     &self.spec.key,
                 )
             },
@@ -1116,6 +1149,9 @@ impl Stage<'_> {
     /// Collectors beside the other steps take free places too, but always one:
     /// a build that fills the limit would keep the facts until nobody needs
     /// them. `capacity`: the most threads that can be open for the run.
+    /// Build's workers and the reviewers beside them share it too. A turn that
+    /// answers another one's question or permission never waits for a place:
+    /// that one holds its own meanwhile.
     fn has_room(
         &self,
         snap: &FlowRunSnapshot,
@@ -1138,6 +1174,24 @@ impl Stage<'_> {
             if working >= capacity {
                 return false;
             }
+        }
+        if self.spec.kind == StepKind::Implement {
+            let works = |role| {
+                matches!(
+                    role,
+                    AgentRole::Implementer
+                        | AgentRole::Fixer
+                        | AgentRole::TaskReviewer
+                        | AgentRole::LensReviewer
+                        | AgentRole::Skeptic
+                )
+            };
+            let waits = works(role)
+                && (role != AgentRole::Skeptic || job.key.starts_with(super::early::JUDGES));
+            let working = (snap.agents.iter())
+                .filter(|a| a.finished_at.is_none() && works(a.role))
+                .count();
+            return !waits || working < limit;
         }
         if self.spec.kind != StepKind::Scan
             || !matches!(role, AgentRole::Scanner | AgentRole::Skeptic)

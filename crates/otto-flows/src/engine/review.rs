@@ -8,11 +8,11 @@ use otto_core::{Error, Id, Result};
 use serde_json::{Value, json};
 
 use super::{
-    GateCheck, QuestionDraft, Stage, TaskDraft, Verification, agents::Call, at,
+    GateCheck, QuestionDraft, Receipt, Stage, TaskDraft, Verification, agents::Call, at,
     sanitize_llm_finding, split_stamp, stamp_tag,
 };
 use crate::service::{checkpoint, record_finding};
-use crate::token_opt::{clip, delta_review, diff_stat, owned_path};
+use crate::token_opt::{clip, delta_review, diff_stat, is_owned, owned_path};
 use crate::types::*;
 
 type ReviewedBatch = (Vec<ThreadFlowFinding>, HashMap<Id, Verification>);
@@ -265,8 +265,11 @@ impl Stage<'_> {
         // nothing new to read, only the open findings to verify again.
         let mut unchanged = false;
         // Delta re-reviews need Git trees; outside a checkout every round is a full review.
-        let delta_only =
-            self.run.config.delta_only_rereviews && round > 1 && !self.repo.repos.is_empty();
+        let earlier = match self.run.config.delta_only_rereviews && !self.repo.repos.is_empty() {
+            true => self.last_reviewed(round).await?,
+            false => BTreeMap::new(),
+        };
+        let delta_only = !earlier.is_empty();
         if let Some(current) = self.stamp().await? {
             let folder = Path::new(&self.run.cwd);
             if need_gate
@@ -282,38 +285,58 @@ impl Stage<'_> {
                 ));
             }
             if delta_only {
-                let prior = self
-                    .service
-                    .store
-                    .checkpoint(&self.run.id, &format!("review:{}:tree", round - 1))
-                    .await?;
-                let prior = prior
-                    .as_ref()
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| {
-                        Error::Conflict(
-                            "the preceding review has no source checkpoint for delta review".into(),
-                        )
-                    })?;
-                unchanged = prior == current;
-                let (prior, now) = (split_stamp(prior), split_stamp(&current));
+                let snap = self.service.store.snapshot(&self.run.id).await?;
+                // Build had each repository read on its own: what lies between
+                // them is still to be read, once.
+                let during_build = !self.read_early(round - 1).await?.is_empty();
+                let crosses = during_build && earlier.len() > 1;
+                let now = split_stamp(&current);
                 let mut scopes = Vec::new();
                 for (rel, repo) in &self.repo.repos {
                     let Some(now) = now.get(rel) else {
                         continue;
                     };
-                    // One that joined since is new from its first commit on.
-                    let prior = prior.get(rel).unwrap_or(&repo.baseline);
-                    let (part, part_saved) =
-                        delta_review(&at(folder, rel), prior, now, &repo.baseline).await?;
-                    saved += part_saved;
+                    let known = earlier.get(rel);
+                    // One that nobody read yet is new from its first commit on.
+                    let prior = known.unwrap_or(&repo.baseline);
+                    let changed = prior != now;
+                    if (!changed && (!crosses || known.is_none()))
+                        || (known.is_none() && during_build && self.only_mockups(rel, &snap))
+                    {
+                        continue;
+                    }
+                    let mut part = String::new();
+                    if changed {
+                        let (delta, part_saved) =
+                            delta_review(&at(folder, rel), prior, now, &repo.baseline).await?;
+                        saved += part_saved;
+                        part = delta;
+                    }
+                    if known.is_none() {
+                        use std::fmt::Write as _;
+                        let _ = write!(
+                            part,
+                            "\nNobody reviewed this repository yet: read all of `git diff {prior} {now}` there."
+                        );
+                    } else if crosses {
+                        let stat = diff_stat(&at(folder, rel), &repo.baseline, now).await?;
+                        if stat.trim().is_empty() {
+                            continue;
+                        }
+                        part.push_str("\nAll files this run changed (git diff --stat):\n");
+                        part.push_str(&stat);
+                    }
                     scopes.push(if rel.is_empty() {
                         part
                     } else {
                         format!("In {rel} (paths below are inside it):\n{part}")
                     });
                 }
+                unchanged = scopes.is_empty();
                 scope = scopes.join("\n\n");
+                if crosses {
+                    scope.insert_str(0, "Each repository was reviewed on its own while the run was built. Look only at what changed since, and at what crosses them: whether what one sends, calls, stores or expects is what the other one provides (paths, names, types, empty values, what happens when only one of them is live).\n\n");
+                }
             } else {
                 let now = split_stamp(&current);
                 for (rel, repo) in &self.repo.repos {
@@ -385,32 +408,13 @@ impl Stage<'_> {
         } else {
             self.run.config.review_lenses.clone()
         };
-        let readers = if delta_only { 0 } else { lenses.len() };
         let lens_count = lenses.len() as u64;
-        let mut receipts = stream::iter(lenses.into_iter().map(|lens| {
-            let scope = &scope;
-            async move {
-                let prompt = format!(
-                    "Review only the {lens} lens. {scope}\nReturn findings: [{{severity, title, file_path, line_start, symbol, claim, evidence, lens}}].                      Severity is blocker, major, minor or note. Include concrete evidence or return an empty array.                      Also return score (0 to 10, one decimal: your judgement of the change through this lens, 10 = nothing to fix) and score_note (one line).",
-                );
-                let key = format!("lens-{round}-{lens}");
-                self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only).one_of(readers)).await
-                    .map(|receipt| (lens, receipt))
-            }
-        })).buffer_unordered(self.linked_parallel_agents().await).collect::<Vec<_>>().await
-            .into_iter().collect::<Result<Vec<_>>>()?;
-        // Refill on any completion, then preserve the configured order for
-        // duplicate winners, scoring and the review handoff.
-        receipts.sort_by_key(|(lens, _)| {
-            self.run
-                .config
-                .review_lenses
-                .iter()
-                .position(|name| name == lens)
-        });
-        if receipts.iter().any(|(_, r)| r.is_none()) {
+        let Some(receipts) = self
+            .ask_lenses(round, "", &scope, lenses, delta_only)
+            .await?
+        else {
             return Ok(false);
-        }
+        };
         if let Some(expected) = &review_tree
             && self.stamp().await?.as_ref() != Some(expected)
         {
@@ -420,27 +424,7 @@ impl Stage<'_> {
             .store
             .change(&self.run.id, |snap, out| {
                 if self.live(snap) {
-                    for (lens, receipt) in receipts {
-                        if let Some(r) = receipt {
-                            snap.run
-                                .review_scores
-                                .retain(|s| s.round != round || s.lens != lens);
-                            snap.run.review_scores.push(ReviewScore {
-                                round,
-                                lens: lens.clone(),
-                                score: review_score(r.report.score.as_ref()),
-                                note: clip(r.report.score_note.trim(), 300).into(),
-                            });
-                            for mut finding in r.report.findings {
-                                finding.lens.clone_from(&lens);
-                                finding.round = Some(round);
-                                finding.reviewer_session_id = r.session.clone();
-                                if let Some(clean) = sanitize_llm_finding(finding) {
-                                    record_finding(snap, clean)?;
-                                }
-                            }
-                        }
-                    }
+                    record_lenses(snap, round, receipts, false)?;
                     if let Some(tree) = review_tree {
                         checkpoint(out, &tree_key, tree);
                     }
@@ -455,6 +439,78 @@ impl Stage<'_> {
             })
             .await?;
         Ok(true)
+    }
+
+    /// Have `lenses` read `scope`, as many at once as the limits let. `suffix`
+    /// tells the jobs of one repository from another's. `None` = the run stopped.
+    pub(super) async fn ask_lenses(
+        &self,
+        round: u32,
+        suffix: &str,
+        scope: &str,
+        lenses: Vec<String>,
+        delta_only: bool,
+    ) -> Result<Option<Vec<(String, Receipt)>>> {
+        let readers = if delta_only { 0 } else { lenses.len() };
+        let mut receipts = stream::iter(lenses.into_iter().map(|lens| async move {
+            let prompt = format!(
+                "Review only the {lens} lens. {}\n{scope}\nReturn findings: [{{severity, title, file_path, line_start, symbol, claim, evidence, lens}}]. \
+                 Severity is blocker, major, minor or note. Include concrete evidence or return an empty array. \
+                 Also return score (0 to 10, one decimal: your judgement of the change through this lens, 10 = nothing to fix) and score_note (one line).",
+                crate::playbooks::YARDSTICK
+            );
+            let key = format!("lens-{round}-{lens}{suffix}");
+            self.call(
+                Call::new(AgentRole::LensReviewer, &key, &prompt)
+                    .lens(&lens)
+                    .delta(delta_only)
+                    .one_of(readers),
+            )
+            .await
+            .map(|receipt| (lens, receipt))
+        }))
+        .buffer_unordered(self.linked_parallel_agents().await)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+        // Refill on any completion, then preserve the configured order for
+        // duplicate winners, scoring and the review handoff.
+        receipts.sort_by_key(|(lens, _)| {
+            self.run
+                .config
+                .review_lenses
+                .iter()
+                .position(|name| name == lens)
+        });
+        Ok((receipts.into_iter())
+            .map(|(lens, receipt)| Some((lens, receipt?)))
+            .collect())
+    }
+
+    /// The tree each repository was last reviewed on before round `before`.
+    pub(super) async fn last_reviewed(&self, before: u32) -> Result<BTreeMap<String, String>> {
+        let mut trees = BTreeMap::new();
+        for round in 1..before {
+            let key = format!("review:{round}:tree");
+            if let Some(Value::String(stamp)) =
+                self.service.store.checkpoint(&self.run.id, &key).await?
+            {
+                trees.extend(split_stamp(&stamp));
+            }
+        }
+        Ok(trees)
+    }
+
+    /// Round `round` is the run's first, not counting those of Build.
+    async fn first_review(&self, round: u32) -> Result<bool> {
+        let mut own = round;
+        for earlier in 1..=round {
+            if !self.read_early(earlier).await?.is_empty() {
+                own -= 1;
+            }
+        }
+        Ok(own <= 1)
     }
 
     /// Independently review what is open. What a verdict reopened is judged
@@ -478,7 +534,7 @@ impl Stage<'_> {
         let snap = self.service.store.snapshot(&self.run.id).await?;
         let integrated = !baseline
             && !snap.run.config.read_only
-            && round == 1
+            && self.first_review(round).await?
             && snap.tasks.iter().any(|t| t.status == TaskStatus::Done);
         let candidates: Vec<_> = snap
             .findings
@@ -561,6 +617,29 @@ impl Stage<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Independently review the unverified `claims` and record the verdicts;
+    /// whether one reopened a finding, `None` = the run stopped.
+    pub(super) async fn judge_claims(
+        &self,
+        round: u32,
+        key: &str,
+        claims: Vec<ThreadFlowFinding>,
+    ) -> Result<Option<bool>> {
+        let mut batches = Vec::new();
+        for (chunk, findings) in claims.chunks(12).enumerate() {
+            let (job, findings) = (format!("{key}-{chunk}"), findings.to_vec());
+            batches.push(async move { self.review_batch(round, &job, findings, false).await });
+        }
+        let mut results = Vec::new();
+        for batch in futures_util::future::join_all(batches).await {
+            let Some(batch) = batch? else {
+                return Ok(None);
+            };
+            results.push(batch);
+        }
+        self.publish_verifications(results, false).await
     }
 
     /// One independent review of `findings`, asked again once when its answer
@@ -733,13 +812,16 @@ impl Stage<'_> {
         let start = if let Some(value) = self.kept("fix-start-round").await? {
             serde_json::from_value(value)?
         } else {
-            let round = self
-                .service
-                .store
-                .run(&self.run.id)
-                .await?
-                .current_iteration
-                .max(1);
+            let snap = self.service.store.snapshot(&self.run.id).await?;
+            let latest = snap.run.current_iteration;
+            // What Build had read is no review of the whole: that comes now,
+            // unless the person or the plan skipped it.
+            let round = match !self.read_early(latest).await?.is_empty()
+                && !self.skipped_before(&snap.steps, StepKind::FullReview)
+            {
+                true => latest + 1,
+                false => latest.max(1),
+            };
             self.mark("fix-start-round", json!(round)).await?;
             round
         };
@@ -1091,71 +1173,21 @@ impl Stage<'_> {
                 if !self.live(snap) {
                     return Ok(Vec::new());
                 }
-                // Findings are batched by folder; a path outside the flow is skipped.
-                let mut by_folder: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                // One task for each repository; a path outside the flow is skipped.
+                let mut by_owner: BTreeMap<String, Vec<usize>> = BTreeMap::new();
                 for (index, f) in snap.findings.iter().enumerate() {
-                    // A note is the person's to act on, never fixed by itself.
-                    let fixable = (f.status == FindingStatus::Verified
-                        && f.severity != Severity::Note)
-                        || (unverified
-                            && f.status == FindingStatus::Unverified
-                            && matches!(f.severity, Severity::Blocker | Severity::Major));
-                    let path = f.file_path.trim();
-                    if !fixable
-                        || f.round > round
-                        || known.contains(&f.id)
-                        || !(path.is_empty() || owned_path(path))
-                    {
+                    if f.round > round || !fixable(f, unverified, &known) {
                         continue;
                     }
-                    let folder = Path::new(path).parent().and_then(Path::to_str);
-                    by_folder
-                        .entry(folder.unwrap_or_default().into())
-                        .or_default()
-                        .push(index);
-                }
-                let mut tasks = Vec::new();
-                for (folder, indexes) in by_folder {
+                    let folder = folder_of(f);
                     let owner = self
                         .fix_owners([std::slice::from_ref(&folder)])
                         .swap_remove(0);
-                    let mut description = indexes
-                        .iter()
-                        .map(|&index| {
-                            let f = &snap.findings[index];
-                            format!(
-                                "{}: {}\nEvidence: {}{}",
-                                f.title,
-                                f.claim,
-                                f.evidence,
-                                skeptic_line(f.verifier_note.as_deref())
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    if self.repo.multi() {
-                        use std::fmt::Write as _;
-                        let _ = write!(
-                            description,
-                            "\n\nThis task owns {owner} only. A part of these findings in another repository is that repository's own finding and fix task: leave it, name it in your summary, and do not ask to widen this task."
-                        );
-                    }
-                    let task = self.task(
-                        snap.tasks.len() + 1,
-                        TaskDraft {
-                            title: fix_title("Fix review findings", &folder),
-                            description,
-                            owned_files: vec![owner],
-                        },
-                    );
-                    for index in indexes {
-                        let f = &mut snap.findings[index];
-                        f.status = FindingStatus::Assigned;
-                        f.assigned_task_id = Some(task.id.clone());
-                        f.updated_at = Utc::now();
-                    }
-                    tasks.push(task.id.clone());
-                    snap.tasks.push(task);
+                    by_owner.entry(owner).or_default().push(index);
+                }
+                let mut tasks = Vec::new();
+                for (owner, indexes) in by_owner {
+                    tasks.push(self.fix_task(snap, out, &owner, &indexes));
                 }
                 checkpoint(out, &self.key(&key), &tasks);
                 Ok(tasks)
@@ -1163,21 +1195,120 @@ impl Stage<'_> {
             .await
     }
 
-    /// Build fix tasks one at a time, each from the tree the previous one
-    /// integrated (a fix owns the whole flow folder); `review` reviews each
-    /// before the next starts.
-    pub(super) async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>, review: bool) -> Result<bool> {
-        for task in tasks {
-            if !otto_core::heap(|| self.run_task(&task.id, true, review)).await?
-                || (review && !otto_core::heap(|| self.review_task(&task.id)).await?)
-            {
-                return Ok(false);
-            }
+    /// Plan the one task that fixes the findings at `indexes`, all in the
+    /// repository `owner`. It goes on where that code was written.
+    pub(super) fn fix_task(
+        &self,
+        snap: &mut FlowRunSnapshot,
+        out: &mut Vec<(&'static str, Value)>,
+        owner: &str,
+        indexes: &[usize],
+    ) -> Id {
+        let mut description = indexes
+            .iter()
+            .map(|&index| {
+                let f = &snap.findings[index];
+                let place = match (f.file_path.trim(), f.line_start) {
+                    ("", _) => String::new(),
+                    (path, Some(line)) => format!("\nWhere: {path}:{line}"),
+                    (path, None) => format!("\nWhere: {path}"),
+                };
+                format!(
+                    "{}: {}{place}\nEvidence: {}{}",
+                    f.title,
+                    f.claim,
+                    f.evidence,
+                    skeptic_line(f.verifier_note.as_deref())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if self.repo.multi() {
+            use std::fmt::Write as _;
+            let _ = write!(
+                description,
+                "\n\nThis task owns {owner} only. A part of these findings in another repository is that repository's own finding and fix task: leave it, name it in your summary, and do not ask to widen this task."
+            );
         }
-        Ok(true)
+        let mut areas: Vec<String> = indexes
+            .iter()
+            .map(|&index| folder_of(&snap.findings[index]))
+            .collect();
+        areas.dedup();
+        let area = match areas.as_slice() {
+            [one] => one.as_str(),
+            _ => owner,
+        };
+        let task = self.task(
+            snap.tasks.len() + 1,
+            TaskDraft {
+                title: fix_title("Fix review findings", area),
+                description,
+                owned_files: vec![owner.to_string()],
+            },
+        );
+        if let Some(builder) = self.wrote(snap, owner, indexes) {
+            checkpoint(out, &super::reuse::built_by(&task.id), builder);
+        }
+        for &index in indexes {
+            let f = &mut snap.findings[index];
+            f.status = FindingStatus::Assigned;
+            f.assigned_task_id = Some(task.id.clone());
+            f.updated_at = Utc::now();
+        }
+        let id = task.id.clone();
+        snap.tasks.push(task);
+        id
     }
 
-    async fn record_fixed(&self, round: u32) -> Result<bool> {
+    /// The task that built most of what the findings at `indexes` are about,
+    /// else the last one built in the repository `owner`.
+    fn wrote(&self, snap: &FlowRunSnapshot, owner: &str, indexes: &[usize]) -> Option<Id> {
+        let inside = |t: &ThreadFlowTask| {
+            (self.repo.holding(&t.owned_files))
+                .is_some_and(|(rel, _)| rel.is_empty() || rel == owner)
+        };
+        (snap.tasks.iter())
+            .filter(|t| t.status == TaskStatus::Done && t.bet.is_none())
+            .filter(|t| !super::early::fixes_review(snap, t, owner))
+            .filter(|t| inside(t) && !super::early::mockup(t))
+            .max_by_key(|t| {
+                let whole = t.owned_files.iter().any(|f| f == "." || f == owner);
+                let about = (indexes.iter())
+                    .filter(|&&i| is_owned(snap.findings[i].file_path.trim(), &t.owned_files))
+                    .count();
+                (if whole { 0 } else { about }, !whole)
+            })
+            .map(|t| t.id.clone())
+    }
+
+    /// Build fix tasks: those of one repository one at a time, each from the
+    /// tree the previous one integrated (a fix owns all of it), and different
+    /// repositories side by side; `review` reviews each before the next starts.
+    pub(super) async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>, review: bool) -> Result<bool> {
+        let mut by_repo: BTreeMap<Option<String>, Vec<Id>> = BTreeMap::new();
+        for task in tasks {
+            let rel = self.repo.holding(&task.owned_files);
+            (by_repo
+                .entry(rel.map(|(rel, _)| rel.to_string()))
+                .or_default())
+            .push(task.id);
+        }
+        let width = (self.linked_parallel_agents().await).min(self.run.config.max_worktrees.max(1));
+        let jobs = by_repo.into_values().map(|ids| async move {
+            for id in ids {
+                if !otto_core::heap(|| self.run_task(&id, true, review)).await?
+                    || (review && !otto_core::heap(|| self.review_task(&id)).await?)
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        });
+        super::scheduling::run(jobs, width).await
+    }
+
+    pub(super) async fn record_fixed(&self, round: u32) -> Result<bool> {
         self.service
             .store
             .change(&self.run.id, |snap, _| {
@@ -1207,6 +1338,62 @@ impl Stage<'_> {
             })
             .await
     }
+}
+
+/// Whether a fix round takes `f` up: confirmed, or (`unverified`) a grave
+/// claim nobody will judge. A note is the person's to act on, never fixed by
+/// itself, and a path outside the flow is nobody's.
+pub(super) fn fixable(f: &ThreadFlowFinding, unverified: bool, known: &[Id]) -> bool {
+    let path = f.file_path.trim();
+    ((f.status == FindingStatus::Verified && f.severity != Severity::Note)
+        || (unverified
+            && f.status == FindingStatus::Unverified
+            && matches!(f.severity, Severity::Blocker | Severity::Major)))
+        && !known.contains(&f.id)
+        && (path.is_empty() || owned_path(path))
+}
+
+/// The folder of the file a finding is about; empty when it names none.
+fn folder_of(f: &ThreadFlowFinding) -> String {
+    let folder = Path::new(f.file_path.trim()).parent();
+    folder.and_then(Path::to_str).unwrap_or_default().into()
+}
+
+/// Record what the lenses of `round` reported; the ids of their findings.
+/// `part`: they read one repository, and the round's score of a lens is the
+/// lowest of its parts.
+pub(super) fn record_lenses(
+    snap: &mut FlowRunSnapshot,
+    round: u32,
+    receipts: Vec<(String, Receipt)>,
+    part: bool,
+) -> Result<Vec<Id>> {
+    let mut found = Vec::new();
+    for (lens, r) in receipts {
+        let score = ReviewScore {
+            round,
+            lens: lens.clone(),
+            score: review_score(r.report.score.as_ref()),
+            note: clip(r.report.score_note.trim(), 300).into(),
+        };
+        let scores = &mut snap.run.review_scores;
+        let same = |s: &ReviewScore| s.round == round && s.lens == lens;
+        let lower = (scores.iter().find(|s| same(s)).and_then(|s| s.score))
+            .is_some_and(|known| score.score.is_none_or(|new| known <= new));
+        if !(part && lower) {
+            scores.retain(|s| !same(s));
+            scores.push(score);
+        }
+        for mut finding in r.report.findings {
+            finding.lens.clone_from(&lens);
+            finding.round = Some(round);
+            finding.reviewer_session_id = r.session.clone();
+            if let Some(clean) = sanitize_llm_finding(finding) {
+                found.push(record_finding(snap, clean)?.id);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// A reviewer's 0–10 score given as a number or text (`9.3`, `"9.3/10"`),

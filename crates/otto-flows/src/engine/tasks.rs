@@ -1058,6 +1058,11 @@ impl Stage<'_> {
                 .checkpoint(&self.run.id, "task-review")
                 .await?
                 == Some(json!(true));
+        // Fixes of a review that Build itself drives go on there.
+        let early = match self.reviews_early(&snap) {
+            true => self.early_fixes().await?,
+            false => Vec::new(),
+        };
         // Moonshot: the harness and other plain tasks first, then the bets.
         let (bets, tasks): (Vec<_>, Vec<_>) = snap
             .tasks
@@ -1068,6 +1073,7 @@ impl Stage<'_> {
                     TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
                 ) || (reviewed && under_review(t))
             })
+            .filter(|t| !early.contains(&t.id))
             .partition(|t| t.bet.is_some() && self.measures_bets());
         // Planned together, tasks share no file and all may run at once; one a
         // plan change added after another in the same files waits for it.
@@ -1078,10 +1084,16 @@ impl Stage<'_> {
                 after.insert(task.id.clone(), serde_json::from_value(ids)?);
             }
         }
-        for wave in super::plan_change::waves(tasks, &after) {
-            if !self.task_batch(wave, false, reviewed).await? {
-                return Ok(None);
+        let build = async {
+            for wave in super::plan_change::waves(tasks, &after) {
+                if !self.task_batch(wave, false, reviewed).await? {
+                    return Ok(false);
+                }
             }
+            Ok(true)
+        };
+        if !otto_core::heap(|| self.beside_reviews(build)).await? {
+            return Ok(None);
         }
         if reviewed {
             self.all_settled().await?;
@@ -1168,7 +1180,8 @@ impl Stage<'_> {
     /// Work `tasks` off, as many at once as the limits let. `review`: they are
     /// built already. `reviewed`: each one is reviewed, and fixed, as soon as
     /// it is integrated, in the slot that built it: the others build on, and
-    /// share no file with it.
+    /// share no file with it. The only task of a repository the lenses read
+    /// right after it has no review of its own.
     pub(super) async fn task_batch(
         &self,
         tasks: Vec<ThreadFlowTask>,
@@ -1192,6 +1205,7 @@ impl Stage<'_> {
             if review || (reviewed && under_review(&task)) {
                 return otto_core::heap(|| self.review_task(&task.id)).await;
             }
+            let reviewed = reviewed && !self.read_as_a_whole(&task).await?;
             if !otto_core::heap(|| self.run_task(&task.id, false, reviewed)).await? {
                 return Ok(false);
             }
@@ -1299,10 +1313,17 @@ impl Stage<'_> {
             .task(id, cwd.as_deref())
             .write()
             .collect();
-        let before = task.fix_attempts.saturating_sub(1);
         let handoff = if fix {
-            self.handed_over(&format!("task-{id}-{before}"), rel)
-                .await?
+            // The first try at a review's findings takes up the work of the
+            // task that wrote the code, a later one its own.
+            let wrote = match task.fix_attempts {
+                0 => self.builder_of(id).await?,
+                _ => None,
+            };
+            let builder = (latest_of(&self.service.store.snapshot(&self.run.id).await?, wrote))
+                .unwrap_or_else(|| (id.clone(), task.fix_attempts.saturating_sub(1)));
+            let attempt = format!("task-{}-{}", builder.0, builder.1);
+            self.handed_over(&attempt, rel).await?
         } else {
             String::new()
         };
@@ -1635,8 +1656,10 @@ impl Stage<'_> {
         }
         let deleted = changed("--diff-filter=D").await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
+        // A fix that owns the whole repository claims no single file.
+        let whole = |t: &ThreadFlowTask| t.owned_files.iter().any(|f| f == "." || f == rel);
         let others: Vec<(usize, Vec<String>)> = (snap.tasks.iter())
-            .filter(|t| t.id != task.id && t.status != TaskStatus::Skipped)
+            .filter(|t| t.id != task.id && t.status != TaskStatus::Skipped && !whole(t))
             .map(|t| (t.seq, self.repo_paths(rel, &t.owned_files)))
             .collect();
         let owner = |f: &str| others.iter().find(|(_, paths)| is_owned(f, paths));
@@ -1787,8 +1810,9 @@ impl Stage<'_> {
         // A fix works where the task was built, so its worker can go on in the
         // conversation that wrote it. That folder was removed with the attempt.
         let mut path = trees.join(key);
-        if task.fix_attempts > 0 && !path.is_dir() {
-            path = trees.join(format!("task-{}-0", task.id));
+        let wrote = self.builder_of(&task.id).await?;
+        if (task.fix_attempts > 0 || wrote.is_some()) && !path.is_dir() {
+            path = trees.join(format!("task-{}-0", wrote.as_ref().unwrap_or(&task.id)));
         }
         let worker = at(&path, rel);
         let checkpoint_key = format!("{key}-base");
@@ -2230,6 +2254,12 @@ pub(crate) fn under_review(task: &ThreadFlowTask) -> bool {
             task.status,
             TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::NeedsFixes
         ))
+}
+
+/// Task `id` of the board with its last attempt.
+fn latest_of(snap: &FlowRunSnapshot, id: Option<Id>) -> Option<(Id, u32)> {
+    let id = id?;
+    (snap.tasks.iter().find(|t| t.id == id)).map(|t| (id, t.fix_attempts))
 }
 
 /// Where a task's worker works; all unset outside a repository.

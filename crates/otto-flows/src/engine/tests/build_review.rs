@@ -32,7 +32,7 @@ pub(super) struct Paced {
     /// A held turn went on because the gate opened, not for the time.
     pub(super) in_time: AtomicBool,
     now: AtomicUsize,
-    most: AtomicUsize,
+    pub(super) most: AtomicUsize,
 }
 
 impl Paced {

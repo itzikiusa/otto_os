@@ -70,8 +70,12 @@ async fn run_asking(checks: &[(&str, &str, &[usize])], asks: bool) -> Run {
                 let list: Vec<_> = (checks.iter())
                     .map(|(title, command, _)| {
                         let (cd, rest) = command.split_once(" && ").unwrap();
-                        json!({"title": title, "kind": "command", "priority": "high",
-                            "command": format!("{cd} && echo {title} >> '{log}' && {rest}")})
+                        // Only one plain command names the folder it is about.
+                        let command = match title.starts_with("plain") {
+                            true => command.clone(),
+                            false => format!("{cd} && echo {title} >> '{log}' && {rest}"),
+                        };
+                        json!({"title": title, "kind": "command", "priority": "high", "command": command})
                     })
                     .collect();
                 let on = |task: usize| -> Vec<usize> {
@@ -274,10 +278,10 @@ async fn a_request_about_one_repository_does_not_hold_the_checks_of_another() {
 #[tokio::test]
 async fn a_fix_in_one_repository_does_not_run_the_suite_of_another_again() {
     // What it prints tells its failure from the one on the starting tree.
-    let web = "cd web && grep -q fixed a.txt || { cat a.txt; exit 1; }";
-    let r = run(&[("suite", "cd api && true", &[]), ("web", web, &[])]).await;
+    let web = "cd web && awk '!/fixed/ {print; bad = 1} END {exit bad}' a.txt";
+    let r = run(&[("suite", "cd api && true", &[]), ("plain web", web, &[])]).await;
     let end = r.end().await;
-    for title in ["suite", "web"] {
+    for title in ["suite", "plain web"] {
         assert_eq!(check(&end, title).status, CheckStatus::Passed, "{title}");
     }
     let fixes = (end.tasks.iter()).filter(|t| t.title.starts_with("Fix the failing checks"));
