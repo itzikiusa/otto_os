@@ -612,6 +612,7 @@ pub(crate) mod tests {
     }
 
     /// 100 folders with 200 files each.
+    #[cfg(target_os = "macos")]
     pub(crate) async fn wide_commit(private: &Path) -> String {
         ensure_git_dir(private).await.unwrap();
         same_files(private, &[200, 100]).await

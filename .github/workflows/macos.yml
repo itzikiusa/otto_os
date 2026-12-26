@@ -44,6 +44,7 @@ on:
       - 'crates/otto-connections/**'
       - 'crates/otto-containers/**'
       - 'crates/otto-context/**'
+      - 'crates/otto-core/**'
       - 'crates/otto-dbviewer/**'
       - 'crates/otto-design/**'
       - 'crates/otto-design-assist/**'
@@ -66,17 +67,21 @@ on:
       - 'crates/otto-product/**'
       - 'crates/otto-pty/**'
       - 'crates/otto-rbac/**'
+      - 'crates/otto-remote-work/**'
       - 'crates/otto-review/**'
       - 'crates/otto-rooms/**'
       - 'crates/otto-sandbox/**'
       - 'crates/otto-security/**'
       - 'crates/otto-server/**'
       - 'crates/otto-sessions/**'
+      - 'crates/otto-signin/**'
+      - 'crates/otto-simulators/**'
       - 'crates/otto-skills/**'
       - 'crates/otto-ssh/**'
       - 'crates/otto-state/**'
       - 'crates/otto-storage/**'
       - 'crates/otto-telemetry-collector/**'
+      - 'crates/otto-transcript/**'
       - 'crates/otto-usage/**'
       - 'crates/otto-vault/**'
       - 'crates/otto-workflows/**'
@@ -107,6 +112,7 @@ on:
       - 'crates/otto-connections/**'
       - 'crates/otto-containers/**'
       - 'crates/otto-context/**'
+      - 'crates/otto-core/**'
       - 'crates/otto-dbviewer/**'
       - 'crates/otto-design/**'
       - 'crates/otto-design-assist/**'
@@ -129,17 +135,21 @@ on:
       - 'crates/otto-product/**'
       - 'crates/otto-pty/**'
       - 'crates/otto-rbac/**'
+      - 'crates/otto-remote-work/**'
       - 'crates/otto-review/**'
       - 'crates/otto-rooms/**'
       - 'crates/otto-sandbox/**'
       - 'crates/otto-security/**'
       - 'crates/otto-server/**'
       - 'crates/otto-sessions/**'
+      - 'crates/otto-signin/**'
+      - 'crates/otto-simulators/**'
       - 'crates/otto-skills/**'
       - 'crates/otto-ssh/**'
       - 'crates/otto-state/**'
       - 'crates/otto-storage/**'
       - 'crates/otto-telemetry-collector/**'
+      - 'crates/otto-transcript/**'
       - 'crates/otto-usage/**'
       - 'crates/otto-vault/**'
       - 'crates/otto-workflows/**'
@@ -314,7 +324,7 @@ jobs:
           if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
             echo "MAC_SCOPE=-p otto-keychain -p otto-pty -p otto-sandbox -p otto-sessions -p otto-ssh --lib --bins" >> "$GITHUB_ENV"
           else
-            echo "MAC_SCOPE=-p otto-agent-protocol -p otto-apiclient -p otto-automation -p otto-browser -p otto-containers -p otto-factory -p otto-flows -p otto-ide -p otto-keychain -p otto-media -p otto-pty -p otto-rooms -p otto-sandbox -p otto-security -p otto-server -p otto-sessions -p otto-ssh -p otto-state -p otto-telemetry-collector -p ottod --features otto-server/test-util --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency --test lightpanda --test lightpanda_login --test snips --test profile_lock" >> "$GITHUB_ENV"
+            echo "MAC_SCOPE=-p otto-agent-protocol -p otto-apiclient -p otto-automation -p otto-browser -p otto-containers -p otto-core -p otto-factory -p otto-flows -p otto-ide -p otto-keychain -p otto-media -p otto-pty -p otto-remote-work -p otto-rooms -p otto-sandbox -p otto-security -p otto-server -p otto-sessions -p otto-ssh -p otto-state -p otto-telemetry-collector -p ottod --features otto-server/test-util --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency --test lightpanda --test lightpanda_login --test snips --test profile_lock" >> "$GITHUB_ENV"
           fi
 
       - name: Cache Cargo registry & git checkouts

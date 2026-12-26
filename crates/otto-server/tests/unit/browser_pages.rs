@@ -2,6 +2,7 @@
 //! file rules. What needs none of them is tested in that crate.
 
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

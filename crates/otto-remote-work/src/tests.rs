@@ -343,6 +343,7 @@ async fn pairing_needs_the_person_there_and_keeps_the_token_in_the_keychain() {
     assert_eq!(a.rw.asking(&asking.id).unwrap().status, "denied");
     assert!(a.secrets.0.lock().unwrap().is_empty());
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let computer = pair(&a, &b, &b.address).await;
     let token = a.secrets.0.lock().unwrap().values().next().unwrap().clone();
     assert!(token.starts_with(ident::TOKEN_PREFIX));
