@@ -144,6 +144,50 @@ pub struct PhoneAccessStatus {
     pub error: Option<String>,
     /// Whether the caller may turn serving on/off (root, on the Mac).
     pub can_manage: bool,
+    /// Otto's address through the Cloudflare tunnel, while it is connected.
+    #[serde(default)]
+    pub tunnel_url: Option<String>,
+}
+
+/// What the tunnel does now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelState {
+    #[default]
+    Off,
+    /// Started, no connection to Cloudflare yet (or none left).
+    Connecting,
+    Connected,
+    /// It cannot run as it is set up; `detail` says why.
+    Failed,
+}
+
+/// Which way a phone reaches Otto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairVia {
+    Tailscale,
+    Tunnel,
+}
+
+/// `GET /phone/tunnel`. Never the token.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneTunnel {
+    /// `cloudflared` is on this Mac.
+    pub installed: bool,
+    pub cli_path: Option<String>,
+    pub hostname: Option<String>,
+    pub has_token: bool,
+    pub enabled: bool,
+    pub state: TunnelState,
+    pub detail: Option<String>,
+    /// Whether the hostname was seen to lead to this Otto; `None` = not asked.
+    pub reachable: Option<bool>,
+    pub reach_detail: Option<String>,
+    /// What the hostname's service must be in Cloudflare.
+    pub service: String,
+    /// Root, on this Mac.
+    pub can_manage: bool,
 }
 
 /// The in-app routes a pairing / continue-on-phone link may land on.

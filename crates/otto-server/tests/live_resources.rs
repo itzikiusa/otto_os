@@ -92,6 +92,8 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/users/{}/plugin-grants", OWN),
     ("/mcp/approvals", OWN),                      // mcp_approval_changed
     ("/workspaces/{}/self-improvement/run", OWN), // improvement_*
+    // start / cancel / code: the run sends `resource_changed` (signin) itself.
+    ("/signins", OWN),
     ("/browser", OWN), // browser_tab_updated / browser_live_session_updated
     ("/workspaces/{}/browser", OWN),
     ("/repos", OWN), // repo_status_changed (git operations on a repo)
@@ -147,6 +149,9 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/room-prompt", PUBLIC),
     ("/phone/pair", PUBLIC),
     ("/phone/pairings", ACTION), // a new phone is announced by its poll
+    ("/phone/tunnel", OWN),      // the tunnel announces what it does
+    ("/remote-work/worker", PUBLIC),
+    ("/remote-work", OWN), // pairing, cancel, clean: otto-remote-work announces them
     // Capture, upload, copy: no page lists snips.
     ("/snips", ACTION),
     ("/scratches", LIVE),

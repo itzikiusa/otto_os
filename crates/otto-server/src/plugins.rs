@@ -13,7 +13,6 @@
 //! disable/remove kills the process. See docs/plugins/AUTHORING.md.
 
 use std::collections::HashMap;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -766,8 +765,7 @@ impl PluginManager {
 /// stays best-effort until the protocol grows one. The watcher in
 /// [`PluginManager::adopt`] at least un-publishes a port whose sidecar died.
 fn free_port() -> Option<u16> {
-    let l = TcpListener::bind("127.0.0.1:0").ok()?;
-    l.local_addr().ok().map(|a| a.port())
+    otto_netguard::free_service_port().ok()
 }
 
 // ===========================================================================

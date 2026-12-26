@@ -17,7 +17,7 @@ function fixture(overrides: Record<string, unknown> = {}) {
   };
   const { browser } = loadSource(new URL('../src/lib/stores/browser.svelte.ts', import.meta.url), {
     '../loadError': { loadErrorText }, '../api/browser': api, '../nativeBrowser': { nativeBrowserAvailable: false },
-    './browserLive.svelte': { browserLive: {} }, '../lazyModule': { announceModule() {} },
+    './browserLive.svelte': { browserLive: {} }, '../lazyModule': { announceModule() {} }, '../id': { newId: () => 'id' }, './pagePrefs.svelte': { pagePrefs: { defaultView: (_page: string, fallback: string) => fallback } },
   });
   return { browser, pageReads, writes };
 }
@@ -41,6 +41,18 @@ for (const method of ['openTab', 'openLiveTab']) {
     });
   }
 }
+
+test('an address opened while the first list of tabs is read is the one selected', async () => {
+  const listed = deferred<unknown>(), created = deferred<unknown>();
+  const { browser } = fixture({ listTabs: () => listed.promise, createTab: () => created.promise });
+  const loading = browser.loadTabs('A');
+  const pending = browser.openLiveTab('https://created.test');
+  listed.resolve([]);
+  await loading;
+  created.resolve({ id: 'new', url: 'https://created.test', mode: 'reader' });
+  await pending;
+  assert.equal(browser.activeId, 'new');
+});
 
 test('reader navigation never persists a title obtained from another active tab', async () => {
   const a = deferred<unknown>();

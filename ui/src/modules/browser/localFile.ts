@@ -13,6 +13,11 @@ export function localPath(address: string): string {
   return path;
 }
 
+/** An HTML file: shown as a page of its own, not as text Otto renders. */
+export function isPagePath(input: FileInput): input is string {
+  return typeof input === 'string' && /\.(?:html?|xhtml)$/i.test(input.replace(/[?#].*$/, ''));
+}
+
 export function localName(address: string): string {
   const path = localPath(address);
   return path.split('/').pop() || path;

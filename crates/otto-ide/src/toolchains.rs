@@ -127,6 +127,12 @@ impl ToolchainManager {
         self.shell_env.vars_or_load().await.remove("PATH")
     }
 
+    /// The login shell's variables, for a command another computer sent
+    /// (otto-remote-work picks what it hands on).
+    pub async fn login_env(&self) -> BTreeMap<String, String> {
+        self.shell_env.vars_or_load().await
+    }
+
     pub(crate) fn local_sdks_generation(&self) -> u64 {
         self.local_sdks_gen.load(Ordering::Acquire)
     }

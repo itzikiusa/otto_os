@@ -120,6 +120,7 @@ fn is_policy_exempt_by_design(path: &str) -> bool {
     // directly by `policy_for` + `route_class`.
     path.starts_with("/ws/")
         || path == "/browser/proxy"
+        || path.starts_with("/browser/file/")
         || (path.starts_with("/plugins/")
             && !matches!(path, "/plugins/{slug}/restart" | "/plugins/{slug}/logs"))
 }
@@ -165,6 +166,7 @@ fn every_protected_route_has_a_policy_entry() {
         // matched as-is inside `policy_for`.
         let full_path = if path_template.starts_with("/ws/")
             || path_template == "/browser/proxy"
+            || path_template.starts_with("/browser/file/")
             || path_template == "/health"
             || path_template == "/meta"
         {
@@ -233,6 +235,7 @@ fn policy_decisions_match_the_golden_snapshot() {
         // Same mount rule as the coverage test above.
         let full = if template.starts_with("/ws/")
             || template == "/browser/proxy"
+            || template.starts_with("/browser/file/")
             || template == "/health"
             || template == "/meta"
         {

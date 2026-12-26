@@ -199,7 +199,7 @@ pub(crate) fn build_settings_client(
     proxy: Option<&str>,
     allow_local: bool,
 ) -> Result<Option<reqwest::Client>, String> {
-    build_settings_client_for(wid, req, Via::proxy(proxy), allow_local, false)
+    build_settings_client_for(wid, req, Via::proxy(proxy), allow_local, false, None)
 }
 
 /// [`build_settings_client`] for a request that may carry a credential
@@ -213,11 +213,13 @@ pub(crate) fn build_settings_client_for(
     via: Via<'_>,
     allow_local: bool,
     credentialed: bool,
+    pass: Option<Arc<Pass>>,
 ) -> Result<Option<reqwest::Client>, String> {
     let no_redirect = req.follow_redirects == Some(false);
     let no_verify = req.verify_ssl == Some(false);
     let proxy = via.proxy_url();
-    if via.cluster().is_some() {
+    // One send's cookies live as long as its client does.
+    if via.cluster().is_some() || pass.is_some() {
         return build_settings_client_uncached(
             &via.jar(wid),
             no_redirect,
@@ -225,6 +227,7 @@ pub(crate) fn build_settings_client_for(
             via,
             allow_local,
             credentialed,
+            pass,
         )
         .map(Some);
     }
@@ -254,6 +257,7 @@ pub(crate) fn build_settings_client_for(
         via,
         allow_local,
         credentialed,
+        None,
     )?;
     let mut cache = clients.lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(key, client.clone(), SETTINGS_CLIENTS_MAX);
@@ -270,6 +274,7 @@ pub(crate) fn build_settings_client_uncached(
     via: Via<'_>,
     allow_local: bool,
     credentialed: bool,
+    pass: Option<Arc<Pass>>,
 ) -> Result<reqwest::Client, String> {
     let proxy = via.proxy_url();
     let through = if via.cluster().is_some() {
@@ -289,9 +294,12 @@ pub(crate) fn build_settings_client_uncached(
         otto_netguard::Guard::AllowLocal => otto_netguard::allow_local_client_builder(),
         otto_netguard::Guard::Tunnelled => reqwest::Client::builder(),
     };
+    let base = match pass {
+        Some(pass) => base.cookie_provider(pass),
+        None => base.cookie_provider(cookie_jar(wid)),
+    };
     let mut builder = base
         .user_agent("Otto-ApiClient/1.0")
-        .cookie_provider(cookie_jar(wid))
         .tcp_keepalive(Duration::from_secs(30))
         .pool_max_idle_per_host(8);
     builder = if no_redirect {

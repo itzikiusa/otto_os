@@ -13,7 +13,8 @@ export type HomeBoxKind =
   | 'insights'
   | 'usage'
   | 'pr-queue'
-  | 'automations';
+  | 'automations'
+  | 'status-pages';
 
 export interface HomeBoxKindDef {
   kind: HomeBoxKind;
@@ -101,6 +102,16 @@ export const HOME_KINDS: HomeBoxKindDef[] = [
     w: 6,
     h: 4,
     route: 'workflows',
+  },
+  {
+    kind: 'status-pages',
+    label: 'Status pages',
+    blurb: 'A page or HTML file you or an agent pinned, always up to date.',
+    icon: 'layout',
+    feature: 'browser',
+    w: 6,
+    h: 6,
+    route: 'browser',
   },
 ];
 

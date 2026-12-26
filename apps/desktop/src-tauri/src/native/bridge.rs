@@ -75,7 +75,8 @@ impl Order {
         if name == "browser_read_local_file" {
             return Turn::default();
         }
-        if name == "browser_eval" {
+        // An action can wait for a person (a Save sheet) or for the page.
+        if name == "browser_eval" || name == "browser_action" {
             return Turn {
                 previous: self.0.clone(),
                 release: None,
@@ -412,23 +413,63 @@ async fn dispatch(
             crate::browser::browser_eval(app, &caller, arg(&args, "id")?, arg(&args, "js")?)
                 .await?,
         ),
+        "browser_action" => {
+            crate::browser_page::browser_action(
+                app,
+                &caller,
+                arg(&args, "id")?,
+                arg(&args, "action")?,
+                arg(&args, "value")?,
+            )
+            .await
+        }
         "browser_clear_data" => {
             crate::browser::browser_clear_data(app, window)?;
             Ok(Value::Null)
         }
         name if name.starts_with("browser_") => caller.with_window(|window| {
             use crate::browser::*;
+            use crate::browser_page::{browser_attach, browser_download, browser_open_file, Mode};
             match name {
                 "browser_open" => browser_open(
                     app,
                     window,
                     arg(&args, "id")?,
                     arg(&args, "url")?,
+                    Mode {
+                        tabs: arg::<Option<bool>>(&args, "tabs")?.unwrap_or(false),
+                        private: arg::<Option<bool>>(&args, "private")?.unwrap_or(false),
+                    },
                     arg(&args, "x")?,
                     arg(&args, "y")?,
                     arg(&args, "width")?,
                     arg(&args, "height")?,
                 )?,
+                "browser_open_file" => {
+                    return browser_open_file(
+                        app,
+                        window,
+                        arg(&args, "id")?,
+                        arg(&args, "path")?,
+                        arg::<Option<bool>>(&args, "neighbours")?.unwrap_or(false),
+                        arg(&args, "x")?,
+                        arg(&args, "y")?,
+                        arg(&args, "width")?,
+                        arg(&args, "height")?,
+                    )
+                }
+                "browser_attach" => browser_attach(
+                    app,
+                    window,
+                    arg(&args, "id")?,
+                    arg(&args, "x")?,
+                    arg(&args, "y")?,
+                    arg(&args, "width")?,
+                    arg(&args, "height")?,
+                )?,
+                "browser_download" => {
+                    browser_download(arg(&args, "download")?, arg(&args, "action")?)?
+                }
                 "browser_bounds" => browser_bounds(
                     app,
                     window,
@@ -704,6 +745,8 @@ mod tests {
         let first = order.reserve("browser_open").begin().await;
         let read = order.reserve("browser_eval");
         let close = order.reserve("browser_close");
+        // A Save sheet left open must not hold up closing the tab.
+        assert!(order.reserve("browser_action").release.is_none());
         assert!(read.previous.is_some());
         assert!(close.previous.is_some());
         assert!(order.reserve("daemon_status").previous.is_none());

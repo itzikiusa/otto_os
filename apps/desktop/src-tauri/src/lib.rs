@@ -8,6 +8,7 @@ mod bar;
 mod bin_prune;
 mod browser;
 mod browser_file;
+mod browser_page;
 mod clipboard;
 mod downloads;
 mod fs_atomic;

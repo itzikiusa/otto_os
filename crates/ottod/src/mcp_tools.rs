@@ -3198,6 +3198,7 @@ mod tests {
         for t in [
             "browser_navigate",
             "browser_page",
+            "browser_publish_status_page",
             "browser_query",
             "browser_summarize",
             "browser_marks",
@@ -3255,6 +3256,37 @@ mod tests {
         assert!(resp["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
+            .contains("workspace"));
+    }
+
+    #[tokio::test]
+    async fn browser_publish_status_page_needs_one_target_and_a_workspace() {
+        let call = |ctx: Ctx, arguments: Value| async move {
+            let resp = handle(
+                &ctx,
+                json!({ "jsonrpc": "2.0", "id": 27, "method": "tools/call",
+                        "params": { "name": "browser_publish_status_page", "arguments": arguments } }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], json!(true));
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let both = json!({ "title": "T", "path": "/tmp/a.html", "url": "https://a.io" });
+        assert!(call(test_ctx(), both).await.contains("either"));
+        assert!(call(test_ctx(), json!({ "title": "T" }))
+            .await
+            .contains("either"));
+        assert!(call(test_ctx(), json!({ "path": "/tmp/a.html" }))
+            .await
+            .contains("title"));
+        let mut ctx = test_ctx();
+        ctx.workspace_id = None;
+        assert!(call(ctx, json!({ "title": "T", "path": "/tmp/a.html" }))
+            .await
             .contains("workspace"));
     }
 
@@ -4732,7 +4764,7 @@ mod tests {
     /// together with `presets` on otto_api_upsert_request; a login that signs a
     /// token is spelled out, script examples are asked for with `how`; hidden
     /// from narrow sessions).
-    const TOOLS_LIST_BYTE_BUDGET: usize = 128_759; // +otto_gha_list_runs/get_run/run_outline/action (1,849 B), +otto_thread_answer, +otto_jenkins_*, +otto_update_pr, +9 thread_flow tools (~5.4 KB), +otto_security_run_cases (~0.3 KB), +otto_ci_environments (~0.3 KB), +otto_argocd_list_apps/get_app/action (~1.45 KB), +otto_jenkins_get_job/build_outline/wait_build/build/build_action (~1.8 KB)
+    const TOOLS_LIST_BYTE_BUDGET: usize = 131_303; // +otto_remote_computers/run/run_output/run_cancel (1,562 B), +otto_gha_list_runs/get_run/run_outline/action (1,849 B), +otto_thread_answer, +otto_jenkins_*, +otto_update_pr, +9 thread_flow tools (~5.4 KB), +otto_security_run_cases (~0.3 KB), +otto_ci_environments (~0.3 KB), +otto_argocd_list_apps/get_app/action (~1.45 KB), +otto_jenkins_get_job/build_outline/wait_build/build/build_action (~1.8 KB)
     /// A review-type session (R2 per-source scoping): 52_595 after slim-app cleanup.
     /// 56_895 with otto_request_secret (a thread's private secret card).
     const NARROW_TOOLS_LIST_BYTE_BUDGET: usize = 63_800; // +otto_thread_*, +otto_personal_agent_*, +otto_request_secret, +9 thread_flow tools (~5.6 KB), +otto_security_run_cases (~0.3 KB)

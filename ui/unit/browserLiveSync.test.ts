@@ -10,7 +10,7 @@ const tab = (id: string, url = `https://${id}.test`) => ({ id, url, title: id, m
 function fixture(rows: { tabs: unknown[]; marks: unknown[]; fail?: boolean }) {
   const { browser } = loadSource(new URL('../src/lib/stores/browser.svelte.ts', import.meta.url), {
     '../loadError': { loadErrorText }, '../nativeBrowser': { nativeBrowserAvailable: false },
-    './browserLive.svelte': { browserLive: {} }, '../lazyModule': { announceModule() {} },
+    './browserLive.svelte': { browserLive: {} }, '../lazyModule': { announceModule() {} }, '../id': { newId: () => 'id' }, './pagePrefs.svelte': { pagePrefs: { defaultView: (_page: string, fallback: string) => fallback } },
     '../api/browser': {
       listTabs: async () => { assert.equal(browser.loadingTabs, false); if (rows.fail) throw new Error('offline'); return rows.tabs; },
       listAnnotations: async () => { if (rows.fail) throw new Error('offline'); return rows.marks; },
@@ -62,7 +62,7 @@ test('engine settings changed elsewhere show with no loading state; a failure ke
   const { browserLive } = loadSource(new URL('../src/lib/stores/browserLive.svelte.ts', import.meta.url), {
     '../api/browserLive': { liveStatus: async () => { assert.equal(browserLive.loading, false); if (!next) throw new Error('offline'); return next; } },
     '../live': { appLive: { connected: () => true } }, '../api/client': { ApiError: class extends Error {} },
-    '../loadError': { loadErrorText: String }, '../nativeBrowser': { nativeBrowserAvailable: false }, '../lazyModule': { announceModule() {} },
+    '../loadError': { loadErrorText: String }, '../nativeBrowser': { nativeBrowserAvailable: false }, '../lazyModule': { announceModule() {} }, '../id': { newId: () => 'id' }, './pagePrefs.svelte': { pagePrefs: { defaultView: (_page: string, fallback: string) => fallback } },
   });
   await browserLive.sync();
   assert.equal(browserLive.status, null, 'nothing shown yet: the page loads it itself');

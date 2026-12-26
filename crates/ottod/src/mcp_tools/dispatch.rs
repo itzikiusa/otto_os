@@ -867,11 +867,17 @@ pub(super) async fn run_tool(
         | "workbench_write" => run_canvas_tool(ctx, name, args).await,
         // Browser tools — all call the governed browser routes with the
         // session's own token (netguard + RBAC enforced there, same as the
-        // Browser module UI). `browser_navigate` is the only write: it opens
-        // a reader-mode tab (a genuine new `browser_tabs` row), so it's an
-        // explicit arm rather than a `FEATURE_READ_TOOLS` GET/POST mapping.
-        "browser_navigate" | "browser_page" | "browser_query" | "browser_summarize"
-        | "browser_marks" | "browser_login" => run_browser_tool(ctx, name, args).await,
+        // Browser module UI). `browser_navigate` (a reader-mode tab, a genuine
+        // new `browser_tabs` row) and `browser_publish_status_page` (a page on
+        // Home) write, so these are explicit arms rather than
+        // `FEATURE_READ_TOOLS` GET/POST mappings.
+        "browser_navigate"
+        | "browser_page"
+        | "browser_publish_status_page"
+        | "browser_query"
+        | "browser_summarize"
+        | "browser_marks"
+        | "browser_login" => run_browser_tool(ctx, name, args).await,
         // Native twins whose call IS the outward route (`ROUTED_TWINS`).
         name if is_twin_call(name) => twin_call(ctx, name, args).await,
         // ---- AWS / Kubernetes console (docs/design/aws-k8s-consoles.md §6).
@@ -1691,6 +1697,38 @@ async fn run_browser_tool(
                 "title": fenced("title"),
                 "engine": raw.get("engine").cloned().unwrap_or(Value::Null),
                 "degraded": raw.get("degraded").cloned().unwrap_or(Value::Null),
+            })))
+        }
+        // The daemon names the publisher from this session's credential; the
+        // answer carries no page content, only what was pinned.
+        "browser_publish_status_page" => {
+            let Some(ws) = ctx.workspace_id.as_deref() else {
+                return Err(
+                    "no workspace context (OTTO_WORKSPACE_ID unset); cannot publish a page".into(),
+                );
+            };
+            let given = |key: &str| {
+                Ok::<_, String>(arg_optional_string(args, key)?.filter(|v| !v.trim().is_empty()))
+            };
+            let title = arg_str(args, "title")?;
+            let mut body = json!({ "title": title });
+            match (given("path")?, given("url")?) {
+                (Some(path), None) => body["path"] = json!(path),
+                (None, Some(url)) => body["url"] = json!(url),
+                _ => return Err("give either `path` (an HTML file) or `url`".into()),
+            }
+            let page = ctx
+                .post_json(
+                    &format!("/workspaces/{}/browser/status-pages", seg(ws)),
+                    &body,
+                )
+                .await?;
+            Ok(finalize(json!({
+                "ok": true,
+                "id": page.get("id").cloned().unwrap_or(Value::Null),
+                "title": page.get("title").cloned().unwrap_or(Value::Null),
+                "target": page.get("target").cloned().unwrap_or(Value::Null),
+                "note": "shown in the Status box on Home; write the file again to update it",
             })))
         }
         "browser_query" => {

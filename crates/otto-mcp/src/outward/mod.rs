@@ -26,6 +26,7 @@ pub mod goals;
 pub mod jenkins;
 pub mod jsonrpc;
 pub mod refs;
+pub mod remote_work;
 pub mod settings;
 pub mod simulators;
 pub mod ui_commands;

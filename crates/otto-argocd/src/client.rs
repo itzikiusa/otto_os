@@ -15,7 +15,9 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use otto_core::signin::{self, Gate, GateError};
 use otto_netguard::Guard;
+use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -43,6 +45,10 @@ pub enum ArgoError {
     Conflict(String),
     /// A redirect to another origin.
     Redirected(String),
+    /// The access gate in front of the server wants its sign-in again.
+    SignedOut(String),
+    /// An access gate answered, and the connection has no sign-in chosen.
+    Gated(String),
     /// The body exceeded the cap.
     TooLarge(String),
     /// Any other answer, or a body that was not what we expected.
@@ -60,6 +66,8 @@ impl ArgoError {
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "upstream",
             Self::Redirected(_) => "redirected",
+            Self::SignedOut(_) => "signed_out",
+            Self::Gated(_) => "gated",
             Self::TooLarge(_) => "too_large",
             Self::Upstream(_) => "upstream",
         }
@@ -74,6 +82,8 @@ impl ArgoError {
             | Self::NotFound(m)
             | Self::Conflict(m)
             | Self::Redirected(m)
+            | Self::SignedOut(m)
+            | Self::Gated(m)
             | Self::TooLarge(m)
             | Self::Upstream(m) => m,
         }
@@ -120,6 +130,8 @@ pub struct ArgoClient {
     http: reqwest::Client,
     base: Url,
     token: String,
+    /// The sign-in that passes the access gate in front of the server.
+    gate: Option<Gate>,
 }
 
 /// Normalise a server URL: http(s), a host, no credentials / query /
@@ -224,6 +236,30 @@ fn build_http_client_uncached(guard: Guard) -> AResult<reqwest::Client> {
     .map_err(|e| ArgoError::Unreachable(format!("Couldn't build the HTTP client ({e}).")))
 }
 
+/// A `Cookie` header no log prints.
+fn cookie_header(cookie: &str) -> Option<HeaderValue> {
+    let mut v = HeaderValue::from_str(cookie).ok()?;
+    v.set_sensitive(true);
+    Some(v)
+}
+
+fn who_answered(
+    asked: &Url,
+    resp: &reqwest::Response,
+    used: Option<&signin::SigninCookies>,
+) -> signin::Answer {
+    signin::who_answered(
+        resp.status().as_u16(),
+        asked,
+        resp.url(),
+        |name| {
+            let v = resp.headers().get(name)?;
+            v.to_str().ok().map(str::to_string)
+        },
+        used,
+    )
+}
+
 impl ArgoClient {
     /// A client for `target` on `http` (a client [`Self::http`] handed
     /// out for the same guard) or a new one. URL normalised and pre-checked.
@@ -237,7 +273,14 @@ impl ArgoClient {
             },
             base,
             token: target.token.clone(),
+            gate: None,
         })
+    }
+
+    /// The sign-in this connection uses, if any.
+    pub fn with_gate(mut self, gate: Option<Gate>) -> Self {
+        self.gate = gate;
+        self
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -261,11 +304,28 @@ impl ArgoClient {
     /// becomes an [`ArgoError`]; so does a redirect that was not followed.
     pub async fn send(&self, method: Method, url: Url, body: Option<&Value>) -> AResult<Vec<u8>> {
         let what = url.path().to_string();
-        let mut req = self.http.request(method, url).bearer_auth(&self.token);
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-        let mut resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+        let send = |cookie: Option<String>| {
+            let mut req = self
+                .http
+                .request(method.clone(), url.clone())
+                .bearer_auth(&self.token);
+            if let Some(cookie) = cookie.and_then(|c| cookie_header(&c)) {
+                req = req.header(reqwest::header::COOKIE, cookie);
+            }
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            req.send()
+        };
+        let who = |r: &_, used: Option<&_>| who_answered(&url, r, used);
+        let mut resp = signin::through(self.gate.as_ref(), &url, who, send)
+            .await
+            .map_err(|e| match e {
+                GateError::Send(e) => self.transport_error(&e),
+                GateError::NoSignin => ArgoError::Gated(signin::GATE_WITHOUT_SIGNIN.into()),
+                GateError::SignedOut(m) => ArgoError::SignedOut(m),
+                GateError::Refused(m) => ArgoError::Refused(m),
+            })?;
         let status = resp.status();
         if status.is_redirection() {
             return Err(ArgoError::Redirected(format!(
@@ -437,6 +497,110 @@ mod tests {
         );
         let bare = c.url(&["api", "version"], &[("appNamespace", String::new())]);
         assert_eq!(bare.as_str(), "https://cd.example.com/argo/api/version");
+    }
+
+    /// Hands out pass 1; a renewal gives pass 2. Or Argo CD's own session.
+    struct Passes {
+        own_session: bool,
+    }
+
+    fn pass(generation: u64) -> signin::SigninCookies {
+        signin::SigninCookies::new(
+            format!("CF_Authorization=pass{generation}"),
+            generation,
+            "s1".into(),
+            "CD".into(),
+        )
+    }
+
+    impl signin::SigninSource for Passes {
+        fn cookies<'a>(
+            &'a self,
+            _: signin::SigninConsumer,
+            _: &'a str,
+            _: &'a Url,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Option<signin::SigninCookies>>>
+        {
+            Box::pin(async {
+                Ok(Some(match self.own_session {
+                    true => signin::SigninCookies::new(
+                        "argocd.token=x".into(),
+                        1,
+                        "s1".into(),
+                        "CD".into(),
+                    ),
+                    false => pass(1),
+                }))
+            })
+        }
+        fn renew<'a>(
+            &'a self,
+            _: signin::SigninConsumer,
+            _: &'a str,
+            _: &'a Url,
+            _: u64,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<signin::SigninCookies>> {
+            Box::pin(async { Ok(pass(2)) })
+        }
+        fn used<'a>(
+            &'a self,
+            _: signin::SigninConsumer,
+            _: &'a str,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Option<signin::SigninUsed>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// The gate in front of a stand-in server: only pass 2 gets through.
+    #[tokio::test]
+    async fn a_server_behind_an_access_gate_uses_its_sign_in() {
+        use axum::http::{header, HeaderMap};
+        use axum::response::IntoResponse;
+
+        let gate = "https://team.cloudflareaccess.com/cdn-cgi/access/login/cd.example.com";
+        let app = axum::Router::new().fallback(move |headers: HeaderMap| async move {
+            match headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+                Some("CF_Authorization=pass2") => axum::Json(serde_json::json!({
+                    // The API token still travels beside the cookie.
+                    "token": headers[header::AUTHORIZATION].to_str().unwrap(),
+                }))
+                .into_response(),
+                _ => (StatusCode::FOUND, [(header::LOCATION, gate)]).into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let c = ArgoClient::new(&target(&url, true), None).unwrap();
+        let e = c.get(&["api", "version"], &[]).await.unwrap_err();
+        assert_eq!(e.kind(), "gated", "{e:?}");
+
+        let source = std::sync::Arc::new(Passes { own_session: false });
+        let gate = Gate::new(source, signin::SigninConsumer::Argocd, "c1");
+        let v = c
+            .with_gate(Some(gate))
+            .get(&["api", "version"], &[])
+            .await
+            .unwrap();
+        assert_eq!(v["token"], "Bearer t");
+    }
+
+    /// Without a gate in front, Argo CD itself says that the session ended.
+    #[tokio::test]
+    async fn an_ended_session_of_argo_cd_itself_reads_signed_out() {
+        let app = axum::Router::new().fallback(|| async { StatusCode::UNAUTHORIZED });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let c = ArgoClient::new(&target(&url, true), None).unwrap();
+        let e = c.get(&["api", "version"], &[]).await.unwrap_err();
+        assert_eq!(e.kind(), "auth", "without a sign-in it is the token: {e:?}");
+        let source = std::sync::Arc::new(Passes { own_session: true });
+        let gate = Gate::new(source, signin::SigninConsumer::Argocd, "c1");
+        let c = c.with_gate(Some(gate));
+        let e = c.get(&["api", "version"], &[]).await.unwrap_err();
+        assert_eq!(e.kind(), "signed_out", "{e:?}");
     }
 
     #[test]

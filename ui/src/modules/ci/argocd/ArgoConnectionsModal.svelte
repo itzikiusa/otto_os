@@ -12,12 +12,14 @@
   import EnvBadge from '../../../lib/components/EnvBadge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import SigninPicker from '../../../lib/components/signin/SigninPicker.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { radioKey } from '../../../lib/radioKey';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { toastError } from '../../../lib/toastError';
   import { argocdApi } from '../../../lib/api/argocd';
   import type { ArgoCdConnection, ArgoCdProof, ArgoCdTestResp, Environment } from '../../../lib/api/types';
 
@@ -42,6 +44,8 @@
   let token = $state('');
   let env = $state<Environment>('dev');
   let allowPrivate = $state(false);
+  let picker = $state<ReturnType<typeof SigninPicker> | null>(null);
+  let signinProblem = $state('');
   let busy = $state(false);
   let error = $state('');
 
@@ -79,7 +83,7 @@
   const needsToken = $derived(
     editing !== null && editing !== 'new' && token.trim() === '' && originOf(url) !== null && originOf(url) !== originOf(editing.url),
   );
-  const canSave = $derived(!busy && name.trim() !== '' && url.trim() !== '' && (editing !== 'new' || token.trim() !== '') && !needsToken);
+  const canSave = $derived(!busy && name.trim() !== '' && url.trim() !== '' && (editing !== 'new' || token.trim() !== '') && !needsToken && !signinProblem);
 
   async function test(c: ArgoCdConnection): Promise<void> {
     const rev = (testRev.get(c.id) ?? 0) + 1;
@@ -105,6 +109,8 @@
         editing === 'new'
           ? await argocdApi.createConnection({ ...body, token: token.trim() })
           : await argocdApi.updateConnection((editing as ArgoCdConnection).id, body);
+      // The connection is stored either way; a sign-in that isn't says so on its own.
+      await picker?.save(saved.id).catch((e: unknown) => toastError('Couldn’t set the sign-in', e));
       toasts.success(editing === 'new' ? 'Connection added' : 'Connection saved', saved.name);
       editing = null;
       token = '';
@@ -169,7 +175,9 @@
               <div class="meta mono" dir="ltr">{c.url}{c.has_token ? '' : ' · no token'}</div>
               {#if t && t !== 'running' && !t.ok}
                 <div data-testid="argocd-test-result">
-                  <LoadState variant="compact" what="the connection test" errorTitle="Connection test failed" error={t.message} empty onretry={() => void test(c)} />
+                  <LoadState variant="compact" what="the connection test" errorTitle="Connection test failed" error={t.message} empty onretry={() => void test(c)}>
+                    {#snippet errorActions()}{#if t.problem === 'gated' && canAdmin}<button type="button" class="btn small" onclick={() => openForm(c)}>Choose a sign-in…</button>{/if}{/snippet}
+                  </LoadState>
                 </div>
               {:else if t && t !== 'running'}
                 <div class="result" data-testid="argocd-test-result" use:announceShown={{ text: t.message }}>
@@ -216,6 +224,9 @@
           <span class="hint">A local account with the apiKey capability (not an SSO login). Kept in the macOS Keychain; Otto never shows it again.</span>
         {/if}
       </div>
+      {#key editing}
+        <SigninPicker bind:this={picker} bind:problem={signinProblem} kind="argocd" consumerId={editing === 'new' ? null : editing.id} {url} disabled={busy} />
+      {/key}
       <div class="field">
         <span class="field-label" id="ac-env-label">Environment</span>
         <div class="env-row" role="radiogroup" aria-labelledby="ac-env-label">
@@ -243,7 +254,7 @@
     {:else}
       <button type="button" class="btn ghost" disabled={busy} onclick={() => (editing = null)}>Back</button>
       <span class="spacer"></span>
-      <button type="button" class="btn primary" disabled={!canSave} title={busy || canSave ? undefined : needsToken ? 'Paste the API token again first' : 'Fill in the name, URL and API token'} onclick={() => void save()} data-testid="argocd-save">
+      <button type="button" class="btn primary" disabled={!canSave} title={busy || canSave ? undefined : needsToken ? 'Paste the API token again first' : signinProblem || 'Fill in the name, URL and API token'} onclick={() => void save()} data-testid="argocd-save">
         {busy ? 'Saving…' : 'Save & test'}
       </button>
     {/if}

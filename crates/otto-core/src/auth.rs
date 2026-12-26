@@ -26,6 +26,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone)]
 pub struct AuthUser(pub User);
 
+/// Raw bearer token of the current request, inserted by the middleware so
+/// logout can revoke it.
+#[derive(Debug, Clone)]
+pub struct BearerToken(pub String);
+
 /// The capability a scoped (guest / share-link) token is pinned to: exactly one
 /// session, accessible at a capped [`WorkspaceRole`] (`Viewer` = read-only,
 /// `Editor` = may also send input). A scoped token can touch *only* this one
@@ -203,6 +208,29 @@ impl AuthContext {
             && !self.mcp_only
             && !self.is_scoped()
             && AGENT_ORIGIN.try_with(|_| ()).is_err()
+    }
+
+    /// [`Self::is_human`] or a 403: an agent session's, MCP or share credential
+    /// never acts as the person.
+    pub fn require_human(&self) -> Result<()> {
+        if self.is_human() {
+            Ok(())
+        } else {
+            Err(Error::Forbidden(
+                "a person signed in to Otto must do this — an agent session's, MCP or share \
+                 credential cannot"
+                    .into(),
+            ))
+        }
+    }
+
+    /// The agent session an Otto-minted credential is bound to: an author
+    /// session's API token (`managed_session_id`) or a session's internal MCP
+    /// credential (`mcp_session_id`). `None` for a person's own login/PAT token.
+    pub fn agent_session(&self) -> Option<&Id> {
+        self.managed_session_id
+            .as_ref()
+            .or(self.mcp_session_id.as_ref())
     }
 
     /// [`Self::is_human`] at the Mac itself: a paired phone's device token is

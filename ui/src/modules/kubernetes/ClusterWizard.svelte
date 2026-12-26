@@ -15,12 +15,14 @@
   import { radioKey } from '../../lib/radioKey';
   import PathField from '../../lib/components/PathField.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import SigninPicker from '../../lib/components/signin/SigninPicker.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { router } from '../../lib/router.svelte';
   import { k8s } from '../../lib/stores/k8s.svelte';
   import { k8sApi } from '../../lib/api/k8s';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { toastError } from '../../lib/toastError';
   import { confirmer } from '../../lib/confirm.svelte';
   import { plural } from '../../lib/plural';
   import { keyAt } from '../../lib/eachKeys';
@@ -44,6 +46,10 @@
   let mode = $state<Mode>('contexts');
   let busy = $state(false);
   let error = $state('');
+  let picker = $state<ReturnType<typeof SigninPicker> | null>(null);
+  /** The cluster is stored either way; a sign-in that isn't says so on its own. */
+  const saveSignin = (id: string): Promise<void> =>
+    picker?.save(id).catch((e: unknown) => void toastError('Couldn’t set the sign-in', e)) ?? Promise.resolve();
 
   // step 1 — contexts
   let contexts: K8sDiscoveredContext[] = $state.raw([]);
@@ -233,6 +239,7 @@
           else body.kubeconfig_path = replacement;
         }
         const c = await k8s.updateCluster(existing.id, body);
+        await saveSignin(c.id);
         toasts.success(replacing ? 'Kubeconfig replaced' : 'Cluster updated', c.name);
         onclose();
         if (replacing) void testAndToast(c);
@@ -285,6 +292,7 @@
           );
         }
       }
+      if (created.length === 1) await saveSignin(created[0].id);
       onclose();
       // Best-effort tests after the sheet closes; each toasts its outcome.
       for (const c of created) void testAndToast(c);
@@ -432,6 +440,9 @@
         <textarea dir="ltr" id="k8s-known-ns" class="input mono grow" style:--min-rows={3} bind:value={knownNsText} placeholder="koala-staging, koala-jobs" autocapitalize="off" autocorrect="off" spellcheck={false} data-testid="k8s-known-ns"></textarea>
         <span class="hint">Separate them with commas or new lines. The namespace picker offers these even when the cluster doesn’t let you list namespaces.</span>
       </div>
+      {#if existing || singleName}
+        <SigninPicker bind:this={picker} kind="k8s" consumerId={existing?.id ?? null} disabled={busy || !auth.isRoot} />
+      {/if}
       <div class="field">
         <span class="lbl">Environment</span>
         <div class="env-row" role="radiogroup" aria-label="Environment">

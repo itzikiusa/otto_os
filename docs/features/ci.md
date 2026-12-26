@@ -22,6 +22,11 @@ Jenkins and Argo CD. CI Edit permission lets you edit your own GitHub Actions
 connections. Viewers can switch connections. If a GitHub account was removed,
 select an available account before saving. Cancel leaves the saved entry alone.
 
+A Jenkins or Argo CD server behind Cloudflare Access needs a **Sign-in** in its
+form. Otto then signs in by itself, you confirm the second factor, and a session
+that ended reads "Signed out" with a **Sign in** button. See
+[Sign-ins](./sign-ins.md).
+
 ## Jenkins
 
 Otto opens **where you left it** (job, build, stage, tab, filter, folded groups, scrolls — see "Kept

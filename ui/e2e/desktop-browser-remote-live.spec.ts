@@ -327,7 +327,7 @@ test('navigation: page nav updates the address bar; toolbar and address bar driv
     type: 'state',
     session: { ...live.session, url: 'https://example.invalid/confirm', title: 'Confirmed', can_go_back: true },
   });
-  await expect(page.getByRole('textbox', { name: 'Address' })).toHaveValue('https://example.invalid/confirm');
+  await expect(page.getByRole('combobox', { name: 'Address' })).toHaveValue('https://example.invalid/confirm');
   const urlbar = page.locator('.urlbar');
   await urlbar.getByRole('button', { name: 'Back', exact: true }).click();
   await expect.poll(() => live.sent.some((m) => m.type === 'nav' && m.action === 'back')).toBe(true);
@@ -335,8 +335,8 @@ test('navigation: page nav updates the address bar; toolbar and address bar driv
   await expect.poll(() => live.sent.some((m) => m.type === 'nav' && m.action === 'reload')).toBe(true);
   await expect(urlbar.getByRole('button', { name: 'Forward', exact: true })).toBeDisabled();
 
-  await page.getByRole('textbox', { name: 'Address' }).fill('example.invalid/next');
-  await page.getByRole('textbox', { name: 'Address' }).press('Enter');
+  await page.getByRole('combobox', { name: 'Address' }).fill('example.invalid/next');
+  await page.getByRole('combobox', { name: 'Address' }).press('Enter');
   await expect
     .poll(() => live.sent.find((m) => m.type === 'nav' && m.action === 'goto')?.url)
     .toBe('https://example.invalid/next');

@@ -190,6 +190,9 @@ pub struct ServerCtxInner {
     /// Lazily-started page-fetch engine (Lightpanda sidecar autodetect, else
     /// plain-fetch) — see `crate::routes::browser::BrowserEngineHandle`.
     pub browser: std::sync::Arc<crate::routes::browser::BrowserEngineHandle>,
+    /// Sign-ins to services behind an access gate (`/signins*`), and the
+    /// cookie source of the connections that use one.
+    pub signins: std::sync::Arc<otto_signin::Signins>,
     // -- Agent UI control --------------------------------------------------
     /// The Otto documents registered over `/ws/events` (hello / presence) and
     /// the in-flight `otto.ui_*` commands routed to them. In-memory by design:
@@ -202,6 +205,10 @@ pub struct ServerCtxInner {
     pub ide: Arc<otto_ide::IdeEngine>,
     /// Mobile Simulators & Emulators service (`/simulators/*`, `otto-simulators`).
     pub simulators: Arc<otto_simulators::SimulatorsService>,
+    /// Commands on another Mac, both sides (`/remote-work/*`, `otto-remote-work`).
+    pub remote_work: Arc<otto_remote_work::RemoteWork>,
+    /// The opt-in Cloudflare tunnel for paired phones (`/phone/tunnel*`).
+    pub phone_tunnel: Arc<otto_phone::tunnel::Tunnel>,
     /// Local Containers service (`/containers/*`, `otto-containers`).
     pub containers: Arc<otto_containers::ContainersService>,
     /// Parent of every user's Scratches folder (`<home>/<user id>`, see

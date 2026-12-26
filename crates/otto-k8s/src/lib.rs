@@ -36,6 +36,7 @@ pub mod cli;
 pub mod clusters;
 pub mod eks_token;
 pub mod forward;
+pub mod gate;
 pub mod http;
 pub mod install;
 pub mod list_cache;
@@ -62,6 +63,10 @@ pub trait K8sCtx: Send + Sync + 'static {
     /// `<data_dir>/kube`.
     fn data_dir(&self) -> &std::path::Path;
     fn spawner(&self) -> &Arc<dyn Spawner>;
+    /// Where a cluster behind an access gate gets its sign-in.
+    fn signins(&self) -> Option<Arc<dyn otto_core::signin::SigninSource>> {
+        None
+    }
     /// Host dispatch keeps the AWS service out of the Kubernetes crate.
     fn refresh_eks<'a>(
         &'a self,
@@ -95,6 +100,9 @@ impl K8sCtx for Arc<dyn K8sCtx> {
     }
     fn spawner(&self) -> &Arc<dyn Spawner> {
         (**self).spawner()
+    }
+    fn signins(&self) -> Option<Arc<dyn otto_core::signin::SigninSource>> {
+        (**self).signins()
     }
     fn refresh_eks<'a>(
         &'a self,

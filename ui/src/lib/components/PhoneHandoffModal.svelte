@@ -3,7 +3,8 @@
   //
   // - Phone access off → how to turn it on (Settings → Phone access).
   // - `route` given and a phone is already paired → a QR of the deep link to
-  //   exactly this session / thread on the served (tailnet) URL, plus
+  //   exactly this session / thread on the address that is on (the tailnet one
+  //   or the Cloudflare tunnel's; with both, the person chooses), plus
   //   "Pair a new phone" which pairs and then lands on the same route.
   // - Otherwise → pairing: a one-time code QR (2-minute expiry), then the
   //   phone's 6-digit comparison code with Approve / Deny. Only a person on
@@ -13,7 +14,7 @@
   import LoadState from './LoadState.svelte';
   import { phoneApi } from '../api/phone';
   import { ApiError } from '../api/client';
-  import type { PairingCreated, PairingView, PhoneAccessStatus } from '../api/types';
+  import type { PairingCreated, PairingView, PhoneAccessStatus, PhonePairVia } from '../api/types';
   import { continueUrl, secondsLeft, validNext } from '../phonePair';
   import { loadErrorText } from '../loadError';
   import { toasts } from '../toast.svelte';
@@ -40,6 +41,10 @@
   let loading = $state(true);
   let loadError = $state('');
   let deviceCount = $state(0);
+  let via = $state<PhonePairVia>('tailscale');
+  const on = $derived(!!status?.serving || !!status?.tunnel_url);
+  const both = $derived(!!status?.serving && !!status?.tunnel_url);
+  const base = $derived(via === 'tunnel' ? status?.tunnel_url : status?.serving?.url);
   /** 'continue' shows the deep-link QR; 'pair' runs the pairing flow. */
   let mode = $state<'continue' | 'pair'>('pair');
 
@@ -57,7 +62,8 @@
     loadError = '';
     try {
       status = await phoneApi.status();
-      if (status.serving) {
+      if (status.serving || status.tunnel_url) {
+        via = status.serving ? 'tailscale' : 'tunnel';
         if (next) {
           try {
             deviceCount = (await phoneApi.devices()).length;
@@ -89,7 +95,7 @@
     view = null;
     pairing = null;
     try {
-      pairing = await phoneApi.createPairing(next);
+      pairing = await phoneApi.createPairing(next, via);
     } catch (e) {
       createError =
         e instanceof ApiError && e.status === 409
@@ -98,6 +104,12 @@
     } finally {
       creating = false;
     }
+  }
+
+  function choose(way: PhonePairVia): void {
+    if (way === via) return;
+    via = way;
+    if (mode === 'pair') void createCode();
   }
 
   function startPairing(): void {
@@ -135,7 +147,7 @@
   });
 
   const qrUrl = $derived(
-    mode === 'continue' && status?.serving && next ? continueUrl(status.serving.url, next) : pairing?.url ?? null,
+    mode === 'continue' && base && next ? continueUrl(base, next) : pairing?.url ?? null,
   );
 
   // Render the QR (the `qrcode` chunk loads only when a QR is shown).
@@ -192,7 +204,7 @@
 
   // One announcement per state edge (the sheet's lines are inserted text).
   const spoken = $derived.by((): string => {
-    if (status && !status.serving) return 'Phone access is off.';
+    if (status && !on) return 'Phone access is off.';
     if (createError) return createError;
     if (mode === 'continue') return '';
     switch (phase) {
@@ -214,13 +226,19 @@
 <Modal title={next ? 'Continue on phone' : 'Pair a phone'} width={440} {onclose}>
   <div class="ph">
     <LoadState what="phone access" {loading} error={loadError} onretry={() => void load()} rows={3}>
-      {#if status && !status.serving}
+      {#if both && (mode === 'continue' || phase === 'waiting' || phase === 'none' || createError)}
+        <div class="segmented" role="group" aria-label="How the phone reaches this Mac">
+          <button aria-pressed={via === 'tailscale'} disabled={creating} onclick={() => choose('tailscale')}>Tailscale</button>
+          <button aria-pressed={via === 'tunnel'} disabled={creating} onclick={() => choose('tunnel')}>Cloudflare tunnel</button>
+        </div>
+      {/if}
+      {#if status && !on}
         <div class="ph-off">
           <Icon name="phone" size={24} />
           <p class="ph-lead">Phone access is off.</p>
           <p class="ph-dim">
             {#if !status.installed}
-              Install Tailscale on this Mac and your phone, sign in to the same tailnet, then turn Phone access on.
+              Install Tailscale on this Mac and your phone and sign in to the same tailnet, or set up a Cloudflare tunnel in Settings → Phone access.
             {:else if !status.logged_in}
               Sign in to Tailscale on this Mac (and your phone), then turn Phone access on.
             {:else if status.can_manage}
@@ -238,7 +256,7 @@
           <span class="ph-url-text mono" title={qrUrl}>{qrUrl}</span>
           <button class="btn small" onclick={() => void copy(qrUrl)} aria-label="Copy link" title="Copy link"><Icon name="copy" size={12} /></button>
         </div>
-        {#if status && !status.serving?.https}
+        {#if via === 'tailscale' && status && !status.serving?.https}
           <p class="ph-note"><Icon name="lock" size={12} /> Plain HTTP inside your tailnet — encrypted end-to-end by Tailscale.</p>
         {/if}
         <button class="btn ghost" onclick={startPairing}>Phone not paired? Pair &amp; open</button>
@@ -250,7 +268,7 @@
           <div class="ph-dim">Creating a pairing code…</div>
         {:else if phase === 'waiting'}
           <p class="ph-dim">
-            Scan with your phone’s camera{next ? ` — after you approve it opens ${what}` : ''}. The phone must be on your tailnet.
+            Scan with your phone’s camera{next ? ` — after you approve it opens ${what}` : ''}. {via === 'tunnel' ? 'It works from any network.' : 'The phone must be on your tailnet.'}
           </p>
           <canvas class="ph-qr" bind:this={qrCanvas} aria-label="Pairing QR code"></canvas>
           <p class="ph-dim">Code expires in {fmt(left)} · single use</p>

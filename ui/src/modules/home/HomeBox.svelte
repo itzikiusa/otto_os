@@ -16,6 +16,7 @@
     usage: () => import('./boxes/UsageBox.svelte'),
     'pr-queue': () => import('./boxes/PrQueueBox.svelte'),
     automations: () => import('./boxes/AutomationsBox.svelte'),
+    'status-pages': () => import('./boxes/StatusPagesBox.svelte'),
   };
   const bodies = new SvelteMap<string, BoxBody>();
   const inflight = new Map<string, Promise<void>>();

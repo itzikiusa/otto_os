@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use otto_core::domain::Environment;
 use otto_core::keyed_lock::KeyedLocks;
+use otto_core::signin::{Gate, SigninConsumer};
 use otto_core::{new_id, Error, Id, Result};
 use otto_state::convert::{dberr, fmt, ts};
 use otto_state::DbPool;
@@ -352,7 +353,7 @@ async fn client_for_inner(
                 },
                 Some(http),
             )?;
-            return Ok((client, true));
+            return Ok((client.with_gate(gate(ctx, c)), true));
         }
     }
 
@@ -398,7 +399,13 @@ async fn client_for_inner(
             .unwrap_or_else(|p| p.into_inner())
             .insert(c.id.clone(), (c.updated_at, client.http().clone()));
     }
-    Ok((client, from_cache))
+    Ok((client.with_gate(gate(ctx, c)), from_cache))
+}
+
+/// The sign-in `c` may use to pass the access gate in front of its server.
+fn gate(ctx: &dyn ArgoCdCtx, c: &ArgoCdConnection) -> Option<Gate> {
+    let source = ctx.signins()?;
+    Some(Gate::new(source, SigninConsumer::Argocd, &c.id))
 }
 
 /// What the connection test could prove.

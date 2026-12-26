@@ -87,7 +87,8 @@
   import { router } from '../lib/router.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
   import { git } from '../lib/stores/git.svelte';
-  import { browser } from '../lib/stores/browser.svelte';
+  import type { browser } from '../lib/stores/browser.svelte';
+  import { whenLoaded } from '../lib/lazyModule';
   import { ctxMenu } from '../lib/contextmenu.svelte';
   import { loadErrorText } from '../lib/loadError';
   import { onDestroy, tick, untrack } from 'svelte';
@@ -284,7 +285,10 @@
     return '';
   });
 
-  const browserTabCount = $derived(browser.tabs.length);
+  // The browser's store loads with the first browser, not with this panel.
+  let browserStore = $state.raw<typeof browser | null>(null);
+  $effect(() => whenLoaded<typeof browser>('browser', (store) => { browserStore = store; }));
+  const browserTabCount = $derived(browserStore?.tabs.length ?? 0);
 
   const panelTabs = $derived(openTabs.map((tab) => {
     const badge = tabBadge(tab.id);

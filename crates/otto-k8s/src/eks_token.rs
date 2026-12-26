@@ -95,7 +95,7 @@ static CACHE: LazyLock<Mutex<HashMap<String, Entry>>> = LazyLock::new(Default::d
 static MINT: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
-fn fingerprint(c: &K8sCluster) -> String {
+pub(crate) fn fingerprint(c: &K8sCluster) -> String {
     let mut fp = format!(
         "{}\u{1}{}\u{1}{}",
         c.kubeconfig_path.as_deref().unwrap_or(""),
@@ -260,17 +260,13 @@ pub fn forget(cluster_id: &str, data_dir: &Path) {
     }
 }
 
-async fn mint(
+/// The context's own cluster and user, certificates inlined. No plugin runs.
+pub(crate) async fn minified(
     program: &str,
     cluster: &K8sCluster,
     env: &[(String, String)],
-    data_dir: &Path,
-) -> Result<Entry, MintError> {
-    // Fingerprint BEFORE reading the kubeconfig: an edit racing the mint then
-    // invalidates the entry instead of being masked by it.
-    let fp = fingerprint(cluster);
-    // 1. The cluster's minified, flattened kubeconfig (inline CA data; the
-    //    exec plugin is NOT run by `config view`).
+    timeout: Duration,
+) -> Result<Value, String> {
     let mut args: Vec<String> = Vec::new();
     if let Some(p) = cluster
         .kubeconfig_path
@@ -296,11 +292,24 @@ async fn mint(
         .map(String::from),
     );
     args.push(cluster.context_name.clone());
-    let out = cli::run(program, &args, env, MINT_TIMEOUT, None)
+    let out = cli::run(program, &args, env, timeout, None)
         .await
         .map_err(|e| format!("config view: {e}"))?;
-    let mut cfg: Value =
-        serde_json::from_str(out.stdout.trim()).map_err(|_| "config view: not JSON".to_string())?;
+    serde_json::from_str(out.stdout.trim()).map_err(|_| "config view: not JSON".to_string())
+}
+
+async fn mint(
+    program: &str,
+    cluster: &K8sCluster,
+    env: &[(String, String)],
+    data_dir: &Path,
+) -> Result<Entry, MintError> {
+    // Fingerprint BEFORE reading the kubeconfig: an edit racing the mint then
+    // invalidates the entry instead of being masked by it.
+    let fp = fingerprint(cluster);
+    // 1. The cluster's minified, flattened kubeconfig (inline CA data; the
+    //    exec plugin is NOT run by `config view`).
+    let mut cfg = minified(program, cluster, env, MINT_TIMEOUT).await?;
 
     // 2. S11-303: the context's credential plugin must be allow-listed —
     //    checked on EVERY derivation (a kubeconfig edited on disk after it was
@@ -437,7 +446,7 @@ fn parse_exec_credential(stdout: &str) -> Result<(String, Option<SystemTime>), S
 }
 
 /// Write `body` to `path` as 0600 (dir 0700), atomically via a temp file.
-fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;

@@ -941,6 +941,7 @@ describe('3. Missing-device cases', () => {
           loading: true,
           loadError: '',
           deviceCount: 0,
+          via: 'tailscale',
           mode: 'pair',
           pairing: null,
           view: null,
@@ -1014,6 +1015,17 @@ describe('3. Missing-device cases', () => {
     await off.ctx.load();
     assert.equal(offCalls, 0);
     assert.equal(off.ctx.loadError, '');
+
+    // 4b. No Tailscale, but the Cloudflare tunnel is on -> the code opens the tunnel's address.
+    const ways: unknown[] = [];
+    const tunnel = modalFixture({
+      status: async () => ({ installed: false, logged_in: false, serving: null, tunnel_url: 'https://otto.example.com' }),
+      devices: async () => [],
+      createPairing: async (_next: unknown, via: unknown) => { ways.push(via); return { id: 'p3', code: CODE, url: 'https://otto.example.com/#/pair/' + CODE, expires_at: '' }; },
+    });
+    await tunnel.ctx.load();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ways, ['tunnel']);
 
     // 5. Status offline/unreachable -> sets loadError, stops loading.
     const offline = modalFixture({

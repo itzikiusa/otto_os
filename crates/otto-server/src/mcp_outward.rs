@@ -427,6 +427,7 @@ pub(crate) async fn governed_invoke(
         dangerous,
         token_write_grant,
         auto_rule: personal_rule,
+        repository: None,
     };
     let (audit_id, decision) =
         match governance::run(governance::OTTO_TOOLS, &mut stages, dry_run).await? {
@@ -434,6 +435,7 @@ pub(crate) async fn governed_invoke(
             governance::Verdict::Execute { row, decision } => (row, decision),
         };
     let auto_approved_by = stages.auto_rule.as_ref().map(aa::envelope_ref);
+    let approved_repository = stages.repository.take();
     // Armed until a finalize below runs: a call dropped mid-flight (the
     // client cancelled or timed out on `/mcp/http`, the bridge gave up) used
     // to leave its row `allowed`, `ok=0`, with no error, forever.
@@ -448,7 +450,10 @@ pub(crate) async fn governed_invoke(
     // omit `session_id` and post as the human, or read a room it is not a
     // member of. The route then refuses a session that is not a room-member
     // personal agent.
-    let bound = bound_arguments(auth, &short, arguments);
+    let mut bound = bound_arguments(auth, &short, arguments);
+    if let Some(root) = approved_repository {
+        bound.get_or_insert_with(|| arguments.clone())["repository"] = json!(root);
+    }
     let arguments = bound.as_ref().unwrap_or(arguments);
     // Agent UI control: routed to the session owner's Otto window by the
     // bridge (session-bound, grant-gated, target-picked), not a self-call —
@@ -678,11 +683,27 @@ struct OttoStages<'a> {
     token_write_grant: bool,
     /// The auto-approve rule that cleared the gate, if one did.
     auto_rule: Option<otto_state::McpAutoApproveRule>,
+    /// `remote_run`: the repository on the card a person approved.
+    repository: Option<String>,
 }
 
 impl OttoStages<'_> {
     async fn stop_denied(&mut self, reason: &str) -> Approval<Value> {
         Approval::Stop(deny_audit(self.ctx, &mut self.audit, reason).await)
+    }
+
+    /// A person said yes to this card. A remote run is held to the repository it
+    /// named: read from the card, so that no other card can change it.
+    async fn granted(&mut self, card: &Id) -> ApiResult<Approval<Value>> {
+        if self.short == "remote_run" {
+            let card = self.ctx.mcp.approvals().get(card).await.map_err(ApiError)?;
+            let detail = card.detail.unwrap_or_default();
+            match otto_mcp::outward::remote_work::approved_repository(&detail) {
+                Some(root) => self.repository = Some(root.to_string()),
+                None => return Ok(self.stop_denied("the approval names no repository").await),
+            }
+        }
+        Ok(Approval::Granted)
     }
 }
 
@@ -781,8 +802,8 @@ impl governance::Stages for OttoStages<'_> {
                 {
                     return Ok(self.stop_denied("approval already used").await);
                 }
-                self.audit.approval_id = Some(appr_id);
-                Ok(Approval::Granted)
+                self.audit.approval_id = Some(appr_id.clone());
+                self.granted(&appr_id).await
             }
             None => {
                 // A retry of a call that is still waiting reuses its card
@@ -863,6 +884,23 @@ impl governance::Stages for OttoStages<'_> {
                                 };
                                 api_presets::detail(self.short, args, &facts).unwrap_or(detail)
                             }
+                            // The folder is the agent's word; git says what it is.
+                            ("remote_run", ..) => {
+                                let folder = self.arguments["folder"].as_str().unwrap_or_default();
+                                let line = ctx.remote_work.outline(folder).await.and_then(|o| {
+                                    otto_mcp::outward::remote_work::repository_line(
+                                        &o.root,
+                                        o.file_count,
+                                        o.total_bytes,
+                                    )
+                                });
+                                match line {
+                                    Ok(line) => format!("{detail}\n{line}"),
+                                    Err(e) => {
+                                        return Ok(self.stop_denied(&e.public_message()).await)
+                                    }
+                                }
+                            }
                             _ => detail,
                         };
                         let detail = match &self.slack {
@@ -935,11 +973,11 @@ impl governance::Stages for OttoStages<'_> {
                             .consume(&appr_id)
                             .await
                             .map_err(ApiError)?;
-                        self.audit.approval_id = Some(appr_id);
+                        self.audit.approval_id = Some(appr_id.clone());
                         if !consumed {
                             return Ok(self.stop_denied("approval already used").await);
                         }
-                        Ok(Approval::Granted)
+                        self.granted(&appr_id).await
                     }
                     Some(false) => {
                         let mut audit = std::mem::take(&mut self.audit);

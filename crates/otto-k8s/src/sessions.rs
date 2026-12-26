@@ -201,6 +201,15 @@ pub async fn k9s(
     // calls go through; its overlay is unused here, while `k.env` carries the
     // AWS env already resolved for EKS clusters).
     let k = crate::clusters::kubectl_for(ctx, cluster).await?;
+    let cluster = &crate::gate::through_signin(
+        ctx.signins(),
+        &k.program,
+        ctx.data_dir(),
+        cluster,
+        &k.env,
+        crate::gate::Reader::K9s,
+    )
+    .await?;
     let mut spec = k9s_spec(&bin.to_string_lossy(), cluster, k.env, req.ns.as_deref());
     if k9s_readonly(cluster.environment, req.write) {
         spec.args.push("--readonly".into());

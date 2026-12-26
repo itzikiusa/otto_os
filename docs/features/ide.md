@@ -385,8 +385,13 @@ global system directories:
 gopls or Delve were built with, the Toolchains window marks them **Outdated**
 ("built with go1.22, project uses go1.25") and offers **Update**, which rebuilds
 them with the project's own Go (`POST /ide/toolchains/install` with `go_root`).
-A debug launch Delve refuses ("too old for Go 1.25") shows an **Update Delve**
-action that rebuilds it and starts the same session again. A Python debugger
+On this Mac, Otto compares Delve with the project's Go before each Go debug session.
+If Delve is too old, Otto first builds the newest one with the project's Go into its
+own toolchains folder and starts the session with that; the console says so, and the
+Delve you installed yourself is not changed. The first start then takes as long as
+the download and build. Without a network the old Delve is started: when it refuses
+the launch ("too old for Go 1.25"), **Update Delve** rebuilds it and starts the same
+session again. On an SSH target only that button updates it. A Python debugger
 without the `debugpy` module is listed as the built-in bdb bridge.
 
 **Managed LLVM (C / C++).** **Download LLVM 23.1.5…** (the C/C++ toolchain's
@@ -494,6 +499,9 @@ secret environment variable values stored in the macOS Keychain via
   projects). On a phone each row has one action (Run, or Stop/Kill) plus ⋯.
   Saved configurations live in the daemon's database per project
   (`ide_run_configs`); nothing starts on its own.
+- **Run on another Mac…** (the run menu; on a phone, the ⋯ menu) opens a form with
+  the project and the selected configuration's command, shows what would be sent,
+  and runs it on a Mac you paired. See [Remote work](./remote-work.md).
 - Maven / Gradle runs read the JUnit XML reports the run wrote (`TEST-*.xml`
   under `**/target/surefire-reports` and `**/build/test-results/**`) for one row
   per test with its time and failure message, instead of the console's one row

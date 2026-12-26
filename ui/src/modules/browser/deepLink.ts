@@ -59,10 +59,10 @@ export async function consumeBrowserDeepLink(cb: DeepLinkCallbacks): Promise<voi
         }
       } else if (wantLive) {
         await browser.openLiveTab(targetUrl);
-      } else if (typeof browser.openTab === 'function') {
+      } else if (link.mode) {
         await browser.openTab(targetUrl);
       } else {
-        await browser.navigate(targetUrl);
+        await browser.open(targetUrl); // no mode asked for: the person's own choice
       }
     } catch (e) {
       toastError('Couldn’t open linked URL', e);

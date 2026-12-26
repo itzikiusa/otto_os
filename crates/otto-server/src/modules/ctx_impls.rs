@@ -63,6 +63,9 @@ impl otto_phone::PhoneCtx for ServerCtx {
     fn pool(&self) -> otto_state::DbPool {
         self.pool.clone()
     }
+    fn tunnel(&self) -> &Arc<otto_phone::tunnel::Tunnel> {
+        &self.phone_tunnel
+    }
     fn is_human(&self, auth: &otto_core::auth::AuthContext) -> bool {
         crate::ui_bridge::is_human(auth)
     }
@@ -74,6 +77,31 @@ impl otto_phone::PhoneCtx for ServerCtx {
             "phone",
             owner.clone(),
         ));
+    }
+}
+
+impl otto_browser::pages::PagesCtx for ServerCtx {
+    fn pool(&self) -> otto_state::DbPool {
+        self.pool.clone()
+    }
+    fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        &self.roles
+    }
+    fn authenticator(&self) -> &Arc<dyn otto_core::auth::TokenAuthenticator> {
+        &self.authenticator
+    }
+    fn may_open_files<'a>(
+        &'a self,
+        auth: &'a otto_core::auth::AuthContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        use crate::feature_guard::{root_route_gate, RootRoute};
+        Box::pin(root_route_gate(RootRoute::BrowserFile, auth, None))
+    }
+    fn session<'a>(&'a self, id: &'a Id, closed_ok: bool) -> BoxFuture<'a, Result<Session>> {
+        Box::pin(crate::ui_bridge::caller_session(self, id, closed_ok))
     }
 }
 
@@ -534,6 +562,9 @@ impl otto_k8s::K8sCtx for ServerCtx {
     fn spawner(&self) -> &Arc<dyn Spawner> {
         &self.spawner
     }
+    fn signins(&self) -> Option<Arc<dyn otto_core::signin::SigninSource>> {
+        Some(self.signins.clone())
+    }
     fn monitor_sink(&self) -> Option<Arc<dyn otto_k8s::MonitorSink>> {
         Some(Arc::new(UsageSink(self.usage.clone())))
     }
@@ -552,6 +583,9 @@ impl otto_containers::ContainersCtx for ServerCtx {
 }
 
 impl otto_jenkins::JenkinsCtx for ServerCtx {
+    fn signins(&self) -> Option<Arc<dyn otto_core::signin::SigninSource>> {
+        Some(self.signins.clone())
+    }
     fn pool(&self) -> otto_state::DbPool {
         self.pool.clone()
     }
@@ -576,6 +610,9 @@ impl otto_gha::GhaCtx for ServerCtx {
 }
 
 impl otto_argocd::ArgoCdCtx for ServerCtx {
+    fn signins(&self) -> Option<Arc<dyn otto_core::signin::SigninSource>> {
+        Some(self.signins.clone())
+    }
     fn pool(&self) -> otto_state::DbPool {
         self.pool.clone()
     }

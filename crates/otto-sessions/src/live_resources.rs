@@ -612,6 +612,19 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/phone/devices/revoke-all",
             "/phone/device/me",
             "/phone/serve",
+            "/phone/tunnel",
+        ],
+        scope: Actor,
+    },
+    // Computers, jobs and runs; the crate announces what they do meanwhile.
+    ResourceRule {
+        kind: "remote_work",
+        routes: &[
+            "/remote-work/host",
+            "/remote-work/host/clients/{}",
+            "/remote-work/computers/{}",
+            "/remote-work/runs",
+            "/remote-work/runs/{}",
         ],
         scope: Actor,
     },
@@ -756,6 +769,25 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &[
             "/workspaces/{}/browser/credentials",
             "/browser/credentials/{}",
+        ],
+        scope: Path,
+    },
+    // Its runs, renewals and state changes announce themselves (otto-signin).
+    ResourceRule {
+        kind: "signin",
+        routes: &[
+            "/signins",
+            "/signins/{}",
+            "/signins/{}/sign-out",
+            "/signins/bindings/{}/{}",
+        ],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "status_page",
+        routes: &[
+            "/workspaces/{}/browser/status-pages",
+            "/browser/status-pages/{}",
         ],
         scope: Path,
     },

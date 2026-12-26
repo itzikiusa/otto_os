@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use otto_core::domain::Environment;
+use otto_core::signin::{Gate, SigninConsumer};
 use otto_core::{new_id, Error, Id, Result};
 use otto_state::convert::{dberr, fmt, ts};
 use otto_state::DbPool;
@@ -489,7 +490,10 @@ async fn client_for_inner(
             .map(|(_, h)| h.clone())
     };
     let fresh = kept.is_none();
-    let client = JenkinsClient::with_http(&target, kept)?;
+    let gate = ctx
+        .signins()
+        .map(|s| Gate::new(s, SigninConsumer::Jenkins, &controller.id));
+    let client = JenkinsClient::with_http(&target, kept)?.with_gate(gate);
     if fresh {
         HTTP.lock().unwrap_or_else(|p| p.into_inner()).insert(
             controller.id.clone(),

@@ -23,6 +23,10 @@ outward tools in `crates/otto-mcp/src/outward/argocd.rs`. API: `docs/contracts/a
    (`dev` / `staging` / `prod`). **Test** shows the server version, the
    account the token belongs to and whether it may sync.
 
+A server behind Cloudflare Access also needs a **Sign-in**: choose one in the
+connection's form (see [Sign-ins](./sign-ins.md)). It opens the way to the
+server; Argo CD itself still uses the token.
+
 The token is kept in the macOS Keychain (`argocd-<id>`) and never returned.
 Changing the URL to another origin needs the token again.
 
@@ -84,7 +88,7 @@ can reach a prod connection is shown as **includes production**.
 
 ## Limits
 
-- No SSO login; no application create / delete / edit; no ApplicationSets.
+- No SSO login to Argo CD itself; no application create / delete / edit; no ApplicationSets.
 - No watch stream: the page polls.
 - At most 20 Rollouts read per application.
 - Netguard: public addresses only unless *allow private* is set; plain
@@ -98,4 +102,6 @@ can reach a prod connection is shown as **includes production**.
 | "The token's account may not do this" (502) | Grant the account the policy in `argocd-rbac-cm` (`p, role:otto, applications, sync, */*, allow`). |
 | "Argo CD refused it" (409) on sync | Another operation is running: wait, or **Stop sync** first. |
 | "Argo CD refused it" (409) on rollback | Disable auto-sync on the application first. |
+| "Signed out of …" | The Cloudflare Access session ended: choose **Sign in**. |
+| "Choose a sign-in…" | The server is behind Cloudflare Access: edit the connection and pick a [sign-in](./sign-ins.md). |
 | A private address is refused (400) | Edit the connection and enable *allow private* (internal servers). |

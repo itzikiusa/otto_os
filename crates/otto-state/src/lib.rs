@@ -15,6 +15,7 @@ pub mod broker_clusters;
 pub mod broker_ops;
 pub mod browser;
 pub mod browser_credentials;
+pub mod browser_pages;
 pub mod canvas;
 pub mod connection_sections;
 pub mod connections;
@@ -103,6 +104,9 @@ pub use browser::{
 pub use browser_credentials::{
     match_domain, normalize_domain, BrowserCredential, BrowserCredentialPatch,
     BrowserCredentialsRepo, NewBrowserCredential,
+};
+pub use browser_pages::{
+    BrowserHistoryEntry, BrowserHistoryRepo, NewStatusPage, StatusPage, StatusPagesRepo,
 };
 pub use connection_sections::ConnectionSectionsRepo;
 pub use connections::{ConnectionsRepo, NewConnection};

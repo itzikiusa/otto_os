@@ -3,13 +3,20 @@
 // / poll secret in the body is the credential).
 import { api } from './client';
 import type {
-  PairClaimResult, PairPollResult, PairingCreated, PairingView, PhoneAccessStatus, PhoneDevice,
+  PairClaimResult, PairPollResult, PairingCreated, PairingView, PhoneAccessStatus, PhoneDevice, PhonePairVia, PhoneTunnel,
 } from './types';
 
 export const phoneApi = {
   status: () => api.get<PhoneAccessStatus>('/phone/status'),
   serve: (enabled: boolean) => api.long.post<PhoneAccessStatus>('/phone/serve', { enabled }),
-  createPairing: (next: string | null) => api.post<PairingCreated>('/phone/pairings', { next }),
+  tunnel: () => api.get<PhoneTunnel>('/phone/tunnel'),
+  /** No `token` keeps the stored one. */
+  setTunnel: (hostname: string, token?: string) => api.put<PhoneTunnel>('/phone/tunnel', { hostname, token }),
+  removeTunnel: () => api.del<void>('/phone/tunnel'),
+  enableTunnel: (enabled: boolean) => api.long.post<PhoneTunnel>('/phone/tunnel/enable', { enabled }),
+  /** Opens the public hostname and sees whether it leads here. */
+  checkTunnel: () => api.long.post<PhoneTunnel>('/phone/tunnel/check'),
+  createPairing: (next: string | null, via?: PhonePairVia) => api.post<PairingCreated>('/phone/pairings', { next, via }),
   pairing: (id: string) => api.bg.get<PairingView>(`/phone/pairings/${encodeURIComponent(id)}`),
   approve: (id: string) => api.post<PairingView>(`/phone/pairings/${encodeURIComponent(id)}/approve`),
   deny: (id: string) => api.post<PairingView>(`/phone/pairings/${encodeURIComponent(id)}/deny`),

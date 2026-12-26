@@ -721,6 +721,160 @@ pub fn is_daemon_port(port: u16) -> bool {
             .contains(&port)
 }
 
+/// Every port passed to [`register_daemon_port`], and the default one.
+pub fn daemon_ports() -> Vec<u16> {
+    let mut ports = extra_daemon_ports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    ports.push(DEFAULT_DAEMON_PORT);
+    ports
+}
+
+/// How many ports are set aside for services ([`service_ports`]).
+const SERVICE_PORTS: usize = 32;
+
+static SET_ASIDE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+
+/// Ports set aside for the loopback services the daemon starts (the usage
+/// store, plugins, debuggers). A command confined for another computer
+/// (otto-remote-work) is kept away from all of them when it starts, so also
+/// from a service that starts later. They lie outside the range the system
+/// hands out by itself: such a command never gets one of them for a server of
+/// its own.
+///
+/// The daemon calls [`keep_service_ports`] first, so they stay the same: a
+/// command goes on when the daemon restarts, with the ports it was refused at
+/// its start. Without that call they last for this process.
+pub fn service_ports() -> &'static [u16] {
+    SET_ASIDE.get_or_init(|| fill_up(Vec::new()))
+}
+
+/// Take the ports set aside from `file`, and write them there when it does not
+/// hold them all. Call once, before any service starts. A saved port another
+/// program uses stays set aside (a command that still runs is refused only
+/// what it was refused at its start); [`free_service_port`] passes over it.
+/// On an error the ports hold for this process only.
+pub fn keep_service_ports(file: &std::path::Path) -> std::io::Result<()> {
+    let (ports, saved) = kept_ports(file);
+    let _ = SET_ASIDE.set(ports);
+    saved
+}
+
+fn kept_ports(file: &std::path::Path) -> (Vec<u16>, std::io::Result<()>) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut known: Vec<u16> = Vec::new();
+    for port in std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|w| w.parse().ok())
+    {
+        if may_set_aside(port) && !known.contains(&port) && known.len() < SERVICE_PORTS {
+            known.push(port);
+        }
+    }
+    if known.len() == SERVICE_PORTS {
+        return (known, Ok(()));
+    }
+    let ports = fill_up(known);
+    let save = || {
+        let part = file.with_extension("part");
+        // Left by a start that was cut off, or a link: never written through.
+        match std::fs::remove_file(&part) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&part)?;
+        let lines: String = ports.iter().map(|p| format!("{p}\n")).collect();
+        out.write_all(lines.as_bytes())?;
+        out.sync_all()?;
+        std::fs::rename(&part, file)
+    };
+    let saved = save();
+    (ports, saved)
+}
+
+const SERVICE_FROM: u32 = 20_000;
+const SERVICE_SPAN: u32 = 28_000;
+
+/// `ports` and as many free ones, from a random place on, as are missing.
+fn fill_up(mut ports: Vec<u16>) -> Vec<u16> {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos())
+        ^ std::process::id().wrapping_mul(2_654_435_761);
+    for i in 0..SERVICE_SPAN {
+        if ports.len() >= SERVICE_PORTS {
+            break;
+        }
+        let port = (SERVICE_FROM + (seed % SERVICE_SPAN + i) % SERVICE_SPAN) as u16;
+        if may_set_aside(port) && !ports.contains(&port) && is_free(port) {
+            ports.push(port);
+        }
+    }
+    ports
+}
+
+/// Ports in our range that programs are known by. One of these set aside would
+/// be closed to commands for good, and in the way of its program.
+const WELL_KNOWN: &[u16] = &[
+    21027, 22067, 24224, 24678, 25565, 25575, 25672, 25826, 26257, 26379, 26656, 26657, 27015,
+    27017, 27018, 27019, 28015, 28017, 29015, 29092, 29093, 29094, 29418, 33060, 33061, 33306,
+    34197, 35357, 35432, 35672, 35729, 36379, 37017, 41641, 42069, 43594, 44818, 46379, 47808,
+    47989, 47990,
+];
+
+/// In the range, and not a port someone would choose: no known one, no round
+/// or repeated number (28080, 33333), none of the ports Kubernetes gives to
+/// services (local clusters open them on this Mac).
+fn may_set_aside(port: u16) -> bool {
+    let n = u32::from(port);
+    (SERVICE_FROM..SERVICE_FROM + SERVICE_SPAN).contains(&n)
+        && !(30_000..=32_767).contains(&n)
+        && n % 10 != 0
+        && n % 11_111 != 0
+        && !WELL_KNOWN.contains(&port)
+}
+
+/// Nothing listens on `port`, at any address of this Mac. Without
+/// `SO_REUSEADDR`, which std sets: with it a port held at 0.0.0.0 or [::] can
+/// still be taken at 127.0.0.1.
+fn is_free(port: u16) -> bool {
+    use tokio::net::TcpSocket;
+    let taken = |socket: std::io::Result<TcpSocket>, ip: IpAddr| {
+        socket
+            .and_then(|s| s.bind((ip, port).into()))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    };
+    // One after the other: held together they would stand in each other's way.
+    !taken(TcpSocket::new_v4(), Ipv4Addr::LOCALHOST.into())
+        && !taken(TcpSocket::new_v4(), Ipv4Addr::UNSPECIFIED.into())
+        && !taken(TcpSocket::new_v6(), Ipv6Addr::LOCALHOST.into())
+        && !taken(TcpSocket::new_v6(), Ipv6Addr::UNSPECIFIED.into())
+}
+
+/// A port of [`service_ports`] nothing listens on now, each in turn; any free
+/// one when all are taken. Whoever asked binds it next, so another program may
+/// be faster: callers try again.
+pub fn free_service_port() -> std::io::Result<u16> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let ports = service_ports();
+    for _ in 0..ports.len() {
+        let at = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = ports[at % ports.len()];
+        if is_free(port) {
+            return Ok(port);
+        }
+    }
+    let any = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    Ok(any.local_addr()?.port())
+}
+
 fn is_metadata_v4(v4: Ipv4Addr) -> bool {
     // Link-local 169.254.0.0/16: AWS/GCP/Azure/OCI 169.254.169.254, ECS task
     // credentials 169.254.170.2, AWS DNS/NTP 169.254.169.253/.123.
@@ -1316,6 +1470,75 @@ mod tests {
             "169.254.169.254".parse().unwrap(),
             80
         ));
+    }
+
+    #[test]
+    fn a_service_gets_a_port_that_was_set_aside_and_is_free() {
+        let ports = service_ports();
+        assert_eq!(ports.len(), SERVICE_PORTS);
+        assert!(ports.iter().all(|p| (20_000..48_000).contains(p)));
+        let one = free_service_port().unwrap();
+        let held = std::net::TcpListener::bind(("127.0.0.1", one)).unwrap();
+        for _ in 0..SERVICE_PORTS * 2 {
+            let next = free_service_port().unwrap();
+            assert!(next != one && ports.contains(&next), "{next}");
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn a_port_held_at_any_address_is_not_free() {
+        for at in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
+            let held = std::net::TcpListener::bind(at).unwrap();
+            let port = held.local_addr().unwrap().port();
+            assert!(!is_free(port), "{at} {port}");
+            drop(held);
+            assert!(is_free(port), "{at} {port}, closed");
+        }
+    }
+
+    #[test]
+    fn ports_programs_and_people_use_are_left_alone() {
+        for port in [
+            27017, 32400, 25565, 30080, 32767, 33333, 28080, 40000, 19999, 48000, 5432,
+        ] {
+            assert!(!may_set_aside(port), "{port}");
+        }
+        assert!(may_set_aside(23_457));
+        assert!(fill_up(Vec::new()).iter().all(|p| may_set_aside(*p)));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a small folder of a test
+    fn the_ports_set_aside_stay_the_same_at_every_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("otto-ports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("service-ports");
+        let (first, saved) = kept_ports(&file);
+        saved.unwrap();
+        assert_eq!(first.len(), SERVICE_PORTS);
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Also one that another program took in the meantime.
+        let held = std::net::TcpListener::bind(("0.0.0.0", first[3])).unwrap();
+        assert_eq!(kept_ports(&file).0, first);
+        assert!(!is_free(first[3]), "not given to a service");
+        drop(held);
+        // What cannot be one is replaced, the rest stays.
+        let text = format!("{} 27017 x 99999 80 {}", first[0], first[1]);
+        std::fs::write(&file, text).unwrap();
+        let (next, saved) = kept_ports(&file);
+        saved.unwrap();
+        assert_eq!(next[..2], first[..2]);
+        assert_eq!(next.len(), SERVICE_PORTS);
+        assert!(next.iter().all(|p| may_set_aside(*p)));
+        assert_eq!(kept_ports(&file).0, next, "and that is saved");
+        // No folder to save it in: ports for this run, and the reason.
+        let (ports, saved) = kept_ports(&dir.join("none/service-ports"));
+        assert!(ports.len() == SERVICE_PORTS && saved.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

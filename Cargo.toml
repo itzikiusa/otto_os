@@ -48,6 +48,7 @@ members = [
     "crates/otto-review",
     "crates/otto-rooms",
     "crates/otto-phone",
+    "crates/otto-remote-work",
     "crates/otto-ide",
     "crates/otto-security",
     "crates/otto-simulators",
@@ -61,6 +62,7 @@ members = [
     "crates/otto-messaging",
     "crates/otto-storage",
     "crates/otto-factory",
+    "crates/otto-signin",
 ]
 # Custom plugins are out-of-process sidecars installed at RUNTIME under
 # ~/otto-plugins (not workspace members, not compiled into the app). See
@@ -79,6 +81,7 @@ otto-core = { path = "crates/otto-core" }
 otto-state = { path = "crates/otto-state" }
 otto-rbac = { path = "crates/otto-rbac" }
 otto-phone = { path = "crates/otto-phone" }
+otto-remote-work = { path = "crates/otto-remote-work" }
 otto-automation = { path = "crates/otto-automation" }
 otto-keychain = { path = "crates/otto-keychain" }
 otto-pty = { path = "crates/otto-pty" }
@@ -134,6 +137,7 @@ otto-apispec = { path = "crates/otto-apispec" }
 otto-messaging = { path = "crates/otto-messaging" }
 otto-storage = { path = "crates/otto-storage" }
 otto-factory = { path = "crates/otto-factory" }
+otto-signin = { path = "crates/otto-signin" }
 
 # Tree-sitter repo map (otto-context). A coherent grammar set pinned to one
 # tree-sitter ABI; `ignore` walks the repo honoring .gitignore.

@@ -62,9 +62,8 @@ pub(super) async fn resolve_target_endpoint(
 }
 
 fn free_loopback_port() -> Result<u16> {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
+    // Whoever reaches a debug adapter runs programs through it.
+    otto_netguard::free_service_port()
         .map_err(|e| Error::Upstream(format!("no free loopback port for the DAP adapter: {e}")))
 }
 
@@ -318,6 +317,19 @@ async fn spawn_tcp_listen_adapter(
             .iter()
             .map(|a| a.replace(PICK_PORT, &p.to_string()))
             .collect(),
+        // One that binds and prints its own: on this Mac, of Otto's ports too.
+        None if req.target.kind != IdeTargetKind::Ssh => args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match a.strip_suffix("127.0.0.1:0") {
+                Some(flag) => free_loopback_port().map(|p| format!("{flag}127.0.0.1:{p}")),
+                // js-debug: "0 127.0.0.1".
+                None if a == "0" && args.get(i + 1).is_some_and(|n| n == "127.0.0.1") => {
+                    free_loopback_port().map(|p| p.to_string())
+                }
+                None => Ok(a.clone()),
+            })
+            .collect::<Result<_>>()?,
         None => args.to_vec(),
     };
     let mut child =

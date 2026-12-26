@@ -109,6 +109,29 @@ impl ServerCtx {
             data_dir.clone(),
         ));
         let containers = Arc::new(otto_containers::ContainersService::new(data_dir.clone()));
+        let remote_work = otto_remote_work::RemoteWork::new(
+            pool.clone(),
+            data_dir.clone(),
+            secrets.clone(),
+            Arc::new(crate::remote_work::Host {
+                pool: pool.clone(),
+                events: events.clone(),
+                manager: manager.clone(),
+                ide: ide.clone(),
+                base_url: base_url.clone(),
+            }),
+        );
+        let phone_tunnel = otto_phone::tunnel::Tunnel::new(
+            pool.clone(),
+            secrets.clone(),
+            otto_phone::tailscale::daemon_port(),
+            {
+                let events = events.clone();
+                move || {
+                    let _ = events.send(Event::resource_cue("phone", None, None));
+                }
+            },
+        );
         let media = Arc::new(otto_media::MediaService::new(
             pool.clone(),
             data_dir.clone(),
@@ -147,10 +170,20 @@ impl ServerCtx {
         // from the same store.
         let mcp = Arc::new(otto_mcp::McpService::new(pool.clone(), secrets.clone()));
         crate::live_cues::wire(&events, &mcp, &db_explorer);
+        let roles: Arc<dyn otto_core::auth::RoleChecker> =
+            Arc::new(otto_rbac::RbacRoleChecker::new(pool.clone()));
+        let signins = otto_signin::Signins::new(Arc::new(crate::signins::Host {
+            pool: pool.clone(),
+            secrets: secrets.clone(),
+            events: events.clone(),
+            browser: browser.clone(),
+            mcp: mcp.clone(),
+            roles: roles.clone(),
+        }));
         ServerCtx::new(ServerCtxInner {
             scratches_home,
             authenticator: Arc::new(authenticator),
-            roles: Arc::new(otto_rbac::RbacRoleChecker::new(pool.clone())),
+            roles,
             auth_cache,
             version,
             base_url,
@@ -219,11 +252,14 @@ impl ServerCtx {
             browser_annotations: otto_state::BrowserAnnotationsRepo::new(pool.clone()),
             browser_credentials: otto_state::BrowserCredentialsRepo::new(pool.clone()),
             browser,
+            signins,
             ui_bridge: Default::default(),
             flows,
             agent_runtime,
             ide,
             simulators,
+            remote_work,
+            phone_tunnel,
             containers,
             outbound: Arc::new(otto_channels::improve_notify::BotTokenAdapters(
                 secrets.clone(),

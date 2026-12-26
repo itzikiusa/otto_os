@@ -55,6 +55,7 @@ fn eligible(method: &Method, path: &str) -> bool {
                     | "decide"
                     | "secrets"
                     | "credentials"
+                    | "signins"
                     | "tokens"
                     | "reveal"
                     | "export"

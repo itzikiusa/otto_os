@@ -55,6 +55,10 @@ pub trait JenkinsCtx: Send + Sync + 'static {
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     /// The daemon's data dir (the Environments tab's git cache lives under it).
     fn data_dir(&self) -> &std::path::Path;
+    /// Where a controller behind an access gate gets its sign-in.
+    fn signins(&self) -> Option<Arc<dyn otto_core::signin::SigninSource>> {
+        None
+    }
     /// Where the Jenkins log cache lives (`<data_dir>/jenkins-logs`).
     fn log_cache_root(&self) -> Option<std::path::PathBuf> {
         Some(self.data_dir().join(joblog::cache::DIR))

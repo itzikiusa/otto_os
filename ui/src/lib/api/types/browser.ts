@@ -46,7 +46,6 @@ export interface SnipCopyResp {
 
 // ── Browser (reader/annotate tabs + on-demand page fetch) ───────────────────
 
-/** A workspace-scoped browser tab. Mirrors `otto_state::browser::BrowserTab`. */
 /** `POST /browser/proxy-ticket` — single-use ticket for the root-level
  *  `GET /browser/proxy?url=&ticket=` take-over frame (bound to `url`). */
 export interface BrowserProxyTicket {
@@ -54,6 +53,7 @@ export interface BrowserProxyTicket {
   expires_in_secs: number;
 }
 
+/** A workspace-scoped browser tab. Mirrors `otto_state::browser::BrowserTab`. */
 export interface BrowserTab {
   id: Id;
   workspace_id: Id;
@@ -65,6 +65,64 @@ export interface BrowserTab {
    *  The engine is not stored on the tab row. */
   mode: 'reader' | 'live';
   created_at: string;
+}
+
+/** One address the person opened (`GET /workspaces/{wid}/browser/history`). */
+export interface BrowserHistoryEntry {
+  id: Id;
+  workspace_id: Id;
+  url: string;
+  title: string;
+  visits: number;
+  last_visited_at: string;
+}
+
+/** A page pinned to Home (`GET /workspaces/{wid}/browser/status-pages`). */
+export interface StatusPageItem {
+  id: Id;
+  workspace_id: Id;
+  title: string;
+  kind: 'file' | 'url';
+  /** The file's path on the daemon's machine, or the address. */
+  target: string;
+  session_id: Id | null;
+  publisher: 'agent' | 'person';
+  publisher_name: string;
+  created_by: Id;
+  created_at: string;
+  updated_at: string;
+  state: 'ready' | 'missing' | 'refused';
+  /** Changes when the file does; null for an address. */
+  version: string | null;
+}
+
+/** `POST /browser/status-pages/{id}/view` — what a frame may load. */
+export interface StatusPageView {
+  /** A path below the daemon's address for a file; the address itself else. */
+  url: string;
+  version: string | null;
+  embed: 'allowed' | 'refused' | 'unknown';
+  /** As in `BrowserFileTicket`; null for an address. */
+  alone: BrowserFileAlone | null;
+  modules: boolean;
+}
+
+/** Why the files beside a local page are not served: its folder is too broad
+ *  (final), it came from the internet, or it is in Desktop, Documents or
+ *  Downloads. */
+export type BrowserFileAlone = 'wide' | 'downloaded' | 'shared';
+
+/** `POST /browser/file-ticket` — a local page for a viewer on another device. */
+export interface BrowserFileTicket {
+  url: string;
+  path: string;
+  size: number;
+  version: string | null;
+  /** False: the page is served without the files beside it; `alone` says why. */
+  neighbours: boolean;
+  alone: BrowserFileAlone | null;
+  /** It loads module scripts, which do not run in the isolated frame. */
+  modules: boolean;
 }
 
 /** A DOM annotation, keyed on URL (survives the tab that made it being

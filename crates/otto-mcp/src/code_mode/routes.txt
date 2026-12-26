@@ -15,6 +15,8 @@ DELETE /brokers/clusters/{id}/lag-alerts/{alert_id}	ws editor · — · 204
 DELETE /brokers/clusters/{id}/topics/{topic}	ws editor · — · 204
 DELETE /browser/annotations/{id}	ws editor · Browser Edit · — · 204
 DELETE /browser/credentials/{id}	ws editor · Browser Edit · — · 204 — also deletes the Keychain entry
+DELETE /browser/history/{id}	the row's owner · Browser Edit; a person only · — · 204 (404 for anyone else's row)
+DELETE /browser/status-pages/{id}	ws editor · Browser Edit; an agent session only for a page it published · — · 204 — the file stays
 DELETE /browser/tabs/{id}	ws editor · Browser Edit · — · 204
 DELETE /browser/tabs/{id}/live	ws editor · Browser Edit · — · 204 — closes the session; an ephemeral context (and its cookies) is disposed
 DELETE /canvas/scenes/{id}	ws editor · — · 204
@@ -79,6 +81,7 @@ DELETE /personal-agents/schedules/{schedule_id}	scheduled_tasks edit + ws editor
 DELETE /personal-agents/{id}	scheduled_tasks edit + ws editor + agent owner, workspace admin or root · — · {ok:true}. A run in flight is stopped first and the delete waits for it to settle; 409 while a run is finishing
 DELETE /phone/device/me	device token · — · 204 — the phone unpairs itself (400 for any other credential). Audited phone.device.unpair
 DELETE /phone/devices/{id}	owner · — · 204 (404 when not yours). The token is dead at once. Audited phone.device.revoke
+DELETE /phone/tunnel	owner, root, on the Mac · — · 204 — off, and hostname and token are deleted. Audited phone.tunnel.remove
 DELETE /plugin-admin/{slug}	root · Stop + unregister (plugin files are kept).
 DELETE /product/annotations/{id}	ws editor · — · 204
 DELETE /product/attachments/{aid}	ws editor · — · 204 (row + file)
@@ -89,6 +92,10 @@ DELETE /product/stories/{sid}	ws editor · — · 204 (re-parents children; remo
 DELETE /product/transcripts/{trid}	ws editor · — · 204
 DELETE /product/tts/clips/{id}	product edit + ws editor · — · 204 (deletes row + disk file)
 DELETE /product/tts/providers/{id}	product admin [Admin] · — · 204 (409 on built-in macos-say)
+DELETE /remote-work/computers/{id}	person · — · {ok: true}, and tells the other Mac when it answers. 409 while a run is open there. Audited remote_work.computer.remove
+DELETE /remote-work/host/clients/{id}	person · — · HostView. Its token is dead at once, its commands end and its folders are deleted. Audited remote_work.client.remove
+DELETE /remote-work/runs/{id}	person · — · {ok: true} — an ended run with its output and result files; 409 while it is open
+DELETE /remote-work/worker/me	worker token · — · {ok: true} — the other Mac removed this one: its token, commands and folders go. Audited remote_work.client.left
 DELETE /repo-rules/{id}	ws editor (Context) · — · 204
 DELETE /repos/{id}	ws editor · — · 204 (unregisters; never deletes files)
 DELETE /repos/{id}/prs/{number}/approve	ws editor · — · 204 — withdraws the caller's approval: Bitbucket DELETE …/approve; GitLab POST …/unapprove; GitHub dismisses the caller's own current APPROVED review (PUT …/reviews/{id}/dismissals, found by stable identity) — **409** when there is none, or when GitHub refuses the dismissal ("not supported on GitHub for this account")
@@ -105,6 +112,8 @@ DELETE /security-profiles/{id}
 DELETE /security-targets/{id}
 DELETE /sessions/{id}	ws editor + **session owner-or-admin** · — · 204 (kills PTY, removes row)
 DELETE /sessions/{sid}/canvas-refs/{scene_id}	ws editor · — · 204 (detaches; the scene itself is untouched)
+DELETE /signins/bindings/{kind}/{consumer_id}	a person who may edit the connection · — · 204
+DELETE /signins/{id}	its owner · Browser Edit · — · 204 — with its cookies and bindings; closes open cluster connections as sign-out does
 DELETE /simulators/devices/{id}	Browser: Admin · — · 204
 DELETE /simulators/devices/{id}/ports/{remote_port}	Browser: Edit · — · 204
 DELETE /skill-evaluations/{id}	ws editor · — · 204
@@ -128,6 +137,7 @@ DELETE /workspaces/{wid}/api-client/message-connections/{id}	ws editor in its wo
 DELETE /workspaces/{wid}/api-client/repo/jobs/{id}	the person who started it · — · 204. Cancels a running reading (the reader stops at the next file) or forgets a finished one; 409 while its result is being saved
 DELETE /workspaces/{wid}/api-client/requests/{id}	ws editor · — · 204
 DELETE /workspaces/{wid}/api-client/saved-parts/{id}	ws editor in its workspace, person only (403 for an agent) · — · 204. In use: 409 naming the requests, nothing changed. copy=true: each of them first gets its own copy, all or nothing; 403 when one is in a workspace the caller may not edit. See **Presets**
+DELETE /workspaces/{wid}/browser/history	ws viewer · Browser Edit; a person only · since (RFC 3339; absent: everything) · 204
 DELETE /workspaces/{ws}/memories/{id}	ws editor · — · 204 (soft-delete: active=false)
 DELETE /workspaces/{ws}/vault/vaults/{id}	ws editor · — · 204 — unregister ONLY (files on disk untouched)
 DELETE /workspaces/{ws}/vault/vaults/{id}/docs-agents/refine-session	ws editor · ?path= · {session_id: null, running: false} — detach the caller's workspace/note refine session (the old session stays in the sessions list). Detached callbacks cannot restore the binding. Writes a tombstone so rehydration doesn't resurrect the binding; the next refine POST starts a fresh agent with any provider.
@@ -208,6 +218,7 @@ GET /brokers/clusters/{id}/topics	ws viewer · — · TopicSummary[]
 GET /brokers/clusters/{id}/topics/{topic}	ws viewer · — · TopicDetail
 GET /brokers/clusters/{id}/topics/{topic}/configs	ws viewer · — · TopicConfigEntry[]
 GET /brokers/clusters/{id}/topics/{topic}/stats	ws viewer · — · TopicStats (lazy message_count + cleanup_policy; the topic list is metadata-only for speed)
+GET /browser/file/{ticket}/{*path}
 GET /browser/live/status	Browser View · — · BrowserLiveStatus — ready indicates that an executable was found, selected_build is the effective build for a new process (null when missing), download_supported indicates a managed download exists, and install_allowed indicates the caller can request it. platform_supported is true if launch or managed installation is available. …
 GET /browser/proxy	single-use ?ticket= (from POST /api/v1/browser/proxy-ticket, bound to url, 60 s TTL; ?token= is NOT accepted) · in-app browser "Take over" HTTP proxy. Every response (HTML, pass-through bytes, errors) carries Content-Security-Policy: sandbox allow-scripts (opaque origin — never same-origin with the daemon), Referrer-Policy: no-referrer, X-Content-T…
 GET /browser/tabs/{id}/live	ws viewer · Browser View · — · BrowserLiveSession (404 when none, or not visible to the caller)
@@ -514,7 +525,8 @@ GET /personal-agents/{id}/slack-as-me	scheduled_tasks view + ws viewer · — ·
 GET /phone/device/me	any credential · — · {device: PhoneDevice \| null} — non-null (with current: true) iff the caller is a device token
 GET /phone/devices	owner · — · PhoneDevice[] {id, name, user_agent, created_at, last_seen_at, last_ip, idle_expires_at, expires_at, current} (live only, newest first)
 GET /phone/pairings/{id}	owner, on the Mac · — · PairingView {id, status: waiting\|claimed\|approved\|denied\|consumed\|expired, expires_at, device_label, peer_ip, confirm_code} (confirm_code once claimed). 404 for another user's pairing
-GET /phone/status	owner · — · PhoneAccessStatus {installed, cli_path, backend_state, logged_in, tailnet, magic_dns, self_name, self_ips[], devices: TailnetDevice[] {name, dns_name, os, online, ips[]}, serving: {url, https, port} \| null, other_serves, note, error, can_manage} — can_manage = root on the Mac
+GET /phone/status	owner · — · PhoneAccessStatus {installed, cli_path, backend_state, logged_in, tailnet, magic_dns, self_name, self_ips[], devices: TailnetDevice[] {name, dns_name, os, online, ips[]}, serving: {url, https, port} \| null, other_serves, note, error, can_manage, tunnel_url} — can_manage = root on the Mac; tunnel_url = the tunnel's address while it is c…
+GET /phone/tunnel	owner · — · PhoneTunnel {installed, cli_path, hostname, has_token, enabled, state: off\|connecting\|connected\|failed, detail, reachable, reach_detail, service, can_manage} — never the token. service = what the hostname must point to in Cloudflare; reachable = null until checked
 GET /plugin-admin	root · Installed-plugin list (full records, no token), each with running: bool (the sidecar is up), last_error: string \| null (the spawn error or exit status that stopped it), and runtime telemetry pid: number \| null, started_at: string \| null (RFC3339), uptime_secs: number \| null, restart_count: number, health_status: "disabled" \| "stopped" \…
 GET /plugin-host/jira/accounts	[{id,label,base_url,email}]
 GET /plugin-host/jira/credentials	{base_url,email,token}
@@ -565,6 +577,19 @@ GET /projects/{id}/sessions	ws viewer, Agents View · — · Session[], newest a
 GET /providers/models	any authenticated · — · {providers: {<slug>: {models:[{id,label,source}], fetched_at, stale, last_error?}}}
 GET /refs/directory	authenticated (exempt: every lookup is a self-call of the kind's own list route AS the caller, re-authorized there); share-link and MCP-restricted tokens → 403 · ?kind=&workspace_id=&prefer_workspace_id= (kind required) · AgentRefDirectory {kind, items, current_workspace_id, workspace_count} — the **agent-facing** directory behind the cross-workspa…
 GET /refs/resolve	as /refs/directory · ?kind=&ref=&arg=&workspace_id=&prefer_workspace_id= · AgentRefResolveResp {kind, id, label, workspace_id, workspace_name, matched_by, item} — resolve one friendly reference over the same set: exact id first, then the kind's human fields in order, case-insensitive and exact (name; a story's Jira source_key then title; an issue a…
+GET /remote-work/computers	read · — · Computer[] {id, name, address, fingerprint, created_at, last_seen_at, state: online\|offline\|identity_changed\|refused, detail, status: {name, os, arch, load: {cores, load1, memory_pressure, ram_bytes, disk_free_bytes}, running, queued, max_jobs, cpu_limit} \| null, least_busy}. Each is asked now. identity_changed: another certificate a…
+GET /remote-work/computers/pairings/{id}	read · — · Asking; 404 once it is forgotten (also by a restart)
+GET /remote-work/host	read · — · HostView {supported, enabled, can_manage, max_jobs, cpu_limit, cores, name, addresses: string[], fingerprint, pending: PendingClient[] {id, name, peer_ip, code, expires_at}, clients: AllowedClient[] {id, name, created_at, last_seen_at, last_ip}, jobs: HostJob[] {id, client_name, repo_name, command, state, created_at, started_at}} — this …
+GET /remote-work/host/disk	read · — · HostFolder[] {kind: repository\|runs\|snapshot, client_id, client_name, repo_key, repo_name, bytes, in_use}, the largest first: everything remote work keeps on this Mac. repository = the files and caches of another computer's repository; runs = output and result files of the commands one computer ran here (repo_key is empty; an empty cli…
+GET /remote-work/nearby	read · — · Nearby[] {name, address, fingerprint, paired} — Macs on this network that offer to run work (Bonjour _otto-work._tcp); takes about 2.5 s
+GET /remote-work/runs	read · ?limit= (1–200, default 50) · Run[], newest first
+GET /remote-work/runs/{id}	read · — · Run {id, by_agent, computer_id, computer_name, folder, repo_name, command, results, state, exit_code, error, sent_files, sent_bytes, transfer_bytes, output_bytes, files: {path, bytes, sha256}[], created_at, started_at, finished_at, reconnecting_since, cancelling}
+GET /remote-work/runs/{id}/output	read · ?offset=&wait= (s, max 25)&known= (state) · OutputPiece {offset, next, total, data, run}, ≤ 256 KB. With wait it answers when there is more output, when the state is no longer known, or when the wait is over
+GET /remote-work/runs/{id}/results/{n}	read · — · the n-th of files as a download (application/octet-stream, nosniff)
+GET /remote-work/worker/jobs/{id}	worker token · ?offset=&wait=&known= · {job, next, data} — data is base64
+GET /remote-work/worker/jobs/{id}/results/{n}	worker token · — · the file
+GET /remote-work/worker/repos/{repo}	worker token · — · {head} — the snapshot this Mac has, or null
+GET /remote-work/worker/status	worker token · — · WorkerStatus (Computer.status above)
 GET /repos/{id}/bisect	— · GitBisectState {active,current_sha,current_subject,finished,first_bad?,remaining?,log,output}. State is read from the repository's Git directory and survives application restarts; remaining is the reachable candidate count.
 GET /repos/{id}/blame	ws viewer · — · BlameResp {path, rev, lines: BlameLine[]} — git blame --porcelain <rev> -- <path> grouped into RUNS: one BlameLine {sha, short_sha, author, at, orig_line, line_start, count, summary, text: string[], previous?: {sha, path}} per consecutive run of lines from the same commit. text = the run's source lines (each capped at 1000 chars); p…
 GET /repos/{id}/branches	ws viewer · — · BranchInfo[]
@@ -668,6 +693,9 @@ GET /settings/pr-review	member (Git View) · — · ReviewConfig
 GET /settings/pr-review/presets	member (Git View) · — · ReviewConfigPreset[]
 GET /settings/skill-eval	member (SkillEval View) · — · skill-eval config (+ weights, promote_min_score, require_proof_pass, default cmds)
 GET /share/whoami	share token (verified scope) · — · ShareWhoami {session_id, role: "viewer"\|"editor"}; 400 for a non-share bearer
+GET /signins	a person · Browser View · — · Signin[] — the caller's own
+GET /signins/bindings/{kind}/{consumer_id}	a person who may see the connection · — · SigninBinding, or null when it uses none
+GET /signins/{id}	its owner · Browser View · — · Signin
 GET /simulators/catalog	Browser: View · query platform?: ios\|android · SimCatalogResp (ios_runtimes, ios_device_types, android_system_images, android_device_profiles)
 GET /simulators/devices	Browser: View · query platform?, state?, refresh? · SimDevicesResp (devices: SimDevice[], status: SimulatorsStatus). Platform-specific listing failures appear as optional ios_error and android_error.
 GET /simulators/devices/{id}	Browser: View · — · SimDevice
@@ -802,9 +830,11 @@ GET /workspaces/{wid}/api-client/storage
 GET /workspaces/{wid}/brokers/clusters	ws viewer · — · BrokerCluster[] (workspace + global)
 GET /workspaces/{wid}/browser/annotations	ws viewer · Browser View · query url? (filters to one page) · BrowserAnnotation[]
 GET /workspaces/{wid}/browser/credentials	ws editor · Browser Edit · — · BrowserCredential[] — **never includes the password**; listing requires Edit (not View) since credentials are sensitive
+GET /workspaces/{wid}/browser/history	ws viewer · Browser View; a person only · — · BrowserHistoryEntry[] — the caller's own addresses in this workspace, newest first; with q those whose address or title holds every word, most visited first. limit 1–200 (default 50)
 GET /workspaces/{wid}/browser/live	ws viewer · Browser View · — · BrowserLiveSession[] — the caller's own live sessions in wid (all of them for a ws Admin/root)
 GET /workspaces/{wid}/browser/page	ws editor · Browser Edit · — · {url, title, markdown, html, engine, degraded} — netguard-checked; degraded:true means the plain-fetch fallback ran (no JS). include_html=0 (or false) returns html: "" — the reader UI and the browser_page MCP tool pass it (raw markup is up to 2 MB); default includes it. Renders are cached per workspace + URL including…
 GET /workspaces/{wid}/browser/query	ws editor · Browser Edit · — · {matches: [{selector, outer_html, text}]} — netguard-checked, same as /page; CSS-selector matches against the settled page (served from the same 60 s page cache as /page; fresh=1 re-renders). Bounded: ≤500 matches, outer_html ≤16 KB each (…[truncated]), ≤1 MB total
+GET /workspaces/{wid}/browser/status-pages	ws viewer · Browser View · — · StatusPageItem[], oldest first
 GET /workspaces/{wid}/browser/tabs	ws viewer · Browser View · — · BrowserTab[]
 GET /workspaces/{wid}/db/dashboards	ws viewer · — · Dashboard[]
 GET /workspaces/{wid}/db/saved-queries	ws viewer · — · SavedQuery[] — each carries builder (the visual builder's canvas, opaque JSON, or null for a text query)
@@ -907,12 +937,14 @@ PATCH /product/stories/{sid}	ws editor · UpdateStoryReq {cwd?, stage?, watch_en
 PATCH /product/stories/{sid}/draft	ws editor · UpdateDraftReq {title, body_md} (both required; partial → 422) · ProductStoryDetail — creates/updates the working RFC draft
 PATCH /product/testcases/{tid}	ws editor · UpdateTestcaseReq · ProductTestcase
 PATCH /product/tts/providers/{id}	product admin [Admin] · UpdateTtsProviderReq · 200 TtsProvider; 400 "The address changed: enter the key again…" when the endpoint origin (parsed as the request parses it; an endpoint with no single origin counts as changed) or auth_header changes without a new api_key
+PATCH /remote-work/computers/{id}	person · {name?, address?} · {ok: true} — the pinned certificate must still answer at a new address. Audited remote_work.computer.change
 PATCH /repos/{id}	ws editor (+ account owner, S4) · UpdateRepoReq · Repo — (re)bind the repo's hosting account (see the extended row below)
 PATCH /repos/{id}/prs/{number}	ws editor · UpdatePrReq · 204
 PATCH /repos/{id}/prs/{number}/comments/{cid}	ws editor · EditPrCommentReq {body} (non-empty) — {cid} is PrComment.id · PrComment (the edited comment, can_edit: true). Bitbucket PUT …/comments/{cid}; GitLab PUT …/merge_requests/{iid}/notes/{note} (a thread head's id is its discussion id — its first non-system note is resolved first; the response keeps the discussion id); GitHub PATCH on /pulls…
 PATCH /runtime-sessions/{id}	owner-or-admin, person; meta also ws **editor** · UpdateRuntimeSessionReq {title?, meta?} — at least one. title trimmed, non-empty. meta: a merge patch of the **client-owned thread keys** only — thread_pinned (bool), thread_history (bool: moved to History), thread_seen_at (RFC 3339: when the person last had the thread in front of them); null remove…
 PATCH /scheduled-tasks/{id}	scheduled_tasks edit + ws editor · {name?, prompt?, skill?, provider?, model?, cwd?, schedule?, destination?, enabled?, timezone?, workflow_id?, sandbox?, max_retries?, notify_on_change?} — 403 when an agent's own credential changes the destination (type or target) to an outward one, or the prompt / skill / workflow of a task that delivers outward …
 PATCH /sessions/{id}	ws editor + **session owner-or-admin** · UpdateSessionReq · Session — meta.ui_control, meta.client_id, meta.delegated_by, the nested-agent capture meta.nested_provider / nested_cwd / nested_pid and the confinement keys meta.read_only / project_settings / allow_subagents / personal_agent / account_id are **server-owned** (create-only): a PATCH that …
+PATCH /signins/{id}	its owner · Browser Edit · any field of the create body (provider: "" clears it) · Signin — another url or credential_id signs out, as sign-out does
 PATCH /thread-flows/{run_id}/checks/{cid}
 PATCH /thread-flows/{run_id}/findings/{fid}
 PATCH /thread-flows/{run_id}/tasks/{tid}
@@ -990,8 +1022,10 @@ POST /brokers/clusters/{id}/topics/stats	ws viewer · BatchStatsReq {names: stri
 POST /brokers/clusters/{id}/topics/{topic}/consume	ws viewer · ConsumeReq + optional preview?: bool, start_offsets?: {partition, offset}[], exact_offsets?: {partition, offset}[] · ConsumeResp (peek; key/value decoded per decode). Every peek stops at 16 MiB of raw key+value bytes (truncated: true). preview: true cuts each value over 2 KiB to a 2 KiB preview, drops its raw_base64 and sets value.trunc…
 POST /brokers/clusters/{id}/topics/{topic}/produce	ws editor · ProduceReq · ProduceResp
 POST /browser/credentials/{id}/reveal	ws editor · Browser Edit · {confirm: true} (else 400) · {password} — the ONLY route that returns the plaintext password; audit-logs the credential id only (tracing::info!, never the domain/username/password)
+POST /browser/file-ticket	Agents Edit (as /fs/read); a person only · {path, neighbours?} · {url, path, size, version, neighbours, alone, modules} — url is /browser/file/{ticket}/<name> below the daemon's address; see below
 POST /browser/live/install	Browser Admin · {build?} (default: the configured build) · 202 BrowserEngineInstallJob — starts the one-time download (409 while another install runs; 200 with state:"installed" when already present; 400 when the build's checksum isn't pinned or the platform is unsupported)
 POST /browser/proxy-ticket	Browser Edit · {url} (absolute http(s)) · BrowserProxyTicket {ticket, expires_in_secs} — single-use ticket for GET /browser/proxy?url=<same url>&ticket=; consumed on first redemption (even a URL mismatch burns it); held in daemon memory only
+POST /browser/status-pages/{id}/view	ws viewer · Browser View; a person only · — · {url, version, embed, alone, modules} — what Home's frame loads: a ticketed /browser/file/… path for a file, the address itself otherwise. embed: allowed, refused (the site's X-Frame-Options / frame-ancestors) or unknown; alone and modules as in file-ticket
 POST /browser/tabs/{id}/live	ws editor · Browser Edit · BrowserLiveCreateReq {engine?:"remote", viewport?, profile?, url?} · BrowserLiveSession — opens (or re-attaches to the caller's existing) remote session for the tab and sets the tab's mode to live. Navigates to url (default: the tab's url; netguard-checked → 400). 409 engine_not_installed when no Chromium build is install…
 POST /browser/tabs/{id}/live/control	ws editor · Browser Edit · {action:"take_over"\|"hand_back"} · BrowserLiveSession
 POST /browser/tabs/{id}/live/emulate	ws editor · Browser Edit · BrowserLiveEmulateReq {viewport?, emulation:{preset_id?, mobile, has_touch, user_agent?, color_scheme?:"light"\|"dark", orientation?:"portrait"\|"landscape"}} · BrowserLiveSession — applies CDP device metrics, touch emulation, User-Agent override, and prefers-color-scheme emulation
@@ -1237,7 +1271,7 @@ POST /jenkins/controllers/{id}/log/download/save
 POST /jenkins/controllers/{id}/rebuild	ci:Edit · { job, number, confirm_name } · 200 {queue_id?} — Jenkins' own Rebuild ({build}/replay/rebuild): the same script and parameters, passwords included; the new build's cause reads "Rebuilt #N". Pipeline jobs only (404 otherwise or without Job/Build); same confirm and agent rules; audited jenkins.rebuild. Follow the returned queue item when p…
 POST /jenkins/controllers/{id}/replay	ci:Edit · { job, number, script, confirm_name, wait? } · JenkinsReplayStarted { queue_id?, number?, next_build_number? } — Replays build number with script as its Jenkinsfile (library scripts unchanged; Jenkins reuses the build's parameters; the new build's cause reads "Replayed #N"). The build's confirm and agent rules (400 unless confirm_name is …
 POST /jenkins/controllers/{id}/replay/preview	ci:Edit · { job, number, script? } · JenkinsReplayPreview { can_replay, reason?, user, base_script, loaded_scripts, markers: [{ line, stage?, kind: "deploy"\|"publish"\|"credentials"\|"input", text }], lint_errors: [{ message, line?, column? }] } — what the Replay confirmation shows: the script build number ran (Jenkins' Replay page; empty, can_rep…
-POST /jenkins/controllers/{id}/test	ci:View · — · JenkinsTestResp { ok, latency_ms, message, problem?, version?, user?: { id, full_name }, permissions: { read, build, replay, administer }, plugins: { graph_view, stage_view }, probe_job? } — always 200; a failure is ok:false with the next step in message and problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|too_…
+POST /jenkins/controllers/{id}/test	ci:View · — · JenkinsTestResp { ok, latency_ms, message, problem?, version?, user?: { id, full_name }, permissions: { read, build, replay, administer }, plugins: { graph_view, stage_view }, probe_job? } — always 200; a failure is ok:false with the next step in message and problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|sign…
 POST /jenkins/pins	ci:View · { controller, job } (controller: id or name) · 201 JenkinsPin — idempotent (an existing pin is returned as it is). Nothing is sent to Jenkins
 POST /k8s/clusters	kubernetes:Admin · UpsertK8sClusterReq { name, source?: "kubeconfig", kubeconfig_path?, context_name, default_namespace?, environment?, color?, known_namespaces?: string[] } · 201 K8sCluster — kubeconfig_path (~ ok) must exist; source other than kubeconfig ⇒ 400; the context's user must pass the **exec-plugin allow-list** (see below) ⇒ 400 naming t…
 POST /k8s/clusters/import	kubernetes:Admin · { name, kubeconfig_yaml, context_name?, default_namespace?, environment?, color? } · 201 K8sCluster (source: "imported") — writes <data_dir>/kube/<id>.yaml 0600, validates with kubectl --kubeconfig <file> config view -o json; context_name defaults to the file's current-context, default_namespace to that context's namespace; 1 MiB…
@@ -1295,12 +1329,14 @@ POST /personal-agents/{id}/reset	scheduled_tasks edit + ws editor + agent owner,
 POST /personal-agents/{id}/run	scheduled_tasks edit + ws editor · {schedule_id?} (that schedule's directive and permission, even when the schedule is paused; without one, a generic check-in directive) · PersonalAgentRun — manual fire, returned at once in running (executes in the background; poll runs). 409 while a run of the agent — manual, delegated or scheduled — is already in…
 POST /personal-agents/{id}/schedules	scheduled_tasks edit + ws editor · {schedule, timezone?, directive?, enabled?, permission?, idempotency_key?} — optional 1–128 ASCII idempotency_key deduplicates create retries within an agent, including a lost response after commit; the same key with different schedule/timezone/directive/permission returns 409. Permission is persisted atomically a…
 POST /phone/devices/revoke-all	owner · — · {revoked: n} (also expires outstanding pairings). Audited phone.device.revoke_all
-POST /phone/pair/claim	**public**, tailnet peer only (403 otherwise) · {code, claim_nonce?} · PairClaimResult {pairing_id, poll_secret, confirm_code, expires_at} — atomic waiting → claimed; the device label comes from User-Agent; the approval window is 2 min. A bad / used / expired code → 404 (one answer for all), counted per peer; 5 bad codes or 300 requests per 10 min …
-POST /phone/pair/poll	**public**, tailnet peer only · {pairing_id, poll_secret} · PairPollResult {status: pending\|approved\|denied\|expired, token?, next?, device?}. Approval consumes the pairing and creates one device token in the same transaction. Retrying with the same poll secret can recover the same token for 30 seconds, until the device first authenticates or is …
-POST /phone/pairings	owner, on the Mac · {next?: string} · PairingCreated {id, code, url, expires_at} — url = <serving url>/#/pair/<code>[/<next>]; the code (32 random bytes, hex) is single-use, hashed at rest, expires in 2 min; creating one expires the user's previous outstanding pairing. next must pass otto_core::phone::validate_next_route ('', home, agents, threads,…
+POST /phone/pair/claim	**public**, tailnet or tunnel peer only (403 otherwise) · {code, claim_nonce?} · PairClaimResult {pairing_id, poll_secret, confirm_code, expires_at} — atomic waiting → claimed; the device label comes from User-Agent; the approval window is 2 min. A bad / used / expired code → 404 (one answer for all), counted per peer; 5 bad codes or 300 requests p…
+POST /phone/pair/poll	**public**, tailnet or tunnel peer only · {pairing_id, poll_secret} · PairPollResult {status: pending\|approved\|denied\|expired, token?, next?, device?}. Approval consumes the pairing and creates one device token in the same transaction. Retrying with the same poll secret can recover the same token for 30 seconds, until the device first authentica…
+POST /phone/pairings	owner, on the Mac · {next?: string, via?: tailscale\|tunnel} · PairingCreated {id, code, url, expires_at} — url = <serving url>/#/pair/<code>[/<next>], over Tailscale when it serves Otto, else the tunnel, or as via says; the code (32 random bytes, hex) is single-use, hashed at rest, expires in 2 min; creating one expires the user's previous outstan…
 POST /phone/pairings/{id}/approve	owner, on the Mac · — · PairingView; only a claimed, unexpired pairing moves (else 409). Audited phone.pair.approve
 POST /phone/pairings/{id}/deny	owner, on the Mac · — · PairingView (same rules). Audited phone.pair.deny
 POST /phone/serve	owner, root, on the Mac · {enabled: bool} · PhoneAccessStatus. On: tailscale serve --bg --yes --https=443 http://127.0.0.1:<port>, verified with an HTTPS GET of /api/v1/health through the Mac's own tailnet address; on failure that entry is removed and --http=80 is used (note says why). Off: serve --yes --https=<p>\|--http=<p> off for Otto's own mou…
+POST /phone/tunnel/check	owner, root, on the Mac · — · PhoneTunnel with reachable and reach_detail: Otto asks its own health page at the public address and looks whether the request came in here. 409 while off
+POST /phone/tunnel/enable	owner, root, on the Mac · {enabled} · PhoneTunnel. 409 without hostname, token or cloudflared. A token Cloudflare refuses ends in failed and is not tried again; a lost connection is. Audited phone.tunnel.on/off
 POST /plugin-admin/install	root, human · {source, expected_preview?} (409 before replacement if the reviewed manifest or existing version changed, no guarantee about executable contents) = local path or git URL → installs into the plugins home (disabled). Reinstall is serialized with enable/disable/remove: disables old credentials and stops the sidecar before replacing local…
 POST /plugin-admin/preview	root, human · {source} → {manifest, installed_version, installed_at, enabled, preview_id}. Same manifest validation as install. Null installed fields mean no existing registration. A remote source is cloned to temporary staging then removed. No install, disable, execution or registration. An unavailable inventory fails the request.
 POST /plugin-admin/{slug}/disable
@@ -1347,6 +1383,21 @@ POST /product/tts/providers/{id}/test	product admin [Admin] · — · 200 Provid
 POST /product/tts/synthesize	product edit + ws editor · SynthesizeTtsReq · 201 TtsClip (persists audio clip under <data>/media/tts/). visemes: a kokoro provider is sent X-Otto-Visemes: 1; when it answers X-Otto-Visemes-Id: <id>, Otto fetches GET <endpoint>/v1/audio/visemes/<id> (same origin, ≤ 512 KiB, 10 s) and stores a valid {duration_sec, cues:[{start,end,value A–H\|X}]}; o…
 POST /product/versions/{vid}/publish	ws editor + account owner/root (the story's bound account) · — · publish a version back to the source. **409** (Confluence) when the page changed since Otto last synced it (refresh the story first), or when the page holds content the Markdown round-trip would delete (images, links, mentions, task lists, unsupported macros); **409** (Jira) when the …
 POST /providers/models/refresh	editor · {provider?} (absent = all) · same payload, post-refresh
+POST /remote-work/computers	person · {address, fingerprint?, name?} · Asking {id, name, address, fingerprint, code, expires_at, status: waiting\|allowed\|approved\|denied\|expired\|failed, confirmed, error, computer_id} — asks that Mac to accept this one. Both show the same 6-digit code. allowed = that Mac said yes and the person here has not confirmed the code; approved = bo…
+POST /remote-work/computers/pairings/{id}/confirm	person · {matches} · Asking — the person here compared the codes, before or after the other side answered. Without matches: true the computer is never stored and nothing can be sent to it, whatever it answers. false ends the pairing (denied) and gives its token back. 404 when it has ended. Audited remote_work.computer.confirm
+POST /remote-work/host/clean	person · one of the list, {kind: "repository", client_id, repo_key}, {kind: "runs", client_id} or {kind: "snapshot", repo_key}, or {} for every folder not in use · HostFolder[], what is left. 409 while a command, a transfer or a run uses the named folder; of runs only ended ones go. Audited remote_work.clean
+POST /remote-work/host/jobs/{id}/stop	person, or a paired phone · — · {ok: true} — ends one command of another Mac, with everything it started. Audited remote_work.job.stop
+POST /remote-work/host/pairings/{id}/approve	person, on this Mac · — · HostView. 409 while this Mac does not run work, 404 when the request has ended. Audited remote_work.pair.approve
+POST /remote-work/host/pairings/{id}/deny	person, on this Mac · — · HostView. Audited remote_work.pair.deny
+POST /remote-work/preview	person · {folder} · SendPreview {root, repo_name, subdir, file_count, total_bytes, files (first 500), skipped: {path, reason}[] (first 200), skipped_count} — what a run would send; nothing is sent. 400 when the folder is not in a git repository, or when the repository's settings (core.worktree) point to another folder
+POST /remote-work/runs	person · {folder, command, computer? (id or name; none = least busy), results?: string[], by_agent?, repository?} · 201 Run, at once and in preparing. With repository (the root a person saw) the run fails and sends nothing when folder belongs to another one by then. Results: ≤ 32 names from the repository's top folder, * within one path part; no **…
+POST /remote-work/runs/{id}/cancel	person, a paired phone, or an agent for an agent's run · {give_up?} · Run with cancelling. give_up stops waiting for a computer that does not answer: the run becomes lost and may still go on there (never for an agent). Audited remote_work.run.cancel
+POST /remote-work/worker/jobs	worker token · {id, repo, repo_name, subdir, commit, command (≤ 32 KB), results} · JobView {id, state, exit_code, error, output_bytes, started_at, finished_at, files}. The same id again answers with the job there is and starts nothing. ≤ 50 waiting per computer. Audited remote_work.job
+POST /remote-work/worker/jobs/{id}/cancel	worker token · — · JobView
+POST /remote-work/worker/pair/poll	public, direct · {pairing_id, poll_secret} · {status: waiting\|approved\|denied\|expired, token?} — the token once, with approved. Requests end 5 minutes after the person was asked. Audited remote_work.pair.done
+POST /remote-work/worker/pair/reveal	public, direct · {pairing_id, nonce} · {poll_secret, expires_at} — only now is the person here asked. Each side makes the code from both nonces and the certificate key: this Mac from its own key, the other from the key it saw, so someone in between gets two different codes. Audited remote_work.pair.asked
+POST /remote-work/worker/pair/start	public, direct · {name, commitment} · {pairing_id, name, nonce} — commitment = SHA-256 of the asking side's nonce, so neither side can choose the code. Ends after 30 seconds without the next step. ≤ 6 a minute per address, and none while 5 requests in total or 2 of this address wait for the person (409); 403 while this Mac does not run work
+POST /remote-work/worker/repos/{repo}/pack	worker token · ?commit=; a git pack (≤ 8 GB) · {head}. One at a time per computer, the next one waits. The files must also be ≤ 8 GB and 2,000,000 written out (400). Ends when the computer is removed, the work is turned off or the disk is nearly full; what arrived is then deleted
 POST /repo-rules/{id}/toggle	ws editor (Context) · {enabled} · RepoRule (enable/disable; re-materializes the workspace's rules block)
 POST /repos/{id}/api-collections/pull	ws editor · — · pull API-client collections committed in the repo
 POST /repos/{id}/api-collections/push	ws editor · {files:[{name,content}], message, branch?} (files and message required) · {commit, files} — commit API-client collections into the repo
@@ -1473,6 +1524,11 @@ POST /sessions/{sid}/canvas-refs	ws editor · {scene_id} · 204 (idempotent; 404
 POST /settings/import	root (person credential) · {settings: Record<string, unknown>} · Complete settings map after merging. The audit event records accepted keys and rejected secret keys.
 POST /share/extend	**public** (the share token is the auth) · ExtendShareReq {token} · { "ok": true } on success
 POST /share/verify	**public** (the share token is the auth) · VerifyShareReq {token, otp} · VerifyShareResp {verified: true} on success
+POST /signins	a person · Browser Edit · {name, url, credential_id, hosts, provider?} · Signin — url https; credential_id a Site Credential the caller may use; hosts 1–8 exact host names, as the person confirmed them (no wildcard, port or address, and never Cloudflare Access's own host: 400)
+POST /signins/{id}/cancel	its owner · Browser Edit · — · Signin — closes the page, also one that is still opening
+POST /signins/{id}/code	its owner · Browser Edit · {code} (4–12 letters or digits) · Signin — typed once in the page that waits for it; 409 when none does
+POST /signins/{id}/sign-out	its owner · Browser Edit · — · Signin — deletes the cookies here and closes what they still hold open in a cluster (TCP tunnel, exec, port-forward, followed log). Finished also when the caller disconnects. The service's own session may go on
+POST /signins/{id}/start	its owner · Browser Edit · {retry_refused_password?} · Signin, at once in signing_in; a run under way is joined, a renewal under way ends first. 409 password_refused when Otto typed the stored password before, nothing showed that it was accepted, and the flag is absent (one attempt, so that the account is never locked). 409 conflict while another s…
 POST /simulators/devices	Browser: Admin · CreateSimDeviceReq (tagged by platform: iOS { name, device_type_id, runtime_id } or Android { name, system_image_id, device_profile? }) · 201 SimDevice
 POST /simulators/devices/{id}/appearance	Browser: Edit · AppearanceReq (appearance: light\|dark) · ActionOkResp
 POST /simulators/devices/{id}/apps/install	Browser: Admin · InstallAppReq (path — existing absolute host path to .app/.ipa or .apk) · ActionOkResp
@@ -1647,7 +1703,9 @@ POST /workspaces/{wid}/browser/annotations	ws editor · Browser Edit · {url, se
 POST /workspaces/{wid}/browser/annotations/{id}/send	ws editor · Browser Edit · {session_id} · 200
 POST /workspaces/{wid}/browser/ask	ws editor · Browser Edit · {session_id, url, text, annotation_ids?, page_text?} · 200 — submits the URL, title, selected marks, available live page text and question as one turn. If the client omits page_text, Otto reads the title and visible text from the caller's unique remote live document matching the workspace and URL. Live text is capped at 3…
 POST /workspaces/{wid}/browser/credentials	ws editor · Browser Edit · {domain, username, password, allow_agent_use?, notes?} · BrowserCredential — writes the password to the Keychain (secrets.put), stores only the resulting keychain_ref
+POST /workspaces/{wid}/browser/history	ws viewer · Browser Edit; a person only · {url, title?, retitle?} (retitle: true adds the title of a visit already recorded) · 204 — also when the address is not one that is kept
 POST /workspaces/{wid}/browser/login	ws editor · Browser Edit · {domain} · {logged_in, engine} — governed agent sign-in; see below
+POST /workspaces/{wid}/browser/status-pages	ws editor · Browser Edit (a path also needs Agents Edit) · {path \| url, title?} · StatusPageItem — pins an HTML file (absolute or ~/) or an http(s) address; the same target again updates its one page. 415 not an HTML file, 403 a key file, Otto's own state or a protected folder, 409 over 40 pages, or when an agent session gives a target that a pers…
 POST /workspaces/{wid}/browser/summarize	ws editor · Browser Edit · {url} · {summary, engine, degraded}
 POST /workspaces/{wid}/browser/tabs	ws editor · Browser Edit · {url} · BrowserTab (created in mode:"reader")
 POST /workspaces/{wid}/browser/vault-save	ws editor · Browser Edit · {url, vault_id, summary?} · {note_path}
@@ -1747,8 +1805,10 @@ PUT /personal-agents/{id}/context	scheduled_tasks edit + ws editor; the agent's 
 PUT /personal-agents/{id}/memory	scheduled_tasks edit + ws editor; the agent's owner, a ws admin or root (else 403; an ownerless preset is adopted by the caller) · {content, version} · PersonalAgentDocument
 PUT /personal-agents/{id}/personality	scheduled_tasks edit + ws editor (note: owner) · {preset?, note?} · {personality}
 PUT /personal-agents/{id}/slack-as-me	the agent **owner** only, from a person's credential (Admin class: an agent token → 403) + ws editor · {teams: string[]} — each must be one of the owner's connected teams (else 400); [] turns it off · PersonalAgentSlackGrant
+PUT /phone/tunnel	owner, root, on the Mac · {hostname, token?} · PhoneTunnel. Saves it and turns nothing on; without token the saved one is kept. 400 for trycloudflare.com, *.ts.net, a local name or an IP address; 409 for the address of the share links. Audited phone.tunnel.setup
 PUT /product/attachments/{aid}/content	ws editor · { data_b64, base_updated_at? } · ProductAttachment — save an edited artifact from the UI (3D inspector, Excalidraw board, code view). Same guards as the upload (allow-list, sniff, 25 MB raw, confined path; scene3d schema-validated → 400); the row's mime/filename never change; size_bytes+updated_at bump; broadcasts mockup_updated (text f…
 PUT /projects/{id}	ws editor, Agents Edit · complete ProjectInput plus context_version · Project, incremented version; stale version returns 409
+PUT /remote-work/host	person; enabled: true on this Mac · {enabled?, max_jobs? (1–8), cpu_limit? (0–256, 0 = half the cores)} · HostView. Off by default. Turning it off ends the commands that run here. Audited remote_work.host
 PUT /repos/{id}/cleanup-base	ws editor · SetCleanupBaseReq {base_branch?} · CleanupBaseResp — set/clear (empty/null clears) the per-repo cleanup base override. Indicator-only: never deletes or moves any branch.
 PUT /repos/{id}/commit-config	ws editor · {user_name, user_email} · the fresh commit-config — writes user.name / user.email to this repository's own config (--local); a value that is empty, starts with -, spans lines or holds </> is 400. The UI asks for it when a commit fails with git's "Author identity unknown", then retries the commit.
 PUT /repos/{id}/prs/{number}/comments/{cid}/reactions/{key}
@@ -1766,6 +1826,7 @@ PUT /settings	root · same shape · same shape. trusted_client_ip_header (string
 PUT /settings/pr-review	root (person credential — require_human) · ReviewConfig · config
 PUT /settings/pr-review/presets	root · ReviewConfigPreset[] · ReviewConfigPreset[] (full replace; ids must be unique + non-empty)
 PUT /settings/skill-eval	root · SkillEvalConfig · config
+PUT /signins/bindings/{kind}/{consumer_id}	the sign-in's owner, who may also edit the connection · {signin_id, options?: {tcp?: bool}} · SigninBinding — 400 when a Jenkins or Argo CD address is not the sign-in's own https origin
 PUT /telemetry/config
 PUT /thread-flows/presets/{id}
 PUT /usage/budgets	root · UsageBudgetConfig · UsageBudgetStatus (replace + persist budget config)

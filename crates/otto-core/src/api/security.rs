@@ -63,6 +63,10 @@ pub struct SecurityPostureFacts {
     pub allowed_hosts_env: Option<String>,
     pub active_shares: i64,
     pub active_phone_devices: i64,
+    /// The public hostname of the phones' Cloudflare tunnel, while it is on.
+    pub phone_tunnel_host: Option<String>,
+    /// Computers that may run commands here (0 when this Mac runs no work).
+    pub remote_work_clients: i64,
     pub active_api_tokens: i64,
     pub enabled_plugins: usize,
     pub unrestricted_plugins: Vec<String>,
@@ -244,6 +248,31 @@ pub fn evaluate_security_posture(
                 facts.active_api_tokens
             ),
             None,
+        )
+    };
+    let mut open = Vec::new();
+    if let Some(host) = &facts.phone_tunnel_host {
+        open.push(format!(
+            "the phones' tunnel is reachable from the internet at {host}"
+        ));
+    }
+    if facts.remote_work_clients > 0 {
+        open.push(format!(
+            "{} other computer(s) may run commands on this Mac",
+            facts.remote_work_clients
+        ));
+    }
+    let (a_status, a_detail, a_rem) = if open.is_empty() {
+        (a_status, a_detail, a_rem)
+    } else {
+        (
+            "warn",
+            format!("{a_detail}; {}", open.join("; ")),
+            Some(
+                "Turn off what you do not use: the tunnel in Settings → Phone access, remote \
+                 work in Settings → Remote computers."
+                    .into(),
+            ),
         )
     };
     checks.push(SecurityPostureCheck {
@@ -435,6 +464,32 @@ mod posture_tests {
                 .unwrap()
                 .status,
             "fail"
+        );
+    }
+
+    #[test]
+    fn an_open_tunnel_and_computers_that_run_commands_here_are_named() {
+        let facts = SecurityPostureFacts {
+            has_encrypted_secrets: true,
+            phone_tunnel_host: Some("otto.example.com".into()),
+            remote_work_clients: 2,
+            ..Default::default()
+        };
+        let (_, checks) = evaluate_security_posture(&facts);
+        let check = checks
+            .iter()
+            .find(|c| c.id == "remote_shares_and_devices")
+            .unwrap();
+        assert_eq!(check.status, "warn");
+        assert!(
+            check.detail.contains("otto.example.com"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("2 other computer(s)"),
+            "{}",
+            check.detail
         );
     }
 

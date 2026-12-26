@@ -20,8 +20,8 @@
 //! Module map: [`types`] wire/settings types · [`install`] pinned builds +
 //! download · [`chrome`] command line + pipe spawn · [`conn`] CDP-over-pipe
 //! client · [`process`] one Chromium + its browser-level event loop ·
-//! [`session`] one tab's page, screencast, input, control · [`runtime`] the
-//! pool + janitor · [`guard`] per-request SSRF / outward decisions ·
+//! [`session`] one tab's page, screencast, input, control · [`signin`] the
+//! private sessions of background sign-ins · [`runtime`] the pool + janitor · [`guard`] per-request SSRF / outward decisions ·
 //! [`proxy`] the guard proxy · [`flow`] screencast backpressure ·
 //! [`input`] input → CDP mapping · [`control`] the take-over lock ·
 //! [`protocol`] the viewer WS protocol · [`hooks`] what the host provides.
@@ -41,6 +41,7 @@ pub mod protocol;
 pub mod proxy;
 pub mod runtime;
 pub mod session;
+pub mod signin;
 pub mod types;
 
 pub use devtools::{
@@ -55,6 +56,7 @@ pub use session::{
     ImageFormat, LiveSession, OpenParams, Screenshot, ScreenshotMode, ScreenshotRequest,
     ViewerHandle, ViewerOut,
 };
+pub use signin::{is_signin_tab, signin_tab_id, BrowserCookie, NavDecision, NavPolicy};
 pub use types::{
     ChromeBuild, ControllerKind, DownloadPolicy, LiveSessionInfo, LiveSettings, LiveSettingsPatch,
     SessionState, Viewport, EPHEMERAL_PROFILE, SETTINGS_KEY,

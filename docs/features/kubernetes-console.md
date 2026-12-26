@@ -125,6 +125,14 @@ server version. `PATCH` / `DELETE` are Admin; deleting an `imported`/`eks`
 cluster also removes its Otto-owned kubeconfig file (a user's own file is never
 touched, and the Otto-managed path cannot be re-pointed via `PATCH`).
 
+### A cluster behind Cloudflare Access
+
+Add or edit the cluster and choose a **Sign-in**; tick **Published as TCP** when
+the API server is published for `cloudflared access tcp`, or when it knows you by a
+client certificate. kubectl, k9s and exec sessions then go through a relay in the
+daemon that carries your session. Your kubeconfig is not changed. How it works and
+its limits: [Sign-ins](./sign-ins.md#kubernetes-behind-cloudflare-access).
+
 ### Update an existing kubeconfig
 
 In **Kubernetes**, open the cluster card’s **⋯ → Update kubeconfig…**. This
@@ -609,6 +617,7 @@ none for streams), and never goes through a shell.
 | `Test` says `connected` but pods list is `403 cluster RBAC: …` | Your context's identity may reach the API but not that namespace/resource. Pick another namespace or ask for RBAC; Otto shows kubectl's exact reason. |
 | `credentials rejected — re-authenticate (e.g. aws sso login), then Refresh` | The API server rejected the credentials. For EKS / exec-plugin clusters Otto already dropped its cached token and retried once with a fresh one, so the source credentials themselves are stale: sign in again (AWS account card → **Sign in**, or `aws sso login`), then **Refresh**. No daemon restart needed. |
 | EKS cluster: `error: You must be logged in to the server (Unauthorized)` or `login required` | The linked AWS account's SSO session expired — use **Sign in** on the AWS account card, then retry. For key-based accounts check the account's region and that the IAM identity is mapped in the cluster's `aws-auth` / access entries. |
+| `Signed out of …` | The Cloudflare Access session of the cluster's [sign-in](./sign-ins.md) ended: choose **Sign in**, or sign in under Settings → Sign-ins. |
 | Discovery shows no contexts | `~/.kube/config` missing/unreadable or `$KUBECONFIG` points elsewhere for the daemon process (launchd environment ≠ your shell). Paste the kubeconfig or set `kubeconfig_path` explicitly. |
 | Argo Rollouts / ArgoCD not shown in the rail | Capabilities cache is stale or the CRDs are not visible to your identity — hit **Refresh capabilities** (`?refresh=true`) and check `kubectl api-resources --api-group=argoproj.io`. |
 | `rollout_promote` returns `the server could not find the requested resource` / unknown flag `--subresource` | kubectl older than 1.24 — reinstall via the module (latest stable), or brew upgrade. |

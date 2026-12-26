@@ -355,6 +355,8 @@ pub fn pin_global(tool: &str) -> bool {
         || tool.starts_with("argocd_")
         // GitHub Actions connections are the caller's own rows, not a workspace's.
         || tool.starts_with("gha_")
+        // The person's other Macs belong to no workspace.
+        || tool == "remote_computers"
         || DIRECTORY_TOOLS.iter().any(|(t, _)| *t == tool)
         || matches!(
             tool,
@@ -401,6 +403,10 @@ pub const PIN_NARROW_TOOLS: &[&str] = &[
 pub const PIN_UNVERIFIABLE: &[&str] = &[
     // IDE projects have no workspace binding we can prove.
     "security_review_status",
+    // A run's folder may be anywhere on this Mac.
+    "remote_run",
+    "remote_run_output",
+    "remote_run_cancel",
     // Asks the person for a secret in the calling session; no workspace argument.
     "request_secret",
     // A schedule / run id alone names no workspace (no read route to probe).

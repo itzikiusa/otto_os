@@ -13,7 +13,7 @@ const TOO_BIG: &str = "This file exceeds the 16 MiB preview limit.";
 const UNREADABLE: &str = "Cannot read this file. Check its location and access permissions.";
 const TEXT_ONLY: &str = "Choose a UTF-8 text file for preview.";
 
-fn local_path(address: &str) -> Result<PathBuf, &'static str> {
+pub(crate) fn local_path(address: &str) -> Result<PathBuf, &'static str> {
     if address.contains(['\0', '\r', '\n']) || address.starts_with("//") {
         return Err(INVALID);
     }

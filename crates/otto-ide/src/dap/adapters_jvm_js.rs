@@ -726,11 +726,7 @@ fn js_runner_debug_launch(file: &str, pattern: &str) -> Option<(String, Vec<Stri
         crate::gutter::JsTestRunnerKind::Vitest => {
             // Vitest runs them in a worker: its own `--inspect-brk` opens the inspector there (it
             // treats port 0 as "default 9229", so pick a free one).
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .ok()?
-                .local_addr()
-                .ok()?
-                .port();
+            let port = otto_netguard::free_service_port().ok()?;
             vec![
                 "run".into(),
                 rel,

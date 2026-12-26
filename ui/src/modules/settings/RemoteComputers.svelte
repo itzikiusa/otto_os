@@ -21,6 +21,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { sectionLabel } from './sections';
   import { isTailscaleServe, parseRemote, remoteComputerKey, remoteDisplayName, remoteFingerprint, remoteLabels, remoteSuggestion, savedComputers, serializeComputers, tailnetDirect, tailnetMacs, type SavedComputer } from '../../lib/remoteComputer';
+  import RemoteWork from './remote-work/RemoteWork.svelte';
   import RemoteMcpConfig from './RemoteMcpConfig.svelte';
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
@@ -505,6 +506,7 @@
         {/each}
       </SettingsGroup>
     {/if}
+    {#if key && auth.isRoot}<RemoteWork />{/if}
   </PageBody>
 </div>
 {/if}

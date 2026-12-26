@@ -59,6 +59,10 @@ impl Error {
                 .strip_prefix(PUBLIC_INTERNAL_PREFIX)
                 .unwrap_or("internal server error")
                 .to_string(),
+            // A sentence for the person, shown as it is.
+            Error::Upstream(msg) if msg.starts_with(crate::signin::SIGNED_OUT_PREFIX) => {
+                msg.clone()
+            }
             other => other.to_string(),
         }
     }
@@ -73,6 +77,10 @@ impl Error {
             Error::Invalid(_) => "invalid",
             Error::PayloadTooLarge(_) => "payload_too_large",
             Error::UnsupportedMedia(_) => "unsupported_media_type",
+            // The access gate in front of a service wants a sign-in.
+            Error::Upstream(msg) if msg.starts_with(crate::signin::SIGNED_OUT_PREFIX) => {
+                "signed_out"
+            }
             Error::Upstream(_) => "upstream",
             Error::Internal(_) => "internal",
         }

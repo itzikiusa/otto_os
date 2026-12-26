@@ -27,6 +27,10 @@ pub use http::route_capability;
 pub trait ArgoCdCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
+    /// Where a connection behind an access gate gets its sign-in.
+    fn signins(&self) -> Option<Arc<dyn otto_core::signin::SigninSource>> {
+        None
+    }
 }
 
 /// All `/argocd/*` routes (handler-relative templates; nested under `/api/v1`).

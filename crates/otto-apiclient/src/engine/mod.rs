@@ -28,6 +28,7 @@ use otto_core::domain::{ApiEnvironment, ApiRequest, Connection, ConnectionKind, 
 use otto_core::event::Event;
 use otto_core::k8s_route::{OpenRoute, RouteAsk};
 use otto_core::secrets::SecretStore;
+use otto_core::signin::SigninSource;
 use otto_core::Id;
 use otto_ssh::{SshTunnel, SshTunnelConfig};
 use otto_state::{ApiClientRepo, NewApiHistory};
@@ -54,6 +55,7 @@ mod runs;
 mod script_secrets;
 mod send;
 mod settings_guard;
+mod signin;
 mod steps;
 mod tunnel;
 mod vars;
@@ -76,6 +78,7 @@ pub use vars::*;
 // Engine-internal only (nothing public to re-export).
 use auth::*;
 use multipart::*;
+use signin::*;
 
 #[cfg(test)]
 mod binding_tests;
@@ -113,6 +116,10 @@ pub trait ApiClientCtx: Send + Sync + 'static {
     }
     /// The Keychain-backed secret store (request / environment blobs).
     fn secrets(&self) -> &Arc<dyn SecretStore>;
+    /// Where an environment behind an access gate gets its sign-in.
+    fn signins(&self) -> Option<Arc<dyn SigninSource>> {
+        None
+    }
     /// The workspace's `settings` object, `None` when it can't be read.
     async fn workspace_settings(&self, wid: &Id) -> Option<Value>;
     /// Editor role (or better) on `wid` for `user`.
@@ -177,6 +184,10 @@ impl ApiClientCtx for Arc<dyn ApiClientCtx> {
 
     fn secrets(&self) -> &Arc<dyn SecretStore> {
         (**self).secrets()
+    }
+
+    fn signins(&self) -> Option<Arc<dyn SigninSource>> {
+        (**self).signins()
     }
 
     async fn workspace_settings(&self, wid: &Id) -> Option<Value> {

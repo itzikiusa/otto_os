@@ -127,6 +127,7 @@
     'remote-computers': lazyComponent(() => import('./RemoteComputers.svelte')),
     'git-accounts': lazyComponent(() => import('../git/GitAccounts.svelte')),
     jira: lazyComponent(() => import('./IssueAccounts.svelte')),
+    'sign-ins': lazyComponent(() => import('./SignIns.svelte')),
     channels: lazyComponent(() => import('./Channels.svelte')),
     'mcp-servers': lazyComponent(() => import('./McpServers.svelte')),
     'language-servers': lazyComponent(() => import('./LanguageServers.svelte')),

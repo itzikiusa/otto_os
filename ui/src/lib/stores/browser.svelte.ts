@@ -6,16 +6,30 @@
 
 import * as browserApi from '../api/browser';
 import { nativeBrowserAvailable } from '../nativeBrowser';
+import { newId } from '../id';
+import { pagePrefs } from './pagePrefs.svelte';
 import { browserLive } from './browserLive.svelte';
 import type { BrowserAnnotation, BrowserAskReq, BrowserPage, BrowserTab, OttoEvent } from '../api/types';
 import { announceModule } from '../lazyModule';
 import { loadErrorText } from '../loadError';
-import { keepIfSame } from '../quietRead';
+import { keepIfSame, reconcileRead } from '../quietRead';
+import { safeJsonParse } from '../safeJson.ts';
+import { TypedLogins, withoutLogin } from '../webAddress';
 
 /** localStorage key for the agent session the Browser page's dock is attached
  *  to — per workspace, so switching workspaces re-attaches to that
  *  workspace's own browser agent (or none). */
 const agentKey = (wsId: string) => `otto_browser_agent_${wsId}`;
+
+/** A tab of the strip. `local`: only this window has it — a private tab, or
+ *  one a page opened for itself (a sign-in window, which must keep its opener).
+ *  It is never sent to the daemon, so no other device and no agent sees it. */
+export type OpenTab = BrowserTab & { local?: boolean; private?: boolean };
+
+/** Where each live tab was last, per workspace, on this Mac: the daemon keeps
+ *  the address a tab was opened at, not every link followed in it. */
+const lastKey = (wsId: string) => `otto_browser_last_${wsId}`;
+type LastAddresses = Record<string, { from: string; url: string; title: string }>;
 
 /** How long a per-tab cached reader page is shown without revalidating —
  *  matches the daemon's own page-cache TTL. */
@@ -44,30 +58,20 @@ function lsSet(key: string, val: string | null): void {
  *  streamed Chromium (browserLive). Only a daemon that predates live
  *  streaming (`supported === false`) off the desktop app falls back to
  *  reader, so the store must still fetch the page for it there. */
-function isNativeLive(tab: BrowserTab): boolean {
+function isNativeLive(tab: OpenTab): boolean {
   if (tab.mode !== 'live') return false;
+  if (tab.local) return true;
   if (browserLive.renderer === 'native') return nativeBrowserAvailable;
   return browserLive.supported !== false;
 }
 
-/** Accept remote changes without undoing local writes completed after a read began. */
-function reconcileRead<T extends { id: string }>(before: T[], now: T[], rows: T[]): T[] {
-  if (before === now) return rows;
-  const start = new Map(before.map(t => [t.id, t]));
-  const current = new Map(now.map(t => [t.id, t]));
-  const seen = new Set(rows.map(t => t.id));
-  return [
-    ...rows.flatMap(t => {
-      const local = current.get(t.id);
-      if (!local) return start.has(t.id) ? [] : [t];
-      return [local !== start.get(t.id) ? local : t];
-    }),
-    ...now.filter(t => !seen.has(t.id) && t !== start.get(t.id)),
-  ];
+/** The web view of this Mac shows it, which this window loads itself. */
+function isOnThisMac(tab: OpenTab): boolean {
+  return isNativeLive(tab) && nativeBrowserAvailable && (!!tab.local || browserLive.renderer === 'native');
 }
 
 class BrowserStore {
-  tabs: BrowserTab[] = $state.raw([]);
+  tabs: OpenTab[] = $state.raw([]);
   loadingTabs = $state(false);
   tabsError = $state('');
   /** The open tab's id, or null when nothing is open. */
@@ -90,7 +94,14 @@ class BrowserStore {
   /** Bumped whenever a mark is created from this device, so the ask bar can
    *  react (focus + hint) without the dock having to diff the list. */
   markTick = $state(0);
-  private wsId = '';
+  /** A local file to open in the Browser page (from Home). Handed over in
+   *  memory: a host path belongs in no address, log or storage. */
+  fileRequest: { path: string } | null = $state.raw(null);
+  private wsId = $state('');
+  /** The workspace whose tabs these are. */
+  get workspaceId(): string { return this.wsId; }
+  /** Local tabs of workspaces the person switched away from. */
+  private parked = new Map<string, OpenTab[]>();
   /** Request token for page loads: a slow fetch (up to 30 s) for tab A must
    *  not land over tab B's page — or another workspace's — after a switch. */
   private pageSeq = 0;
@@ -102,9 +113,12 @@ class BrowserStore {
   private navigationId = 0;
   // Live in-page links stay local. A repeated server snapshot of the
   // pre-redirect URL must not drive the webview back to that address.
-  private localLiveUrls = new WeakMap<BrowserTab, string>();
-  private mergeLive(tab: BrowserTab | undefined, incoming: BrowserTab): BrowserTab {
-    return tab && incoming.mode === 'live' && this.localLiveUrls.get(tab) === incoming.url ? tab : incoming;
+  private localLiveUrls = new WeakMap<OpenTab, string>();
+  private mergeLive(tab: OpenTab | undefined, incoming: OpenTab): OpenTab {
+    if (!tab || incoming.mode !== 'live') return incoming;
+    if (this.localLiveUrls.get(tab) === incoming.url) return tab;
+    // The daemon does not know the title of a page this Mac shows.
+    return tab.url === incoming.url && (!incoming.title || incoming.title === incoming.url) ? { ...incoming, title: tab.title } : incoming;
   }
   // Local closes can beat a create reply or an earlier update broadcast.
   private closedTabs = new Set<string>();
@@ -112,7 +126,12 @@ class BrowserStore {
   // one pending chain per tab; settled chains release their cache entry.
   private tabMutations = new Map<string, Promise<BrowserTab>>();
 
-  private patchTab(id: string, patch: Parameters<typeof browserApi.navigateTab>[1]): Promise<BrowserTab> {
+  /** `user:password@` as typed, for this Mac's web views only. */
+  readonly logins = new TypedLogins();
+
+  private patchTab(id: string, patch: Parameters<typeof browserApi.navigateTab>[1]): Promise<OpenTab> {
+    const local = this.tabs.find((t) => t.id === id && t.local);
+    if (local) return Promise.resolve({ ...local, ...patch });
     const previous = this.tabMutations.get(id);
     const task = previous
       ? previous.catch(() => undefined).then(() => browserApi.navigateTab(id, patch))
@@ -123,7 +142,7 @@ class BrowserStore {
     return task;
   }
 
-  get activeTab(): BrowserTab | null {
+  get activeTab(): OpenTab | null {
     return this.tabs.find((t) => t.id === this.activeId) ?? null;
   }
 
@@ -137,6 +156,8 @@ class BrowserStore {
 
   async loadTabs(workspaceId: string, quiet = false): Promise<void> {
     if (this.wsId !== workspaceId) {
+      const locals = this.tabs.filter((t) => t.local);
+      if (locals.length) this.parked.set(this.wsId, locals);
       this.wsId = workspaceId;
       this.workspaceGeneration++;
       this.navigationSequence.clear();
@@ -145,7 +166,8 @@ class BrowserStore {
       // A workspace switch must not keep showing the previous workspace's
       // open page / marks (or let its in-flight page load land).
       this.pageSeq++;
-      this.tabs = [];
+      this.tabs = this.parked.get(workspaceId) ?? [];
+      this.parked.delete(workspaceId);
       this.activeId = null;
       this.page = null;
       this.pageError = '';
@@ -159,7 +181,8 @@ class BrowserStore {
     const generation = this.workspaceGeneration, sequence = ++this.tabsSequence;
     const current = () => generation === this.workspaceGeneration && sequence === this.tabsSequence;
     if (!quiet) { this.loadingTabs = true; this.tabsError = ''; }
-    const before = this.tabs;
+    const before = this.tabs.filter((t) => !t.local);
+    const beforeAll = this.tabs;
     const selection = this.selectionSeq;
     try {
       const tabs = await browserApi.listTabs(workspaceId);
@@ -168,14 +191,19 @@ class BrowserStore {
       const previous = this.activeTab;
       const at = this.tabs.findIndex(t => t.id === this.activeId);
       const local = new Map(this.tabs.map(t => [t.id, t]));
-      this.tabs = reconcileRead(before, this.tabs, tabs.filter(t => !this.closedTabs.has(t.id))
-        .map(t => keepIfSame(local.get(t.id) ?? t, this.mergeLive(local.get(t.id), t))));
+      const last = this.lastAddresses();
+      const now = this.tabs.filter((t) => !t.local);
+      this.tabs = [...reconcileRead(beforeAll === this.tabs ? now : before, now, tabs.filter(t => !this.closedTabs.has(t.id))
+        .map(t => keepIfSame(local.get(t.id) ?? t, local.has(t.id) ? this.mergeLive(local.get(t.id), t) : this.resume(t, last)))),
+        ...this.tabs.filter((t) => t.local)];
       // Keep an explicit New Tab / local file selection across refresh.
       if (!this.activeId && (before.length || selection !== this.selectionSeq)) return;
       if (!this.activeTab) {
         // Closed elsewhere: the tab that slid into its place, as in closeTab.
         if (this.tabs.length) this.select(this.tabs[Math.min(Math.max(at, 0), this.tabs.length - 1)].id);
-        else this.deselect();
+        // Nothing open and nothing selected: leave an address the person is
+        // opening right now its turn to be selected.
+        else if (this.activeId) this.deselect();
       } else this.syncActivePage(previous);
     } catch (e) {
       if (current() && !(quiet && before.length)) this.tabsError = loadErrorText(e);
@@ -205,6 +233,13 @@ class BrowserStore {
     } else if (this.page?.url !== tab.url || !previous || isNativeLive(previous)) {
       void this.loadPage(tab.url);
     }
+  }
+
+  /** Open `url` in a new tab the way the person prefers: the full page on the
+   *  Mac unless they chose Reader, Reader where nothing renders pages live. */
+  async open(url: string): Promise<BrowserTab> {
+    const live = nativeBrowserAvailable && browserLive.renderer === 'native' && pagePrefs.defaultView('browser', 'live') === 'live';
+    return live ? this.openLiveTab(url) : this.openTab(url);
   }
 
   async openTab(url: string): Promise<BrowserTab> {
@@ -295,7 +330,7 @@ class BrowserStore {
     // Native links update the local URL only. Carry that address into reader
     // unless a preceding explicit navigation is already writing a newer one.
     const nav = mode === 'reader' && this.localLiveUrls.has(tab) && !this.tabMutations.has(id)
-      ? { url: tab.url, title: tab.title || tab.url } : {};
+      ? { url: tab.url, title: tab.title || withoutLogin(tab.url) } : {};
     const patched = await this.patchTab(id, { mode, ...nav });
     if (generation !== this.workspaceGeneration) return;
     const previous = this.activeTab;
@@ -304,13 +339,40 @@ class BrowserStore {
     if (id === this.activeId) this.syncActivePage(previous);
   }
 
-  /** Create a tab that opens directly in live mode (e.g. a `window.open()`
-   *  fired from inside another live tab) — skips the reader fetch entirely. */
-  async openLiveTab(url: string): Promise<BrowserTab> {
+  // ── Tabs only this window has ───────────────────────────────────────────
+
+  /** A private tab: its store ends with it, and Otto keeps nothing about it. */
+  openPrivateTab(url: string, opts: { background?: boolean } = {}): OpenTab {
+    const id = `private-${newId()}`;
+    return this.addLocal({ id, workspace_id: this.wsId, url: this.logins.keep(id, url), private: true }, !opts.background);
+  }
+
+  /** A tab a page opened for itself. The web view exists already. */
+  adoptTab(tab: { id: string; workspace_id: string; url: string; private: boolean }): void {
+    if (tab.workspace_id === this.wsId) { this.addLocal(tab, true); return; }
+    this.parked.set(tab.workspace_id, [...(this.parked.get(tab.workspace_id) ?? []), this.localTab(tab)]);
+  }
+
+  private localTab(tab: { id: string; workspace_id: string; url: string; private: boolean }): OpenTab {
+    return { ...tab, title: '', mode: 'live', created_at: new Date().toISOString(), local: true };
+  }
+
+  private addLocal(tab: { id: string; workspace_id: string; url: string; private: boolean }, select: boolean): OpenTab {
+    const next = this.localTab(tab);
+    this.tabs = [...this.tabs, next];
+    if (select) this.select(next.id);
+    return next;
+  }
+
+  /** Create a tab that opens directly in live mode (e.g. a link a live tab
+   *  opens in a new one) — skips the reader fetch entirely. */
+  async openLiveTab(url: string, opts: { background?: boolean } = {}): Promise<BrowserTab> {
     const generation = this.workspaceGeneration;
     const selSeq = this.selectionSeq;
-    const tab = await browserApi.createTab(this.wsId, url);
+    const native = nativeBrowserAvailable && browserLive.renderer === 'native';
+    const tab = await browserApi.createTab(this.wsId, native ? withoutLogin(url) : url);
     if (generation !== this.workspaceGeneration || this.closedTabs.has(tab.id)) return tab;
+    if (native) this.logins.keep(tab.id, url);
     const patched = await this.patchTab(tab.id, { mode: 'live' });
     if (generation !== this.workspaceGeneration || this.closedTabs.has(tab.id)) return patched;
     const previous = this.activeTab;
@@ -318,7 +380,7 @@ class BrowserStore {
       ? this.tabs.map((t) => (t.id === patched.id ? this.mergeLive(t, patched) : t))
       : [...this.tabs, patched];
     // Keep the tab in the strip if the user has since selected another tab.
-    if (selSeq === this.selectionSeq) this.select(patched.id);
+    if (selSeq === this.selectionSeq && !opts.background) this.select(patched.id);
     else if (this.activeId === patched.id) this.syncActivePage(previous);
     return patched;
   }
@@ -329,10 +391,46 @@ class BrowserStore {
   trackLiveNav(id: string, url: string, title?: string): void {
     const previous = this.tabs.find(t => t.id === id);
     if (!previous || previous.mode !== 'live' || (previous.url === url && (!title || title === previous.title))) return;
-    const next = { ...previous, url, title: title || (previous.url === url ? previous.title : url) };
+    const next = { ...previous, url, title: title || (previous.url === url ? previous.title : withoutLogin(url)) };
     if (previous.url !== url || this.localLiveUrls.has(previous)) this.localLiveUrls.set(next, this.localLiveUrls.get(previous) ?? previous.url);
     this.tabs = this.tabs.map(t => t.id === id ? next : t);
     if (id === this.activeId) this.syncActivePage(previous);
+    if (!previous.local) this.keepLast();
+  }
+
+  private lastTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastAddresses(): LastAddresses {
+    const raw = safeJsonParse<unknown>(lsGet(lastKey(this.wsId)) ?? '{}', {});
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as LastAddresses : {};
+  }
+
+  /** Remember where the live tabs are, so a restarted Otto reopens them there.
+   *  Not a write to the daemon: another window showing the same tab would
+   *  follow every link of this one. */
+  private keepLast(): void {
+    if (this.lastTimer) return;
+    const ws = this.wsId;
+    this.lastTimer = setTimeout(() => {
+      this.lastTimer = null;
+      if (ws !== this.wsId) return;
+      const last: LastAddresses = {};
+      for (const t of this.tabs) {
+        const from = t.local ? undefined : this.localLiveUrls.get(t);
+        if (!from || from === t.url || !/^https?:/i.test(t.url)) continue;
+        last[t.id] = { from: withoutLogin(from), url: withoutLogin(t.url), title: withoutLogin(t.title) };
+      }
+      lsSet(lastKey(ws), Object.keys(last).length ? JSON.stringify(last) : null);
+    }, 800);
+  }
+
+  /** A restored live tab goes on where it was, unless its address was changed
+   *  elsewhere since. */
+  private resume(tab: OpenTab, last: LastAddresses): OpenTab {
+    const at = last[tab.id];
+    if (tab.mode !== 'live' || !at || at.from !== withoutLogin(tab.url) || typeof at.url !== 'string' || !/^https?:\/\//i.test(at.url)) return tab;
+    const next = { ...tab, url: at.url, title: typeof at.title === 'string' && at.title ? at.title : at.url };
+    this.localLiveUrls.set(next, tab.url);
+    return next;
   }
 
   async closeTab(id: string): Promise<void> {
@@ -360,7 +458,7 @@ class BrowserStore {
     const sequence = this.pageSeq;
     try {
       await this.tabMutations.get(id)?.catch(() => undefined);
-      await browserApi.closeTab(id);
+      if (!this.tabs.some((t) => t.id === id && t.local)) await browserApi.closeTab(id);
     } catch (e) {
       if (wasActive && this.activeId === id && this.workspaceGeneration === workspace && this.pageSeq === sequence) {
         this.page = previous.page;
@@ -374,6 +472,7 @@ class BrowserStore {
     }
     if (workspace !== this.workspaceGeneration) return;
     this.closedTabs.add(id);
+    this.logins.forget(id);
     if (this.closedTabs.size > 128) this.closedTabs.delete(this.closedTabs.values().next().value!);
     const at = this.tabs.findIndex((t) => t.id === id);
     this.tabs = this.tabs.filter((t) => t.id !== id);
@@ -416,7 +515,7 @@ class BrowserStore {
       // The native webview does the actual navigation (BrowserView's driver
       // effect picks up the URL change below); just persist it so the tab
       // strip and a future reload reflect it — no reader fetch.
-      const patched = await this.patchTab(tab.id, { url, title: url });
+      const patched = await this.patchTab(tab.id, { url: isOnThisMac(tab) ? this.logins.keep(tab.id, url) : url, title: withoutLogin(url) });
       if (!current()) return;
       const previous = this.activeTab;
       this.tabs = this.tabs.map((t) => (t.id === patched.id ? (t === tab ? patched : this.mergeLive(t, patched)) : t));
@@ -427,7 +526,7 @@ class BrowserStore {
     const page = await this.loadPage(url);
     if (!current()) return;
     try {
-      const patched = await this.patchTab(tab.id, { url, title: page?.title || url });
+      const patched = await this.patchTab(tab.id, { url, title: page?.title || withoutLogin(url) });
       if (!current()) return;
       const previous = this.activeTab;
       this.tabs = this.tabs.map((t) => (t.id === patched.id ? patched : t));
@@ -526,6 +625,7 @@ class BrowserStore {
   }
 
   async loadAnnotations(url: string, quiet = false): Promise<void> {
+    if (this.activeTab?.private) return; // its address stays in this window
     const ws = this.wsId, tab = this.activeId, page = this.pageSeq;
     const request = ++this.annotationSeq;
     const before = this.annotations;
@@ -616,10 +716,11 @@ class BrowserStore {
     comment?: string;
     color?: string;
   }): Promise<BrowserAnnotation> {
+    if (this.activeTab?.private) throw new Error('Pages in a private tab are not marked.');
     const ws = this.wsId, tab = this.activeId, page = this.pageSeq;
     const ann = await browserApi.createAnnotation(ws, {
       ...body,
-      tab_id: tab ?? undefined,
+      tab_id: this.activeTab?.local ? undefined : tab ?? undefined,
     });
     if (ws !== this.wsId || tab !== this.activeId || page !== this.pageSeq || this.activeTab?.url !== body.url) return ann;
     if (!this.annotationsMatch(ws, body.url)) {
@@ -693,107 +794,3 @@ export const browser = new BrowserStore();
 // Routed by `peek()` in lib/events.svelte.ts (perf H1): let it see this store
 // however it was first imported.
 announceModule('browser', browser);
-
-// ── Mark selectors ──────────────────────────────────────────────────────────
-// (Moved here from modules/browser/selector.ts, which re-exports it: the
-// agent UI-control handlers in lib/uiCommands/browser.ts build marks too, and
-// lib/ must not import modules/.)
-//
-// Shared "build a stable CSS selector for a clicked element" algorithm, used
-// by both the reader-mode click-to-annotate overlay (ReaderView.svelte) and
-// the live-tab picker overlay (overlay.js, injected into a native webview via
-// `browser_eval` — see BrowserView.svelte). Priority: `#id` > a stable
-// `data-*` test attribute on the element itself > an nth-of-type tag-path
-// from `root` (exclusive) down to `el` — the fallback every element gets,
-// and the ONLY option for reader mode's own sanitized render, which rarely
-// carries an id or test attribute from the original page.
-//
-// `overlay.js` duplicates this in plain JS by hand rather than importing it —
-// it's shipped as raw source text and `eval`'d straight into a live tab's own
-// JS context (a live-tab webview is denied Rune IPC, so it can't reach back
-// into this app's bundle to `import` it either). Keep the two in sync if this
-// algorithm changes.
-//
-// TRUST: for a live tab, `id`/`data-*` VALUES come straight off a page Otto
-// doesn't control — unlike reader mode's own sanitized render, which almost
-// never carries one from the original page (so it falls through to the
-// always-structural nth-of-type path in practice). A hostile page can set
-// `data-testid` to an arbitrarily long, arbitrary string (including literal
-// newlines — `data-*` values aren't whitespace-restricted the way `id` is).
-// The server enforces the real limit at annotation-creation time
-// (`SELECTOR_MAX_CHARS` in `routes/browser.rs`, which also FENCES the
-// selector as untrusted content before ever splicing it into agent-facing
-// text) — this cap is defense-in-depth, not the trust boundary: a candidate
-// that would exceed it is skipped in favor of the next priority tier rather
-// than truncated (truncating an attribute-selector string risks leaving it
-// syntactically broken), and the nth-of-type fallback (never attacker text,
-// only tag names/counts) is capped as an absolute last resort.
-
-const DATA_ATTR_CANDIDATES = ['data-testid', 'data-test', 'data-id', 'data-qa'];
-
-/** Selectors longer than this are rejected — see the TRUST note above. */
-export const MAX_SELECTOR_LEN = 300;
-
-/** Escape a value for embedding inside a `[attr="…"]` selector STRING (not an
- *  identifier — `CSS.escape` is for identifier position, e.g. `#id`/`.class`,
- *  and over-escapes a quoted-string value, so it's deliberately NOT used
- *  here). Backslash-escaping the two characters that matter inside a
- *  double-quoted CSS string (`"`, `\`) is both correct and all that's needed. */
-function escapeAttrValue(v: string): string {
-  return v.replace(/(["\\])/g, '\\$1');
-}
-
-/** Build a `#id`-shorthand selector for `id`. Prefers the platform's own
- *  `CSS.escape` (identifier-position escaping — correctly handles a leading
- *  digit, a colon from a framework, unicode, etc., so it always produces a
- *  valid bare selector); falls back to using `id` as-is when it's already a
- *  simple identifier, else the `[id="…"]` attribute-selector form, for the
- *  injected-overlay context where `CSS.escape` may not exist on an
- *  older/embedded WebKit. */
-function idSelector(id: string): string {
-  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-    return `#${CSS.escape(id)}`;
-  }
-  return /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) ? `#${id}` : `[id="${escapeAttrValue(id)}"]`;
-}
-
-/** Build a selector for `el`, scoped to `root`. Prefers `el`'s own `id` or a
- *  `data-*` test attribute (checked on `el` only, not climbed, so the result
- *  stays short and single-element); falls back to a chain of
- *  `tag:nth-of-type(n)` steps from `root` (exclusive) down to `el` for
- *  elements with neither. Stops climbing once it reaches `root` or runs out
- *  of parents. A candidate longer than `MAX_SELECTOR_LEN` is skipped in favor
- *  of the next priority tier (see the TRUST note above); the final
- *  nth-of-type fallback is hard-truncated at the cap as a last resort. */
-export function buildSelector(el: Element, root: Element): string {
-  const id = el.getAttribute('id');
-  if (id) {
-    const s = idSelector(id);
-    if (s.length <= MAX_SELECTOR_LEN) return s;
-  }
-  for (const attr of DATA_ATTR_CANDIDATES) {
-    const v = el.getAttribute(attr);
-    if (v) {
-      const s = `[${attr}="${escapeAttrValue(v)}"]`;
-      if (s.length <= MAX_SELECTOR_LEN) return s;
-    }
-  }
-
-  const steps: string[] = [];
-  let cur: Element | null = el;
-  while (cur && cur !== root) {
-    const tag = cur.tagName.toLowerCase();
-    const parent: Element | null = cur.parentElement;
-    if (!parent) {
-      steps.unshift(tag);
-      break;
-    }
-    const currentTag = cur.tagName;
-    const siblings = Array.from(parent.children).filter((c) => c.tagName === currentTag);
-    const idx = siblings.indexOf(cur) + 1;
-    steps.unshift(siblings.length > 1 ? `${tag}:nth-of-type(${idx})` : tag);
-    cur = parent === root ? null : parent;
-  }
-  const path = steps.join(' > ');
-  return path.length > MAX_SELECTOR_LEN ? path.slice(0, MAX_SELECTOR_LEN) : path;
-}

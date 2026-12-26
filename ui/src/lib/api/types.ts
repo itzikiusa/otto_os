@@ -56,11 +56,13 @@ export * from './types/media';
 export * from './types/memory';
 export * from './types/notifications';
 export * from './types/orchestrator';
+export * from './types/remoteWork';
 export * from './types/personal-agents';
 export type { ProductStopTurnReq, ProductStopTurnResp, ProductTurnIdentity } from './types/product';
 export * from './types/review';
 export * from './types/security-review';
 export * from './types/sessions';
+export * from './types/signins';
 export * from './types/simulators';
 export * from './types/skills-context';
 export * from './types/skills-eval';
@@ -96,7 +98,7 @@ export type {
 } from './types/product';
 export type { ProductPublicationPreview } from './types/product-studio';
 export type {
-  TailnetDevice, PhoneServing, PhoneAccessStatus, PairingCreated, PairingStatus, PairingView,
+  TailnetDevice, PhoneServing, PhoneAccessStatus, PhonePairVia, PhoneTunnel, PairingCreated, PairingStatus, PairingView,
   PhoneDevice, PairClaimResult, PairPollResult,
 } from './types/phone';
 

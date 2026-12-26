@@ -20,6 +20,7 @@ Each action is a plain `kubectl` call under your kubeconfig's identity. Otto nev
    - **Paste kubeconfig** — Otto saves the YAML under its own data folder (mode 0600). The context defaults to the file's current-context.
    - **From EKS** — opens [AWS](#/walkthroughs/aws). Pick an account and go to EKS. For an EKS cluster already in Otto, the button reads **Open in Kubernetes**. Otherwise, when available, **Import into Kubernetes** opens a dialog with an **Import** button.
 4. Name the cluster. Optionally set a default namespace and a comma-separated list of known namespaces, which helps when you can't list namespaces. Then pick an environment (`dev`, `staging` or `prod`).
+   For a cluster behind Cloudflare Access, choose a **Sign-in**. Tick **Published as TCP** when it is published for `cloudflared access tcp`.
 5. Open the cluster card. Pick a resource kind in the left rail, then select a row to open its details drawer.
 
 ## Everything it can do

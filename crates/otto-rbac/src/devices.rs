@@ -959,6 +959,20 @@ mod tests {
             r.is_err(),
             "a LAN / tunnel peer must not use a device token"
         );
+        // Through Otto's own tunnel: the phone, and no other credential.
+        let tunnel = || RequestPeer {
+            ip: "203.0.113.9".parse().unwrap(),
+            kind: PeerKind::Tunnel,
+        };
+        let r = otto_core::auth::with_request_peer(tunnel(), auth.authenticate(&token)).await;
+        assert!(r.is_ok());
+        let (login, _) = auth.issue_api_token(&user, Some("ui")).await.unwrap();
+        assert!(auth.authenticate(&login).await.is_ok());
+        let r = otto_core::auth::with_request_peer(tunnel(), auth.authenticate(&login)).await;
+        assert!(
+            r.is_err(),
+            "only a paired phone comes in through the tunnel"
+        );
         let ts = RequestPeer {
             ip: "100.70.0.2".parse().unwrap(),
             kind: PeerKind::Tailnet,

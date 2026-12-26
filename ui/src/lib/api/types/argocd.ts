@@ -43,6 +43,10 @@ export type ArgoCdProblem =
   | 'permission'
   | 'not_found'
   | 'redirected'
+  /** Behind Cloudflare Access: its sign-in no longer passes (Sign in helps). */
+  | 'signed_out'
+  /** Behind Cloudflare Access, and the connection has no sign-in. */
+  | 'gated'
   | 'too_large'
   | 'upstream';
 

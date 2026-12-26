@@ -3,7 +3,9 @@
 //! only way a file or a browser link can leave it.
 
 use crate::native::Url;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// An http(s) URL to hand to the system browser. Never file:, never a custom
 /// scheme, never credentials in the URL.
@@ -43,10 +45,26 @@ fn file_name(suggested: &Path) -> String {
     }
 }
 
-/// A fresh path under `dir` (`name`, `name (1)`, …), never overwriting a file.
-fn unique(dir: &Path, name: &str) -> PathBuf {
+/// The files running downloads will be saved as. WebKit creates one only after
+/// it was told the path, so a second download of the same name would be given
+/// the same path, and its failure would remove the first one's file.
+fn taken() -> MutexGuard<'static, HashSet<PathBuf>> {
+    static ALL: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    ALL.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+/// The download saved at `path` ended: the name is free unless a file has it.
+pub(crate) fn release(path: &Path) {
+    taken().remove(path);
+}
+
+/// A fresh path under `dir` (`name`, `name (1)`, …), never overwriting a file
+/// and never one of `taken`.
+fn unique(dir: &Path, name: &str, taken: &HashSet<PathBuf>) -> PathBuf {
+    let free = |path: &Path| !path.exists() && !taken.contains(path);
     let first = dir.join(name);
-    if !first.exists() {
+    if free(&first) {
         return first;
     }
     let path = Path::new(name);
@@ -58,11 +76,11 @@ fn unique(dir: &Path, name: &str) -> PathBuf {
             None => format!("{stem} ({n})"),
         };
         let candidate = dir.join(next);
-        if !candidate.exists() {
+        if free(&candidate) {
             return candidate;
         }
     }
-    dir.join(format!("{stem}-{}", std::process::id()))
+    dir.join(format!("{stem}-{}", uuid::Uuid::new_v4()))
 }
 
 /// Where to save a download, or `None` to refuse it.
@@ -71,7 +89,26 @@ pub(crate) fn destination(origin: &Url, download: &str, suggested: &Path) -> Opt
         return None;
     }
     let dir = dirs::download_dir()?;
-    Some(unique(&dir, &file_name(suggested)))
+    Some(unique(&dir, &file_name(suggested), &taken()))
+}
+
+/// A fresh path in ~/Downloads for a file a browser tab saves. It is held
+/// until [`release`].
+pub(crate) fn fresh(suggested: &Path) -> Option<PathBuf> {
+    Some(reserve(&dirs::download_dir()?, suggested))
+}
+fn reserve(dir: &Path, suggested: &Path) -> PathBuf {
+    let mut taken = taken();
+    let path = unique(dir, &file_name(suggested), &taken);
+    taken.insert(path.clone());
+    path
+}
+
+/// Quarantine a file a browser tab saved, as any browser does.
+pub(crate) fn mark(path: &Path) {
+    if quarantine(path).is_err() {
+        crate::lifecycle::durable("A saved download could not be marked as downloaded");
+    }
 }
 
 /// Mark a saved file as downloaded (`com.apple.quarantine`), as a browser
@@ -167,6 +204,31 @@ mod tests {
             "{value}"
         );
         assert!(quarantine(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloads_running_at_once_get_names_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("otto-reserve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Neither file exists yet when the second one asks.
+        let first = reserve(&dir, Path::new("report.pdf"));
+        let second = reserve(&dir, Path::new("report.pdf"));
+        assert_eq!(first, dir.join("report.pdf"));
+        assert_eq!(second, dir.join("report (1).pdf"));
+        // One that failed leaves its name to the next.
+        release(&first);
+        assert_eq!(reserve(&dir, Path::new("report.pdf")), first);
+        // One that was saved does not.
+        std::fs::write(&first, "x").unwrap();
+        release(&first);
+        assert_eq!(
+            reserve(&dir, Path::new("report.pdf")),
+            dir.join("report (2).pdf")
+        );
+        for path in [&second, &dir.join("report (2).pdf")] {
+            release(path);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

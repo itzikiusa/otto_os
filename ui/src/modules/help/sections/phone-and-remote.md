@@ -25,7 +25,20 @@ Both are off by default. The daemon only listens on `127.0.0.1`, so nothing is r
 
 ## Everything it can do
 
-On the Mac, **Settings → Phone access** contains the Tailscale settings and shows **Pair phone** when serving is active. **Settings → Daemon → Network** shows **Copy certificate** when the active listener provides one.
+On the Mac, **Settings → Phone access** contains the Tailscale and Cloudflare tunnel settings and shows **Pair phone** when one of them is on. **Settings → Daemon → Network** shows **Copy certificate** when the active listener provides one.
+
+**A phone without Tailscale**
+- **Settings → Phone access → Cloudflare tunnel → Set up…** takes a hostname and the token of a tunnel in your own Cloudflare account. Install `cloudflared` on the Mac first.
+- It stays off until you choose **Turn on…**, which says what becomes reachable from the internet: the pairing page and Otto's version. Everything else needs a phone you approved on this Mac, and a password is not accepted there.
+
+**Run a command on another Mac**
+- On the other Mac, turn on **Settings → Remote computers → Let this Mac run work**. It needs the network listener (**Settings → Daemon**).
+- On this Mac, choose **Add computer…** in the same place. Both Macs show a 6-digit code. Compare them, choose **The codes match** here and approve it on the other Mac. If they differ, choose **They differ**: nothing is set up.
+- Then use **Run on another Mac…** in the IDE's run menu, or **Run a command…** in Settings. The form lists what is sent. Files git ignores and `.env` files never are.
+- Build caches stay on the other Mac, so later runs are faster. Closing the window or losing the connection doesn't end a run: Otto finds it again and never runs it twice.
+- A paired phone can follow and cancel runs. It can't start them or approve a computer.
+- Your history isn't sent. git there knows one commit with exactly the files that were sent, so `git status`, `git rev-parse HEAD` and version scripts work. Its id is its own, and there are no branches or tags: pass a version to the command when it comes from a tag.
+- **What the sandbox stops there**: commands run in a sandbox on the other Mac. Swift packages (`swift build`, Xcode projects with packages), iOS simulators, code signing and the Keychain, Docker, and writing outside the project don't work, usually with "Operation not permitted". The `xcrun_db` cache message is harmless: look for another error below it.
 
 **Layouts for every screen**
 - **Phone** (up to 640 px wide): one page at a time. The sidebar is a drawer from the left, the Side panel is a drawer from the right, and a bottom bar holds your modules.

@@ -6,11 +6,17 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { api } from '../../lib/api/client';
+  import { oneLine } from '../../lib/webAddress';
   import { isolatedPage } from '../../lib/render/isolatedPage';
   import type { FsRead } from '../../lib/api/types';
-  import { frameDocument, localPath, readFileInput, type FileInput, type LocalDocument } from './localFile';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { nativeBrowser } from '../../lib/nativeBrowser';
+  import LocalPage from './LocalPage.svelte';
+  import { nativePages } from './native/pages.svelte';
+  import { nextZoom } from './native/siteMemory';
+  import { frameDocument, isPagePath, localName, localPath, readFileInput, type FileInput, type LocalDocument } from './localFile';
 
-  let { input, close, navigate, openFile }: { input: FileInput; openFile: (f: File) => void; close: () => void; navigate: (address: string) => void } = $props();
+  let { id, input, close, navigate, openFile }: { id: string; input: FileInput; openFile: (f: FileInput, beside?: boolean) => void; close: () => void; navigate: (address: string) => void } = $props();
   let draft = $state('');
   let source = $state(false);
   let scripts = $state(false);
@@ -33,6 +39,37 @@
     return () => obs.disconnect();
   });
 
+  // An HTML file by its path is a page: it runs (LocalPage). Its text is read
+  // only for Source. A file picked on this device has no path to load from and
+  // keeps the preview, which runs scripts only after a question.
+  const pagePath = $derived(isPagePath(input) ? input : null);
+  const asPage = $derived(!!pagePath && !source);
+  const page = $derived(nativePages.get(id));
+  let pageView = $state<ReturnType<typeof LocalPage> | null>(null);
+  const shownName = $derived.by(() => {
+    if (typeof input !== 'string') return input.name;
+    try { return oneLine(localName(input)); } catch { return oneLine(input); }
+  });
+  function reload(): void {
+    if (asPage && nativeBrowserAvailable) void nativePages.reload(id);
+    else revision++;
+  }
+  function pageMenu(e: MouseEvent): void {
+    const zoom = page?.zoom ?? 1;
+    const down = !page || !!page.problem;
+    ctxMenu.show(e, [
+      { label: 'Find in page…', icon: 'search', hint: '⌘F', disabled: down, action: () => pageView?.openFind() },
+      { label: 'Zoom', icon: 'maximize', hint: `${Math.round(zoom * 100)}%`, disabled: down, children: [
+        { label: 'Zoom in', hint: '⌘+', action: () => void nativePages.zoom(id, nextZoom(zoom, 1)) },
+        { label: 'Zoom out', hint: '⌘−', action: () => void nativePages.zoom(id, nextZoom(zoom, -1)) },
+        { label: 'Actual size', hint: '⌘0', disabled: zoom === 1, action: () => void nativePages.zoom(id, 1) },
+      ] },
+      { label: 'Print…', icon: 'file', hint: '⌘P', disabled: down, action: () => void nativePages.act(id, 'print') },
+      { label: 'Save as PDF…', icon: 'download', disabled: down, action: () => void nativePages.act(id, 'pdf', null, 'Couldn’t save the PDF') },
+      { label: 'Developer tools', icon: 'bug', action: () => void nativeBrowser.devtools(id) },
+    ]);
+  }
+
   const hostFile = $derived(typeof input === 'string' && !nativeBrowserAvailable);
   const notStarted = () => { error = 'Couldn’t start the interactive preview. Reload the file and try again.'; };
 
@@ -46,6 +83,7 @@
     return invoke<string>('browser_read_local_file', { address });
   }
 
+  $effect.pre(() => { void input; source = false; });
   $effect(() => {
     const selected = input;
     void revision;
@@ -53,9 +91,9 @@
     draft = typeof selected === 'string' ? selected : selected.name;
     file = undefined;
     frame = '';
-    source = false;
     scripts = false;
     error = '';
+    if (pagePath) { if (!source) return; } else source = false;
     const request = new AbortController();
     void readFileInput(selected, address => readPath(address, request.signal)).then(async doc => {
       if (stale) return;
@@ -66,7 +104,7 @@
         frame = rendered;
       } else if (doc.kind === 'HTML') frame = doc.text;
       file = doc;
-      source = !!doc.warning;
+      if (!isPagePath(selected)) source = !!doc.warning;
     }).catch(e => {
       if (stale) return;
       error = typeof e === 'string' ? e : e instanceof Error ? e.message : 'Couldn’t open this file.';
@@ -87,14 +125,15 @@
   function shortcut(e: KeyboardEvent) {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.defaultPrevented || !addressInput?.closest('.files')?.contains(document.activeElement)) return;
     if (e.key.toLowerCase() === 'l') { e.preventDefault(); addressInput.select(); }
-    if (e.key.toLowerCase() === 'r') { e.preventDefault(); revision++; }
+    if (e.key.toLowerCase() === 'r') { e.preventDefault(); reload(); }
+    if (e.key.toLowerCase() === 'p' && asPage && nativeBrowserAvailable) { e.preventDefault(); void nativePages.act(id, 'print'); }
   }
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
     const dest = draft.trim();
     if (!dest) return;
-    if (dest === (typeof input === 'string' ? input : input.name)) revision++;
+    if (dest === (typeof input === 'string' ? input : input.name)) reload();
     else navigate(dest);
   }
 </script>
@@ -107,7 +146,7 @@
       <input class="input" dir="ltr" bind:this={addressInput} bind:value={draft} aria-label="Address" spellcheck="false" />
       <button class="icon-btn" title="Go" aria-label="Go" type="submit"><Icon name="chevronRight" /></button>
     </form>
-    <button type="button" class="icon-btn" aria-label="Reload file" title="Reload file" onclick={() => revision++}><Icon name="refresh" /></button>
+    <button type="button" class="icon-btn" aria-label="Reload file" title="Reload file" onclick={reload}><Icon name="refresh" /></button>
     <input type="file" hidden bind:this={picker} aria-label="Choose another local file" onchange={() => {
       const f = picker.files?.[0];
       picker.value = '';
@@ -115,13 +154,27 @@
     }} />
     <button type="button" class="btn small" onclick={() => picker.click()}>Open file…</button>
   </div>
-  {#if error}
+  {#if asPage && pagePath}
+    <div class="tools tools-meta">
+      <strong title={oneLine(pagePath)} dir="auto">{page?.title || shownName}</strong>
+      <span class="kind">HTML · {nativeBrowserAvailable ? 'This Mac' : 'Connected Mac'}</span>
+      <button type="button" class="btn small" aria-pressed={false} onclick={() => { source = true; }}>Source</button>
+      {#if nativeBrowserAvailable}
+        <button type="button" class="icon-btn" aria-label="Page tools" title="Page tools" aria-haspopup="menu" onclick={pageMenu}><Icon name="more" size={14} /></button>
+      {/if}
+    </div>
+    <!-- One component per file: nothing of the last page may stand over this one. -->
+    {#key `${id} ${pagePath}`}
+      <LocalPage bind:this={pageView} {id} path={pagePath} name={shownName} {revision} openFile={(path) => openFile(path, true)} onclosed={close} onaddress={() => addressInput?.select()} />
+    {/key}
+  {:else if error}
+    {#if pagePath}<div class="tools tools-meta"><strong dir="auto">{shownName}</strong><button type="button" class="btn small" aria-pressed="true" onclick={() => { source = false; }}>Preview</button></div>{/if}
     <LoadState what="the local file" variant="panel" {error} empty onretry={() => revision++} />
   {:else if !file}
     <div class="blank" use:announceShown={{ text: 'Reading local file.' }}>Reading file…</div>
   {:else}
     <div class="tools tools-meta">
-      <strong title={file.name} dir="auto">{file.name}</strong>
+      <strong title={oneLine(file.name)} dir="auto">{oneLine(file.name)}</strong>
       <span class="kind">{file.kind} · {hostFile ? 'Connected Mac' : 'Local'}</span>
       {#if file.kind === 'HTML' && !source}
         <button type="button" class="btn small" onclick={toggleScripts}>{scripts ? 'Disable scripts' : 'Run scripts…'}</button>
@@ -160,9 +213,10 @@
 <style>
   .files { display: flex; flex: 1; flex-direction: column; min-block-size: 0; min-inline-size: 0; overflow: hidden; }
   .tools, form { display: flex; align-items: center; gap: var(--sp-1); min-inline-size: 0; }
-  .tools { padding: var(--sp-2); border-block-end: 1px solid var(--border); flex-wrap: wrap; }
+  .tools { padding: var(--sp-2) var(--sp-4); border-block-end: 1px solid var(--border); flex-wrap: wrap; }
   form, form input, .tools strong { flex: 1; min-inline-size: 0; }
   .tools-nav form { flex: 1 1 180px; }
+  .tools-meta { gap: var(--sp-3); }
   .tools strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .tools .kind { font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; flex-shrink: 0; }
   .blank { margin: auto; padding: var(--sp-4); text-align: center; overflow-wrap: anywhere; }

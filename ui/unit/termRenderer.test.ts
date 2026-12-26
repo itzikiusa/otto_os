@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { softwareRendering, gpuSlots } from '../src/lib/components/termRenderer.ts';
+import { disposeWebgl, softwareRendering, gpuSlots } from '../src/lib/components/termRenderer.ts';
 
 function root(name: string | null): HTMLElement {
   return { querySelector: () => ({ getContext: () => ({
@@ -24,4 +24,15 @@ test('software WebGL falls back only when multiple terminals share the page', ()
   assert.equal(gpuSlots(true, 1), 8);
   assert.equal(gpuSlots(true, 2), 0);
   assert.equal(gpuSlots(true, 6), 0);
+});
+
+test('disposing a WebGL addon stops its blink timer and gives the context back', () => {
+  const calls: string[] = [];
+  const _renderer = {
+    _cursorBlinkStateManager: { dispose: () => calls.push('blink') },
+    _gl: { getExtension: (name: string) => ({ loseContext: () => calls.push(name) }) },
+  };
+  disposeWebgl({ dispose: () => { calls.push('addon'); throw Error('already disposed'); }, _renderer } as never);
+  assert.deepEqual(calls, ['blink', 'addon', 'WEBGL_lose_context']);
+  assert.doesNotThrow(() => disposeWebgl({ dispose() {} }));
 });

@@ -38,7 +38,9 @@
   const session = $derived(sessionId ? (ws.getSession(sessionId) ?? null) : null);
   const status = $derived(sessionId ? (ws.statusMap[sessionId] ?? session?.status ?? null) : null);
   const live = $derived(status === 'running' || status === 'working' || status === 'idle');
-  const canSend = $derived(!!sessionId && live && !!url && text.trim() !== '' && !sending);
+  /** Otto keeps a private tab from agents: its address never leaves the window. */
+  const isPrivate = $derived(!!browser.activeTab?.private);
+  const canSend = $derived(!!sessionId && live && !!url && !isPrivate && text.trim() !== '' && !sending);
 
   // A mark just landed from this device — focus the bar and hint at it, so
   // the natural next step ("what is this?") is one keystroke away.
@@ -62,6 +64,8 @@
   const placeholder = $derived(
     !sessionId
       ? unboundHint
+      : isPrivate
+        ? 'Private tabs aren’t shared with agents.'
       : !url
         ? 'Open a page first.'
         : !live
@@ -121,12 +125,12 @@
     bind:value={text}
     rows="1"
     {placeholder}
-    disabled={!sessionId || !url}
+    disabled={!sessionId || !url || isPrivate}
     onkeydown={onkeydown}
     oninput={autosize}
     aria-label="Ask the agent about this page"
   ></textarea>
-  {#if url}
+  {#if url && !isPrivate}
   <label class="marks-chip" class:off={!includeMarks || marks.length === 0} title={marks.length === 0 ? 'No marks on this page yet — use Mark passage to add one' : "Include this page's marks in the question so the agent knows which elements you mean"}>
     <input type="checkbox" bind:checked={includeMarks} disabled={marks.length === 0} />
     <Icon name="target" size={12} />

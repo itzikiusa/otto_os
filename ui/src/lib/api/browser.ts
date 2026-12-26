@@ -13,12 +13,16 @@ import type {
   BrowserAskReq,
   BrowserCreateCredentialReq,
   BrowserCredential,
+  BrowserFileTicket,
+  BrowserHistoryEntry,
   BrowserPage,
   BrowserPatchCredentialReq,
   BrowserRevealCredentialResp,
   BrowserSummarizeResp,
   BrowserTab,
   BrowserVaultSaveResp,
+  StatusPageItem,
+  StatusPageView,
 } from './types';
 
 const enc = encodeURIComponent;
@@ -94,6 +98,59 @@ export function ask(ws: string, body: BrowserAskReq) {
 
 export function vaultSave(ws: string, body: { url: string; vault_id: number; summary?: string }) {
   return api.post<BrowserVaultSaveResp>(`${base(ws)}/vault-save`, body);
+}
+
+// ---------------------------------------------------------------------------
+// History — the caller's own, in this workspace. A person only.
+// ---------------------------------------------------------------------------
+
+export function listHistory(ws: string, opts: { q?: string; limit?: number; offset?: number } = {}, signal?: AbortSignal) {
+  const qs = new URLSearchParams();
+  if (opts.q) qs.set('q', opts.q);
+  if (opts.limit) qs.set('limit', String(opts.limit));
+  if (opts.offset) qs.set('offset', String(opts.offset));
+  const tail = qs.toString();
+  return api.get<BrowserHistoryEntry[]>(`${base(ws)}/history${tail && `?${tail}`}`, signal);
+}
+
+/** `retitle` names a visit already recorded instead of counting another. */
+export function recordVisit(ws: string, visit: { url: string; title?: string; retitle?: boolean }) {
+  return api.post<void>(`${base(ws)}/history`, visit);
+}
+
+/** Everything since `since` (RFC 3339), or all of it. */
+export function clearHistory(ws: string, since?: string) {
+  return api.del<void>(`${base(ws)}/history${since ? `?since=${enc(since)}` : ''}`);
+}
+
+export function deleteVisit(id: string) {
+  return api.del<void>(`/browser/history/${enc(id)}`);
+}
+
+// ---------------------------------------------------------------------------
+// Local pages and the pages pinned to Home
+// ---------------------------------------------------------------------------
+
+/** An address below the daemon's own for one HTML file on its machine.
+ *  `neighbours`: the person allowed the folder of a page that starts alone. */
+export function fileTicket(path: string, neighbours: boolean, signal?: AbortSignal) {
+  return api.post<BrowserFileTicket>('/browser/file-ticket', { path, neighbours }, signal);
+}
+
+export function listStatusPages(ws: string, signal?: AbortSignal) {
+  return api.bg.get<StatusPageItem[]>(`${base(ws)}/status-pages`, signal);
+}
+
+export function pinStatusPage(ws: string, body: { path?: string; url?: string; title?: string }) {
+  return api.post<StatusPageItem>(`${base(ws)}/status-pages`, body);
+}
+
+export function unpinStatusPage(id: string) {
+  return api.del<void>(`/browser/status-pages/${enc(id)}`);
+}
+
+export function viewStatusPage(id: string, signal?: AbortSignal) {
+  return api.post<StatusPageView>(`/browser/status-pages/${enc(id)}/view`, undefined, signal);
 }
 
 // ---------------------------------------------------------------------------

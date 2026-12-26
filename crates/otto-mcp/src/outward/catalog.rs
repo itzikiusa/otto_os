@@ -201,6 +201,9 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     // GitHub Actions reads (`ci`: View); the log outline is opt-in.
     "gha_list_runs",
     "gha_get_run",
+    // Remote work: the person's other Macs, and an agent-started run's output.
+    "remote_computers",
+    "remote_run_output",
 ];
 pub const DANGEROUS: &[&str] = &[
     "start_thread_flow",
@@ -333,6 +336,9 @@ pub const DANGEROUS: &[&str] = &[
     "argocd_action",
     // GitHub Actions dispatch / re-run / cancel / deployment review (`ci`: Edit).
     "gha_action",
+    // A command on another of the person's Macs, and its end (`agents`: Edit).
+    "remote_run",
+    "remote_run_cancel",
 ];
 
 /// The **irreversible** tier of [`DANGEROUS`] — the guardrail for auto-approve
@@ -369,6 +375,8 @@ pub const IRREVERSIBLE: &[&str] = &[
     "argocd_action",
     // A dispatched or re-run workflow deploys; an approved deployment goes out.
     "gha_action",
+    // A repository's files leave this Mac, and any shell command runs there.
+    "remote_run",
 ];
 
 /// The IRREVERSIBLE writers an agent session's in-session stdio bridge
@@ -404,7 +412,7 @@ pub const NATIVE_SESSION_WRITERS: &[&str] = &[
 ];
 
 /// Governed tools whose route refuses an agent session's credential outright
-/// (the CI actions: a person confirms them). The governed path runs such a
+/// (the CI actions, a run on another Mac: a person confirms them). The governed path runs such a
 /// call as the person once a person approved it or the person's
 /// auto-approve rule covered it — the approval is the confirmation — and
 /// otherwise keeps the agent binding, which the route refuses. A token's
@@ -415,6 +423,7 @@ pub const GOVERNED_AS_PERSON: &[&str] = &[
     "jenkins_build",
     "jenkins_build_action",
     "gha_action",
+    "remote_run",
 ];
 
 /// Governed tools whose self-call target is a PERSON-ONLY (Admin-class)
@@ -1382,6 +1391,7 @@ fn extra_tool_specs() -> impl Iterator<Item = Value> {
         .chain(super::jenkins::specs())
         .chain(super::argocd::specs())
         .chain(super::gha::specs())
+        .chain(super::remote_work::specs())
         .chain(ui_commands::specs())
 }
 
@@ -2358,6 +2368,7 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
         .or_else(|| super::jenkins::dangerous_detail(short, args))
         .or_else(|| super::argocd::dangerous_detail(short, args))
         .or_else(|| super::gha::dangerous_detail(short, args))
+        .or_else(|| super::remote_work::dangerous_detail(short, args))
     {
         return d;
     }

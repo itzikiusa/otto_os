@@ -6,6 +6,7 @@
   //
   //   #/walkthroughs            film + Getting started (never an empty pane)
   //   #/walkthroughs/<id>       that guide (unknown id → inline "not found")
+  //   #/walkthroughs/<id>/<words>  the paragraph of it with these words
   //
   // Guides are ./sections/*.md, loaded at build time (./sections.ts) — the
   // rail lists whatever files exist, grouped like the sidebar. The rail is
@@ -200,6 +201,16 @@
     if (!pending || pending.id !== param || !mainEl || !texts) return;
     if (pending.query === query) reader.revealMatch(mainEl, query);
     pending = null;
+  });
+  // A link to one paragraph shows it once: reading on is not pulled back.
+  let shown = '';
+  $effect(() => {
+    const words = param ? router.parts[2] : undefined;
+    const link = words ? `${param}/${words}` : '';
+    if (link === shown) return;
+    if (link && (!mainEl || !html || (viewport.navDrawer && !phoneOpen))) return;
+    shown = link;
+    if (link && mainEl && words) reader.revealMatch(mainEl, words);
   });
   let searchEl: HTMLInputElement | undefined = $state();
   // Search the synchronous guide index immediately (titles, summaries, groups,

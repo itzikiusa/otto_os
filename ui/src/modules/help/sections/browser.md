@@ -17,7 +17,7 @@ You can **mark** elements on a page, add a note to each mark, and ask an agent a
 ## Getting started
 
 1. Open **Browser** in the sidebar (Infrastructure group).
-2. Choose **New tab** (+) to keep your current page open. Type a web address and press Enter. Otto adds `https://` if needed. New tabs use **Reader** by default.
+2. Choose **New tab** (+) to keep your current page open. Type a web address and press Enter. Otto adds `https://` if needed. On the Mac new tabs open as the full page; **Customize view** can make them start in **Reader**.
 3. In **Reader**, choose **Mark passage**, select a passage, write a note and choose **Save mark**. Choose **Show marks** to find it again. On narrow screens, look under **More browser tools** beside the address bar.
 4. Choose **Show agent**, or select **Agent** beside **Marks**. Choose **New agent** or **Attach…** to use an existing session. Check the session and which marks to include, then enter your question in the ask bar and press Enter.
 5. To interact with the site, choose **Live** beside the address bar. **Reader** returns to the text view.
@@ -26,14 +26,20 @@ You can **mark** elements on a page, add a note to each mark, and ask an agent a
 
 **Preview a local file**
 - Choose **More browser tools → Open local file…** beside the address bar. In Otto for Mac, you can also paste an absolute path or a local `file://` address and press Enter.
-- HTML and Markdown open in **Preview**. Choose **Source** to read the original text. For valid JSON, switch between **Source** and **Format**. Invalid JSON stays readable as text.
-- HTML scripts are off by default. For a file you trust, choose **Run scripts…** and confirm to run inline scripts in this preview. **Disable scripts** turns them off again. Reloading resets this choice. A preview cannot load sibling files or external scripts.
+- An HTML file opened by its path runs as a normal page: scripts, the files beside it and the network work, there is no size limit, and it reloads when the file changes. It cannot reach Otto or files outside its folder. A page that came from the internet, or that lies directly in Desktop, Documents or Downloads, reads only itself until you choose **Allow its folder**, for that file in that tab. Away from the Mac, a page built from JavaScript modules may stay blank; Otto says so above it.
+- On the web and on your phone, a page opens through a private address that Otto never shows. Anyone who gets that address can open the page, and the files beside it if you allowed its folder, until you sign out, for 30 minutes after its last use and at most 12 hours. The page's own scripts could send it to someone, so open only pages you trust.
+- Markdown opens in **Preview**. Choose **Source** to read the original text. For valid JSON, switch between **Source** and **Format**. Invalid JSON stays readable as text.
+- An HTML file you pick with **Open local file…** is a preview of that one file, with scripts off until you choose **Run scripts…**.
 - **Reload file** rereads a Mac path. If you used the picker and the file changed, choose **Open file…** and select it again. **Back to browser** returns to your web tabs.
-- Choose a UTF-8 text file up to 16 MiB. Directories and binary files are unsupported.
+- Other files: UTF-8 text up to 16 MiB. Directories and binary files are unsupported.
 
 **Tabs and navigation**
 - Tabs ride in the page header. The **+** button starts a new tab; the × on a tab closes it.
 - Tabs are saved per workspace, so they come back when you return.
+- The address bar suggests open tabs, bookmarks and history as you type.
+- **More browser actions → History…** lists the pages you opened in this workspace. Only you can see it. Remove one page or clear the last hour, today or everything.
+- **More browser actions → New private tab** (Mac app) keeps no history, cookies or marks, and agents don't see it.
+- In the Mac app an idle tab out of sight for 10 minutes is unloaded to save memory and comes back where it was. Tabs that play, download or hold typed text stay loaded.
 - The toggle next to the address bar switches the current tab between **Reader** (document icon) and **Live** (globe icon).
 
 **Reader mode**
@@ -46,6 +52,8 @@ You can **mark** elements on a page, add a note to each mark, and ask an agent a
 - **In the desktop app**, open a Live tab and choose **More browser tools → Live engine** to pick the engine for this device.
   - **This Mac's web view** — fastest, desktop app only, and agents can't drive it.
   - **Otto's Chromium** — streams to any device, uses Otto's network guard, and supports agent control.
+- With this Mac's web view, sign-in windows open as real windows with their address shown. The address is always that of the page you see; while another one loads, the bar says **Loading** and its name. The part of the name that tells whose site it is stands out. **More browser tools** has find, zoom, print, save as PDF, developer tools and **Open in default browser**. Downloads go to your Downloads folder; **More browser actions → Downloads…** lists them.
+- A certificate error shows as a page. Choose **Open anyway…** only for a test site or a device you know.
 - **Everywhere else** live tabs always use Otto's Chromium.
 - With Otto's Chromium you get **Back**, **Forward** and **Reload page** buttons, a frames-per-second and latency meter, and a **Show keyboard** button for phones.
 - Click the page (or Tab onto it) to give it the keyboard. **Esc** hands the keyboard back to Otto; **⇧Esc** sends Esc to the page. Otto's own shortcuts such as ⌘K and ⌘T keep working.
@@ -90,6 +98,7 @@ You can **mark** elements on a page, add a note to each mark, and ask an agent a
   - `browser_query` returns the elements that match a CSS selector.
   - `browser_summarize` summarizes a page.
   - `browser_marks` lists your marks and notes, so "the element I marked" makes sense to the agent.
+  - `browser_publish_status_page` pins an HTML file to **Status pages** on Home, under the agent's name.
   - `browser_login` signs in with a stored site credential, only with the separate **Allow agent sessions to autofill this credential** permission. The password never appears in the tool call or its result.
 - Page content sent to an agent is fenced as untrusted, so a page can't pose as instructions from you.
 
@@ -107,6 +116,9 @@ You can **mark** elements on a page, add a note to each mark, and ask an agent a
 | `Enter` | Open the URL in the address bar |
 | `⌘L` | Focus the address bar on the Browser page |
 | `⌘R` | Reload the current Reader or Live page |
+| `⌘F`, `⌘G` | Find in the page, next match (Mac app) |
+| `⌘+`, `⌘−`, `⌘0` | Zoom the page (Mac app) |
+| `⌘P` | Print the page (Mac app) |
 | `↑` / `↓` | Move between passages while **Mark passage** is active |
 | `Enter` | Choose the highlighted passage |
 | `⌘↵` | Save the note you're writing on a passage |
@@ -122,6 +134,7 @@ See [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts) for the global ones.
 
 - **Access:** the page needs the Browser feature. Reading needs view access; opening pages, marking and driving live pages need edit access. Downloading the Chromium engine and changing engine settings need Browser admin.
 - Reader and Otto's Chromium restrict access to private addresses. This Mac's web view uses the Mac's own network access.
+- Browser extensions, location, web notifications and client certificates are not supported in this Mac's web view.
 - Reader fetches are capped at 2 MB and 30 seconds.
 - For JavaScript-heavy pages in reader mode, install Lightpanda on the Mac running Otto (`brew install lightpanda-io/tap/lightpanda`). It is beta software, so some pages still come back degraded.
 - If Otto offers **Enable live browsing**, follow the setup instructions or choose **Use Reader view instead**. When the connected Otto host doesn't support Live, the globe opens the page in a new browser tab.

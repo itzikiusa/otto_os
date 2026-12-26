@@ -1,7 +1,8 @@
-# Phone access — Tailscale + QR pairing + "Continue on phone"
+# Phone access — Tailscale or your own tunnel, QR pairing, "Continue on phone"
 
 > **Summary.** Reach Otto from **your own phone** over your **Tailscale
-> tailnet** — never the public internet. Settings → **Phone access** turns
+> tailnet** — not the public internet. (For a phone without Tailscale there is
+> an opt-in Cloudflare tunnel of your own, §1b.) Settings → **Phone access** turns
 > `tailscale serve` on for Otto (HTTPS when the Mac can get a certificate,
 > otherwise HTTP inside WireGuard), shows a **QR** to pair a phone, and the
 > phone is signed in only after you **approve it on the Mac** with a matching
@@ -42,6 +43,42 @@ listed as "other serves" and never touched; Otto refuses to turn on over a port
 another config already uses. Otto **never runs `tailscale funnel`** — and if it
 finds Funnel enabled on its own entry it reports it as an error ("Turn off"
 removes it).
+
+### 1b. A phone without Tailscale: your own Cloudflare tunnel
+
+Off by default. It needs a Cloudflare account with a domain, and
+`brew install cloudflared` on the Mac.
+
+1. In Cloudflare, **Zero Trust → Networks → Tunnels**, create a tunnel for Otto.
+   One of its own is best: `cloudflared` serves every hostname of its tunnel.
+2. Add a public hostname whose service is the address Otto shows (normally
+   `http://127.0.0.1:7700`). Leave its HTTP Host header as it is, and put no
+   Cloudflare Access page in front of it: Otto on the phone cannot pass one.
+3. **Settings → Phone access → Cloudflare tunnel → Set up**: enter the hostname
+   and the tunnel's token. This turns nothing on.
+4. **Turn on…** says what becomes reachable and asks. **Check** then opens the
+   public address and tells whether it leads to this Otto.
+5. **Pair phone** as with Tailscale. With both on, choose the way in the dialog.
+
+**What the internet can reach while it is on.** The app's own files (the pairing
+page), Otto's version, and the two pairing requests, which still need your
+approval on the Mac. Everything else answers only to a phone you approved. A
+password, an API token, an MCP token and a share link are refused at this
+hostname. Cloudflare decrypts the traffic on its way, so it could read what your
+phone shows, terminals included. Over Tailscale nobody in between can.
+
+Otto runs `cloudflared` itself and ends it when it quits or you turn it off. The
+token stays in the Keychain and is passed in the environment, never in an
+argument or a log. A quick tunnel (`trycloudflare.com`) is refused, and so is the
+address of your share links: give the phone its own hostname. A local HTML page
+opens through an address with a ticket that only a paired phone can ask for and
+that ends with its pairing, after 30 minutes unused, or after 12 hours. **Until
+then that address is all it takes**: through the tunnel anyone on the internet who
+has it can open that page and, if you allowed its folder, files beside it whose
+names they know. Otto keeps such addresses out of its log, out of what it shows
+of `cloudflared`'s, and out of every link and copy, but the page's own scripts can
+read theirs and send it on. Open only pages you trust. The live view and
+reader of the Browser page do not open through the tunnel.
 
 ## 2. Continue on phone
 
@@ -90,13 +127,14 @@ The goal: nobody but you, on a device you approved, can reach this Mac.
 | Layer | What it does |
 |---|---|
 | Tailnet only | `tailscale serve` is reachable only from your tailnet devices, over WireGuard. Funnel is never used. The daemon still listens on `127.0.0.1` only. |
-| Peer check | The host guard classifies each request's peer: `Local` (the desktop app), `Tailnet` (a `100.64.0.0/10` / `fd7a:115c:a1e0::/48` peer, or a `tailscale serve` request: loopback peer + `*.ts.net` Host + no `Tailscale-Funnel-Request` + a tailnet `X-Forwarded-For` — tailscaled *sets* that header to the real source), else `Other`. A device token is refused from `Other` peers; pairing claims are accepted only from `Tailnet` peers. A process on the Mac could forge those headers — it is already on the Mac. |
+| Tunnel (opt-in) | Only root on the Mac can set it up or turn it on. Through its hostname nothing but the pairing page and requests with a paired phone's token pass the host guard, whatever other credential they carry (401 `paired_phones_only`). One exception carries the pairing in its address: `GET /browser/file/{ticket}/…`, for a ticket a paired phone was given. Whoever holds that address can open that page until the ticket ends. |
+| Peer check | The host guard classifies each request's peer: `Local` (the desktop app), `Tailnet` (a `100.64.0.0/10` / `fd7a:115c:a1e0::/48` peer, or a `tailscale serve` request: loopback peer + `*.ts.net` Host + no `Tailscale-Funnel-Request` + a tailnet `X-Forwarded-For` — tailscaled *sets* that header to the real source), `Tunnel` (Otto's own Cloudflare tunnel, while it is on), else `Other`. A device token is refused from `Other` peers; pairing claims are accepted only from `Tailnet` and `Tunnel` peers. A process on the Mac could forge those headers — it is already on the Mac. |
 | Pairing code | 32 random bytes in the QR (URL fragment — never sent to a server log), only its SHA-256 stored, **single use**, **2-minute** expiry, one outstanding pairing per user. Claimed through a POST body, rate-limited per peer (5 bad codes / 300 requests per 10 min → 429). |
 | Human approval on the Mac | The Mac shows "Pair ‹iPhone · Safari› from ‹100.x.y.z›?" and the 6-digit code the phone shows; only a person's own credential, **on the Mac** (`Local` peer), not impersonating, can create, approve or deny. Agent session / MCP / share credentials and device tokens get 403 — a paired phone can never approve another device. |
 | Device token | Its own table (`phone_devices`), only the hash stored, minted in the same transaction that consumes the approved pairing — the raw token exists once, in the phone's poll response. Never cached; **idle expiry 30 days** (sliding), **absolute 180 days**; renameable; revocable. Stored on the phone like a normal login token. |
 | Device restrictions | A device token is the owner's credential minus: listing/minting API, MCP and share tokens; every `Secret`-class route; every `Admin`-class route (users, grants, settings, plugins, …) except human approval gates (agent permission prompts, workflow / DB-change approvals — answering those from the phone is the point); and all of Phone access except "who am I" / "unpair me". Normal use works: sessions, threads, terminals, git, DB explorer, … |
 | Revoke | Settings → Phone access → Revoke / Revoke all, or "Unpair this phone" on the phone (`/auth/logout` with a device token unpairs it too). The row is deleted, so the next request fails; the revocation pulse closes the phone's `/ws/events` socket within a beat and `/ws/term` re-checks within 5 s. A password reset / account disable revokes every device. |
-| Audit | `phone.serve.on/off`, `phone.pair.create/claim/refused/approve/deny`, `phone.device.paired/rename/revoke/revoke_all/unpair` — never codes, secrets or tokens. |
+| Audit | `phone.serve.on/off`, `phone.tunnel.setup/on/off/remove`, `phone.pair.create/claim/refused/approve/deny`, `phone.device.paired/rename/revoke/revoke_all/unpair` — never codes, secrets or tokens. |
 | Rollback safety | Device tokens are not `auth_sessions` rows: an older daemon would read an unknown `kind` as a full login token. With their own table, a rollback just signs the phone out. |
 
 ## 4. Troubleshooting
@@ -120,6 +158,13 @@ on on the phone and scan again.
 
 **The code expired.** Codes last 2 minutes; press **New code**.
 
+**The tunnel says "Connected" but the check fails.** The hostname points somewhere
+else, or something in front of it (Cloudflare Access) answers first. Compare its
+service in Cloudflare with the address Otto shows.
+
+**The tunnel stops with a refused token.** Otto does not try a refused token
+again. Copy the current one from Cloudflare and save it under **Change…**.
+
 **The phone was signed out after an Otto downgrade.** Expected (see rollback
 safety); pair again.
 
@@ -131,6 +176,9 @@ safety); pair again.
 - **Personal Agents:** switch agents from the header. **Routines** and **History**
   are always visible; **More → Settings** opens agent settings on a narrow screen.
   Routine forms open above their sheet, and cancelling returns to the sheet.
+- **Sign-ins:** Settings → Sign-ins shows the number to match or takes the code, and
+  can start, cancel or open the page of a sign-in. Adding and editing need the
+  computer. See [Sign-ins](./sign-ins.md).
 - **Vault:** open a file to read or edit it; the header's **Files** back button
   returns to browsing. **More actions → More vault actions → Note details** opens
   backlinks, outline and properties in a closable panel. Failed note loads show
@@ -143,9 +191,10 @@ safety); pair again.
 
 - Contract: `docs/contracts/api.md` → *Phone access*.
 - Backend: `crates/otto-phone` (routes, Tailscale CLI wrapper behind the
-  `TailscaleCli` trait, device policy), `crates/otto-rbac/src/devices.rs`
+  `TailscaleCli` trait, the Cloudflare tunnel in `tunnel.rs`, device policy), `crates/otto-rbac/src/devices.rs`
   (pairings + device tokens), `crates/otto-core/src/{peer,phone}.rs` (peer
-  classification, DTOs, `next` allow-list), migration `0202_phone_access`.
+  classification, DTOs, `next` allow-list), migrations `0202_phone_access` and
+  `0332_remote_work` (`phone_tunnel`).
   Glue in otto-server: `host_guard.rs` (publishes the peer),
   `feature_guard.rs` (device gate), `policy.rs` (`/phone/*` exemption).
 - UI: Settings → Phone access, the pair page (`#/pair/<code>[/<next>]`),
@@ -159,5 +208,6 @@ safety); pair again.
 - `OTTO_TAILSCALE_CLI=<path>` replaces the fixed CLI locations with one exact
   binary (a path that is not a file reads as "not installed"). Isolated
   daemons set it so they never read or change the host's real tailnet: the
-  E2E daemon points it at nothing, and the tour-film capture points it at a
+  E2E daemon points it at nothing (`OTTO_CLOUDFLARED_CLI` does the same for
+  `cloudflared`), and the tour-film capture points it at a
   scripted fictional tailnet (`marketing/videos/tour/scripts/lib/stack.mjs`).

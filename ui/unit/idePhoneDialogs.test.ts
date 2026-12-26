@@ -79,6 +79,7 @@ function runTargetModule(ideState: Record<string, unknown>, saved: unknown[], is
     '../ideStore.svelte': { ide: ideState },
     '../../../lib/stores/auth.svelte': { auth: { isRoot } },
     '../debug/ideAttachState.svelte': { attachDialog: { open: false } },
+    '../../../lib/remoteWork/runOnMacDialog.svelte': { openRunOnMac: (root: string, cfg?: { name: string }) => saved.push([root, cfg?.name]) },
     '../store/ideLaunchTarget': {
       CURRENT_FILE_CONFIG_ID: 'current-file',
       currentFileRunnable: (tab: { name: string } | null) => (tab ? { ok: true, reason: null } : { ok: false, reason: 'Open a file first' }),
@@ -124,17 +125,19 @@ describe('run target from the phone ⋯', () => {
     assert.equal(mod.runTargetRowLabel(), 'Run target: Current file (main.go)');
     const items = mod.runTargetMenuItems() as { label?: string; separator?: boolean; action?: () => void }[];
     const labels = items.map((i) => (i.separator ? '—' : i.label));
-    assert.deepEqual(plain(labels), ['Current file — main.go', '—', 'Python Settlement Debug', '—', 'Go Test ./...', 'Go Run app', '—', 'Edit run configurations…', 'Attach to process…']);
+    assert.deepEqual(plain(labels), ['Current file — main.go', '—', 'Python Settlement Debug', '—', 'Go Test ./...', 'Go Run app', '—', 'Edit run configurations…', 'Attach to process…', 'Run on another Mac…']);
+    items.find((i) => i.label === 'Run on another Mac…')!.action!();
+    assert.deepEqual(plain(saved.splice(0)), [['/repo', null]]);
     items.find((i) => i.label === 'Go Test ./...')!.action!();
     assert.equal(ide.selectedConfigId, 'a2');
     assert.deepEqual(plain(saved), [{ selected: 'a2' }]);
     assert.equal(mod.runTargetRowLabel(), 'Run target: Go Test ./...');
   });
 
-  it('a member who is not root gets no "Attach to process…" (the daemon refuses it)', () => {
+  it('a member who is not root gets no "Attach to process…" and no other Mac (the daemon refuses both)', () => {
     const ide = { runConfigs: configs, selectedConfigId: 'a1', activeTab: null, target: { kind: 'local', root: '/repo' } };
     const items = runTargetModule(ide, [], false).runTargetMenuItems() as { label?: string }[];
-    assert.ok(!items.some((i) => i.label === 'Attach to process…'));
+    assert.ok(!items.some((i) => i.label === 'Attach to process…' || i.label === 'Run on another Mac…'));
   });
 });
 

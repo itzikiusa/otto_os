@@ -94,6 +94,8 @@ mod provider_resolve;
 mod public_entry_gates;
 #[path = "rbac_matrix.rs"]
 mod rbac_matrix;
+#[path = "remote_work.rs"]
+mod remote_work;
 #[path = "resume_missing_cwd.rs"]
 mod resume_missing_cwd;
 #[path = "review_agent_retry.rs"]
@@ -124,6 +126,8 @@ mod share_api;
 mod share_otp;
 #[path = "share_scope_guard.rs"]
 mod share_scope_guard;
+#[path = "signins.rs"]
+mod signins;
 #[path = "simulators_api.rs"]
 mod simulators_api;
 #[path = "slack_as_me.rs"]

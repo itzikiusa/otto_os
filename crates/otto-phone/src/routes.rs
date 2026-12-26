@@ -10,11 +10,13 @@
 //!   request from this Mac itself (`PeerKind::Local`): a password login from
 //!   a phone cannot approve phones. Serve on/off additionally needs root.
 //! * **Phone routes** (`/phone/pair/claim`, `/phone/pair/poll`) — public, but
-//!   only from a tailnet peer (`PeerKind::Tailnet`); rate-limited per peer.
+//!   only from a tailnet peer (`PeerKind::Tailnet`) or through Otto's own
+//!   Cloudflare tunnel (`PeerKind::Tunnel`); rate-limited per peer.
 //!   The code travels in the POST body, so it never lands in a URL log.
 //! * `/phone/device/me` — any credential: "am I a paired phone?" / unpair me.
 //!
-//! Audit: `phone.serve.{on,off}`, `phone.pair.{create,claim,refused,approve,deny}`,
+//! Audit: `phone.serve.{on,off}`, `phone.tunnel.{setup,on,off,remove}`,
+//! `phone.pair.{create,claim,refused,approve,deny}`,
 //! `phone.device.{paired,rename,revoke,revoke_all,unpair}`. Codes, secrets and
 //! tokens are never written to the audit log or tracing.
 
@@ -34,8 +36,8 @@ use otto_core::auth::{root_authority, AuthContext};
 use otto_core::domain::User;
 use otto_core::peer::{PeerKind, RequestPeer};
 use otto_core::phone::{
-    validate_next_route, PairClaimResult, PairPollResult, PairingCreated, PairingView,
-    PhoneAccessStatus, PhoneDevice,
+    validate_next_route, PairClaimResult, PairPollResult, PairVia, PairingCreated, PairingView,
+    PhoneAccessStatus, PhoneDevice, PhoneTunnel,
 };
 use otto_core::{Error, Id};
 use otto_rbac::devices::{DevicesRepo, PollOutcome};
@@ -120,6 +122,12 @@ pub fn protected_router(ctx: Arc<dyn PhoneCtx>) -> Router {
     Router::new()
         .route("/phone/status", get(status))
         .route("/phone/serve", post(serve))
+        .route(
+            "/phone/tunnel",
+            get(tunnel).put(set_up_tunnel).delete(remove_tunnel),
+        )
+        .route("/phone/tunnel/enable", post(turn_tunnel))
+        .route("/phone/tunnel/check", post(check_tunnel))
         .route("/phone/pairings", post(create_pairing))
         .route("/phone/pairings/{id}", get(get_pairing))
         .route("/phone/pairings/{id}/approve", post(approve))
@@ -186,15 +194,19 @@ fn on_mac() -> bool {
     otto_core::auth::request_peer().is_none_or(|p| p.kind == PeerKind::Local)
 }
 
-/// A public phone route's peer: the tailnet only (fail closed when unknown).
-fn tailnet_peer() -> PResult<RequestPeer> {
+/// A public phone route's peer: the tailnet or Otto's own tunnel (fail closed
+/// when unknown).
+fn phone_peer() -> PResult<RequestPeer> {
     match otto_core::auth::request_peer() {
-        Some(p) if p.kind == PeerKind::Tailnet => match Throttle::global().check(p.ip) {
-            Ok(()) => Ok(p),
-            Err(retry_after) => Err(PhoneErr::RateLimited(retry_after)),
-        },
+        Some(p) if matches!(p.kind, PeerKind::Tailnet | PeerKind::Tunnel) => {
+            match Throttle::global().check(p.ip) {
+                Ok(()) => Ok(p),
+                Err(retry_after) => Err(PhoneErr::RateLimited(retry_after)),
+            }
+        }
         _ => Err(Error::Forbidden(
-            "pairing only works from a device on your tailnet (open the link over Tailscale)"
+            "pairing only works over Tailscale or Otto's own tunnel: scan the code on your Mac \
+             again"
                 .into(),
         )
         .into()),
@@ -227,7 +239,106 @@ async fn status(
     let user = require_owner(ctx.as_ref(), &auth)?;
     let mut st = tailscale::status(ctx.tailscale().as_ref()).await;
     st.can_manage = root_authority(user) && on_mac();
+    st.tunnel_url = ctx.tunnel().url();
     Ok(Json(st))
+}
+
+/// Root, on this Mac: who decides that the internet may knock.
+fn require_tunnel_owner<'a>(ctx: &dyn PhoneCtx, auth: &'a AuthContext) -> PResult<&'a User> {
+    let user = require_on_mac(ctx, auth)?;
+    if !root_authority(user) {
+        return Err(Error::Forbidden("the tunnel requires root".into()).into());
+    }
+    Ok(user)
+}
+
+async fn tunnel_view(ctx: &dyn PhoneCtx, can_manage: bool) -> PResult<Json<PhoneTunnel>> {
+    let mut v = ctx.tunnel().view().await?;
+    v.can_manage = can_manage;
+    Ok(Json(v))
+}
+
+async fn tunnel(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
+    Extension(auth): Extension<AuthContext>,
+) -> PResult<Json<PhoneTunnel>> {
+    let user = require_owner(ctx.as_ref(), &auth)?;
+    tunnel_view(ctx.as_ref(), root_authority(user) && on_mac()).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TunnelReq {
+    hostname: String,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn set_up_tunnel(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<TunnelReq>,
+) -> PResult<Json<PhoneTunnel>> {
+    let user = require_tunnel_owner(ctx.as_ref(), &auth)?;
+    let token = req.token.as_deref().filter(|t| !t.trim().is_empty());
+    ctx.tunnel().set_up(&req.hostname, token).await?;
+    let view = tunnel_view(ctx.as_ref(), true).await?;
+    ctx.audit(entry(
+        Some(&user.id),
+        "phone.tunnel.setup",
+        view.hostname.as_deref(),
+        json!({ "new_token": token.is_some() }),
+    ))
+    .await;
+    Ok(view)
+}
+
+async fn turn_tunnel(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ServeReq>,
+) -> PResult<Json<PhoneTunnel>> {
+    let user = require_tunnel_owner(ctx.as_ref(), &auth)?;
+    ctx.tunnel().turn(req.enabled).await?;
+    let view = tunnel_view(ctx.as_ref(), true).await?;
+    let action = if req.enabled {
+        "phone.tunnel.on"
+    } else {
+        "phone.tunnel.off"
+    };
+    ctx.audit(entry(
+        Some(&user.id),
+        action,
+        view.hostname.as_deref(),
+        json!({}),
+    ))
+    .await;
+    Ok(view)
+}
+
+async fn check_tunnel(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
+    Extension(auth): Extension<AuthContext>,
+) -> PResult<Json<PhoneTunnel>> {
+    require_tunnel_owner(ctx.as_ref(), &auth)?;
+    ctx.tunnel().check().await?;
+    tunnel_view(ctx.as_ref(), true).await
+}
+
+async fn remove_tunnel(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
+    Extension(auth): Extension<AuthContext>,
+) -> PResult<StatusCode> {
+    let user = require_tunnel_owner(ctx.as_ref(), &auth)?;
+    ctx.tunnel().forget().await?;
+    ctx.audit(entry(
+        Some(&user.id),
+        "phone.tunnel.remove",
+        None,
+        json!({}),
+    ))
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -285,6 +396,30 @@ async fn serve(
 struct CreatePairingReq {
     #[serde(default)]
     next: Option<String>,
+    /// Unset: Tailscale when it serves Otto, else the tunnel.
+    #[serde(default)]
+    via: Option<PairVia>,
+}
+
+/// The address the phone will open.
+async fn phone_url(ctx: &dyn PhoneCtx, via: Option<PairVia>) -> Result<String, Error> {
+    if via != Some(PairVia::Tunnel) {
+        if let Ok(Some(s)) = tailscale::serving_only(ctx.tailscale().as_ref()).await {
+            return Ok(s.url);
+        }
+    }
+    let off = "Phone access is off — turn it on in Settings → Phone access";
+    match via {
+        Some(PairVia::Tailscale) => Err(Error::Conflict(off.into())),
+        Some(PairVia::Tunnel) => ctx
+            .tunnel()
+            .url()
+            .ok_or_else(|| Error::Conflict("the tunnel is not connected".into())),
+        None => ctx
+            .tunnel()
+            .url()
+            .ok_or_else(|| Error::Conflict(off.into())),
+    }
 }
 
 async fn create_pairing(
@@ -301,17 +436,10 @@ async fn create_pairing(
                 .ok_or_else(|| Error::Invalid("next must be a session or thread route".into()))?,
         ),
     };
-    let serving = tailscale::serving_only(ctx.tailscale().as_ref())
-        .await
-        .map_err(|_| {
-            Error::Conflict("Phone access is off — turn it on in Settings → Phone access".into())
-        })?
-        .ok_or_else(|| {
-            Error::Conflict("Phone access is off — turn it on in Settings → Phone access".into())
-        })?;
+    let base = phone_url(ctx.as_ref(), req.via).await?;
     let repo = DevicesRepo::new(ctx.pool());
     let (id, code, expires_at) = repo.create_pairing(&user.id, next.as_deref()).await?;
-    let mut url = format!("{}/#/pair/{code}", serving.url.trim_end_matches('/'));
+    let mut url = format!("{}/#/pair/{code}", base.trim_end_matches('/'));
     if let Some(n) = next.as_deref().filter(|n| !n.is_empty()) {
         url.push('/');
         url.push_str(n);
@@ -553,7 +681,7 @@ async fn claim(
     headers: HeaderMap,
     Json(req): Json<ClaimReq>,
 ) -> PResult<Json<PairClaimResult>> {
-    let peer = tailnet_peer()?;
+    let peer = phone_peer()?;
     let ua = headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -630,7 +758,7 @@ async fn poll(
     State(ctx): State<Arc<dyn PhoneCtx>>,
     Json(req): Json<PollReq>,
 ) -> PResult<Json<PairPollResult>> {
-    let peer = tailnet_peer()?;
+    let peer = phone_peer()?;
     let res = DevicesRepo::new(ctx.pool())
         .poll(&req.pairing_id, &req.poll_secret)
         .await;
@@ -692,11 +820,26 @@ mod tests {
     use otto_state::DbPool;
     use tower::ServiceExt;
 
+    /// Nothing is kept, so no token is ever there.
+    struct NoSecrets;
+    impl otto_core::secrets::SecretStore for NoSecrets {
+        fn put(&self, _: &str, _: &str) -> otto_core::Result<()> {
+            Ok(())
+        }
+        fn get(&self, _: &str) -> otto_core::Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete(&self, _: &str) -> otto_core::Result<()> {
+            Ok(())
+        }
+    }
+
     #[derive(Clone)]
     struct Ctx {
         pool: DbPool,
         cli: Arc<FakeCli>,
         told: Arc<StdMutex<Vec<Id>>>,
+        tunnel: Arc<crate::tunnel::Tunnel>,
         /// The devices table goes away right after a phone was paired.
         lose_devices: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -707,6 +850,9 @@ mod tests {
         }
         fn tailscale(&self) -> Arc<dyn tailscale::TailscaleCli> {
             self.cli.clone()
+        }
+        fn tunnel(&self) -> &Arc<crate::tunnel::Tunnel> {
+            &self.tunnel
         }
         fn is_human(&self, auth: &AuthContext) -> bool {
             auth.managed_session_id.is_none() && !auth.mcp_only && auth.scope.is_none()
@@ -763,8 +909,16 @@ mod tests {
             .await
             .unwrap();
         // Keep the daemon port the fake answers for stable.
+        let pool: DbPool = pool.into();
         let ctx = Ctx {
-            pool: pool.into(),
+            tunnel: crate::tunnel::Tunnel::with_program(
+                pool.clone(),
+                Arc::new(NoSecrets),
+                7700,
+                Some("/nonexistent/cloudflared".into()),
+                || {},
+            ),
+            pool,
             cli: Arc::new(FakeCli::new(
                 &serve.replace("7700", &tailscale::daemon_port().to_string()),
             )),
@@ -1050,6 +1204,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_tunnel_is_changed_by_root_at_this_mac_only() {
+        let (ctx, user) = setup(SERVED).await;
+        let local = || Some(peer(PeerKind::Local, "127.0.0.1"));
+        let writes = [
+            (
+                "PUT",
+                "/phone/tunnel",
+                json!({"hostname": "otto.example.com"}),
+            ),
+            ("DELETE", "/phone/tunnel", json!({})),
+            ("POST", "/phone/tunnel/enable", json!({"enabled": true})),
+            ("POST", "/phone/tunnel/check", json!({})),
+        ];
+        let mut agent = person(&user);
+        agent.managed_session_id = Some("s1".into());
+        let mut phone = person(&user);
+        phone.device_id = Some("d1".into());
+        let mut guest = user.clone();
+        guest.is_root = false;
+        for (m, uri, body) in writes {
+            for (who, from) in [
+                (person(&user), Some(peer(PeerKind::Tailnet, "100.111.7.1"))),
+                (person(&user), Some(peer(PeerKind::Tunnel, "203.0.113.1"))),
+                (person(&user), Some(peer(PeerKind::Other, "192.168.1.5"))),
+                (agent.clone(), local()),
+                (phone.clone(), local()),
+                (person(&guest), local()),
+            ] {
+                let (s, _) = call(&ctx, Some(who), from, m, uri, body.clone()).await;
+                assert_eq!(s, StatusCode::FORBIDDEN, "{m} {uri}");
+            }
+        }
+        // Off, and it stays off without a token and a hostname.
+        let on = json!({"enabled": true});
+        let me = || Some(person(&user));
+        let (s, _) = call(&ctx, me(), local(), "POST", "/phone/tunnel/enable", on).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        let (s, v) = call(&ctx, me(), local(), "GET", "/phone/tunnel", json!({})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["enabled"], false);
+        assert_eq!(v["state"], "off");
+        assert_eq!(v["can_manage"], true);
+        // A code for the tunnel is not made while it is off.
+        let via = json!({"via": "tunnel"});
+        let (s, _) = call(&ctx, me(), local(), "POST", "/phone/pairings", via).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn a_phone_pairs_through_the_tunnel_and_waits_for_the_mac() {
+        let (ctx, user) = setup(SERVED).await;
+        let local = || Some(peer(PeerKind::Local, "127.0.0.1"));
+        let me = || Some(person(&user));
+        let (_, made) = call(&ctx, me(), local(), "POST", "/phone/pairings", json!({})).await;
+        let phone = || Some(peer(PeerKind::Tunnel, "203.0.113.77"));
+        let code = json!({"code": made["code"]});
+        let (s, c) = call(&ctx, None, phone(), "POST", "/phone/pair/claim", code).await;
+        assert_eq!(s, StatusCode::OK);
+        let ask = json!({"pairing_id": c["pairing_id"], "poll_secret": c["poll_secret"]});
+        let poll = || call(&ctx, None, phone(), "POST", "/phone/pair/poll", ask.clone());
+        let (_, p) = poll().await;
+        assert_eq!(p["status"], "pending");
+        assert!(
+            p.get("token").is_none(),
+            "no token before a person approves"
+        );
+        // Not even the owner's own login approves it from outside.
+        let id = made["id"].as_str().unwrap();
+        let uri = format!("/phone/pairings/{id}/approve");
+        let (s, _) = call(&ctx, me(), phone(), "POST", &uri, json!({})).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = call(&ctx, me(), local(), "POST", &uri, json!({})).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, p) = poll().await;
+        assert_eq!(p["status"], "approved");
+        assert!(p["token"].is_string());
+    }
+
+    #[tokio::test]
     async fn non_tailnet_peers_cannot_claim() {
         let (ctx, u) = setup(SERVED).await;
         let (_, created) = call(
@@ -1079,7 +1312,8 @@ mod tests {
             .await;
             assert_eq!(s, StatusCode::FORBIDDEN);
         }
-        // The code is still claimable from the tailnet afterwards.
+        // The code is still claimable afterwards: from the tailnet, or through
+        // the tunnel Otto runs (below).
         let (s, _) = call(
             &ctx,
             None,

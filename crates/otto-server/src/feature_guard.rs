@@ -336,13 +336,9 @@ pub fn credential_class_gate(class: RouteClass, human: bool) -> Result<(), &'sta
     }
 }
 
-/// The agent session an Otto-minted credential is bound to: an author
-/// session's API token (`managed_session_id`) or a session's internal MCP
-/// credential (`mcp_session_id`). `None` for a person's own login/PAT token.
+/// [`AuthContext::agent_session`].
 pub fn agent_session_of(ctx: &AuthContext) -> Option<&otto_core::Id> {
-    ctx.managed_session_id
-        .as_ref()
-        .or(ctx.mcp_session_id.as_ref())
+    ctx.agent_session()
 }
 
 /// Host filesystem & IDE routes (`/api/v1/fs/*`, protected `/api/v1/ide/*`,
@@ -379,6 +375,8 @@ pub enum RootRoute {
     Simulators,
     /// `/browser/proxy` — fetches a page for the reader view (a read).
     BrowserProxy,
+    /// `/browser/file/{ticket}/…` — a local page and the files beside it.
+    BrowserFile,
 }
 
 /// The credential facts the root-route rules depend on.
@@ -406,6 +404,9 @@ pub fn root_route_decision(route: RootRoute, cred: RootCred) -> Result<(), &'sta
     }
     if cred.mcp_only {
         return Err("an mcp-restricted token cannot use this endpoint");
+    }
+    if cred.agent_session && route == RootRoute::BrowserFile {
+        return Err("an agent session credential cannot read host files");
     }
     if cred.agent_session && route == RootRoute::Lsp {
         return Err("an agent session credential cannot open a language server");
@@ -1040,6 +1041,11 @@ mod root_route_tests {
                 "RootRoute::BrowserProxy",
             ),
             (
+                "/browser/file/{ticket}/{*path}",
+                "otto-browser/src/pages/serve.rs",
+                "ctx.may_open_files(&auth)",
+            ),
+            (
                 "/ws/term/{session_id}",
                 "otto-sessions/src/ws.rs",
                 "agent_attach_rule(&auth",
@@ -1078,7 +1084,10 @@ mod root_route_tests {
                 for (i, _) in src.match_indices(".route(\"") {
                     let rest = &src[i + ".route(\"".len()..];
                     let path = &rest[..rest.find('"').unwrap_or(0)];
-                    if path.starts_with("/ws/") || path == "/browser/proxy" {
+                    if path.starts_with("/ws/")
+                        || path == "/browser/proxy"
+                        || path.starts_with("/browser/file/")
+                    {
                         found.insert(path.to_string());
                     }
                 }
@@ -1088,6 +1097,10 @@ mod root_route_tests {
             found.contains("/ws/events"),
             "scan found nothing: {found:?}"
         );
+        // `may_open_files` is this gate and nothing else.
+        let host =
+            std::fs::read_to_string(crates.join("otto-server/src/modules/ctx_impls.rs")).unwrap();
+        assert!(host.contains("Box::pin(root_route_gate(RootRoute::BrowserFile, auth, None))"));
         for path in &found {
             let Some((_, file, marker)) = COVERED.iter().find(|(p, ..)| p == path) else {
                 panic!("root route {path} is not covered by the agent-credential rules");

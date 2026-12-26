@@ -25,6 +25,11 @@ pub const TOOLS: &[(&str, &str, bool)] = &[
     ("otto_search_memory", "Search workspace memories", false),
     ("browser_navigate", "Open a browser tab", true),
     ("browser_page", "Fetch page content", false),
+    (
+        "browser_publish_status_page",
+        "Pin a page to the Status box on Home",
+        true,
+    ),
     ("browser_query", "Query a page by CSS selector", false),
     (
         "browser_summarize",

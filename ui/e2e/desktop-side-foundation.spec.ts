@@ -2,7 +2,7 @@ import { test, expect, type APIRequestContext, type Page } from '@playwright/tes
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { hideThreadList } from './helpers';
+import { hideThreadList, openRightPanelTab } from './helpers';
 import { apiCtx } from './seed';
 
 // The side-surface foundation on desktop (design.md §3, §7.3): the Threads
@@ -127,4 +127,17 @@ test('Navigator: ↑ / ↓ walk the rows, → / ← fold a section', async ({ pa
     await page.keyboard.press('ArrowRight');
     await expect(head).toHaveAttribute('aria-expanded', 'true');
   }
+});
+
+test('the Side panel loads no browser before its Browser tab, which then counts the open tabs', async ({ page }) => {
+  const loaded: string[] = [];
+  page.on('request', (r) => { if (/\/stores\/browser\.svelte/.test(r.url())) loaded.push(r.url()); });
+  await page.route('**/api/v1/workspaces/*/browser/tabs', (route) => route.fulfill({ json: ['a', 'b'].map((id) => (
+    { id, workspace_id: wsId, url: `https://${id}.example/`, title: id, mode: 'reader', created_at: '2026-01-01T00:00:00Z' })) }));
+  await page.goto('/#/agents');
+  await openRightPanelTab(page, 'Files');
+  await expect(page.getByTestId('rpanel-tab-files')).toBeVisible({ timeout: 30_000 });
+  expect(loaded).toEqual([]);
+  await openRightPanelTab(page, 'Browser');
+  await expect(page.getByTestId('rpanel-tab-browser').locator('.otab-count')).toHaveText('2', { timeout: 20_000 });
 });

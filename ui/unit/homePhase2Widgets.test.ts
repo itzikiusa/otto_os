@@ -91,7 +91,7 @@ function makeRun(runId: string, overrides: Partial<ActiveWorkflowRun> = {}): Act
 // ── HOME_KINDS & kind helpers ────────────────────────────────────────────────
 
 test('HOME_KINDS registers pr-queue and automations with expected metadata', () => {
-  assert.equal(HOME_KINDS.length, 7);
+  assert.equal(HOME_KINDS.length, 8);
   const kinds = HOME_KINDS.map((k) => k.kind);
   assert.equal(new Set(kinds).size, HOME_KINDS.length, 'kind keys must be unique');
 

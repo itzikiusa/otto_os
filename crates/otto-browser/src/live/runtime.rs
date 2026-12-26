@@ -27,8 +27,10 @@ use super::install::{
 use super::process::{ChromeProcess, ProcessKey};
 use super::proxy::GuardProxy;
 use super::session::{LiveSession, OpenParams};
+use super::signin::{is_signin_tab, MAX_SIGNIN_SESSIONS};
 use super::types::{
-    valid_profile_name, ChromeBuild, LiveSettings, Viewport, MAX_PROCESSES, PROCESS_IDLE_EXIT_SECS,
+    valid_profile_name, ChromeBuild, LiveSettings, Viewport, EPHEMERAL_PROFILE, MAX_PROCESSES,
+    PROCESS_IDLE_EXIT_SECS,
 };
 
 /// How often the janitor sweeps.
@@ -348,12 +350,36 @@ impl LiveRuntime {
             .and_then(|s| s.get(tab_id).cloned())
     }
 
+    /// A sign-in's session has no saved tab behind it.
+    async fn tab_exists(&self, tab_id: &str) -> bool {
+        is_signin_tab(tab_id) || self.hooks.tab_exists(tab_id).await
+    }
+
+    /// Live (tabs, sign-ins).
+    fn live_counts(&self) -> (usize, usize) {
+        self.sessions
+            .lock()
+            .map(|s| {
+                let live = s.values().filter(|x| x.is_live());
+                live.fold((0, 0), |(tabs, signins), x| {
+                    if is_signin_tab(&x.tab_id) {
+                        (tabs, signins + 1)
+                    } else {
+                        (tabs + 1, signins)
+                    }
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    /// The workspace's live tabs. A sign-in's page is not one: it is never
+    /// listed and never read for an agent.
     pub fn sessions_in(&self, workspace_id: &str) -> Vec<Arc<LiveSession>> {
         self.sessions
             .lock()
             .map(|s| {
                 s.values()
-                    .filter(|x| x.workspace_id == workspace_id)
+                    .filter(|x| x.workspace_id == workspace_id && !is_signin_tab(&x.tab_id))
                     .cloned()
                     .collect()
             })
@@ -388,24 +414,47 @@ impl LiveRuntime {
         self.open_with_local_window(p, false).await
     }
 
+    /// Open a session nobody had before: one that is there under this tab id is
+    /// closed first, in the same turn, so no other open comes between.
+    pub async fn open_fresh(
+        self: &Arc<Self>,
+        p: OpenParams,
+    ) -> Result<Arc<LiveSession>, LiveError> {
+        self.open_in_turn(p, false, true).await.map(|(s, _)| s)
+    }
+
     pub async fn open_with_local_window(
         self: &Arc<Self>,
         p: OpenParams,
         local_window_allowed: bool,
     ) -> Result<(Arc<LiveSession>, bool), LiveError> {
+        self.open_in_turn(p, local_window_allowed, false).await
+    }
+
+    async fn open_in_turn(
+        self: &Arc<Self>,
+        p: OpenParams,
+        local_window_allowed: bool,
+        fresh: bool,
+    ) -> Result<(Arc<LiveSession>, bool), LiveError> {
         let serial = self.open_lock.clone().lock_owned().await;
         let runtime = self.clone();
         // Keep lifecycle ownership through setup even if the HTTP caller
         // disconnects while Chrome is creating a target or a context.
-        tokio::spawn(async move { runtime.open_serial(p, local_window_allowed, serial).await })
-            .await
-            .map_err(|e| LiveError::Engine(format!("live tab setup ended: {e}")))?
+        tokio::spawn(async move {
+            runtime
+                .open_serial(p, local_window_allowed, fresh, serial)
+                .await
+        })
+        .await
+        .map_err(|e| LiveError::Engine(format!("live tab setup ended: {e}")))?
     }
 
     async fn open_serial(
         self: &Arc<Self>,
         mut p: OpenParams,
         local_window_allowed: bool,
+        fresh: bool,
         serial: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(Arc<LiveSession>, bool), LiveError> {
         self.ensure_janitor();
@@ -414,16 +463,25 @@ impl LiveRuntime {
                 "profile must be \"ephemeral\" or match [a-z0-9_-]{1,40}".into(),
             ));
         }
-        if !self.hooks.tab_exists(&p.tab_id).await {
+        let signin = is_signin_tab(&p.tab_id);
+        if signin && p.profile != EPHEMERAL_PROFILE {
+            // A persistent profile keeps its cookies on disk; a sign-in's live
+            // in the Keychain only.
+            return Err(LiveError::Invalid(
+                "a sign-in runs in a throwaway session".into(),
+            ));
+        }
+        if !self.tab_exists(&p.tab_id).await {
             return Err(LiveError::NotFound);
         }
         if let Some(existing) = self.session(&p.tab_id) {
-            if existing.is_live() {
-                if existing.owner_id != p.owner_id {
-                    return Err(LiveError::Conflict(
-                        "another user owns this tab's live session".into(),
-                    ));
-                }
+            let live = existing.is_live();
+            if live && existing.owner_id != p.owner_id {
+                return Err(LiveError::Conflict(
+                    "another user owns this tab's live session".into(),
+                ));
+            }
+            if live && !fresh {
                 if existing.headed() && !local_window_allowed {
                     return Err(LiveError::Conflict(
                         "this live tab has a window on the Otto host".into(),
@@ -440,11 +498,19 @@ impl LiveRuntime {
             // Crashed / closed leftovers are replaced.
             self.remove(&p.tab_id);
             existing.close("replaced").await;
+            if live {
+                let detail = json!({"reason": "replaced"});
+                self.audit("browser.live.close", &existing, detail).await;
+            }
         }
 
         let settings = self.settings();
-        if self.live_session_count() >= settings.max_sessions as usize {
+        let (tabs, signins) = self.live_counts();
+        if !signin && tabs >= settings.max_sessions as usize {
             return Err(LiveError::TooMany(settings.max_sessions));
+        }
+        if signin && signins >= MAX_SIGNIN_SESSIONS {
+            return Err(LiveError::TooMany(MAX_SIGNIN_SESSIONS as u32));
         }
         let available = self.discovery.available(&self.data_dir);
         let binary = match select_binary(&available, settings.build) {
@@ -469,7 +535,7 @@ impl LiveRuntime {
         let initial_url = p.url.take();
         let session =
             LiveSession::create(proc, p, self.data_dir.clone(), self.hooks.clone()).await?;
-        if !self.hooks.tab_exists(&session.tab_id).await {
+        if !self.tab_exists(&session.tab_id).await {
             session.close("closed").await;
             return Err(LiveError::NotFound);
         }
@@ -507,6 +573,11 @@ impl LiveRuntime {
         self.audit("browser.live.close", &s, json!({"reason": reason}))
             .await;
         true
+    }
+
+    /// Close this very session: one that took its tab id later stays open.
+    pub async fn close_session(&self, session: &Arc<LiveSession>, reason: &'static str) {
+        self.close_snapshot(&session.tab_id, session, reason).await;
     }
 
     async fn close_snapshot(
@@ -908,16 +979,28 @@ mod tests {
         }
     }
 
+    /// A persistent profile writes its cookies to disk: a sign-in never gets one.
     #[tokio::test]
-    async fn opens_with_only_the_managed_lighter_engine_installed() {
+    async fn a_signin_never_runs_in_a_persistent_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = params("work");
+        p.tab_id = crate::live::signin_tab_id("01A");
+        assert!(matches!(
+            rt(dir.path()).open(p).await,
+            Err(LiveError::Invalid(_))
+        ));
+    }
+
+    /// The managed lighter engine, played by a script that says yes to all.
+    /// `false`: this platform has none.
+    fn install_fake_engine(dir: &std::path::Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
 
         let Some(platform) = install::current_platform() else {
-            return;
+            return false;
         };
-        let tmp = tempfile::tempdir().unwrap();
         let pin = pin_for(ChromeBuild::ChromeHeadlessShell, platform).unwrap();
-        let exe = install::managed_exe(tmp.path(), pin);
+        let exe = install::managed_exe(dir, pin);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         let script = r#"#!/usr/bin/python3
 import json, os, sys
@@ -941,10 +1024,41 @@ while chunk := os.read(3, 4096):
         std::fs::write(&exe, script).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(
-            install::build_dir(tmp.path(), pin).join(install::INSTALLED_MARKER),
+            install::build_dir(dir, pin).join(install::INSTALLED_MARKER),
             pin.sha256,
         )
         .unwrap();
+        true
+    }
+
+    /// A sign-in page is nobody else's: the one of a run that ended late is
+    /// closed, not taken over.
+    #[tokio::test]
+    async fn a_fresh_open_never_joins_a_session_that_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        if !install_fake_engine(tmp.path()) {
+            return;
+        }
+        let rt = rt(tmp.path());
+        let (late, _) = rt.open(params("ephemeral")).await.unwrap();
+        let (joined, created) = rt.open(params("ephemeral")).await.unwrap();
+        assert!(!created && Arc::ptr_eq(&joined, &late), "a tab is joined");
+        let own = rt.open_fresh(params("ephemeral")).await.unwrap();
+        assert!(!Arc::ptr_eq(&own, &late));
+        assert!(!late.is_live() && own.is_live());
+        // The late run closes what it opened, and only that.
+        rt.close_session(&late, "closed").await;
+        assert!(own.is_live());
+        assert!(Arc::ptr_eq(&rt.session("tab1").unwrap(), &own));
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn opens_with_only_the_managed_lighter_engine_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        if !install_fake_engine(tmp.path()) {
+            return;
+        }
         let rt = rt(tmp.path());
         let status = rt.status().await;
         assert_eq!(

@@ -249,6 +249,19 @@ const PUBLIC_ROUTES: &[&str] = &[
     // Phone pairing (the code / poll secret is the credential; tailnet only).
     "POST /api/v1/phone/pair/claim",
     "POST /api/v1/phone/pair/poll",
+    // Another Mac's requests (remote work): refused here before the token is
+    // looked at (403), because this probe has no direct TLS connection.
+    "DELETE /api/v1/remote-work/worker/me",
+    "GET /api/v1/remote-work/worker/jobs/{id}",
+    "GET /api/v1/remote-work/worker/jobs/{id}/results/{n}",
+    "GET /api/v1/remote-work/worker/repos/{repo}",
+    "GET /api/v1/remote-work/worker/status",
+    "POST /api/v1/remote-work/worker/jobs",
+    "POST /api/v1/remote-work/worker/jobs/{id}/cancel",
+    "POST /api/v1/remote-work/worker/pair/poll",
+    "POST /api/v1/remote-work/worker/pair/reveal",
+    "POST /api/v1/remote-work/worker/pair/start",
+    "POST /api/v1/remote-work/worker/repos/{repo}/pack",
     // Inbound webhooks — per-workspace webhook key.
     "POST /api/v1/webhooks/{workspace_id}",
     // Room guests join with an invite credential.

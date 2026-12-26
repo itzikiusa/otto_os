@@ -68,20 +68,23 @@ async fn seed(pool: &DbPool) {
     .unwrap();
 }
 
-struct Daemon {
-    base: String,
+pub(crate) struct Daemon {
+    pub(crate) base: String,
     ws_base: String,
-    human: String,
-    agent: String,
-    pool: DbPool,
-    http: reqwest::Client,
+    pub(crate) human: String,
+    pub(crate) agent: String,
+    pub(crate) pool: DbPool,
+    pub(crate) http: reqwest::Client,
+    /// The phones' Cloudflare tunnel, opened as if cloudflared had connected.
+    door: otto_phone::tunnel::Door,
     _tmp: tempfile::TempDir,
 }
 
 const TS_HOST: &str = "mac.tail0test.ts.net";
 const PHONE_IP: &str = "100.111.7.125";
+const TUNNEL_HOST: &str = "otto.example.com";
 
-async fn boot() -> Daemon {
+pub(crate) async fn boot() -> Daemon {
     let tmp = tempfile::tempdir().unwrap();
     let pool = file_pool(tmp.path()).await;
     seed(&pool).await;
@@ -113,6 +116,7 @@ async fn boot() -> Daemon {
     let base = format!("http://{addr}");
     let mut ctx = ServerCtx::for_tests(&pool, tmp.path()).await;
     ctx.base_url = base.clone();
+    let door = ctx.phone_tunnel.door();
     let (api_extras, root_extras) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx, api_extras, root_extras);
     tokio::spawn(async move {
@@ -130,13 +134,14 @@ async fn boot() -> Daemon {
         agent,
         pool,
         http: reqwest::Client::new(),
+        door,
         _tmp: tmp,
     }
 }
 
 /// How a request reaches the daemon.
 #[derive(Clone, Copy)]
-enum Via {
+pub(crate) enum Via {
     /// The desktop app on this Mac.
     Mac,
     /// `tailscale serve` from a tailnet phone.
@@ -145,6 +150,10 @@ enum Via {
     Public,
     /// A Funnel request (public, even with a tailnet-looking address).
     Funnel,
+    /// Anyone on the internet, through the person's own Cloudflare tunnel.
+    Tunnel,
+    /// The same, with the Host header rewritten to a loopback name.
+    TunnelAsLocalhost,
 }
 
 #[tokio::test]
@@ -308,8 +317,16 @@ async fn paired_phone_opens_and_streams_a_local_page_through_real_browser_routes
     fixture.abort();
 }
 
+/// What Cloudflare adds to a request it hands to cloudflared.
+fn cloudflare(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    req.header("cf-ray", "8f2a-TLV")
+        .header("cf-connecting-ip", "203.0.113.7")
+        .header("x-forwarded-for", "203.0.113.7")
+        .header("x-forwarded-proto", "https")
+}
+
 impl Daemon {
-    async fn send(
+    pub(crate) async fn send(
         &self,
         via: Via,
         method: reqwest::Method,
@@ -332,6 +349,8 @@ impl Daemon {
                 .header("host", TS_HOST)
                 .header("x-forwarded-for", PHONE_IP)
                 .header("tailscale-funnel-request", "?1"),
+            Via::Tunnel => cloudflare(req).header("host", TUNNEL_HOST),
+            Via::TunnelAsLocalhost => cloudflare(req).header("host", "localhost:7700"),
         };
         if let Some(t) = token {
             req = req.bearer_auth(t);
@@ -347,7 +366,7 @@ impl Daemon {
 
     /// Pair a phone through the repo (the tailscale half is otto-phone's own
     /// suite); returns (device token, device id).
-    async fn paired_phone(&self) -> (String, String) {
+    pub(crate) async fn paired_phone(&self) -> (String, String) {
         let repo = DevicesRepo::new(self.pool.clone());
         let user = "alice".to_string();
         let (id, code, _) = repo.create_pairing(&user, None).await.unwrap();
@@ -610,4 +629,262 @@ async fn revoking_a_device_closes_its_event_socket() {
         )
         .await;
     assert_eq!(s, 401, "the revoked device token is dead");
+}
+
+// ---- the phones' Cloudflare tunnel --------------------------------------------
+
+/// Every route the daemon has, as someone on the internet would ask for it.
+/// Only what a phone needs before it is paired may answer without one.
+#[test]
+fn through_the_tunnel_every_route_wants_a_paired_phone() {
+    use axum::http::Method;
+    use otto_phone::tunnel::{may_enter, Entry};
+
+    const OPEN: &[(&str, &str)] = &[
+        ("GET", "/api/v1/health"),
+        ("GET", "/api/v1/meta"),
+        ("POST", "/api/v1/phone/pair/claim"),
+        ("POST", "/api/v1/phone/pair/poll"),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let routes = super::policy_coverage::registered_routes(&root);
+    assert!(routes.len() > 500, "scanner likely broke: {}", routes.len());
+    let mut open = Vec::new();
+    for template in &routes {
+        let at_root = ["/ws/", "/browser/proxy", "/browser/file/", "/plugins/"]
+            .iter()
+            .any(|p| template.starts_with(p));
+        let path = template.replace(['{', '}', '*'], "");
+        let mut asked = vec![format!("/api/v1{path}")];
+        if at_root {
+            asked.push(path);
+        }
+        for path in asked {
+            for m in [
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ] {
+                if may_enter(&m, &path) == Entry::Open
+                    && !OPEN.contains(&(m.as_str(), path.as_str()))
+                {
+                    open.push(format!("{m} {path}"));
+                }
+            }
+        }
+    }
+    assert!(open.is_empty(), "open to the internet: {open:#?}");
+}
+
+#[tokio::test]
+async fn through_the_tunnel_only_a_paired_phone_gets_in() {
+    use reqwest::Method as M;
+    let d = boot().await;
+    let (phone, device_id) = d.paired_phone().await;
+
+    // Off: the name means nothing, whatever the token.
+    let (s, _) = d
+        .send(Via::Tunnel, M::GET, "/auth/me", Some(&phone), None)
+        .await;
+    assert_ne!(s, 200, "the tunnel is off");
+
+    d.door.open(TUNNEL_HOST);
+    let (s, v) = d.send(Via::Tunnel, M::GET, "/health", None, None).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, me) = d
+        .send(Via::Tunnel, M::GET, "/auth/me", Some(&phone), None)
+        .await;
+    assert_eq!(s, 200, "{me}");
+
+    let login = json!({"username": "alice", "password": "x"});
+    for (m, path, body) in [
+        (M::POST, "/auth/login", Some(login)),
+        (M::GET, "/auth/me", None),
+        (M::GET, "/workspaces", None),
+        (M::POST, "/share/x/join", Some(json!({}))),
+        (M::POST, "/remote-work/worker/pair/start", Some(json!({}))),
+        (M::GET, "/remote-work/worker/status", None),
+        (M::POST, "/phone/pairings", Some(json!({}))),
+    ] {
+        // Not even the owner's own sign-in or an agent's token opens it.
+        for token in [None, Some(&d.human), Some(&d.agent)] {
+            let (s, v) = d
+                .send(
+                    Via::Tunnel,
+                    m.clone(),
+                    path,
+                    token.map(String::as_str),
+                    body.clone(),
+                )
+                .await;
+            assert_eq!(s, 401, "{m} {path}: {v}");
+            assert_eq!(v["code"], "paired_phones_only", "{m} {path}: {v}");
+        }
+    }
+    // A phone keeps its own limits here.
+    let (s, _) = d
+        .send(
+            Via::Tunnel,
+            M::POST,
+            "/auth/tokens",
+            Some(&phone),
+            Some(json!({"label": "x"})),
+        )
+        .await;
+    assert_eq!(s, 403);
+
+    // A rewritten Host does not turn the internet into this Mac.
+    let (s, _) = d
+        .send(
+            Via::TunnelAsLocalhost,
+            M::POST,
+            "/phone/pairings",
+            Some(&d.human),
+            Some(json!({})),
+        )
+        .await;
+    assert!((400..500).contains(&s), "{s}");
+
+    let (s, _) = d
+        .send(
+            Via::Mac,
+            M::DELETE,
+            &format!("/phone/devices/{device_id}"),
+            Some(&d.human),
+            None,
+        )
+        .await;
+    assert_eq!(s, 204);
+    let (s, _) = d
+        .send(Via::Tunnel, M::GET, "/auth/me", Some(&phone), None)
+        .await;
+    assert_eq!(s, 401, "a revoked phone is a stranger");
+}
+
+/// A local page on a phone: its frame sends no token, only the ticket.
+#[tokio::test]
+async fn a_local_page_opens_through_the_tunnel_for_the_phone_that_asked() {
+    use reqwest::Method as M;
+    let d = boot().await;
+    let (phone, device_id) = d.paired_phone().await;
+    d.door.open(TUNNEL_HOST);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("page.html"), "<h1>hello</h1>").unwrap();
+    std::fs::write(dir.path().join("a.css"), "h1{}").unwrap();
+    let body = json!({ "path": dir.path().join("page.html") });
+    let ask = |via: Via, token: &str| {
+        let (d, body, token) = (&d, body.clone(), token.to_string());
+        async move {
+            let (s, v) = d
+                .send(
+                    via,
+                    M::POST,
+                    "/browser/file-ticket",
+                    Some(&token),
+                    Some(body),
+                )
+                .await;
+            assert_eq!(s, 200, "{v}");
+            v["url"].as_str().unwrap().to_string()
+        }
+    };
+    let get = |method: M, path: String| {
+        let req = d.http.request(method, format!("{}{path}", d.base));
+        async move {
+            let r = cloudflare(req)
+                .header("host", TUNNEL_HOST)
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    let url = ask(Via::Tunnel, &phone).await;
+    let beside = url.replace("page.html", "a.css");
+    assert_eq!(
+        get(M::GET, url.clone()).await,
+        (200, "<h1>hello</h1>".into())
+    );
+    assert_eq!(get(M::GET, beside).await, (200, "h1{}".into()));
+
+    // A ticket opens a file for reading and nothing else.
+    assert_eq!(get(M::POST, url.clone()).await.0, 401);
+    let ticket = url.split('/').nth(3).unwrap().to_string();
+    for no in [
+        format!("/browser/file/{ticket}"),
+        format!("/browser/proxy?url=http://x&ticket={ticket}"),
+        format!("/api/v1/browser/file/{ticket}/page.html"),
+        format!("/browser/file/{}/page.html", "0".repeat(64)),
+        format!("/browser/file/{}/page.html", &ticket[1..]),
+    ] {
+        assert_eq!(get(M::GET, no.clone()).await.0, 401, "{no}");
+    }
+    // One given to the person at this Mac works here and not from outside.
+    let home = ask(Via::Mac, &d.human).await;
+    assert_ne!(home, url);
+    let here = d
+        .http
+        .get(format!("{}{home}", d.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(here.status(), 200);
+    let (s, said) = get(M::GET, home).await;
+    assert_eq!(s, 401);
+    assert!(said.contains("paired_phones_only"), "{said}");
+
+    // The phone is removed: its open page loads nothing more, from anywhere.
+    let (s, _) = d
+        .send(
+            Via::Mac,
+            M::DELETE,
+            &format!("/phone/devices/{device_id}"),
+            Some(&d.human),
+            None,
+        )
+        .await;
+    assert_eq!(s, 204);
+    assert_eq!(get(M::GET, url.clone()).await.0, 401);
+    let here = d.http.get(format!("{}{url}", d.base)).send().await.unwrap();
+    assert_eq!(here.status(), 401);
+}
+
+#[tokio::test]
+async fn sockets_through_the_tunnel_want_a_paired_phone_too() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let d = boot().await;
+    let (phone, _) = d.paired_phone().await;
+    d.door.open(TUNNEL_HOST);
+    let ask = |token: &str| {
+        let mut req = format!("{}/ws/events", d.ws_base)
+            .into_client_request()
+            .unwrap();
+        for (k, v) in [
+            ("host", TUNNEL_HOST),
+            ("cf-ray", "8f2a-TLV"),
+            ("cf-connecting-ip", "203.0.113.7"),
+            ("origin", "https://otto.example.com"),
+            (
+                "sec-websocket-protocol",
+                format!("otto-bearer, {token}").as_str(),
+            ),
+        ] {
+            req.headers_mut().insert(k, v.parse().unwrap());
+        }
+        req
+    };
+    tokio_tungstenite::connect_async(ask(&phone))
+        .await
+        .expect("a paired phone opens the event socket");
+    for token in [&d.human, &d.agent, &"nothing".to_string()] {
+        let refused = tokio_tungstenite::connect_async(ask(token))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, tokio_tungstenite::tungstenite::Error::Http(r) if r.status() == 401),
+            "{refused:?}"
+        );
+    }
 }

@@ -105,6 +105,7 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
         }
         other if other.starts_with("argocd_") => return super::argocd::route_for(other, args),
         other if other.starts_with("gha_") => return super::gha::route_for(other, args),
+        other if other.starts_with("remote_") => return super::remote_work::route_for(other, args),
         other => return super::jenkins::route_for(other, args),
     })
 }

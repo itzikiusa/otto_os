@@ -1,11 +1,10 @@
 // Wave 1 (MUST) tests for Browser module:
 // 1. Autofill scopes username lookup to pwd.form (never fills an unrelated header search bar)
 // 2. Autofill invokes HTMLInputElement.prototype's native value setter (React controlled inputs)
-// 3. createNativeEventHub deduplicates onNewTab / onUrlChange across multi-mounted BrowserViews
+// 3. (page events once per window: nativePages.test.ts)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildFillScript } from '../src/modules/browser/autofill.ts';
-import { createNativeEventHub, type NativeEventSource } from '../src/modules/browser/liveWebviews.ts';
 
 type MockField = {
   value: string;
@@ -120,86 +119,4 @@ test('autofill uses HTMLInputElement.prototype native value setter for React con
   assert.equal(nativeWrites.length, 2);
   assert.equal(user._val, 'react@example.com');
   assert.equal(pwd._val, 'p@ss');
-});
-
-test('createNativeEventHub subscribes once across multiple mounted views and cleans up on last release', async () => {
-  let urlListeners = 0;
-  let tabListeners = 0;
-  // Held in a box: TS narrows a closure-assigned `let x = null` to `never` at the call site.
-  const emit: { url: ((id: string, url: string) => void) | null; newTab: ((url: string) => void) | null } = { url: null, newTab: null };
-
-  const source: NativeEventSource = {
-    async onUrlChange(cb) {
-      urlListeners += 1;
-      emit.url = cb;
-      return () => {
-        urlListeners -= 1;
-        emit.url = null;
-      };
-    },
-    async onNewTab(cb) {
-      tabListeners += 1;
-      emit.newTab = cb;
-      return () => {
-        tabListeners -= 1;
-        emit.newTab = null;
-      };
-    },
-  };
-
-  const hub = createNativeEventHub();
-  const opened: string[] = [];
-  const tracked: Array<[string, string]> = [];
-  const localA: Array<[string, string]> = [];
-  const localB: Array<[string, string]> = [];
-
-  const relA = hub.attach(source, {
-    onUrlChange: (id, u) => tracked.push([id, u]),
-    onNewTab: (u) => opened.push(u),
-    onLocalUrlChange: (id, u) => localA.push([id, u]),
-  });
-  const relB = hub.attach(source, {
-    onUrlChange: (id, u) => tracked.push([id, u]),
-    onNewTab: (u) => opened.push(u),
-    onLocalUrlChange: (id, u) => localB.push([id, u]),
-  });
-  await Promise.resolve();
-
-  assert.equal(urlListeners, 1, 'only one underlying onUrlChange listener');
-  assert.equal(tabListeners, 1, 'only one underlying onNewTab listener');
-
-  emit.newTab?.('https://example.com/pop');
-  assert.deepEqual(opened, ['https://example.com/pop'], 'window.open must create exactly one tab');
-
-  emit.url?.('t1', 'https://example.com/next');
-  assert.deepEqual(tracked, [['t1', 'https://example.com/next']], 'shared navigation tracks once');
-  assert.deepEqual(localA, [['t1', 'https://example.com/next']], 'view A updates its local address bar');
-  assert.deepEqual(localB, [['t1', 'https://example.com/next']], 'view B updates its local address bar');
-
-  relA();
-  assert.equal(urlListeners, 1, 'still subscribed while view B is mounted');
-  assert.equal(tabListeners, 1);
-
-  relB();
-  assert.equal(urlListeners, 0, 'unsubscribed after last view unmounts');
-  assert.equal(tabListeners, 0);
-});
-
-test('createNativeEventHub unsubscribes immediately if released before async subscription resolves', async () => {
-  let active = 0;
-  let resolveUrl!: (un: () => void) => void;
-  let resolveTab!: (un: () => void) => void;
-  const source: NativeEventSource = {
-    onUrlChange: () => new Promise((r) => { active += 1; resolveUrl = r; }),
-    onNewTab: () => new Promise((r) => { active += 1; resolveTab = r; }),
-  };
-
-  const hub = createNativeEventHub();
-  const rel = hub.attach(source, { onUrlChange: () => {}, onNewTab: () => {} });
-  rel();
-  resolveUrl(() => { active -= 1; });
-  resolveTab(() => { active -= 1; });
-  await Promise.resolve();
-
-  assert.equal(active, 0, 'late-resolving listeners must be immediately torn down');
 });

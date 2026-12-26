@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import {
+  addOutput, computerWord, folderText, groupedFingerprint, loadLine, parseLastCommands, plainOutput,
+  rememberCommand, resultNames, runEnded, runSeconds, runWord, SANDBOX_GUIDE, sandboxMayBeWhy, sentLine,
+} from '../src/lib/remoteWork/model.ts';
+import { configCommand } from '../src/lib/remoteWork/runCommand.ts';
+
+const run = { state: 'running', exit_code: null, cancelling: false, reconnecting_since: null } as const;
+
+test('a run that ended with another code than 0 is never called a success', () => {
+  assert.deepEqual(runWord({ ...run, state: 'done', exit_code: 0 }), { label: 'Succeeded', tone: 'ok', live: false });
+  for (const exit_code of [1, 137, null]) {
+    const word = runWord({ ...run, state: 'done', exit_code });
+    assert.equal(word.tone, 'bad');
+    assert.match(word.label, /Failed/);
+  }
+  // Otto can't tell how it ended: neither good nor failed.
+  assert.equal(runWord({ ...run, state: 'lost' }).tone, 'warn');
+  assert.equal(runWord({ ...run, state: 'failed' }).tone, 'bad');
+});
+
+test('an open run says when it reconnects or is being cancelled; an ended one does not', () => {
+  assert.equal(runWord({ ...run, reconnecting_since: '2026-12-26T10:00:00Z' }).label, 'Reconnecting');
+  assert.equal(runWord({ ...run, cancelling: true, reconnecting_since: '2026-12-26T10:00:00Z' }).label, 'Canceling');
+  assert.equal(runWord({ ...run, state: 'cancelled', cancelling: true }).label, 'Canceled');
+  assert.equal(runEnded('collecting'), false);
+  assert.equal(runEnded('lost'), true);
+});
+
+test('only a failed command that was refused something points at the sandbox', () => {
+  const said = 'sandbox-exec: sandbox_apply: Operation not permitted\n';
+  assert.equal(sandboxMayBeWhy({ state: 'done', exit_code: 1 }, said), true);
+  assert.equal(sandboxMayBeWhy({ state: 'done', exit_code: 0 }, said), false);
+  assert.equal(sandboxMayBeWhy({ state: 'running', exit_code: null }, said), false);
+  assert.equal(sandboxMayBeWhy({ state: 'done', exit_code: 1 }, 'test totals ... FAILED'), false);
+  // The link names words that are in that guide.
+  const [, , guide, words] = SANDBOX_GUIDE.split('/');
+  const text = readFileSync(new URL(`../src/modules/help/sections/${guide}.md`, import.meta.url), 'utf8');
+  assert.ok(text.includes(decodeURIComponent(words)), words);
+});
+
+test('the harmless xcrun_db line gives no sandbox hint, on purpose, and hides no real refusal', () => {
+  // Xcode's tools can print it whatever the command failed of, and go on.
+  const cache = "git: error: couldn't create cache file '/var/folders/T/xcrun_db-4OSV' (errno=Operation not permitted)\n";
+  assert.equal(sandboxMayBeWhy({ state: 'done', exit_code: 1 }, cache + 'fatal: no such ref\n'), false);
+  assert.equal(sandboxMayBeWhy({ state: 'done', exit_code: 1 }, cache + 'touch: /etc/x: Operation not permitted\n'), true);
+});
+
+test('a folder on the disk says whose it is and what deleting it costs', () => {
+  const f = { client_name: 'Laptop', repo_name: 'shop' };
+  assert.match(folderText({ ...f, kind: 'repository' }).warning, /shop from Laptop and its build caches/);
+  // The person's own project must never sound at risk, nor lost outputs safe.
+  assert.match(folderText({ ...f, client_name: '', kind: 'snapshot' }).warning, /Your project is not touched/);
+  assert.match(folderText({ ...f, repo_name: '', kind: 'runs' }).warning, /the rest is lost/);
+  assert.equal(folderText({ client_name: '', repo_name: '', kind: 'runs' }).name, 'Outputs of a computer no longer in the list');
+});
+
+test('time runs until the end, and starts when the command does', () => {
+  const t = Date.parse('2026-12-26T10:01:30Z');
+  assert.equal(runSeconds({ started_at: null, finished_at: null }, t), null);
+  assert.equal(runSeconds({ started_at: '2026-12-26T10:00:00Z', finished_at: null }, t), 90);
+  assert.equal(runSeconds({ started_at: '2026-12-26T10:00:00Z', finished_at: '2026-12-26T10:00:20Z' }, t), 20);
+});
+
+test('the numbers of a computer and of a run', () => {
+  const status = {
+    name: 'Studio', os: 'macos', arch: 'aarch64', running: 1, queued: 2, max_jobs: 2, cpu_limit: 0,
+    load: { cores: 12, load1: 3.14, memory_pressure: 'warn', ram_bytes: null, disk_free_bytes: 100 * 1024 ** 3 },
+  };
+  assert.equal(loadLine(status), '12 cores, load 3.1 · 1 of 2 running · 2 waiting · memory pressure warn · 100 GB free');
+  assert.equal(
+    loadLine({ ...status, running: 0, queued: 0, load: { ...status.load, load1: null, memory_pressure: 'normal', disk_free_bytes: null } }),
+    '12 cores · nothing running');
+  assert.equal(sentLine({ sent_files: 1204, transfer_bytes: 2048 }), '1,204 files · 2 KB sent');
+  assert.equal(sentLine({ sent_files: 0, transfer_bytes: 0 }), '');
+  assert.equal(computerWord({ state: 'identity_changed' }).tone, 'bad');
+});
+
+test('result files by line or comma, once each', () => {
+  assert.deepEqual(resultNames(' dist/app.zip, target/release/otto\n\ndist/app.zip '), ['dist/app.zip', 'target/release/otto']);
+});
+
+test('long output loses its start at a line, and progress bars their old text', () => {
+  assert.equal(addOutput('one\ntwo\n', 'three\n', 10), 'three\n');
+  assert.equal(addOutput('a'.repeat(5000), 'b'.repeat(5000), 6000).length, 6000);
+  assert.equal(plainOutput('10%\r50%\r100%\n\x1b[31mdone\x1b[0m\r\n'), '100%\ndone\n');
+});
+
+test('only a plain command is taken over from a run configuration, quoted for the shell', () => {
+  assert.equal(configCommand({ command: 'npm', args: ['run', 'build', '--', "it's here"] }), `npm run build -- 'it'\\''s here'`);
+  assert.equal(configCommand({ command: null, args: ['x'] }), '');
+  assert.equal(configCommand(null), '');
+});
+
+test('the last command is kept once per folder, and a broken store is an empty one', () => {
+  const a = { folder: '/a', command: 'make', results: '' };
+  const list = rememberCommand(rememberCommand([a], { folder: '/b', command: 'npm t', results: '' }), { ...a, command: 'make all' });
+  assert.deepEqual(list.map((l) => l.command), ['make all', 'npm t']);
+  assert.deepEqual(parseLastCommands('{'), []);
+  assert.deepEqual(parseLastCommands('[{"folder":1}]'), []);
+  assert.equal(groupedFingerprint('ab:12:cd:34:ef'), 'AB12 CD34 EF');
+});

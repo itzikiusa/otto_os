@@ -23,6 +23,7 @@
   import Icon from './Icon.svelte';
   import Skeleton from './Skeleton.svelte';
   import type { ReadIssue } from '../readIssue';
+  import { plainError, signedOut } from '../signedOut';
   import { announceEdge } from '../announce.svelte';
 
   interface Props {
@@ -45,7 +46,9 @@
     errorActions?: Snippet;
     children?: Snippet;
   }
-  let { what, errorTitle, loading = false, error = null, issue, empty = false, onretry, variant = 'panel', rows = 4, emptyView, errorActions, children }: Props = $props();
+  let { what, errorTitle, loading = false, error: said = null, issue, empty = false, onretry, variant = 'panel', rows = 4, emptyView, errorActions, children }: Props = $props();
+  // As a person reads it; `said` keeps what names the sign-in.
+  const error = $derived(said && plainError(said));
 
   // First-load skeleton waits ~150 ms so a fast response never flashes it; the
   // block keeps its height meanwhile so nothing below jumps when it appears.
@@ -131,6 +134,16 @@
   {/if}
 {/snippet}
 
+<!-- "Signed out of “X”" (a service behind Cloudflare Access): the way back in,
+     wherever it is said. -->
+{#snippet signInAgain(small: boolean)}
+  {#if signedOut(said)}
+    {#await import('./signin/SignInAgain.svelte') then view}
+      <view.default error={said} {small} onsignedin={onretry} />
+    {:catch}<!-- Retry and the sentence itself remain -->{/await}
+  {/if}
+{/snippet}
+
 <span class="sr-only" role="group" tabindex="-1" bind:this={focusAnchor} aria-label={`${what} region`}></span>
 {#if error && empty}
   {#if variant === 'compact'}
@@ -138,6 +151,7 @@
       <span class="ls-compact-text"><Icon name="warning" size={12} /> {errorTitle ?? `Couldn’t load ${what}`}. <span class="ls-detail">{error}</span></span>
       {#if onretry || issue || errorActions}
         <div class="ls-actions">
+          {@render signInAgain(true)}
           {#if onretry}<button class="btn small" onclick={handleRetry} disabled={loading}>{loading ? 'Retrying…' : 'Retry'}</button>{/if}
           {@render diagnostics()}
           {#if errorActions}{@render errorActions()}{/if}
@@ -151,6 +165,7 @@
       <p class="ls-detail">{error}</p>
       {#if onretry || issue || errorActions}
         <div class="ls-actions">
+          {@render signInAgain(false)}
           {#if onretry}
             <button class="btn ls-retry" onclick={handleRetry} disabled={loading}>
               <Icon name="refresh" size={13} />
@@ -186,6 +201,7 @@
             {staleExpanded ? 'Hide' : 'Details'}
           </button>
         {/if}
+        {@render signInAgain(true)}
         {#if onretry}<button class="btn small ghost" onclick={handleRetry} disabled={loading}>Retry</button>{/if}
         {@render diagnostics()}
       </div>

@@ -262,7 +262,7 @@ const AGENT_CACHE_ENV: &[(&str, &str)] = &[
 /// Credential stores a READ-ONLY session (untrusted input: a PR under review,
 /// mail, chat) must not even read — a prompt-injected `cat ~/.ssh/id_* | curl`
 /// is otherwise one tool call away.
-const READ_ONLY_DENY_READ_SUBPATH: &[&str] = &[
+pub const READ_ONLY_DENY_READ_SUBPATH: &[&str] = &[
     ".ssh",
     ".aws",
     ".gnupg",
@@ -279,7 +279,7 @@ const READ_ONLY_DENY_READ_SUBPATH: &[&str] = &[
 /// `$HOME`: localStorage holds the UI's bearer token (`otto_token`), and the
 /// network cache / cookies hold API responses. Neither readable nor writable
 /// (a poisoned cache entry would load into the app's webview).
-const HOME_DENY_ALL_SUBPATH: &[&str] = &[
+pub const HOME_DENY_ALL_SUBPATH: &[&str] = &[
     "Library/WebKit/com.otto.app",
     "Library/Application Support/com.otto.app",
     "Library/Caches/com.otto.app",
@@ -1911,6 +1911,7 @@ mod tests {
             ".codex/prompts",
             ".gemini/extensions",
             ".otto/context",
+            ".otto/rw",
             ".config/gh",
         ] {
             let deny = at(

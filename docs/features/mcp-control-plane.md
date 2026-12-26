@@ -602,6 +602,7 @@ Coverage by category (✅ = read tools, ⚠ = mutating tools, approval-gated):
 | **Kubernetes** | ✅ k8s_list_clusters / k8s_get_resources / k8s_describe / k8s_top — opt-in (off by default, content): k8s_logs (text tail, never `follow`) | ⚠ k8s_action (restart / scale / delete_pod / rollout_* / Argo Rollouts promote-abort-retry / argocd_sync-refresh-terminate_op-app_restart / cronjob_*; destructive ones — every mutating one on a prod cluster — need `params.confirm_name == name`, and such a call is always a person's approval: it runs as the approving person) |
 | **Jenkins** | ✅ jenkins_list_controllers / jenkins_list_jobs (flat, `q` + paging) / jenkins_get_build (stages, failed tests; passwords never) / jenkins_lint (the controller's Declarative linter on `text` or a workspace `path`) / jenkins_steps (the controller's own step catalogue) — opt-in (not listed by default, content; the listing is not a security boundary, see `ci.md`): jenkins_build_log (bounded: a tail of ≤ 2,000 lines / ≤ 512 KiB, one stage, or forward from an offset; redacted) | none — no tool starts, aborts, rebuilds or replays a build; controllers are host-global (lint's `path` is pinned to its workspace); hidden from narrow (review) sessions |
 | **Simulators** | ✅ sim_list (iOS simulators and Android emulators: state, screen, capabilities, host readiness) — opt-in (off by default, content): sim_logs (recent logcat / the last 2 minutes of the iOS unified log) | ⚠ sim_action (boot — embedded unless `open_gui` — / shutdown / open_url / orientation / appearance / launch_app / terminate_app), sim_input (tap / swipe / text / key_event) — no screenshot tool (a frame is megabytes of base64 text); host-global; hidden from narrow (review) sessions |
+| **Remote work** | ✅ remote_computers (the person's other Macs, with state and load) / remote_run_output (state, exit code and output; only runs an agent started) | ⚠ remote_run (a command of a git folder on another Mac: the approval shows the whole command, the folder and the computer, and the call then runs as the approving person), remote_run_cancel (only an agent's run) — an agent cannot pair or approve a computer; host-global, so a token kept to one workspace gets none; hidden from narrow (review) sessions |
 | **Code & Context / Agents / Approvals** | ✅ list_workspaces / list_goal_loops (goal runs, then the older loops) / *search_codebase*¹ / get_context_packet / get_proof_pack / ask_human_approval | ⚠ run_goal_loop (starts a goal — a workflow run) |
 
 ¹ Off by default (opt-in): non-mutating tools that stream large/sensitive *content*
@@ -735,6 +736,7 @@ connection can run under one (or several).
 - Groups are derived from the catalog and keyed by tool name
   (`otto_mcp::profiles::GROUPS`): Database, Issues (Jira), Confluence, Git &
   PRs, Code review, Sessions & agents, Workspace & context, AWS, Kubernetes,
+  Remote work,
   Browser & Simulators, Vault & docs, Workflows & automation, Swarm & work items, Design &
   canvas, Message brokers, API client, Product stories, Assistant, Channels,
   App UI control and External MCP servers (`mcp__server__tool`). Every tool of

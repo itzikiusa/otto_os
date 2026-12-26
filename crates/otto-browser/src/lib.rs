@@ -16,6 +16,8 @@ pub mod engine;
 pub mod extract;
 pub mod lightpanda;
 pub mod live;
+pub mod pages;
+pub mod tab_input;
 
 pub use cdp::LightpandaEngine;
 pub use engine::{BrowserEngine, EngineError, MatchedNode, Page, PAGE_BYTE_CAP, PAGE_TIMEOUT_SECS};
