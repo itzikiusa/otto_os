@@ -51,7 +51,7 @@ pub(super) async fn resolve_go_adapter(
     }
     candidates.push("dlv".into());
 
-    let dlv_bin = locate_binary(&req.target, ctx, &env, &candidates)
+    let mut dlv_bin = locate_binary(&req.target, ctx, &env, &candidates)
         .await
         .ok_or_else(|| {
             Error::NotFound(
@@ -109,56 +109,12 @@ pub(super) async fn resolve_go_adapter(
         req.launch.attach_port?;
         env.get("DLV_ATTACH_PID").map(|s| s.parse().unwrap_or(0))
     });
-    if let Some(pid) = attach_pid {
-        return Ok(ResolvedDapAdapter {
-            adapter_name: "dlv".into(),
-            language: "go".into(),
-            transport: DapAdapterTransport::TcpListen {
-                command: dlv_bin,
-                args: vec!["dap".into(), "--listen=127.0.0.1:0".into()],
-                cwd: effective_cwd.clone(),
-                env,
-            },
-            initialize_args: init_args,
-            launch_command: "attach".into(),
-            launch_args: json!({ "mode": "local", "processId": pid }),
-            normalized_cwd: effective_cwd,
-            initial_output: Vec::new(),
-        });
-    }
-    if let Some(port) = req.launch.attach_port {
-        return Ok(ResolvedDapAdapter {
-            adapter_name: "dlv".into(),
-            language: "go".into(),
-            transport: DapAdapterTransport::DirectTcpAttach {
-                host: "127.0.0.1".into(),
-                port,
-            },
-            initialize_args: init_args,
-            launch_command: "attach".into(),
-            launch_args: json!({ "mode": "remote" }),
-            normalized_cwd: effective_cwd,
-            initial_output: Vec::new(),
-        });
-    }
-
-    let is_test = should_debug_go_as_test(req, ctx, &raw_prog);
-    let (resolved_test_pkg_dir, initial_output) = if is_test {
-        resolve_go_test_pkg_dir(&req.target, &raw_prog, &effective_cwd, &req.breakpoints)
-    } else {
-        (String::new(), Vec::new())
-    };
-    let merged_go_tags = collect_dap_go_build_tags(
-        &req.target,
-        ctx,
-        &raw_prog,
-        &effective_cwd,
-        is_test.then_some(resolved_test_pkg_dir.as_str()),
-        &req.breakpoints,
-    );
-    crate::go_build_tags::merge_go_tags_into_args(&mut flag_parts, &merged_go_tags);
-    let build_flags = flag_parts.join(" ");
-    if req.target.kind == IdeTargetKind::Local {
+    let mut go_bin = None;
+    let mut console = Vec::new();
+    // A remote `attach_port` talks to a Delve that already runs.
+    if req.target.kind == IdeTargetKind::Local
+        && (attach_pid.is_some() || req.launch.attach_port.is_none())
+    {
         let mut go_cands = Vec::new();
         if let Some(sdk) = resolve_debug_sdk_override(req, ctx, &effective_cwd) {
             let t = sdk.trim_end_matches('/');
@@ -184,7 +140,71 @@ pub(super) async fn resolve_go_adapter(
                 .into_owned(),
         );
         go_cands.push("go".into());
+        go_bin = locate_binary(&req.target, ctx, &env, &go_cands).await;
+        if let Some(go) = go_bin.as_deref() {
+            let current =
+                super::delve_update::ensure_current(data_dir, dlv_bin, go, &effective_cwd, &env)
+                    .await;
+            dlv_bin = current.bin;
+            console.extend(current.note.map(|text| IdeDebugOutputEntry {
+                category: "console".into(),
+                text,
+                seq: 0,
+            }));
+        }
+    }
+    if let Some(pid) = attach_pid {
+        return Ok(ResolvedDapAdapter {
+            adapter_name: "dlv".into(),
+            language: "go".into(),
+            transport: DapAdapterTransport::TcpListen {
+                command: dlv_bin,
+                args: vec!["dap".into(), "--listen=127.0.0.1:0".into()],
+                cwd: effective_cwd.clone(),
+                env,
+            },
+            initialize_args: init_args,
+            launch_command: "attach".into(),
+            launch_args: json!({ "mode": "local", "processId": pid }),
+            normalized_cwd: effective_cwd,
+            initial_output: console,
+        });
+    }
+    if let Some(port) = req.launch.attach_port {
+        return Ok(ResolvedDapAdapter {
+            adapter_name: "dlv".into(),
+            language: "go".into(),
+            transport: DapAdapterTransport::DirectTcpAttach {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            initialize_args: init_args,
+            launch_command: "attach".into(),
+            launch_args: json!({ "mode": "remote" }),
+            normalized_cwd: effective_cwd,
+            initial_output: Vec::new(),
+        });
+    }
 
+    let is_test = should_debug_go_as_test(req, ctx, &raw_prog);
+    let (resolved_test_pkg_dir, test_notes) = if is_test {
+        resolve_go_test_pkg_dir(&req.target, &raw_prog, &effective_cwd, &req.breakpoints)
+    } else {
+        (String::new(), Vec::new())
+    };
+    console.extend(test_notes);
+    let initial_output = console;
+    let merged_go_tags = collect_dap_go_build_tags(
+        &req.target,
+        ctx,
+        &raw_prog,
+        &effective_cwd,
+        is_test.then_some(resolved_test_pkg_dir.as_str()),
+        &req.breakpoints,
+    );
+    crate::go_build_tags::merge_go_tags_into_args(&mut flag_parts, &merged_go_tags);
+    let build_flags = flag_parts.join(" ");
+    if req.target.kind == IdeTargetKind::Local {
         if !is_test && !raw_prog.ends_with(".go") && Path::new(&raw_prog).is_file() {
             return Ok(ResolvedDapAdapter {
                 adapter_name: "dlv".into(),
@@ -205,11 +225,11 @@ pub(super) async fn resolve_go_adapter(
                     "env": env,
                 }),
                 normalized_cwd: effective_cwd,
-                initial_output: Vec::new(),
+                initial_output,
             });
         }
 
-        if let Some(go_bin) = locate_binary(&req.target, ctx, &env, &go_cands).await {
+        if let Some(go_bin) = go_bin {
             if is_test {
                 let pkg_dir = resolved_test_pkg_dir.clone();
                 let mut test_args = Vec::new();
@@ -285,7 +305,7 @@ pub(super) async fn resolve_go_adapter(
                     "env": env,
                 }),
                 normalized_cwd: effective_cwd,
-                initial_output: Vec::new(),
+                initial_output,
             });
         }
     }
