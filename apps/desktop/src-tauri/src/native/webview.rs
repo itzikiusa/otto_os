@@ -1,8 +1,8 @@
 use super::*;
 use std::{ffi::c_void, path::PathBuf};
 use wry::{
-    NewWindowFeatures, NewWindowResponse, WebView, WebViewBuilderExtDarwin, WebViewExtDarwin,
-    WebViewExtMacOS,
+    NewWindowFeatures, NewWindowResponse, WebView, WebViewBuilderExtDarwin, WebViewBuilderExtMacos,
+    WebViewExtDarwin, WebViewExtMacOS,
 };
 
 // A label can be reused after closing a pane or tab. Keep outstanding
@@ -32,6 +32,9 @@ fn ptr(view: &WebView) -> *mut c_void {
 impl Drop for View {
     fn drop(&mut self) {
         self.exports.get_mut().invalidate();
+        // Answers WebKit's open questions while the view can still hear them.
+        // Does nothing for a view that is not a browser tab.
+        unsafe { crate::browser_page::detach(ptr(&self.inner)) };
         unsafe { window::otto_detach(ptr(&self.inner)) }
     }
 }
@@ -327,7 +330,14 @@ impl Window {
 pub enum WebviewUrl {
     App(PathBuf),
     External(Url),
+    /// An external view that loads nothing itself: WebKit, a saved state or a
+    /// local file fills it.
+    Blank,
 }
+/// A `WKWebViewConfiguration` made by WebKit for a window a page opened.
+struct Configuration(*mut c_void);
+// SAFETY: only read on the main thread, inside the request that supplied it.
+unsafe impl Send for Configuration {}
 type Navigation = Box<dyn Fn(&Url) -> bool + Send>;
 type Popup = Box<dyn Fn(Url, NewWindowFeatures) -> NewWindowResponse + Send>;
 type Load = Box<dyn Fn(PageLoadEvent, &Url) + Send>;
@@ -345,6 +355,8 @@ pub struct WebviewBuilder {
     load: Option<Load>,
     deny_downloads: bool,
     downloads_from: Option<Url>,
+    user_agent: Option<&'static str>,
+    configuration: Option<Configuration>,
 }
 impl WebviewBuilder {
     pub fn new(label: impl Into<String>, url: WebviewUrl) -> Self {
@@ -362,6 +374,8 @@ impl WebviewBuilder {
             load: None,
             deny_downloads: false,
             downloads_from: None,
+            user_agent: None,
+            configuration: None,
         }
     }
     pub fn transparent(mut self, v: bool) -> Self {
@@ -378,6 +392,18 @@ impl WebviewBuilder {
     }
     pub fn initialization_script(mut self, s: impl Into<String>) -> Self {
         self.init.push(s.into());
+        self
+    }
+    pub fn user_agent(mut self, v: &'static str) -> Self {
+        self.user_agent = Some(v);
+        self
+    }
+    /// Keep a page's new window tied to the page that opened it.
+    ///
+    /// # Safety
+    /// `v` is the live configuration WebKit passed for that window.
+    pub unsafe fn configuration(mut self, v: *mut c_void) -> Self {
+        self.configuration = Some(Configuration(v));
         self
     }
     pub fn incognito(mut self, v: bool) -> Self {
@@ -422,13 +448,13 @@ impl WebviewBuilder {
             }
             let host = parent.host()?;
             let (local, url) = match self.url {
-                WebviewUrl::App(path) => (true, assets::local_url(&path)?),
-                WebviewUrl::External(url) => (false, url),
+                WebviewUrl::App(path) => (true, Some(assets::local_url(&path)?)),
+                WebviewUrl::External(url) => (false, Some(url)),
+                WebviewUrl::Blank => (false, None),
             };
             let serial = NEXT_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let view = Webview(label.clone(), serial);
             let mut b = wry::WebViewBuilder::new()
-                .with_url(url.as_str())
                 .with_transparent(self.transparent)
                 .with_accept_first_mouse(self.first)
                 .with_incognito(self.private)
@@ -436,6 +462,18 @@ impl WebviewBuilder {
                 .with_devtools(
                     cfg!(debug_assertions) || (!local && label.starts_with(crate::browser::PREFIX)),
                 );
+            if let Some(url) = url {
+                b = b.with_url(url.as_str())
+            }
+            if let Some(agent) = self.user_agent {
+                b = b.with_user_agent(agent)
+            }
+            if let Some(Configuration(raw)) = self.configuration {
+                // SAFETY: see `configuration`.
+                let shared = unsafe { objc2::rc::Retained::retain(raw.cast()) }
+                    .ok_or("WebKit gave no window configuration")?;
+                b = b.with_webview_configuration(shared)
+            }
             if let Some(p) = self.profile {
                 b = b.with_data_store_identifier(p)
             }

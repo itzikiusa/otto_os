@@ -1,6 +1,7 @@
 <script lang="ts">
   // The Browser page's header actions: the site-credentials key (desktop app,
-  // where autofill runs) and a ⋯ menu with iOS Simulators & Android Emulators
+  // where autofill runs) and a ⋯ menu with a private tab, history, downloads,
+  // iOS Simulators & Android Emulators
   // (the only phone icon — the URL bar's device preview is a different
   // thing), Site credentials on the web, and "Clear browsing data" (desktop
   // app only — it clears this Mac's web view; `browser_clear_data` in
@@ -17,10 +18,16 @@
   let {
     oncredentials,
     onsimulators,
+    onhistory,
+    ondownloads,
+    onprivate,
     simActive = false,
   }: {
     oncredentials: () => void;
     onsimulators?: () => void;
+    onhistory: () => void;
+    ondownloads: () => void;
+    onprivate: () => void;
     simActive?: boolean;
   } = $props();
 
@@ -41,6 +48,10 @@
 
   function more(e: MouseEvent): void {
     const items: MenuItem[] = [];
+    if (nativeBrowserAvailable) items.push({ label: 'New private tab', icon: 'eyeOff', action: onprivate });
+    items.push({ label: 'History…', icon: 'clock', action: onhistory });
+    if (nativeBrowserAvailable) items.push({ label: 'Downloads…', icon: 'download', action: ondownloads });
+    items.push({ separator: true });
     if (onsimulators) items.push({ label: 'iOS Simulators & Android Emulators…', icon: 'phone', hint: simActive ? 'Mirroring' : undefined, action: onsimulators });
     if (!nativeBrowserAvailable) items.push({ label: 'Site credentials…', icon: 'key', action: oncredentials });
     else items.push({ label: 'Clear browsing data…', icon: 'trash', action: () => void clearData() });

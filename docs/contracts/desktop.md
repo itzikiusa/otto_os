@@ -92,7 +92,11 @@ set_badge_count(count)
 
 ```text
 browser_read_local_file(address)
-browser_open(id, url, x, y, width, height)
+browser_open(id, url, tabs, private, x, y, width, height)
+browser_open_file(id, path, neighbours, x, y, width, height)
+browser_attach(id, x, y, width, height)
+browser_action(id, action, value)
+browser_download(download, action)
 browser_bounds(id, x, y, width, height)
 browser_navigate(id, url)
 browser_eval(id, js)
@@ -105,6 +109,71 @@ browser_close_all()
 browser_devtools(id)
 browser_clear_data()
 ```
+
+A tab opens only `http`, `https` and `about:blank`. No page can move a tab to a
+`file:` address, and no page can call a command. `tabs: true` says that the
+caller handles page events: without it a window a page opens gets a window of
+its own, and the page events below stay off. `private: true` gives the tab a
+store that exists only while it is open.
+
+`browser_open_file` shows an HTML file as a normal page: scripts and network
+on, reload when the file changes, its own data store, and no bridge. The page
+can read its own folder and nothing outside it. The answer is
+`{path, folder, alone}`. `alone` says why it got only itself: `wide` (the home
+folder or above it, a disk, or Otto's own data), `downloaded` (it came from the
+internet) or `shared` (directly in Desktop, Documents or Downloads). For the
+last two `neighbours: true`, after the person agrees, gives it the folder.
+
+`browser_attach` places a tab that a page opened for itself (`adopted` below).
+It never loads an address, because that would end `window.opener`.
+
+`browser_action` runs one action and returns its answer: `find`
+(`{text, backwards}`, answers `{found}`), `zoom` (0.25 to 5), `print`, `pdf`
+(asks where to save, answers `{saved}`), `back`, `forward`, `stop`, `reload`,
+`reload-fresh`, `proceed` (past a certificate error, answers a boolean; its
+value is the `url` of the error the person was asked about, and another one is
+refused),
+`focus`, `report` (send `state` again), `snapshot` (`{image}`, a JPEG `data:`
+address of the page as it is, shown where the page was while a menu or dialog
+lies over it) and `suspend`. `suspend` unloads a
+hidden tab and keeps its history, scroll and forms in memory for the next
+`browser_open` with the same address. It answers `{suspended, reason}` and
+refuses while the tab is `visible`, `loading`, `playing`, in `capture`, in
+`fullscreen`, may hold `typed` text (what a person typed or picked in a field or
+an editor and did not send; also when the page cannot tell), has a `download`, a `dialog` or an open
+`inspector`, is `private`, or is `linked` to a page that opened it or that it
+opened. A page that gives no answer within 3 seconds is `busy` and stays loaded.
+
+`browser_download` takes `cancel` or `reveal`. The path of a download stays
+native.
+
+Pages report through `otto://browser-page` with the payload `[tabId, event]`:
+
+| `event.kind` | Fields |
+|---|---|
+| `state` | `url`, `title`, `loading`, `progress` (0 to 1), `back`, `forward`, `security` (`secure`, `mixed`, `insecure`, `exception`, `file`, `none`), `from` (who opened a page that has no address of its own yet). `url` is the document on screen, never one still loading |
+| `committed` | `url`: a new page took the tab |
+| `stayed` | `url`: the address asked for brought no page (a download, an answer without content, or loading was stopped). `url` is still on screen |
+| `icon` | `url`, `icon` (a `data:image/…` address, at most 100 KiB) |
+| `error` | `url`, `host`, `detail`, `proceed`, `reason`: `certificate`, `client-certificate`, `tls`, `dns`, `refused`, `offline`, `lost`, `timeout`, `redirects`, `insecure`, `file`, `crashed`, `stopped` (before the tab's first page came), `other` |
+| `open` | `url`, `background`, `private`: open this address in a new tab |
+| `adopted` | `tab`, `url`, `from`, `private`: the page opened a tab that keeps its opener. `url` is always `about:blank`: the page that opened it can write into it until its own first page arrives. `from` is the opener's origin, or empty |
+| `closed` | The page closed itself |
+| `open-file`, `outside` | `path`: a local page opens a file in its folder, or asked for one outside it |
+| `changed`, `missing` | The local file changed while text was typed in the page, or it is gone |
+| `blocked` | `scheme`: an address no page may open, or `popup` when too many windows are open |
+| `chord` | `chord`: a browser key pressed inside the page (`find`, `find-next`, `find-previous`, `address`, `reload`, `print`, `zoom-in`, `zoom-out`, `zoom-reset`, `back`, `forward`) |
+| `download` | `id`, `state` (`active`, `done`, `failed`, `cancelled`), `name`, `from`, `received`, `total`, `detail` |
+
+`otto://browser-url` (`[tabId, url]`) follows the address of each document a tab
+shows, and repeats it when what was asked for brought no page. No event gives an
+address that is only being loaded, so a caller never shows one as the page's.
+Every address of a page comes without `user:password@`, except in `open`, which
+asks the caller to load it. Titles and file names come on one line, without
+characters that turn the direction of text; a path is as the address encodes it.
+Message boxes, the sign-in sheet of a site, the file chooser, print and the camera and
+microphone question belong to macOS and need nothing from the caller. Browser
+extensions, page notifications and location are not supported.
 
 ### Window registry, snips and shortcuts
 

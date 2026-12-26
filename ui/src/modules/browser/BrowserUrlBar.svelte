@@ -2,6 +2,7 @@
   import type { BrowserCredential, BrowserTab, SimDevice } from '../../lib/api/types';
   import type { LiveNav } from './liveWebviews';
   import type { LiveViewState } from './live/protocol';
+  import type { NativePage } from './native/pageState.svelte';
 
   export interface BrowserUrlBarLive {
     activeLive: BrowserTab | null;
@@ -10,6 +11,10 @@
     remoteDown: boolean;
     liveCapable: boolean;
     pickMode: boolean;
+    /** What the native page reports. */
+    page?: NativePage;
+    /** The next address opens in a private tab. */
+    privateDraft?: boolean;
     canAutofill: boolean;
     matchedCredential: BrowserCredential | null;
     matchedCredentialsCount?: number;
@@ -32,7 +37,15 @@
   export interface BrowserUrlBarActions {
     onUrlInput: (v: string) => void;
     onUrlFocus: (focused: boolean) => void;
-    go: () => void;
+    /** Open `address`, or what the field holds. */
+    go: (address?: string) => void;
+    /** Address suggestions lie over the page. */
+    onSuggesting: (open: boolean) => void;
+    find: () => void;
+    downloads: () => void;
+    /** Offered here only where no page header hosts them (the docked panel). */
+    history?: () => void;
+    privateTab?: () => void;
     browse: () => void;
     openFile: (file: File) => void;
     liveNav: (nav: LiveNav) => void;
@@ -65,12 +78,19 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { nativeBrowserAvailable } from '../../lib/nativeBrowser';
+  import { nativeBrowser, nativeBrowserAvailable } from '../../lib/nativeBrowser';
   import { browser } from '../../lib/stores/browser.svelte';
   import { browserLive } from '../../lib/stores/browserLive.svelte';
   import { browserBookmarks } from './bookmarks.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import { browserView } from './browserView';
+  import { openExternal, safeHttpUrl } from '../../lib/external';
+  import { copyWithToast } from '../../lib/clipboard';
+  import AddressBox from './AddressBox.svelte';
+  import { addressOf, securityOf } from './native/pageWords';
+  import { nextZoom } from './native/siteMemory';
+  import { pageState } from './native/pageState.svelte';
+  import { withoutLogin } from '../../lib/webAddress';
   import SpaGuardToggle from './live/SpaGuardToggle.svelte';
 
   interface Props {
@@ -84,23 +104,29 @@
   let { urlInput, customizable = false, live, tools, actions }: Props = $props();
   const pinned = $derived(customizable ? pagePrefs.pinnedActions(browserView.pageId, browserView.defaultActions) : browserView.defaultActions);
   const liveReady = $derived(!!live.activeLive || (!!live.activeRemote && browserLive.ready));
-  const liveMark = $derived(liveReady && (customizable || !!live.activeLive));
+  const isPrivate = $derived(!!browser.activeTab?.private);
+  const page = $derived(live.page);
+  const at = $derived(live.activeLive ? addressOf(page, live.activeLive.url) : { address: withoutLogin(browser.activeTab?.url ?? ''), pending: '', from: '' });
+  const running = $derived(pageState.downloads.filter((d) => d.state === 'active').length);
+  const liveMark = $derived(liveReady && !isPrivate && (customizable || !!live.activeLive));
   const canMark = $derived(liveMark || tools.readerMark !== undefined);
   const marking = $derived(liveMark ? live.pickMode : !!tools.readerMark);
   const markLabel = $derived(liveMark ? (marking ? 'Stop picking elements' : 'Pick an element to mark') : 'Mark passage');
+  const remote = $derived(live.activeRemote ? live.remoteState?.session : undefined);
+  const canBack = $derived(live.activeLive ? !!page?.back || (!!page?.problem && !!page.url) : !live.remoteDown && !!remote?.can_go_back);
+  const canForward = $derived(live.activeLive ? !!page?.forward : !live.remoteDown && !!remote?.can_go_forward);
   const hasNotes = $derived(!!browser.activeTab && tools.canShowMarksRail && !!actions.toggleMarksRail);
   let moreEl = $state<HTMLButtonElement | null>(null);
   function toggleMark(): void { if (liveMark) actions.togglePick(); else actions.toggleReaderMark(); }
 
-  let urlEl = $state<HTMLInputElement | null>(null);
+  let address = $state<ReturnType<typeof AddressBox> | null>(null);
   let barEl = $state<HTMLDivElement | null>(null);
   let marksBtnEl = $state<HTMLButtonElement | null>(null);
   let readerMarkButton = $state<HTMLButtonElement | null>(null);
   const isBookmarked = $derived(browserBookmarks.has(browser.activeTab?.url));
 
   export function focusUrl(): void {
-    urlEl?.focus();
-    urlEl?.select();
+    address?.focus();
   }
 
   export function focusMarksToggle(): void {
@@ -113,9 +139,36 @@
 
   let picker: HTMLInputElement;
   export function chooseFile(): void { picker.click(); }
-  function onSubmit(e: SubmitEvent): void {
-    e.preventDefault();
-    actions.go();
+
+  async function openOutside(): Promise<void> { await openExternal(safeHttpUrl(browser.activeTab?.url)); }
+  const outside = $derived(!!safeHttpUrl(browser.activeTab?.url) && !(browser.activeTab?.local && !live.activeLive));
+  function siteMenu(anchor: HTMLElement): void {
+    const tab = browser.activeTab;
+    if (!tab || !page) return;
+    const site = securityOf(page.security, page.url);
+    ctxMenu.showAt(anchor, [
+      { label: site.words, icon: site.icon, disabled: true },
+      { separator: true },
+      { label: 'Copy address', icon: 'copy', action: () => void copyWithToast(at.address, 'the address') },
+      { label: 'Open in default browser', icon: 'external', disabled: !outside, action: () => void openOutside() },
+    ], { wide: true });
+  }
+  /** What a page on this Mac can do beyond the row. */
+  function pageItems(id: string): MenuItem[] {
+    const down = !page || !!page.problem;
+    const zoom = page?.zoom ?? 1;
+    return [
+      { separator: true },
+      { label: 'Find in page…', icon: 'search', hint: '⌘F', disabled: down, action: actions.find },
+      { label: 'Zoom', icon: 'maximize', hint: `${Math.round(zoom * 100)}%`, disabled: down, children: [
+        { label: 'Zoom in', hint: '⌘+', action: () => void pageState.driver?.zoom(id, nextZoom(zoom, 1)) },
+        { label: 'Zoom out', hint: '⌘−', action: () => void pageState.driver?.zoom(id, nextZoom(zoom, -1)) },
+        { label: 'Actual size', hint: '⌘0', disabled: zoom === 1, action: () => void pageState.driver?.zoom(id, 1) },
+      ] },
+      { label: 'Print…', icon: 'file', hint: '⌘P', disabled: down, action: () => void pageState.driver?.act(id, 'print') },
+      { label: 'Save as PDF…', icon: 'download', disabled: down, action: () => void pageState.driver?.act(id, 'pdf', null, 'Couldn’t save the PDF') },
+      { label: 'Developer tools', icon: 'bug', action: () => void nativeBrowser.devtools(id) },
+    ];
   }
 
   const isReaderMode = $derived(
@@ -125,7 +178,7 @@
   function openBookmarksMenu(anchor: HTMLElement | null): void {
     const tab = browser.activeTab;
     const items: MenuItem[] = [];
-    if (tab?.url) {
+    if (tab?.url && !tab.private) {
       items.push({
         label: isBookmarked ? 'Remove bookmark for this page' : 'Bookmark this page',
         icon: 'star',
@@ -139,10 +192,7 @@
       items.push({
         label: bm.title,
         icon: 'globe',
-        action: () => {
-          actions.onUrlInput(bm.url);
-          actions.go();
-        },
+        action: () => actions.go(bm.url),
       });
     }
     if (items.length === 0) {
@@ -184,7 +234,7 @@
         action: () => actions.autofill(anchor),
       });
     }
-    if (nativeBrowserAvailable && tab?.mode === 'live') {
+    if (nativeBrowserAvailable && tab?.mode === 'live' && !tab.local) {
       items.push({
         label: 'Live engine',
         icon: 'globe',
@@ -193,6 +243,8 @@
       });
     }
     if (actions.openExternal) items.push({ label: 'Open in new browser tab', icon: 'globe', action: actions.openExternal });
+    else if (nativeBrowserAvailable && outside) items.push({ label: 'Open in default browser', icon: 'external', action: () => void openOutside() });
+    if (live.activeLive) items.push(...pageItems(live.activeLive.id), { separator: true });
     if (live.activeRemote && browserLive.ready) {
       items.push(
         {
@@ -219,7 +271,7 @@
         action: actions.simulators,
       });
     }
-    if (tab?.url) {
+    if (tab?.url && !tab.private) {
       items.push(
         {
           label: browser.summarizing ? 'Summarizing…' : 'Summarize this page',
@@ -238,6 +290,12 @@
     if (tab?.url || browserBookmarks.items.length > 0) {
       items.push({ separator: true }, { label: isBookmarked ? 'Bookmarks (page saved)…' : 'Bookmarks…', icon: 'star', action: () => openBookmarksMenu(anchor) });
     }
+    if (actions.privateTab || actions.history) {
+      items.push({ separator: true });
+      if (actions.privateTab) items.push({ label: 'New private tab', icon: 'eyeOff', action: actions.privateTab });
+      if (actions.history) items.push({ label: 'History…', icon: 'clock', action: actions.history });
+      if (nativeBrowserAvailable) items.push({ label: 'Downloads…', icon: 'download', action: actions.downloads });
+    }
     ctxMenu.showAt(anchor, items, { align: 'end' });
   }
 
@@ -245,22 +303,21 @@
   function addCompactNav(items: MenuItem[]): void {
     if (actions.toggleAgent) items.push({ label: tools.showAgent ? 'Hide agent' : 'Show agent', icon: 'assistant', action: actions.toggleAgent });
     if ((live.activeRemote && browserLive.ready) || live.activeLive) {
-      const remote = live.activeRemote ? live.remoteState?.session : undefined;
       items.push(
         {
           label: 'Back',
           icon: 'chevronLeft',
-          disabled: live.remoteDown || (!!live.activeRemote && !remote?.can_go_back),
+          disabled: !canBack,
           action: () => actions.liveNav('back'),
         },
         {
           label: 'Forward',
           icon: 'chevronRight',
-          disabled: live.remoteDown || (!!live.activeRemote && !remote?.can_go_forward),
+          disabled: !canForward,
           action: () => actions.liveNav('forward'),
         },
       );
-      if (live.activeLive) {
+      if (live.activeLive && page?.loading) {
         items.push({
           label: 'Stop loading',
           icon: 'stop',
@@ -294,21 +351,19 @@
 }} />
 <div class="urlbar" bind:this={barEl}>
   {#if (live.activeRemote && browserLive.ready) || live.activeLive}
-    {@const remote = live.activeRemote ? live.remoteState?.session : undefined}
-    <button class="icon-btn desktop-tool" onclick={() => actions.liveNav('back')} disabled={live.remoteDown || (!!live.activeRemote && !remote?.can_go_back)} aria-label="Back" title="Back">
+    <button class="icon-btn desktop-tool" onclick={() => actions.liveNav('back')} disabled={!canBack} aria-label="Back" title="Back">
       <Icon name="chevronLeft" size={14} />
     </button>
-    <button class="icon-btn desktop-tool" onclick={() => actions.liveNav('forward')} disabled={live.remoteDown || (!!live.activeRemote && !remote?.can_go_forward)} aria-label="Forward" title="Forward">
+    <button class="icon-btn desktop-tool" onclick={() => actions.liveNav('forward')} disabled={!canForward} aria-label="Forward" title="Forward">
       <Icon name="chevronRight" size={14} />
     </button>
-    {#if pinned.includes('reload')}
+    {#if page?.loading && !page.problem}
+      <button class="icon-btn" onclick={() => actions.liveNav('stop')} aria-label="Stop loading" title="Stop loading">
+        <Icon name="x" size={14} />
+      </button>
+    {:else if pinned.includes('reload')}
       <button class="icon-btn" onclick={() => actions.liveNav('reload')} disabled={live.remoteDown} aria-label="Reload page" title="Reload page (⌘R)">
         <Icon name="refresh" size={14} />
-      </button>
-    {/if}
-    {#if live.activeLive}
-      <button class="icon-btn desktop-tool" onclick={() => actions.liveNav('stop')} aria-label="Stop loading" title="Stop loading">
-        <Icon name="stop" size={14} />
       </button>
     {/if}
   {:else if isReaderMode && actions.readerNav}
@@ -324,31 +379,18 @@
       </button>
     {/if}
   {/if}
-  <form class="url-form" onsubmit={onSubmit}>
-    <input
-      class="input address"
-      type="text"
-      dir="ltr"
-      placeholder="e.g. https://example.com" title="Web address or local file path"
-      aria-label="Address"
-      enterkeyhint="go"
-      inputmode="url"
-      autocapitalize="off"
-      spellcheck="false"
-      bind:this={urlEl}
-      value={urlInput}
-      oninput={(e) => actions.onUrlInput((e.currentTarget as HTMLInputElement).value)}
-      onfocus={(event) => { actions.onUrlFocus(true); event.currentTarget.select(); }}
-      onkeydown={event => {
-        if (event.key === 'Escape') { actions.onUrlInput(browser.activeTab?.url ?? ''); event.currentTarget.blur(); }
-      }}
-      onblur={() => actions.onUrlFocus(false)}
-    />
-    <button type="submit" class="icon-btn go-btn" title="Go" aria-label="Go" disabled={!urlInput.trim()}>
-      <Icon name="chevronRight" size={14} />
+  <AddressBox bind:this={address} value={urlInput} {page} pending={at.pending} from={at.from} shown={at.address} isPrivate={isPrivate || live.privateDraft} oninput={actions.onUrlInput} onfocuschange={actions.onUrlFocus}
+    go={actions.go} onlist={actions.onSuggesting} onsite={siteMenu} />
+  {#if live.activeLive && page && page.zoom !== 1}
+    <button type="button" class="btn small desktop-tool zoom num" title="Reset zoom to 100% (⌘0)" aria-label="Zoom {Math.round(page.zoom * 100)}%. Reset to 100%"
+      onclick={() => live.activeLive && void pageState.driver?.zoom(live.activeLive.id, 1)}>{Math.round(page.zoom * 100)}%</button>
+  {/if}
+  {#if pageState.downloads.length}
+    <button type="button" class="icon-btn downloads" class:has-count={running > 0} aria-label={running ? `Downloads, ${running} running` : 'Downloads'} title="Downloads" onclick={actions.downloads}>
+      <Icon name="download" size={14} />{#if running}<span class="marks-count num">{running}</span>{/if}
     </button>
-  </form>
-  {#if browser.activeTab}
+  {/if}
+  {#if browser.activeTab && !browser.activeTab.local}
     <div class="segmented mode-picker" role="group" aria-label="Tab mode">
       <button
         class:active={browser.activeTab.mode === 'reader'}
@@ -427,26 +469,14 @@
     background: var(--surface);
     min-width: 0;
   }
-  .url-form {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    padding-inline: 4px;
-    background: var(--surface);
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius-m);
-  }
-  .url-form:focus-within { border-color: var(--accent-solid); box-shadow: 0 0 0 2px var(--accent-soft); }
-  .url-form .address { flex: 1; min-inline-size: 0; background: transparent; border: 0; box-shadow: none; outline: none; }
   .mode-picker { flex: none; }
   .mode-picker > button { display: inline-flex; align-items: center; gap: 4px; }
   .reader-mark[aria-pressed='true'], .marks-toggle[aria-pressed='true'], .agent-toggle[aria-pressed='true'] {
     background: var(--accent-soft);
     color: var(--accent-text);
   }
-  .marks-toggle.has-count {
+  .zoom { flex: none; }
+  .marks-toggle.has-count, .downloads.has-count {
     width: auto;
     padding-inline: 8px;
     gap: 4px;
@@ -459,20 +489,13 @@
       padding-inline: 8px;
       gap: 4px;
     }
-    .desktop-tool,
-    .go-btn {
+    .desktop-tool {
       display: none;
     }
     .mode-label { display: none; }
   }
   @container (max-width: 560px) {
     .desktop-tool { display: none; }
-  }
-  @media (pointer: coarse) {
-    .address {
-      min-block-size: var(--hit-min);
-      font-size: var(--fs-xl); /* Keep focused fields above Safari’s auto-zoom threshold. */
-    }
   }
   @media (pointer: coarse), (max-width: 640px) {
     .mode-picker > button, .urlbar > :global(button.icon-btn) { min-inline-size: var(--hit-min); min-block-size: var(--hit-min); }

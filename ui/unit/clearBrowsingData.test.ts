@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 
-const m = loadSource(new URL('../src/modules/browser/clearBrowsingData.ts', import.meta.url), {});
+const m = loadSource(new URL('../src/modules/browser/clearBrowsingData.ts', import.meta.url), {
+  './native/siteMemory': { siteMemory: { clear() {} } },
+});
 
 test('the clear-browsing-data confirm says what goes, for whom, and what stays', () => {
   const t: string = m.CLEAR_DATA_TEXT;

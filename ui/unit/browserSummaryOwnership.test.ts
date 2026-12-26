@@ -12,7 +12,7 @@ function fixture(summarize: (...args: any[]) => Promise<unknown>) {
       listAnnotations: async () => [],
     },
     '../nativeBrowser': { nativeBrowserAvailable: false }, './browserLive.svelte': { browserLive: {} },
-    '../lazyModule': { announceModule() {} },
+    '../lazyModule': { announceModule() {} }, '../id': { newId: () => 'id' }, './pagePrefs.svelte': { pagePrefs: { defaultView: (_page: string, fallback: string) => fallback } },
   });
   return browser;
 }
@@ -81,7 +81,7 @@ test('finishing an address-bar navigation cannot clear a summary from another ta
   await browser.loadTabs('A');
   browser.navigate = () => old.promise;
   const view = componentFunctions(new URL('../src/modules/browser/BrowserView.svelte', import.meta.url), ['go'], {
-    browser, URL, urlInput: 'https://next.test', startLive: false, recordReaderVisit() {},
+    browser, URL, urlInput: 'https://next.test', activeLive: null, startLive: false, privateDraft: false, recordReaderVisit() {}, withoutLogin: (url: string) => url,
   });
   const opening = view.go();
   browser.tabs.push({ id: 'B', url: 'https://other.test', mode: 'reader' });

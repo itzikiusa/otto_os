@@ -5,5 +5,8 @@
 	<!-- The hardened runtime denies the microphone (dictation, room calls) without it. -->
 	<key>com.apple.security.device.audio-input</key>
 	<true/>
+	<!-- The same for the camera, which only a website in the browser asks for. -->
+	<key>com.apple.security.device.camera</key>
+	<true/>
 </dict>
 </plist>

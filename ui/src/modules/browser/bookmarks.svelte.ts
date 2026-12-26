@@ -1,4 +1,5 @@
 import { safeJsonParse } from '../../lib/safeJson.ts';
+import { endOf } from '../../lib/webAddress.ts';
 // Lightweight workspace-scoped bookmarks / quick URLs for the Browser module.
 // Stored in localStorage per workspace so dev URLs (docs, staging, previews)
 // are one click away without adding database migrations or toolbar clutter.
@@ -29,7 +30,8 @@ export function shortHostLabel(url: string): string {
   try {
     const u = new URL(url);
     const path = u.pathname && u.pathname !== '/' ? u.pathname : '';
-    return `${u.host}${path}`.slice(0, 64);
+    // A long host says at its end whose it is.
+    return `${endOf(u.host, 48)}${path}`.slice(0, 64);
   } catch {
     return url.slice(0, 64);
   }

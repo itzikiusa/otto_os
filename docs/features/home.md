@@ -244,7 +244,32 @@ drag-reorder are desktop/tablet affordances.
 | **Kubernetes** | `kubernetes` | one row per registered cluster from the Monitor overview: health, pods, crash/pending, memory vs limits, rps, error %, version drift. Window picker (1h / 6h / 24h / 7d) stored per box. Falls back to the registry (name / env / version) when the monitor isn't collecting | live `k8s_monitor_cycle` + 60 s |
 | **Insights** | `insights` | the newest report of each kind with its plain-text summary (zoomed: every report) | 5 min |
 | **Usage** | `usage` | spend / tokens / output / events for 1, 7 or 30 days (per box), a daily-spend sparkline, per-provider bars | 60 s |
+| **Status pages** | `browser` | one pinned HTML file or web address — see [Status pages](#status-pages) | on `status_page` changes + 5 s |
 | **Classrooms** | `agents` | Otto School — a 3D school: a corridor with a door per workspace, classrooms where every session is a kid at a PC showing its live terminal, a robot headmaster on patrol — see [Classrooms](#classrooms-otto-school) | live (session events + the workspace store; screens every 2 s) |
+
+### Status pages
+
+A box for a page someone keeps up to date: a build report, a run's progress, a
+team dashboard. Several boxes can each show another page.
+
+- **An agent publishes one** with `browser_publish_status_page` (`path`,
+  `title`). It shows with the agent's name. The agent then only writes the file;
+  the box follows. An agent can remove only a page it published, and cannot
+  take over a page that you or another running session pinned.
+- **You pin one** from the box: **Pin a page**, then an HTML file on the
+  connected Mac or a web address. Everyone in the workspace sees it; pinning
+  and removing need Browser edit access.
+- The title in the box switches between pages. **Open in Browser** opens the page
+  in the Browser. **⋯ → Remove this page…** takes it off Home and leaves the file.
+- The page runs in a sandboxed frame. It cannot read Otto, your sign-in or files
+  outside its folder. A file is shown only while it is pinned and to someone who could still open
+  it. Someone who may not read files gets the page and what draws it (styles,
+  scripts, images), not other documents beside it.
+- Scripts with `type="module"`, as in a default Vite build, do not run in the
+  frame. The box says so and offers **Open in Browser**.
+- A missing file says so and shows again when it returns. A site that refuses to
+  be shown inside other pages says so, with **Open in Browser**.
+- Up to 40 pages per workspace.
 
 ### Classrooms (Otto School)
 

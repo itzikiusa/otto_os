@@ -6,7 +6,7 @@ import { loadErrorText } from '../src/lib/loadError.ts';
 function fixture(api: Record<string, unknown>) {
   const { browser } = loadSource(new URL('../src/lib/stores/browser.svelte.ts', import.meta.url), {
     '../loadError': { loadErrorText }, '../api/browser': api, '../nativeBrowser': { nativeBrowserAvailable: false },
-    './browserLive.svelte': { browserLive: {} }, '../lazyModule': { announceModule() {} },
+    './browserLive.svelte': { browserLive: {} }, '../lazyModule': { announceModule() {} }, '../id': { newId: () => 'id' }, './pagePrefs.svelte': { pagePrefs: { defaultView: (_page: string, fallback: string) => fallback } },
   });
   browser.wsId = 'ws';
   browser.tabs = [{ id: 'A', url: 'https://a.test' }, { id: 'B', url: 'https://b.test' }];

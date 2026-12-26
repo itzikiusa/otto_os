@@ -368,18 +368,16 @@ fn spawn_supervisor(
     })
 }
 
-/// Grab a free loopback TCP port by binding to `:0` and reading it back.
-/// TOCTOU: the listener is dropped before lightpanda binds the same port, so
+/// A free loopback TCP port, of those set aside for Otto's own services (CDP
+/// has no password: commands of other computers are kept away from them).
+/// TOCTOU: nothing holds the port until lightpanda binds it, so
 /// in principle another process could grab it first between the two — same
 /// risk `otto-usage::clickhouse`'s identical helper takes. Loopback-only,
 /// desktop-single-user, so accepted as-is; a lost race surfaces as
 /// `start`'s "did not open port in time" error (or the supervisor's
 /// restart-with-backoff retrying a fresh spawn on the same port later).
 fn free_loopback_port() -> std::io::Result<u16> {
-    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = l.local_addr()?.port();
-    drop(l);
-    Ok(port)
+    otto_netguard::free_service_port()
 }
 
 #[cfg(test)]

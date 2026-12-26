@@ -8,13 +8,12 @@
 //! Each tab webview is labelled `otto-browser-<tabId>` where `<tabId>` is an
 //! opaque id minted by the SPA.
 //!
-//! Two interceptors are installed per webview at creation:
-//!   * `on_new_window` — a `window.open()` / `target=_blank` is denied (no OS
-//!     popup floating over the app) and surfaced as `otto://browser-new-tab` so
-//!     the SPA opens a real in-app tab and focuses it.
-//!   * `on_navigation` — every committed navigation is pushed to the SPA as
-//!     `otto://browser-url` so the address bar tracks in-page link clicks.
-//!     This REPLACES polling `webview.url()`, which panics inside wry when the
+//! Pop-ups, page dialogs, sign-in, certificate errors, downloads, suspension
+//! and local files live in browser_page.rs and native/browser.m, which take over
+//! Wry's delegates for every view made here. What stays with Wry:
+//!   * creating, placing, showing and closing the views. The address of the
+//!     document a tab shows comes from browser.m ([`at`]) and is pushed to the
+//!     SPA as `otto://browser-url`. This REPLACES polling `webview.url()`, which panics inside wry when the
 //!     page hasn't committed a load yet (`unwrap` on a nil `WKWebView.URL`).
 //!     That panic was doubly fatal: these commands run inside WebKit's
 //!     `extern "C"` URL-scheme handler (so a panic can't unwind and aborts), AND
@@ -26,19 +25,18 @@
 
 use crate::native::{LogicalPosition, LogicalSize, WebviewUrl};
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
-use wry::{NewWindowFeatures, NewWindowResponse};
 
 /// Labels length-prefix the window id so that tab ids can contain hyphens.
 pub(crate) const PREFIX: &str = "otto-browser-";
 
-/// Emitted (payload = requested URL) when a tab asks to open a new window.
-const NEW_TAB_EVENT: &str = "otto://browser-new-tab";
-/// Emitted (payload = `[tabId, url]`) on every committed navigation in a tab.
+/// Emitted (payload = `[tabId, url]`) with the address of the document a tab
+/// shows: on every commit, and again when a navigation came to nothing.
 const URL_EVENT: &str = "otto://browser-url";
 
-fn label(window: &str, id: &str) -> String {
+pub(crate) fn label(window: &str, id: &str) -> String {
     format!("{PREFIX}{}-{window}-{id}", window.len())
 }
 
@@ -83,7 +81,7 @@ fn with_browser_store(builder: crate::native::WebviewBuilder) -> crate::native::
 /// else (`file:`, `tauri:`, `asset:`, custom app schemes, `javascript:`…) is
 /// refused — a tab must never become a way to read local files or reach an
 /// app-internal / OS URL handler.
-fn allowed_tab_url(u: &crate::native::Url) -> bool {
+pub(crate) fn allowed_tab_url(u: &crate::native::Url) -> bool {
     match u.scheme() {
         "http" | "https" => true,
         "about" => u.as_str() == "about:blank",
@@ -92,8 +90,7 @@ fn allowed_tab_url(u: &crate::native::Url) -> bool {
 }
 
 /// The URL each tab webview was last sent to (`browser_open` /
-/// `browser_navigate`) or last navigated to by the page (`on_navigation`), by
-/// label. Tracked here because `webview.url()` panics before a first load
+/// `browser_navigate`) or that the page on it really has ([`at`]), by label. Tracked here because `webview.url()` panics before a first load
 /// commits (see the module docs).
 fn shown_urls() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
     static SHOWN: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -116,6 +113,7 @@ fn set_shown(lbl: &str, url: Option<&crate::native::Url>) {
 pub(crate) fn closed_view(lbl: &str) {
     if lbl.starts_with(PREFIX) {
         set_shown(lbl, None);
+        crate::browser_page::closed(lbl);
     }
 }
 
@@ -133,7 +131,8 @@ fn needs_navigation(lbl: &str, url: &crate::native::Url) -> bool {
 }
 
 fn parse_url(url: &str) -> Result<crate::native::Url, String> {
-    let u: crate::native::Url = url.parse().map_err(|e| format!("bad url '{url}': {e}"))?;
+    // The address is left out of the message: it can hold a password.
+    let u: crate::native::Url = url.parse().map_err(|e| format!("bad url: {e}"))?;
     if !allowed_tab_url(&u) {
         return Err(format!(
             "unsupported url scheme '{}:' (http/https only)",
@@ -143,15 +142,115 @@ fn parse_url(url: &str) -> Result<crate::native::Url, String> {
     Ok(u)
 }
 
+/// Safari's name in the user agent. A bare web view leaves it out, and large
+/// sign-in pages refuse a browser without a name they know. The engine is the
+/// installed Safari's own, so its version is the true one.
+fn user_agent() -> &'static str {
+    static AGENT: OnceLock<String> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let version = std::fs::read_to_string("/Applications/Safari.app/Contents/Info.plist")
+            .ok()
+            .and_then(|p| safari_version(&p))
+            .unwrap_or_else(|| "17.6".into());
+        format!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
+             (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+        )
+    })
+}
+
+fn safari_version(plist: &str) -> Option<String> {
+    let after = plist
+        .split("<key>CFBundleShortVersionString</key>")
+        .nth(1)?;
+    let v = after.split("<string>").nth(1)?.split('<').next()?.trim();
+    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')).then(|| v.to_owned())
+}
+
+/// Tab `lbl` shows the document at `url`. Wry's own load events are no source
+/// for this: they carry `WKWebView.URL`, which a page can move to an address
+/// that never loads. It comes without `user:password@`.
+pub(crate) fn at(lbl: &str, url: &str) {
+    let Ok(url) = url.parse::<crate::native::Url>() else {
+        return;
+    };
+    if !allowed_tab_url(&url) {
+        return;
+    }
+    set_shown(lbl, Some(&url));
+    if let Some((window, id)) = crate::browser_page::owner(lbl) {
+        let _ = crate::native::app().emit_to(window, URL_EVENT, (id, url.to_string()));
+    }
+}
+/// A tab a page opened starts empty, whatever address was asked for.
+pub(crate) fn at_blank(lbl: &str) {
+    shown_urls().insert(lbl.to_owned(), "about:blank".to_owned());
+}
+
+/// What every web tab has in common.
+fn dressed(builder: crate::native::WebviewBuilder) -> crate::native::WebviewBuilder {
+    builder
+        .transparent(false)
+        .user_agent(user_agent())
+        // browser.m decides first, with the frame and the click in hand.
+        // This is the same rule again for anything that reaches Wry.
+        .on_navigation(allowed_tab_url)
+}
+
+/// The view for a window a page opened itself, on the configuration WebKit
+/// made for it. Hidden until the SPA attaches it to a tab.
+///
+/// # Safety
+/// `configuration` is the live `WKWebViewConfiguration` of that request.
+pub(crate) unsafe fn adopted_view(
+    window: &crate::native::Window,
+    lbl: &str,
+    configuration: *mut c_void,
+) -> Result<crate::native::Webview, String> {
+    let builder = crate::native::WebviewBuilder::new(lbl, WebviewUrl::Blank);
+    let view = window.add_child(
+        dressed(builder).configuration(configuration),
+        LogicalPosition::new(0.0, 0.0),
+        LogicalSize::new(800.0, 600.0),
+    )?;
+    let _ = view.hide();
+    Ok(view)
+}
+
+/// An empty view for a local page. browser.m loads the file into it.
+pub(crate) fn file_view(
+    window: &crate::native::Window,
+    lbl: &str,
+    store: [u8; 16],
+    (x, y): (f64, f64),
+    (width, height): (f64, f64),
+) -> Result<crate::native::Webview, String> {
+    let builder = crate::native::WebviewBuilder::new(lbl, WebviewUrl::Blank).transparent(false);
+    // Before macOS 14 there are no named stores, and Otto's own is no place
+    // for a page's data: nothing is kept.
+    let builder = if own_data_store() && crate::native::probe::MODE.get().is_none() {
+        builder.profile_identifier(store)
+    } else {
+        builder.incognito(true)
+    };
+    window.add_child(
+        builder,
+        LogicalPosition::new(x, y),
+        LogicalSize::new(width.max(1.0), height.max(1.0)),
+    )
+}
+
 /// Open (or reposition + show, navigating only when it shows another URL —
 /// see [`needs_navigation`]) the webview for tab `id` at the given panel rect. Coordinates are logical (CSS) pixels relative to the
-/// window's top-left, matching `getBoundingClientRect()` in the SPA.
+/// window's top-left, matching `getBoundingClientRect()` in the SPA. A tab
+/// suspended on this URL comes back with its history and scroll.
 #[allow(clippy::too_many_arguments)] // native command: flat invoke args (id + url + rect)
 pub fn browser_open(
     app: crate::native::AppHandle,
     window: crate::native::Window,
     id: String,
     url: String,
+    mode: crate::browser_page::Mode,
     x: f64,
     y: f64,
     width: f64,
@@ -171,51 +270,39 @@ pub fn browser_open(
                 set_shown(&lbl, Some(&parsed));
             }
             let _ = wv.show();
+            crate::browser_page::shown(&wv);
             Ok(())
         }))
         .unwrap_or_else(|_| Err("browser webview panicked while navigating".into()));
     }
     // Anchor the tab to the window the SPA invoked us from (multi-window: each
-    // window's Browser panel owns its own child webviews), and emit its events
-    // to THAT window only — a broadcast would open the tab / move the address
-    // bar in every window's Browser panel at once.
-    let win_label = window.label().to_string();
-    let app_nav = app.clone();
-    let id_nav = id.clone();
-    let lbl_nav = win_label.clone();
-    let app_new = app.clone();
-    let lbl_seen = lbl.clone();
+    // window's Browser panel owns its own child webviews). Its events go to
+    // THAT window only — a broadcast would open the tab / move the address bar
+    // in every window's Browser panel at once.
+    let restore = !mode.private && crate::browser_page::can_restore(&lbl, &parsed);
     set_shown(&lbl, Some(&parsed));
-    let builder = crate::native::WebviewBuilder::new(&lbl, WebviewUrl::External(parsed));
-    let builder = with_browser_store(builder)
-        .transparent(false)
-        // Track in-page navigation for the address bar (never calls url()).
-        .on_navigation(allowed_tab_url)
-        .on_page_load(move |event, url| {
-            if matches!(event, wry::PageLoadEvent::Finished) {
-                let u = url;
-                set_shown(&lbl_seen, Some(u));
-                let _ =
-                    app_nav.emit_to(lbl_nav.as_str(), URL_EVENT, (id_nav.clone(), u.to_string()));
-            }
-        })
-        // Deny OS popups; ask the SPA to open a real in-app tab instead.
-        .on_new_window(move |u: crate::native::Url, _features: NewWindowFeatures| {
-            if allowed_tab_url(&u) {
-                let _ = app_new.emit_to(win_label.as_str(), NEW_TAB_EVENT, u.to_string());
-            }
-            NewWindowResponse::Deny
-        });
-    window
-        .add_child(
-            builder,
-            LogicalPosition::new(x, y),
-            LogicalSize::new(width.max(1.0), height.max(1.0)),
-        )
-        .map_err(|e| {
-            set_shown(&lbl, None);
-            e.to_string()
-        })?;
+    let start = if restore {
+        WebviewUrl::Blank
+    } else {
+        WebviewUrl::External(parsed.clone())
+    };
+    let builder = crate::native::WebviewBuilder::new(&lbl, start);
+    let builder = if mode.private {
+        builder.incognito(true)
+    } else {
+        with_browser_store(builder)
+    };
+    let opened = window.add_child(
+        dressed(builder),
+        LogicalPosition::new(x, y),
+        LogicalSize::new(width.max(1.0), height.max(1.0)),
+    );
+    let view = opened.inspect_err(|_| set_shown(&lbl, None))?;
+    crate::browser_page::set_private(&lbl, mode.private);
+    crate::browser_page::install(&view, mode)?;
+    if restore && !crate::browser_page::restore(&view) {
+        view.navigate(parsed)?;
+    }
     Ok(())
 }
 
@@ -230,6 +317,9 @@ pub fn browser_bounds(
     height: f64,
 ) {
     if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
+        if crate::browser_page::is_fullscreen(&wv) {
+            return;
+        }
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.set_position(LogicalPosition::new(x, y));
             let _ = wv.set_size(LogicalSize::new(width.max(1.0), height.max(1.0)));
@@ -329,12 +419,16 @@ pub fn browser_show(app: crate::native::AppHandle, window: crate::native::Window
     if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.show();
+            crate::browser_page::shown(&wv);
         }));
     }
 }
 
 pub fn browser_hide(app: crate::native::AppHandle, window: crate::native::Window, id: String) {
     if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
+        if crate::browser_page::is_fullscreen(&wv) {
+            return;
+        }
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.hide();
         }));
@@ -348,7 +442,10 @@ pub fn browser_hide(app: crate::native::AppHandle, window: crate::native::Window
 pub fn browser_hide_all(app: crate::native::AppHandle, window: crate::native::Window) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         for (lbl, wv) in app.webviews() {
-            if lbl.starts_with(PREFIX) && wv.window() == window {
+            if lbl.starts_with(PREFIX)
+                && wv.window() == window
+                && !crate::browser_page::is_fullscreen(&wv)
+            {
                 let _ = wv.hide();
             }
         }
@@ -356,7 +453,9 @@ pub fn browser_hide_all(app: crate::native::AppHandle, window: crate::native::Wi
 }
 
 pub fn browser_close(app: crate::native::AppHandle, window: crate::native::Window, id: String) {
-    if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
+    let lbl = label(window.label(), &id);
+    crate::browser_page::forget(&lbl);
+    if let Some(wv) = app.get_webview(&lbl) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.close();
         }));
@@ -432,11 +531,14 @@ pub fn browser_clear_data(
                 .into(),
         );
     }
-    // Every tab (and a helper still closing) shares the store: any one clears it all.
+    crate::browser_page::forget_all();
+    crate::browser_page::clear_files();
+    // Every web tab (and a helper still closing) shares the store: any one
+    // clears it all. Private tabs and local pages have stores of their own.
     if let Some((_, wv)) = app
         .webviews()
         .into_iter()
-        .find(|(l, _)| l.starts_with(PREFIX) || l == CLEAR_LABEL)
+        .find(|(l, _)| (l.starts_with(PREFIX) && shares_store(l)) || l == CLEAR_LABEL)
     {
         return catch_unwind(AssertUnwindSafe(|| wv.clear_all_browsing_data()))
             .map_err(|_| "browser webview panicked while clearing".to_string())?
@@ -465,6 +567,10 @@ pub fn browser_clear_data(
     cleared
 }
 
+fn shares_store(lbl: &str) -> bool {
+    !crate::browser_page::is_private(lbl) && !crate::browser_page::is_file(lbl)
+}
+
 /// The hidden helper webview of [`browser_clear_data`] (not a tab: no `PREFIX`).
 const CLEAR_LABEL: &str = "otto-clear-browser-data";
 
@@ -483,6 +589,18 @@ mod tests {
         assert_eq!(macos_major(&plist("26.1")), Some(26));
         assert_eq!(macos_major(&plist("13.6.7")), Some(13));
         assert_eq!(macos_major("<dict></dict>"), None);
+    }
+
+    #[test]
+    fn the_user_agent_names_the_installed_safari() {
+        let plist = |v: &str| {
+            format!("<dict><key>CFBundleShortVersionString</key>\n\t<string>{v}</string></dict>")
+        };
+        assert_eq!(safari_version(&plist("27.3")).as_deref(), Some("27.3"));
+        // Nothing but a version may reach the header.
+        assert_eq!(safari_version(&plist("27.3\r\nX: y")), None);
+        assert_eq!(safari_version("<dict></dict>"), None);
+        assert!(user_agent().contains(" Safari/"));
     }
 
     #[test]
@@ -506,6 +624,9 @@ mod tests {
         ] {
             assert!(parse_url(bad).is_err(), "{bad}");
         }
+        // The message ends up on screen and in the log.
+        let refused = parse_url("https://sam:hunter2@a b/").unwrap_err();
+        assert!(!refused.contains("hunter2"), "{refused}");
     }
 
     #[test]
@@ -517,7 +638,7 @@ mod tests {
         // Normalised: the same page with and without the root slash.
         assert!(!needs_navigation(&lbl, &url("https://a.example/")));
         assert!(needs_navigation(&lbl, &url("https://a.example/next")));
-        // The page navigated itself (on_navigation records it).
+        // The page navigated itself (`at` records it).
         set_shown(&lbl, Some(&url("https://a.example/next")));
         assert!(!needs_navigation(&lbl, &url("https://a.example/next")));
         // Closed: the next open creates and loads it again.

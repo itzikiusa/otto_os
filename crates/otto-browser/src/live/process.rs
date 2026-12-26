@@ -20,6 +20,7 @@ use super::conn::{CdpConn, CdpEvent};
 use super::guard::{self, Decision, Paused, VerdictCache};
 use super::runtime::LiveError;
 use super::session::LiveSession;
+use super::signin::NavDecision;
 use super::types::{safe_segment, ChromeBuild, DownloadPolicy, EPHEMERAL_PROFILE};
 
 /// A page-initiated download larger than this is cancelled.
@@ -388,9 +389,43 @@ impl ChromeProcess {
         *self.network_policy.borrow()
     }
 
+    /// The sign-in policy's word on a top-level document request; everything
+    /// else (a tab's own browsing, frames, resources) continues to the guard.
+    pub(super) fn nav_decision(&self, req: &Paused) -> NavDecision {
+        if !req.is_document() {
+            return NavDecision::Continue;
+        }
+        req.frame_id
+            .as_deref()
+            .and_then(|frame| self.session(frame))
+            .and_then(|s| {
+                s.nav_policy
+                    .get()
+                    .map(|policy| policy.decide(&req.method, &req.url))
+            })
+            .unwrap_or(NavDecision::Continue)
+    }
+
     pub fn on_paused(self: &Arc<Self>, event: CdpEvent) {
-        let Some(req) = Paused::parse(&event.params) else {
+        let Some(mut req) = Paused::parse(&event.params) else {
             return;
+        };
+        // A sign-in decides its top-level navigations before anything is sent,
+        // ahead of the cached-verdict fast path below.
+        let rewrite = match self.nav_decision(&req) {
+            NavDecision::Continue => None,
+            NavDecision::Rewrite(url) => {
+                req.url.clone_from(&url);
+                Some(url)
+            }
+            NavDecision::Block => {
+                self.conn.send(
+                    "Fetch.failRequest",
+                    json!({"requestId": req.request_id, "errorReason": "BlockedByClient"}),
+                    event.session_id.as_deref(),
+                );
+                return;
+            }
         };
         // Ordinary same-origin resource bursts need no DNS worker once their
         // origin was vetted. Handle safe cached requests inline so scheduler
@@ -407,7 +442,7 @@ impl ChromeProcess {
         {
             self.conn.send(
                 "Fetch.continueRequest",
-                json!({"requestId": req.request_id}),
+                continue_params(&req.request_id, rewrite.as_deref()),
                 event.session_id.as_deref(),
             );
             return;
@@ -441,7 +476,7 @@ impl ChromeProcess {
             };
             tokio::select! {
                 _ = me.conn.closed() => {},
-                _ = me.clone().resolve_paused(req, event, permit, admission) => {},
+                _ = me.clone().resolve_paused(req, rewrite, event, permit, admission) => {},
             }
         });
     }
@@ -449,6 +484,7 @@ impl ChromeProcess {
     async fn resolve_paused(
         self: Arc<Self>,
         req: Paused,
+        rewrite: Option<String>,
         event: CdpEvent,
         permit: OwnedSemaphorePermit,
         admission: OwnedSemaphorePermit,
@@ -478,7 +514,7 @@ impl ChromeProcess {
             Decision::Continue => {
                 self.conn.send(
                     "Fetch.continueRequest",
-                    json!({"requestId": req.request_id}),
+                    continue_params(&req.request_id, rewrite.as_deref()),
                     via.as_deref(),
                 );
             }
@@ -774,6 +810,14 @@ pub fn download_behavior(
     v
 }
 
+/// `Fetch.continueRequest` params, with the policy's replacement URL.
+fn continue_params(request_id: &str, rewrite: Option<&str>) -> Value {
+    match rewrite {
+        Some(url) => json!({"requestId": request_id, "url": url}),
+        None => json!({ "requestId": request_id }),
+    }
+}
+
 fn is_web_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
@@ -949,6 +993,15 @@ mod tests {
         assert_eq!(v["behavior"], "allowAndName");
         assert_eq!(v["browserContextId"], "CTX");
         assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn a_rewritten_navigation_carries_only_the_new_url() {
+        assert_eq!(continue_params("r", None), json!({"requestId": "r"}));
+        assert_eq!(
+            continue_params("r", Some("https://id.example/authorize?prompt=none")),
+            json!({"requestId": "r", "url": "https://id.example/authorize?prompt=none"})
+        );
     }
 
     #[test]

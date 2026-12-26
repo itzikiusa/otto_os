@@ -36,12 +36,13 @@ use tokio::sync::{broadcast, mpsc};
 use otto_browser::live::protocol::MAX_CLIENT_FRAME_BYTES;
 use otto_browser::live::session::validate_nav_url;
 use otto_browser::live::{
-    ClientMsg, ControlAction, ControllerKind, EmulationConfig, InstallJob, InstallState, LiveAudit,
-    LiveError, LiveHooks, LiveRuntime, LiveSession, LiveSessionInfo, LiveSettingsPatch, NavAction,
-    OpenParams, OutwardAction, ScreenshotRequest, ServerMsg, ViewerOut, Viewport,
-    EPHEMERAL_PROFILE, SETTINGS_KEY,
+    is_signin_tab, ClientMsg, ControlAction, ControllerKind, EmulationConfig, InstallJob,
+    InstallState, LiveAudit, LiveError, LiveHooks, LiveRuntime, LiveSession, LiveSessionInfo,
+    LiveSettingsPatch, NavAction, OpenParams, OutwardAction, ScreenshotRequest, ServerMsg,
+    ViewerOut, Viewport, EPHEMERAL_PROFILE, SETTINGS_KEY,
 };
 use otto_core::api::Problem;
+use otto_core::auth::AuthContext;
 use otto_core::domain::{Capability, Feature, User, WorkspaceRole};
 use otto_core::event::Event;
 use otto_core::{Error, Id};
@@ -115,6 +116,10 @@ impl LiveHooks for ServerLiveHooks {
     }
 
     fn session_changed(&self, info: &LiveSessionInfo) {
+        // A sign-in's page is its owner's alone: the workspace hears nothing.
+        if is_signin_tab(&info.tab_id) {
+            return;
+        }
         let _ = self.events.send(Event::BrowserLiveSessionUpdated {
             workspace_id: info.workspace_id.clone(),
             tab_id: info.tab_id.clone(),
@@ -223,17 +228,27 @@ impl LiveHooks for ServerLiveHooks {
 
 /// The daemon's live runtime (created on first use with the stored settings).
 pub async fn runtime(ctx: &ServerCtx) -> Arc<LiveRuntime> {
-    ctx.browser
+    runtime_of(&ctx.browser, &ctx.pool, &ctx.events, &ctx.mcp).await
+}
+
+/// [`runtime`] from the pieces it uses, for a service the context owns.
+pub async fn runtime_of(
+    browser: &super::browser::BrowserEngineHandle,
+    pool: &otto_state::DbPool,
+    events: &broadcast::Sender<Event>,
+    mcp: &Arc<otto_mcp::McpService>,
+) -> Arc<LiveRuntime> {
+    browser
         .live(|| async {
-            let stored = SettingsRepo::new(ctx.pool.clone())
+            let stored = SettingsRepo::new(pool.clone())
                 .get(SETTINGS_KEY)
                 .await
                 .ok()
                 .flatten();
             let hooks: Arc<dyn LiveHooks> = Arc::new(ServerLiveHooks {
-                pool: ctx.pool.clone(),
-                events: ctx.events.clone(),
-                mcp: ctx.mcp.clone(),
+                pool: pool.clone(),
+                events: events.clone(),
+                mcp: mcp.clone(),
             });
             (
                 otto_browser::live::LiveSettings::from_stored(stored.as_ref()),
@@ -330,6 +345,22 @@ async fn visible_session(
         return Err(not_found());
     }
     Ok(s)
+}
+
+/// The page of a sign-in run (`signin-<id>`, otto-signin): only its owner, and
+/// only on a person's own credential. Not an admin, not an agent of the owner.
+fn signin_page(ctx: &ServerCtx, auth: &AuthContext, id: &str) -> Option<Arc<LiveSession>> {
+    if !may_see_signin_page(auth) {
+        return None;
+    }
+    ctx.browser
+        .live_if_started()?
+        .session(id)
+        .filter(|s| s.is_live() && s.owner_id == auth.effective_user.id)
+}
+
+fn may_see_signin_page(auth: &AuthContext) -> bool {
+    crate::ui_bridge::is_human(auth) && auth.real_user.id == auth.effective_user.id
 }
 
 fn local_browser_peer() -> bool {
@@ -501,6 +532,13 @@ async fn open_live(
     CurrentAuthContext(auth): CurrentAuthContext,
     body: Bytes,
 ) -> Response {
+    // A sign-in's page has no tab row: it is joined, never created from here.
+    if is_signin_tab(&id) {
+        return match signin_page(&ctx, &auth, &id) {
+            Some(s) => Json(s.info()).into_response(),
+            None => not_found(),
+        };
+    }
     let local_window =
         local_browser_peer() && auth.device_id.is_none() && crate::ui_bridge::is_human(&auth);
     let user = auth.effective_user;
@@ -787,12 +825,15 @@ async fn grant_for(
         return (ViewerGrant::Denied, None);
     };
     let restricted = auth.is_scoped() || auth.mcp_only;
+    let may_see = !is_signin_tab(&session.tab_id)
+        || (may_see_signin_page(&auth) && session.owner_id == auth.effective_user.id);
     let user = auth.effective_user;
-    let visible = ctx
-        .roles
-        .check(&user, &session.workspace_id, WorkspaceRole::Viewer)
-        .await
-        .is_ok()
+    let visible = may_see
+        && ctx
+            .roles
+            .check(&user, &session.workspace_id, WorkspaceRole::Viewer)
+            .await
+            .is_ok()
         && can_see(ctx, &user, &session.owner_id, &session.workspace_id).await;
     let capability = GrantsRepo::new(ctx.pool.clone())
         .capability_of(&user, Feature::Browser)

@@ -202,9 +202,9 @@ pub struct LiveSession {
     pub workspace_id: String,
     pub owner_id: String,
     pub profile: String,
-    proc: Arc<ChromeProcess>,
-    target_id: String,
-    sid: String,
+    pub(super) proc: Arc<ChromeProcess>,
+    pub(super) target_id: String,
+    pub(super) sid: String,
     context_id: Option<String>,
     downloads_dir: PathBuf,
     data_dir: PathBuf,
@@ -222,6 +222,8 @@ pub struct LiveSession {
     closed: AtomicBool,
     close_done: tokio::sync::watch::Sender<bool>,
     event_task: StdMutex<Option<JoinHandle<()>>>,
+    /// A sign-in's say over its top-level navigations (never set for a tab).
+    pub(super) nav_policy: std::sync::OnceLock<Arc<dyn super::signin::NavPolicy>>,
 }
 
 fn now_rfc3339() -> String {
@@ -334,6 +336,7 @@ impl LiveSession {
             closed: AtomicBool::new(false),
             close_done: tokio::sync::watch::channel(false).0,
             event_task: StdMutex::new(None),
+            nav_policy: std::sync::OnceLock::new(),
         });
         proc.register(&target_id, &session);
         let task = tokio::spawn(session_loop(Arc::downgrade(&session), rx));
@@ -584,7 +587,7 @@ impl LiveSession {
             .map(|i| now.saturating_duration_since(i.last_activity))
     }
 
-    fn touch(&self) {
+    pub(super) fn touch(&self) {
         if let Ok(mut i) = self.inner.lock() {
             i.last_activity = Instant::now();
             i.last_activity_at = now_rfc3339();
@@ -2608,6 +2611,7 @@ mod tests {
             closed: AtomicBool::new(false),
             close_done: tokio::sync::watch::channel(false).0,
             event_task: StdMutex::new(None),
+            nav_policy: std::sync::OnceLock::new(),
         });
         if let Some(rx) = rx {
             let task = tokio::spawn(session_loop(Arc::downgrade(&session), rx));
@@ -2630,6 +2634,86 @@ mod tests {
 
     fn test_session() -> (Arc<LiveSession>, tokio::io::DuplexStream) {
         build_test_session(false)
+    }
+
+    /// Every top-level navigation of a sign-in meets its policy; a tab without
+    /// one, a resource and another frame do not.
+    #[tokio::test]
+    async fn a_signin_policy_decides_top_level_navigations_only() {
+        use super::super::signin::{NavDecision, NavPolicy};
+        struct BlockLogin;
+        impl NavPolicy for BlockLogin {
+            fn decide(&self, method: &str, url: &str) -> NavDecision {
+                match (method, url.contains("/login")) {
+                    (_, true) => NavDecision::Block,
+                    ("GET", _) => NavDecision::Rewrite(format!("{url}?prompt=none")),
+                    _ => NavDecision::Continue,
+                }
+            }
+        }
+        let (session, _browser) = test_session();
+        session.proc.register("T1", &session);
+        let ask = |frame: &str, kind: &str, method: &str, path: &str| {
+            let paused = Paused::parse(&json!({
+                "requestId": "r", "frameId": frame, "resourceType": kind,
+                "request": {"url": format!("https://id.example{path}"), "method": method}
+            }))
+            .unwrap();
+            session.proc.nav_decision(&paused)
+        };
+        assert_eq!(
+            ask("T1", "Document", "GET", "/login"),
+            NavDecision::Continue
+        );
+        assert!(session.set_nav_policy(Arc::new(BlockLogin)));
+        assert!(!session.set_nav_policy(Arc::new(BlockLogin)));
+        assert_eq!(ask("T1", "Document", "GET", "/login"), NavDecision::Block);
+        assert_eq!(
+            ask("T1", "Document", "GET", "/authorize"),
+            NavDecision::Rewrite("https://id.example/authorize?prompt=none".into())
+        );
+        assert_eq!(ask("T1", "Image", "GET", "/login"), NavDecision::Continue);
+        assert_eq!(
+            ask("F2", "Document", "GET", "/login"),
+            NavDecision::Continue
+        );
+    }
+
+    #[tokio::test]
+    async fn an_isolated_call_runs_in_the_top_frame_and_hides_page_errors() {
+        let (session, mut read, mut write) = test_live_session();
+        let call = tokio::spawn({
+            let session = session.clone();
+            async move {
+                session
+                    .call_isolated("function(a){return a}", &[json!("s3cret")])
+                    .await
+            }
+        });
+        let world = read_cdp_frame(&mut read).await;
+        assert_eq!(world["method"], "Page.createIsolatedWorld");
+        assert_eq!(world["params"]["frameId"], "T1");
+        write_cdp_frame(
+            &mut write,
+            json!({"id": world["id"], "result": {"executionContextId": 7}}),
+        )
+        .await;
+        let run = read_cdp_frame(&mut read).await;
+        assert_eq!(run["method"], "Runtime.callFunctionOn");
+        assert_eq!(run["params"]["executionContextId"], 7);
+        // The secret is an argument, never part of the script text.
+        assert_eq!(run["params"]["arguments"][0]["value"], "s3cret");
+        assert!(!run["params"]["functionDeclaration"]
+            .to_string()
+            .contains("s3cret"));
+        write_cdp_frame(
+            &mut write,
+            json!({"id": run["id"], "result": {
+                "result": {}, "exceptionDetails": {"text": "s3cret leaked"}}}),
+        )
+        .await;
+        let err = call.await.unwrap().unwrap_err().to_string();
+        assert!(!err.contains("s3cret"), "{err}");
     }
 
     #[tokio::test]

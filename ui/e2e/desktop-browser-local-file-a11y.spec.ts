@@ -34,7 +34,7 @@ async function openBrowser(page: Page) {
     await page.emulateMedia({ colorScheme: theme });
   }
   await page.goto('/#/browser');
-  await expect(page.getByRole('textbox', { name: 'Address' })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByRole('combobox', { name: 'Address' })).toBeVisible({ timeout: 20_000 });
 }
 
 test('BR1 local-file viewer accessibility, dark/light Markdown theme, and 320px/390px phone polish on offline fixtures', async ({ page }) => {

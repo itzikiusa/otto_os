@@ -16,6 +16,11 @@
   import { registry } from '../../lib/commands.svelte';
   import { keyContext } from '../../lib/keys';
   import { nativeBrowser, nativeBrowserAvailable, type Rect } from '../../lib/nativeBrowser';
+  import type NativePageView from './native/NativePage.svelte';
+  import type { PageHost } from './native/pages.svelte';
+  import { pageState } from './native/pageState.svelte';
+  import { addressOf } from './native/pageWords';
+  import { visits } from './visits';
   import * as browserApi from '../../lib/api/browser';
   import type { BrowserCredential, BrowserInspectedElement, SimDevice } from '../../lib/api/types';
   import TabStrip from './TabStrip.svelte';
@@ -37,7 +42,10 @@
   import BrowserUrlBar from './BrowserUrlBar.svelte';
   import type LiveBrowserStageView from './live/LiveBrowserStage.svelte';
   import type { LiveViewState } from './live/protocol';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import { lazyComponent, whenIdle } from '../../lib/lazy-component.svelte';
+  const NativePage = lazyComponent(() => import('./native/NativePage.svelte')); // and what drives the web views
+  const HistoryModal = lazyComponent(() => import('./HistoryModal.svelte'));
+  const DownloadsModal = lazyComponent(() => import('./DownloadsModal.svelte'));
   const LocalFileView = lazyComponent(() => import('./LocalFileView.svelte'));
   const CredentialsPanel = lazyComponent(() => import('./CredentialsPanel.svelte'));
   const SimulatorPanel = lazyComponent(() => import('./simulators/SimulatorPanel.svelte'));
@@ -56,7 +64,8 @@
   import * as liveApi from '../../lib/api/browserLive';
   import { fillAllowedForUrl, hostOf, matchDomain } from './autofill';
   import { drainOverlayTick, injectLiveOverlay, runLiveAutofill } from './autofillRunner';
-  import { liveWebviews, nativeEventHub, NATIVE_NAV_JS, type LiveNav } from './liveWebviews';
+  import { sameLiveUrl, type LiveNav } from './liveWebviews';
+  import { withoutLogin } from '../../lib/webAddress';
 
   interface Props {
     /** Hosted inside the agent-mode right panel (the "v2" Browser tab): no
@@ -114,7 +123,7 @@
     void router.parts;
     const run = () =>
       void consumeBrowserDeepLink({
-        setUrlInput: (u) => (urlInput = u),
+        setUrlInput: (u) => { if (!activeLive) urlInput = u; },
         setEmulation: (emu) => (emulation = emu),
         onSimulator: (dev, split) => { mirroredSim = dev; simSplit = split; },
         onSimulatorMissing: openSimulators,
@@ -123,17 +132,6 @@
     run();
     window.addEventListener('hashchange', run);
     return () => window.removeEventListener('hashchange', run);
-  });
-
-  // Sync URL bar only when the active tab ID or URL changes (keep draft on blur — Codex UX #119).
-  let lastSyncedTabId: string | null = null;
-  let lastSyncedTabUrl: string | null = null;
-  $effect(() => {
-    const id = browser.activeTab?.id ?? null;
-    const url = browser.activeTab?.url ?? null;
-    if (id === lastSyncedTabId && url === lastSyncedTabUrl) return;
-    lastSyncedTabId = id; lastSyncedTabUrl = url;
-    if (!urlFocused && url !== null) urlInput = url;
   });
 
   const { activeEntry, moved } = readerHistory();
@@ -156,16 +154,16 @@
     catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
   }
 
-  // Live tabs use a Rune child webview or stream Chromium from the daemon.
-  let liveHostEl = $state<HTMLDivElement | null>(null);
+  // Live tabs use a web view of macOS or stream Chromium from the daemon.
+  // A tab only this window has is always the former.
   const fullSimActive = $derived(!!mirroredSim && !simSplit);
   const activeLive = $derived(
-    !preview && !fullSimActive && nativeBrowserAvailable && browserLive.renderer === 'native' && browser.activeTab?.mode === 'live'
+    !preview && !fullSimActive && nativeBrowserAvailable && (browserLive.renderer === 'native' || browser.activeTab?.local) && browser.activeTab?.mode === 'live'
       ? browser.activeTab
       : null,
   );
   const activeRemote = $derived(
-    !preview && !fullSimActive && browserLive.renderer === 'remote' && browserLive.supported !== false && browser.activeTab?.mode === 'live'
+    !preview && !fullSimActive && browserLive.renderer === 'remote' && browserLive.supported !== false && browser.activeTab?.mode === 'live' && !browser.activeTab.local
       ? browser.activeTab
       : null,
   );
@@ -208,7 +206,7 @@
       marksRailOverride = null;
     }
   });
-  const canShowMarksRail = $derived(!!activeLive || (!!activeRemote && browserLive.ready) || !!browser.page);
+  const canShowMarksRail = $derived((!!activeLive && !activeLive.private) || (!!activeRemote && browserLive.ready) || !!browser.page);
   const yielded = $derived(!embedded && ui.rightOpenNow && (marksSheet || ui.rightOverlayMode));
   const showMarksRail = $derived(
     canShowMarksRail && (marksRailOverride ?? (browser.annotations.length > 0 && !marksSheet)),
@@ -249,7 +247,8 @@
     const tab = activeRemote;
     if (!tab) return;
     browser.trackLiveNav(tab.id, url, title);
-    if (!urlFocused) urlInput = url;
+    visits.at(tab.id, tab.workspace_id, url, title);
+    if (!urlFocused) urlInput = withoutLogin(url);
   }
 
   function focusUrl(): void {
@@ -271,53 +270,59 @@
       },
     ]);
   }
-  function hostRect(): Rect | null {
-    if (!liveHostEl) return null;
-    const r = liveHostEl.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return null;
-    // The native WKWebView page-zoom magnifies the whole SPA from the
-    // window's top-left without reflowing, so getBoundingClientRect() (CSS
-    // px) must be scaled by the zoom factor to land in window-logical points,
-    // which is what the child webview is positioned in.
-    const z = ui.zoom || 1;
-    return { x: r.left * z, y: r.top * z, width: r.width * z, height: r.height * z };
-  }
 
-  // Show active live webview; hide only previously shown native webview (no broadcast hide IPC).
-  let shownNativeId: string | null = null;
+  // ── Native pages ────────────────────────────────────────────────────────
+  // Only this Mac shows any. There the first page must not wait for its code.
+  $effect(() => (nativeBrowserAvailable ? whenIdle(() => NativePage.prefetch()) : undefined));
+  let nativePage = $state<ReturnType<typeof NativePageView> | null>(null);
+  const page = $derived(pageState.get(activeLive?.id));
+  // The field follows the page on screen, and keeps what the person typed
+  // until that page changes (a draft survives blur — Codex UX #119).
+  const shown = $derived(activeLive ? addressOf(page, activeLive.url).address : browser.activeTab ? withoutLogin(browser.activeTab.url) : null);
+  let lastShown = '';
+  let missed = false; // the page changed while the person was in the field
   $effect(() => {
-    if (!nativeBrowserAvailable) return;
-    const active = activeLive;
-    const overlay = ui.overlayOpen || ctxMenu.open;
-    const targetId = active && !overlay ? active.id : null;
-    if (shownNativeId && shownNativeId !== targetId) { void nativeBrowser.hide(shownNativeId); shownNativeId = null; }
-    if (!active || overlay) return;
-    const r = hostRect();
-    if (!r) return;
-    shownNativeId = active.id;
-    if (liveWebviews.action(active.id, active.url) === 'navigate') {
-      liveWebviews.set(active.id, active.url);
-      void nativeBrowser.open(active.id, active.url, r).then(() => injectOverlay(active.id));
-    } else {
-      void nativeBrowser.open(active.id, active.url, r);
+    const now = `${browser.activeTab?.id ?? ''} ${browser.activeTab?.url ?? ''} ${shown ?? ''}`;
+    if (now === lastShown) return;
+    lastShown = now;
+    if (urlFocused) missed = true;
+    else if (shown !== null) urlInput = shown;
+  });
+  function onUrlFocus(focused: boolean): void {
+    urlFocused = focused;
+    if (!focused && missed && shown !== null) urlInput = shown;
+    missed = false;
+  }
+  let suggesting = $state(false);
+  const pageHost: PageHost = {
+    chord: (chord) => { if (chord === 'address') focusUrl(); },
+    loaded: () => { if (activeLive) void injectOverlay(activeLive.id); }, // a new document: re-arm the picker
+    openFile: (path) => openFile(path, true),
+  };
+  $effect(() => { const tab = activeLive; if (page?.problem && tab) untrack(() => pageState.driver?.moveOn(tab.id, tab.url)); });
+  const present = async (rect: Rect): Promise<void> => { if (activeLive) await pageState.driver?.show(activeLive, rect); };
+  // A tab closed here or on another device takes its web view with it.
+  $effect(() => {
+    if (nativeBrowserAvailable && !browser.loadingTabs && !browser.tabsError && browser.workspaceId) {
+      pageState.driver?.sweep(browser.workspaceId, new Set(browser.tabs.filter((t) => t.mode === 'live').map((t) => t.id)));
     }
   });
-
-  // Coalesce native webview bounds IPC to at most once per animation frame.
+  // Reader pages count as visited too; live ones report themselves.
   $effect(() => {
-    if (!nativeBrowserAvailable || !activeLive || !liveHostEl) return;
-    const id = activeLive.id;
-    const _z = ui.zoom;
-    let rafId = 0, lastBounds = '';
-    const sync = (): void => {
-      if (rafId) return;
-      rafId = requestAnimationFrame(() => { rafId = 0; const r = hostRect(); if (!r) return; const k = `${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)},${Math.round(r.height)}`; if (k !== lastBounds) { lastBounds = k; void nativeBrowser.bounds(id, r); } });
-    };
-    const ro = new ResizeObserver(sync);
-    ro.observe(liveHostEl);
-    window.addEventListener('resize', sync);
-    sync();
-    return () => { if (rafId) cancelAnimationFrame(rafId); ro.disconnect(); window.removeEventListener('resize', sync); };
+    const tab = browser.activeTab;
+    if (tab && browser.page && !browser.loadingPage && !tab.private && browser.page.url === tab.url) visits.at(tab.id, tab.workspace_id, tab.url, browser.page.title);
+  });
+
+  let sheet = $state<'history' | 'downloads' | null>(null);
+  /** The next address opens in a private tab. */
+  let privateDraft = $state(false);
+  function newPrivateTab(): void { newTab(); privateDraft = true; }
+  $effect(() => { if (browser.activeId || preview) privateDraft = false; });
+  // A page from Home: it opens beside what is here.
+  $effect(() => {
+    const ask = browser.fileRequest;
+    if (embedded || !ask || !ws.currentId) return;
+    untrack(() => { browser.fileRequest = null; openFile(ask.path, true); });
   });
 
   let pickMode = $state(false);
@@ -378,8 +383,9 @@
   const matchedCredentials = $derived.by(() => {
     const tab = activeLive;
     if (!tab) return [] as BrowserCredential[];
-    const host = hostOf(tab.url);
-    if (!host || !fillAllowedForUrl(tab.url)) return [] as BrowserCredential[];
+    const at = page?.problem ? '' : page?.url ?? ''; // the page on screen, not one asked for
+    const host = hostOf(at);
+    if (!host || !fillAllowedForUrl(at)) return [] as BrowserCredential[];
     return logins.rows.filter((c) => matchDomain(host, c.domain));
   });
   const matchedCredential = $derived(matchedCredentials[0] ?? null);
@@ -436,69 +442,22 @@
     if (filling) return;
     filling = true;
     try {
-      await runLiveAutofill(cred, () => activeLive);
+      await runLiveAutofill(cred, () => activeLive && { ...activeLive, url: page?.url ?? '' });
     } finally {
       filling = false;
     }
   }
-
-  // In-page navigations and `window.open()` via one ref-counted native event
-  // hub, so several mounted BrowserViews never duplicate tabs or overlays.
-  $effect(() => {
-    if (!nativeBrowserAvailable) return;
-    return nativeEventHub.attach(nativeBrowser, {
-      onUrlChange(id, url) {
-        liveWebviews.set(id, url); // keep the driver effect from re-navigating (loop)
-        browser.trackLiveNav(id, url);
-        void injectOverlay(id); // in-page nav reloaded the DOM — re-arm the picker
-      },
-      onLocalUrlChange(id, url) {
-        if (!urlFocused && id === browser.activeId) urlInput = url;
-      },
-      onNewTab(url) {
-        void browser.openLiveTab(url);
-      },
-    });
-  });
-
-  // Destroy the native webview of a live tab closed via ✕. Never closeAll()/
-  // hideAll(): another native-browser host (right panel) shares the window.
-  let knownLiveIds = new Set<string>();
-  $effect(() => {
-    if (!nativeBrowserAvailable) return;
-    const current = new Set(browser.tabs.filter((t) => t.mode === 'live').map((t) => t.id));
-    for (const id of knownLiveIds) {
-      if (!current.has(id)) {
-        void nativeBrowser.close(id);
-        liveWebviews.forget(id);
-      }
-    }
-    knownLiveIds = current;
-  });
-
-  // Cap live native webviews (perf SB-14): keep the most recently shown few;
-  // a closed one re-opens at the tab's URL (in-page state lost, like Safari).
-  const MAX_LIVE_WEBVIEWS = 4;
-  $effect(() => {
-    if (!nativeBrowserAvailable) return;
-    const id = activeLive?.id;
-    if (!id) return;
-    untrack(() => liveWebviews.touch(id, MAX_LIVE_WEBVIEWS).forEach((old) => void nativeBrowser.close(old)));
-  });
 
   // Back / Forward / Reload / Stop for whichever engine renders the live tab.
   function liveNav(nav: LiveNav): void {
     if (activeRemote) {
       remoteView?.[nav]();
     } else if (activeLive) {
-      if (nav === 'reload') void nativeBrowser.reload(activeLive.id);
-      else void nativeBrowser.eval(activeLive.id, NATIVE_NAV_JS[nav]);
+      if (nav === 'reload' || nav === 'back') void pageState.driver?.[nav](activeLive.id);
+      else void pageState.driver?.act(activeLive.id, nav);
     }
   }
   const remoteDown = $derived.by(() => !!activeRemote && remoteState?.status !== 'live');
-
-  // Hide currently shown native webview on unmount; prune closed tabs' reader history.
-  $effect(() => () => { if (nativeBrowserAvailable && shownNativeId) { void nativeBrowser.hide(shownNativeId); shownNativeId = null; } });
 
   const liveCapable = $derived(nativeBrowserAvailable || browserLive.supported !== false);
   const startLive = $derived(opensNewTabLive(embedded, liveCapable, (nativeBrowserAvailable && browserLive.renderer === 'native') || browserLive.ready));
@@ -511,20 +470,26 @@
     }
     const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`;
     try { new URL(url); } catch { toasts.warn('Enter a valid web address'); return; }
-    urlInput = url;
+    urlInput = activeLive ? shown ?? '' : url; // a native page's address changes when the page does
     try {
+      if (privateDraft && !browser.activeTab) { browser.openPrivateTab(url); return; }
+      const plain = withoutLogin(url);
+      if (activeLive && sameLiveUrl(activeLive.url, plain)) {
+        if (plain === url) liveNav('reload'); else void pageState.driver?.signIn(activeLive.id, url);
+        return;
+      }
       if (!browser.activeTab && startLive) { await browser.openLiveTab(url); return; }
       await browser.navigate(url);
-    } catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
+    } catch (e) { urlInput = url; if (!browser.pageError) toastError('Couldn’t load page', e); }
   }
-  function newTab(): void { urlInput = ''; files.select(null); requestAnimationFrame(focusUrl); }
+  function newTab(): void { urlInput = ''; privateDraft = false; files.select(null); requestAnimationFrame(focusUrl); }
 
   const liveUnavailable = $derived(browser.activeTab?.mode === 'live' && !activeLive && !activeRemote);
   function openInOwnBrowser(): Promise<void> { return openExternal(safeHttpUrl(browser.activeTab?.url)); }
 
   async function toggleMode(mode: 'reader' | 'live'): Promise<void> {
     const tab = browser.activeTab;
-    if (!tab) return;
+    if (!tab || tab.local) return;
     if (mode === 'live' && !liveCapable) return openInOwnBrowser();
     const wasRemoteId = mode === 'reader' && activeRemote?.id === tab.id ? tab.id : null;
     try { await browser.setMode(tab.id, mode); } catch (e) { toastError('Couldn’t switch mode', e); return; }
@@ -543,6 +508,7 @@
   }
 
   function toggleDevicePreview(): void {
+    if (browser.activeTab?.local) return; // this window's own web view, never Otto's Chromium
     if (!emulation.enabled) {
       browserLive.override = 'remote'; // for this preview only (cleared below)
       if (browser.activeTab && browser.activeTab.mode !== 'live') {
@@ -592,10 +558,10 @@
     if (embedded || preview) return;
     const claim = (e: KeyboardEvent): boolean => {
       const k = e.key.toLowerCase();
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || (k !== 'l' && k !== 'r') || ui.overlayOpen) return false;
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || (k !== 'l' && k !== 'r' && !(k === 'p' && activeLive)) || ui.overlayOpen) return false;
       if ((document.activeElement as HTMLElement | null)?.matches('.web-pane textarea.sink')) return false;
       e.preventDefault();
-      if (k === 'l') focusUrl(); else if (activeLive || activeRemote) liveNav('reload'); else void readerNav('reload');
+      if (k === 'l') focusUrl(); else if (k === 'p') void pageState.driver?.act(activeLive!.id, 'print'); else if (activeLive || activeRemote) liveNav('reload'); else void readerNav('reload');
       return true;
     };
     keyContext.pageChords = claim;
@@ -610,15 +576,24 @@
     const hasUrl = !!tab?.url;
     return registry.register('browser', [
       { id: 'browser.newTab', title: 'New browser tab', group: 'Browser', keywords: 'open url page', run: newTab },
+      ...(nativeBrowserAvailable ? [
+        { id: 'browser.privateTab', title: 'New private tab', group: 'Browser', keywords: 'incognito secret', run: newPrivateTab },
+        { id: 'browser.downloads', title: 'Show downloads', group: 'Browser', keywords: 'files saved', run: () => { sheet = 'downloads'; } },
+        { id: 'browser.find', title: 'Find in page…', group: 'Browser', keywords: 'search text', shortcut: '⌘F', disabled: !activeLive || !!page?.problem, run: () => nativePage?.openFind() },
+        { id: 'browser.print', title: 'Print this page…', group: 'Browser', keywords: 'paper printer', shortcut: '⌘P', disabled: !activeLive || !!page?.problem, run: () => void pageState.driver?.act(activeLive!.id, 'print') },
+        { id: 'browser.pdf', title: 'Save this page as PDF…', group: 'Browser', keywords: 'export', disabled: !activeLive || !!page?.problem, run: () => void pageState.driver?.act(activeLive!.id, 'pdf', null, 'Couldn’t save the PDF') },
+        { id: 'browser.devtools', title: 'Toggle developer tools', group: 'Browser', keywords: 'inspector console network elements', disabled: !activeLive, run: () => void nativeBrowser.devtools(activeLive!.id) },
+      ] : []),
+      { id: 'browser.history', title: 'Show browsing history', group: 'Browser', keywords: 'visited pages recent', run: () => { sheet = 'history'; } },
       { id: 'browser.address', title: 'Go to an address…', group: 'Browser', keywords: 'url location bar navigate', run: focusUrl },
-      { id: 'browser.summarize', title: 'Summarize this page', group: 'Browser', keywords: 'tl;dr digest ai', disabled: !hasUrl, run: () => void doSummarize() },
-      { id: 'browser.reader', title: 'Use Reader view', group: 'Browser', keywords: 'markdown text mode', disabled: !tab || tab.mode === 'reader', run: () => toggleMode('reader') },
+      { id: 'browser.summarize', title: 'Summarize this page', group: 'Browser', keywords: 'tl;dr digest ai', disabled: !hasUrl || !!tab?.private, run: () => void doSummarize() },
+      { id: 'browser.reader', title: 'Use Reader view', group: 'Browser', keywords: 'markdown text mode', disabled: !tab || tab.mode === 'reader' || !!tab.local, run: () => toggleMode('reader') },
       { id: 'browser.live', title: 'Use Live view', group: 'Browser', keywords: 'chromium interactive mode', disabled: !tab || tab.mode === 'live', run: () => toggleMode('live') },
-      { id: 'browser.devicePreview', title: emulation.enabled ? 'Exit device preview' : 'Toggle device preview (mobile/tablet)', group: 'Browser', keywords: 'responsive iphone android ipad viewport emulate', disabled: !tab, run: toggleDevicePreview },
+      { id: 'browser.devicePreview', title: emulation.enabled ? 'Exit device preview' : 'Toggle device preview (mobile/tablet)', group: 'Browser', keywords: 'responsive iphone android ipad viewport emulate', disabled: !tab || !!tab.local, run: toggleDevicePreview },
       { id: 'browser.inspector', title: inspectorOpen ? 'Close page inspector' : 'Open page inspector (Console & Network)', group: 'Browser', keywords: 'devtools console network element inspect', disabled: !activeRemote, run: toggleInspector },
       { id: 'browser.simulators', title: 'iOS Simulators & Android Emulators…', group: 'Browser', keywords: 'simulator emulator xcode ios android avd mobile', run: openSimulators },
       { id: 'browser.screenshot', title: 'Capture live page screenshot (PNG)', group: 'Browser', keywords: 'screenshot capture image png', disabled: !(activeRemote && browserLive.ready), run: () => void remoteView?.captureScreenshot('viewport') },
-      { id: 'browser.bookmark', title: isBookmarked ? 'Remove page bookmark' : 'Bookmark this page', group: 'Browser', keywords: 'favorite pin url save', disabled: !hasUrl, run: () => { if (tab?.url) { const added = browserBookmarks.toggle(tab.url, tab.title); toasts.info(added ? 'Bookmarked' : 'Removed bookmark', tab.title || tab.url); } } },
+      { id: 'browser.bookmark', title: isBookmarked ? 'Remove page bookmark' : 'Bookmark this page', group: 'Browser', keywords: 'favorite pin url save', disabled: !hasUrl || !!tab?.private, run: () => { if (tab?.url) { const added = browserBookmarks.toggle(tab.url, tab.title); toasts.info(added ? 'Bookmarked' : 'Removed bookmark', tab.title || tab.url); } } },
       { id: 'browser.external', title: 'Open this page in your browser', group: 'Browser', keywords: 'safari chrome external system', disabled: !safeHttpUrl(tab?.url), run: openInOwnBrowser },
     ]);
   });
@@ -631,7 +606,8 @@
     <PageHeader title="Browser">
       {#snippet actions()}
         <CustomizeViewButton {...browserView} />
-        <BrowserMenu oncredentials={openCredentials} onsimulators={openSimulators} simActive={!!mirroredSim} />
+        <BrowserMenu oncredentials={openCredentials} onsimulators={openSimulators} simActive={!!mirroredSim}
+          onhistory={() => { sheet = 'history'; }} ondownloads={() => { sheet = 'downloads'; }} onprivate={newPrivateTab} />
       {/snippet}
       {#snippet tabs()}
         <TabStrip {files} onnew={newTab} inbar />
@@ -655,7 +631,7 @@
 
 {#snippet browserContent()}
   {#if preview}
-    <LazyMount lazy={LocalFileView} what="the local file preview" variant="panel" props={{ input: preview.input, close: closePreview, navigate: submitAddress, openFile }} />
+    <LazyMount lazy={LocalFileView} what="the local file preview" variant="panel" props={{ id: preview.id, input: preview.input, close: closePreview, navigate: submitAddress, openFile }} />
   {:else}
     {@render webContent()}
   {/if}
@@ -673,6 +649,8 @@
       remoteDown,
       liveCapable,
       pickMode: activeRemote ? !!remoteView?.elementPicking() : pickMode,
+      page,
+      privateDraft: privateDraft && !browser.activeTab,
       canAutofill,
       matchedCredential,
       matchedCredentialsCount: matchedCredentials.length,
@@ -692,8 +670,13 @@
     }}
     actions={{
       onUrlInput: (v) => (urlInput = v),
-      onUrlFocus: (f) => (urlFocused = f),
-      go: () => submitAddress(urlInput), openFile, browse: () => { picking = true; },
+      onUrlFocus,
+      go: (address) => submitAddress(address ?? urlInput), openFile,
+      onSuggesting: (open) => (suggesting = open),
+      find: () => nativePage?.openFind(),
+      history: embedded ? () => { sheet = 'history'; } : undefined,
+      downloads: () => { sheet = 'downloads'; },
+      privateTab: embedded && nativeBrowserAvailable ? newPrivateTab : undefined, browse: () => { picking = true; },
       liveNav,
       readerNav: (nav) => void readerNav(nav),
       toggleMode: (m) => void toggleMode(m),
@@ -718,16 +701,18 @@
 
   <div class="body" class:sim-split={!!mirroredSim && simSplit}>
     {#if !fullSimActive}
-      <div class="web-pane" class:stack={!activeLive && !activeRemote} id="browser-tabpanel" role="tabpanel">
+      <div class="web-pane" class:stack={!activeRemote} id="browser-tabpanel" role="tabpanel">
         {#if browser.tabsError || (browser.loadingTabs && !browser.tabs.length)}
           <LoadState what="browser tabs" variant="page" loading={browser.loadingTabs} error={browser.tabsError} empty
             onretry={() => ws.currentId && void browser.loadTabs(ws.currentId)} />
         {:else if !browser.activeTab && !browser.loadingPage && !browser.pageError && !browser.page}
-          <BrowserStart browse={() => { picking = true; }} pick={() => urlBar?.chooseFile()} navigate={submitAddress} live={startLive} />
+          <BrowserStart isPrivate={privateDraft} browse={() => { picking = true; }} pick={() => urlBar?.chooseFile()} navigate={submitAddress} live={startLive} />
+        {:else if activeLive && !NativePage.component}
+          <LoadState what="the page view" variant="panel" empty loading={!NativePage.error} error={NativePage.error} onretry={() => NativePage.retry()} />
         {:else if activeLive}
-          <!-- The native child webview paints ABOVE this div's rect — the div
-               itself just holds the geometry the ResizeObserver above tracks. -->
-          <div class="live-host" bind:this={liveHostEl}></div>
+          {@const Page = NativePage.component}
+          <Page bind:this={nativePage} id={activeLive.id} address={activeLive.url} {present} host={pageHost} covered={suggesting}
+            claimFind={!embedded} label={withoutLogin(activeLive.title || activeLive.url)} />
         {:else if activeRemote && browserLive.ready && !LiveBrowserStage.component}
           <LoadState what="the live browser" variant="panel" empty loading={!LiveBrowserStage.error}
             error={LiveBrowserStage.error} onretry={() => LiveBrowserStage.retry()} />
@@ -805,6 +790,12 @@
   </Modal>
 {/if}
 
+{#if sheet === 'history' && ws.currentId}
+  <LazyMount lazy={HistoryModal} what="your history" props={{ workspaceId: ws.currentId, onopen: submitAddress, onclose: () => { sheet = null; } }} />
+{:else if sheet === 'downloads'}
+  <LazyMount lazy={DownloadsModal} what="downloads" props={{ onclose: () => { sheet = null; } }} />
+{/if}
+
 {#if showSimulators}
   <Modal title="iOS Simulators & Android Emulators" width={680} onclose={() => (showSimulators = false)}>
     <LazyMount lazy={SimulatorPanel} what="simulators" variant="panel"
@@ -819,5 +810,4 @@
   .web-pane.stack { flex-direction: column; }
   .pane-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   .pane-view[hidden] { display: none; }
-  .live-host { flex: 1; min-width: 0; min-height: 0; }
 </style>

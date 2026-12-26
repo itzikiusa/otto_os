@@ -2,9 +2,8 @@
   import { isImeComposing } from '../../lib/safeNum';
   // Browser tab: a real inline browser with TABS. Each tab is its own native
   // child webview (Rune), so switching tabs is instant and preserves the page's
-  // scroll/form/login state. A `window.open()` / `target=_blank` inside a tab is
-  // intercepted natively (no OS popup) and surfaced as `otto://browser-new-tab`,
-  // which opens a real in-app tab here and focuses it.
+  // scroll/form/login state. A `target=_blank` link inside a tab arrives as a
+  // page event and opens a tab here; a page's sized pop-up gets its own window.
   //
   // On the plain web build (no native webview) each tab falls back to a single
   // <iframe>; sites that send X-Frame-Options refuse to frame — use "Open
@@ -20,6 +19,8 @@
   import { openExternal as openExternalUrl } from '../../lib/external';
   import { nativeBrowser, nativeBrowserAvailable } from '../../lib/nativeBrowser';
   import { pollWhileVisible } from '../../lib/poll';
+  import { untrack } from 'svelte';
+  import { toasts } from '../../lib/toast.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import type { AttachedIssue } from '../../lib/api/types';
   import type { Annotation } from './BrowserPanelTakeover.svelte';
@@ -104,9 +105,14 @@
     }
   }
 
-  function newTab(url = ''): string {
+  function addTab(url: string): string {
     const id = `t${++tabSeq}`;
     tabs = [...tabs, { id, url, title: makeTitle(url) }];
+    return id;
+  }
+
+  function newTab(url = ''): string {
+    const id = addTab(url);
     activeId = id;
     urlInput = url;
     takeover = false;
@@ -224,7 +230,14 @@
     let unlisten = (): void => {};
     let disposed = false;
     void nativeBrowser
-      .onNewTab((url) => newTab(url))
+      .onPage((id, event) => {
+        // Every web view of the window reports here; the Browser page has its own.
+        const mine = tabs.find((t) => t.id === id);
+        if (!mine) return;
+        if (event.kind === 'open') { if (event.background) addTab(event.url); else newTab(event.url); }
+        else if (event.kind === 'closed') closeTab(id);
+        else if (event.kind === 'error') toasts.warn('This page did not load', event.detail || event.host || undefined);
+      })
       .then((un) => {
         if (disposed) un();
         else unlisten = un;
@@ -236,7 +249,8 @@
   });
 
   $effect(() => () => {
-    if (nativeBrowserAvailable) void nativeBrowser.closeAll();
+    // Only this panel's: the Browser page keeps its web views in this window too.
+    if (nativeBrowserAvailable) for (const t of untrack(() => tabs)) void nativeBrowser.close(t.id);
   });
 
   function normalize(u: string): string {

@@ -2,8 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- The browser opens plain http sites too, and marks them as not secure.
+	     This covers pages in web views only, not Otto's own connections. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<true/>
+	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>A website in Otto's browser can use the camera only after you allow that site.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Otto uses the microphone for assistant dictation when you use the talk control, and for room calls only when you choose Unmute. Muting or leaving a room call stops microphone capture.</string>
+	<string>Otto uses the microphone for assistant dictation when you use the talk control, for a website in its browser only after you allow that site, and for room calls only when you choose Unmute. Muting or leaving a room call stops microphone capture.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Otto turns what you say to the assistant into text on this Mac.</string>
 	<key>CFBundleURLTypes</key>

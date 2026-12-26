@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 otto-core = { workspace = true }
 otto-netguard = { workspace = true }
+otto-state = { workspace = true }
+otto-sandbox = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true }
@@ -16,6 +18,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 dirs = { workspace = true }
+# History, status pages and local pages by ticket (`pages` module).
+axum = { workspace = true }
+rand = { workspace = true }
+tokio-util = { version = "0.7.20", features = ["io"] }
 tokio-tungstenite = { workspace = true }
 # HTML parsing for the extraction pipeline (readability pass + html->markdown).
 # MIT, pure Rust — no other crate in the workspace pulls in an HTML parser yet.

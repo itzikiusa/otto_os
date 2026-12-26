@@ -15,33 +15,76 @@ guard does not apply to it.
 ## Open a page or file
 
 Open a new tab with **+**. Type a site address, reopen a tab or pick a bookmark.
-The full page starts in Live when the selected engine is ready. A saved Reader
-preference takes priority. You can switch modes in an open web tab.
+On the Mac a new tab opens the full page. **Reader** stays one press away, and
+**Customize view** makes it the start for new tabs. On the web the full page
+starts when Otto's Chromium is ready, and Reader otherwise.
 
-- **Connected Mac** (or **Browse this Mac** in the desktop app) lets you find
-  a file on the computer running Otto. You can also paste an absolute path
-  or a local `file://` address into the address bar. For example, from a
-  remote browser paste the full path to a design gallery on the host.
-  The web app uses the signed-in file reader with its existing access rules
-  and a 400 KiB preview limit. It refuses truncated documents.
-- **This device** opens a file picker. The contents stay on the device.
-  This is also useful for a larger file you have locally. The device picker
-  and the desktop app's direct path reader accept up to 16 MiB.
+While you type, the address bar suggests open tabs, bookmarks and pages from
+your history. The arrow keys choose, Enter opens, Escape closes the list.
+
+- **Connected Mac** (or **Browse this Mac** in the desktop app) finds a file on
+  the computer running Otto. You can also paste an absolute path or a local
+  `file://` address into the address bar.
+- **This device** opens a file picker. The contents stay on the device, up to
+  16 MiB.
 - File tabs stay in the current pane and clear when you switch workspaces.
-  Paths and file contents aren't saved as shared browser tabs or bookmarks.
-- HTML and Markdown open in an isolated preview. Choose **Source** to see
-  the original text and **Preview** to return. HTML scripts are off by default.
-  Choose **Run scripts…** for a trusted document with inline JavaScript.
-  Choose **Disable scripts** to turn them off again. Reloading the file or
-  reopening its tab resets this choice.
-  The preview cannot load sibling files or external scripts, so a multi-file
-  site can look different. Use a web server for a complete site.
-- For valid JSON, **Source** shows the original and **Format** restores the
-  indented view without changing long integers, repeated keys or escapes.
-  Invalid JSON remains readable as text. Other UTF-8 files open as text.
-- **Back to browser** closes the file tab. **Reload file** rereads a path.
-  For a device file, use **Open file…** to select an updated copy.
-  If a read fails, correct the address or choose **Retry**.
+  Paths and file contents aren't saved as shared browser tabs, bookmarks or
+  history, and a path never appears in Otto's own address.
+
+### Local HTML files
+
+An HTML file opened **by its path** runs as a normal page: scripts are on, the
+files beside it load, it can use the network, there is no size limit, and it
+reloads when the file is written. It never gets Otto's bridge, sign-in or
+storage.
+
+| | Desktop app | Web and phone |
+|---|---|---|
+| How it loads | WebKit reads it from the disk | the daemon streams it through `/browser/file/{ticket}/…` in a sandboxed frame |
+| What it can read | its own folder, nothing outside it | the same, through the ticket |
+| Module scripts (`type="module"`, a default Vite build) | run | do not run: the frame has no origin. Otto says so above the page |
+| Its storage | a store shared by local pages only, removed by **Clear browsing data…** | none: the frame has no origin |
+| Who may open it | the person at the Mac | only a person with the access of the signed-in file reader (Agents Edit) can ask for it. **Whoever holds the address it answers with can open it too**, see below. It ends when that person signs out, loses access or removes the phone, after 30 minutes unused, and after 12 hours |
+
+- A page **alone in a wide place** (the home folder or above it, a disk, Otto's
+  own data) can read only itself. So can a page that came from the internet, or
+  one directly in Desktop, Documents or Downloads, until you choose **Allow its
+  folder**. The rule is the same in the desktop app, on the web and on a phone.
+- **Allow its folder** is for that one file in that tab. Another file asks
+  again, also in the same folder and the same tab, and so does this one once
+  its tab was closed. Links from an allowed page to other pages of its folder
+  open with the folder.
+- On the web and on a phone the page's address is its key: no sign-in is asked
+  for beyond it. Whoever gets that address while it lasts can open the page, and
+  if its folder is allowed the files beside it whose names they know. Otto shows
+  and copies the address nowhere, keeps it out of its log, and tells the browser
+  not to pass it on to other sites. The page itself can read its own address,
+  and its scripts can use the network, so it could send it to someone. Open only
+  pages you trust there. In the desktop app there is no such address.
+- When the file changes while you typed in the page, Otto asks before it
+  reloads. When the file is gone, the page stays as it was and says so.
+- **Source** shows the text. On the web it stops at 400 KiB; the page itself
+  does not.
+- No web page can open a `file:` address, and a local page can open only files
+  of its own folder.
+
+A file picked with **This device** has no path, so it opens as a preview of that
+one file (HTML and Markdown), with scripts off until you choose **Run scripts…**.
+
+For valid JSON, **Source** shows the original and **Format** restores the
+indented view without changing long integers, repeated keys or escapes. Invalid
+JSON stays readable as text. Other UTF-8 files open as text.
+
+### Private tabs and history
+
+- **More browser actions → New private tab** (desktop app) opens a tab with its
+  own store that ends with the tab. Otto keeps no history, icon, zoom, mark or
+  address of it, does not restore it, does not show it to agents, and never
+  unloads it. Files you download stay.
+- **History…** lists the pages you opened in this workspace, by day. It is
+  yours: other people, workspace admins and agents cannot read it. Remove one
+  page, or clear the last hour, today or everything. Private tabs and local files
+  are not recorded, and a sign-in or secret value in an address is left out.
 
 ## What's in it
 
@@ -108,7 +151,7 @@ workspace-role axis. The flat by-id routes (`/browser/tabs/{id}`,
 ## Walkthrough
 
 1. Open **Browser** and choose **New tab** (+). Enter a web address and press
-   Enter. New tabs use **Reader** by default. **Customize view** changes the
+   Enter. On the Mac it opens as the full page. **Customize view** changes the
    starting mode.
 2. In Reader, choose **Mark passage**, select a passage and choose **Save mark**
    after adding a note. Choose **Show marks** to see the saved notes for this URL.
@@ -130,6 +173,11 @@ fetch)" for the full request/response table. Summary:
 |---|---|
 | `GET/POST /workspaces/{wid}/browser/tabs` | list / create reader tabs |
 | `PATCH/DELETE /browser/tabs/{id}` | navigate (fetches in reader mode unless the caller sends the title it already fetched) / close |
+| `GET/POST/DELETE /workspaces/{wid}/browser/history`, `DELETE /browser/history/{id}` | the caller's own history: search, record, clear, remove one |
+| `GET/POST /workspaces/{wid}/browser/status-pages`, `DELETE /browser/status-pages/{id}` | pages pinned to Home, see [Home](./home.md#status-pages) |
+| `POST /browser/status-pages/{id}/view` | what Home's frame loads: `{url,version,embed,alone,modules}` |
+| `POST /browser/file-ticket` | `{path,neighbours?}` → an address for a local page and the files beside it |
+| `GET /browser/file/{ticket}/{path}` (daemon root) | the page itself: ranges, `ETag`, always sandboxed |
 | `GET /workspaces/{wid}/browser/page?url=…` | fetch a URL → `{url,title,markdown,html,engine,degraded}` |
 | `GET /workspaces/{wid}/browser/query?url=…&selector=…` | fetch + CSS-selector match → `{matches:[{selector,outer_html,text}]}`; a malformed selector is a 400 before any fetch |
 | `GET/POST /workspaces/{wid}/browser/annotations` | list / create marks (`?url=` filters) |
@@ -145,7 +193,7 @@ fetch)" for the full request/response table. Summary:
 
 WS events: `browser_tab_updated{tab}`, `browser_annotation_added{annotation}` and
 `resource_changed` with the kinds `browser_tab`, `browser_annotation`,
-`browser_credential` and `browser_settings` (see `docs/contracts/ws.md`).
+`browser_credential`, `browser_settings` and `status_page` (see `docs/contracts/ws.md`).
 
 **Other windows follow.** Tabs opened or closed, marks edited or deleted, saved
 sign-ins and live-view settings show in every open Browser page of the
@@ -156,7 +204,7 @@ the device list every 10 seconds, because Xcode and Android Studio send nothing.
 
 ## Agent MCP tools
 
-Every tool-capable session gets six `browser_*` tools alongside the rest of
+Every tool-capable session gets seven `browser_*` tools alongside the rest of
 Otto's first-party MCP surface (`crates/ottod/src/mcp_tools.rs`), authorizing as
 the session's own owner (the same `WorkspaceRole::Editor` gate a human hits — no
 more):
@@ -169,6 +217,7 @@ more):
 | `browser_summarize` | `url` | `{summary,engine,degraded}` |
 | `browser_marks` | `url?` | `{count,marks}` — `marks` is the fenced text of `[{id,url,selector,text,excerpt,comment,created_at}]`: the user's marks in this workspace (one page with `url`), oldest first; `excerpt` capped at 1 000 chars per mark. "The element I marked" lives here |
 | `browser_login` | `domain` | `{logged_in,engine,note}` — checks that a stored credential with the explicit agent autofill permission signs in; the password never enters the tool call, its result, or the audit log. **The signed-in session is not kept**: the sign-in runs in a throwaway browser context that is disposed right after, so `browser_page` / `browser_query` still see the logged-out page (the `note` says so) |
+| `browser_publish_status_page` | `path` or `url`, `title` | `{id,title,…}` — pins an HTML file to Home's **Status pages** under the session's own name. The same path again updates its page; the file's later writes show without another call. A page that a person or another running session pinned is refused. Module scripts do not run there |
 
 Page-derived text in `browser_page` (`markdown`, `title`), `browser_query` (the
 whole result, as `{result}`) and `browser_marks` (`{count, marks}`) comes back
@@ -208,6 +257,10 @@ lives at a different path (and doesn't redirect there from the domain root)
 isn't reachable via `browser_login` today; sign in manually in a reader/live
 tab instead. Login also requires the Lightpanda engine (`login()` runs JS) — a
 fallback-only daemon answers every `browser_login` call with a `502`.
+
+A Site Credential can also be the account of a [sign-in](./sign-ins.md) (Settings →
+Sign-ins). That works with `allow_agent_use` off: the sign-in types it itself, on
+the exact hosts its owner confirmed, and no agent takes part.
 
 ## Embedded agent & the ask bar
 
@@ -334,14 +387,36 @@ page area. **Otto’s Chromium** uses the streamed engine described below.
 The native view and the classic session browser share the webview commands
 in `apps/desktop/src-tauri/src/browser.rs`. Each manages its own tab IDs.
 
-A live tab's webview keeps its page while the Browser view is hidden or
-mounted again (switching the right panel's tabs, leaving and re-entering the
-Browser page): which URL each webview shows is kept per window
-(`ui/src/modules/browser/liveWebviews.ts`), and `browser_open` never
-re-navigates a webview to the URL it already shows — scroll, form input and
-app state survive. Both engines offer **Back**, **Forward** and **Reload page**.
-The native view also offers **Stop loading**. In the native view, Back and
-Forward stay enabled even at the ends of the tab's history.
+**What the Mac's web view does**
+
+| | |
+|---|---|
+| Address | always that of the page on screen. While another one loads, the bar says **Loading** and its name beside it; a download or a stopped page changes nothing |
+| Windows a page opens | a sized `window.open` (sign-in windows) becomes an Otto window with the site's address and lock shown; an unsized one becomes a tab. Both keep `window.opener`, start as `about:blank` and name the site that opened them until their own page arrives. An ordinary link to a new tab opens without it, ⌘-click and middle click in the background |
+| Address | that of the page on screen. The part of the host that somebody registered stands out and stays in sight: a long path is cut first, then the start of the host. A user name and password in an address (`user:password@`) sign you in and are neither shown nor kept. In Reader and in Otto's Chromium they are kept with the tab, because the daemon loads the page |
+| Connection | a lock, or a plain warning, in the address bar. A certificate error is a page of its own; **Open anyway…** asks once more and holds for that site and that certificate until Otto quits |
+| Page questions | alert, confirm, prompt, "leave page?", HTTP sign-in, camera and microphone, each naming the site |
+| Files | uploads through the system picker; downloads go to Downloads, with progress, **Cancel** and **Show in Finder** |
+| Page tools (⋯) | find (⌘F, ⌘G), zoom (⌘+, ⌘−, ⌘0, remembered per site), print (⌘P), save as PDF, developer tools, open in default browser |
+| Links to other apps | only `mailto:` and `tel:`, after a question |
+| Full screen | video and pages that ask for it |
+
+**Not supported:** browser extensions, location, web notifications, client
+certificates. Otto cannot tell when a site forbids certificate exceptions (HSTS),
+so the error page offers **Open anyway…** there too.
+
+**Pages keep their place.** A tab keeps scroll, form input and app state while
+the Browser page is hidden or mounted again. After 10 minutes out of sight, or
+sooner when more than six pages are loaded, an idle tab is unloaded and comes
+back at the same address and scroll when you select it. A tab that is playing,
+downloading, recording, holds typed text (also in an editor, and whenever Otto cannot tell) or shares a window with another page
+is never unloaded; neither are private tabs and local files. After a restart, tabs
+open where you left them. The code is `ui/src/modules/browser/native/pages.svelte.ts`.
+
+**Tests against WebKit itself.** `apps/desktop/src-tauri/native-tests/run.sh`
+builds the web view code into a small harness, away from Otto and its data, and
+drives real pages through it: pop-ups with an opener, dialogs, HTTP sign-in,
+downloads, certificate errors, find, zoom, unloading and local files.
 
 **Own data store and "Clear browsing data".** On macOS 14 and later every
 live-tab webview (every tab, every workspace, every window) uses the in-app
@@ -359,22 +434,15 @@ Before macOS 14 WebKit has no separate store: tabs keep sharing the default
 store as before, and the command refuses (clearing it would sign Otto itself
 out).
 
-**Manual checklist** (desktop app only — a plain `cargo build`/`npm run
-build` can't exercise the native webview itself):
+**Manual checklist** (desktop app only, for what the harness cannot reach):
 
-1. Open the Browser module, paste a URL, hit **Go** — a reader tab opens.
-2. Click the **Live** toggle — the pane switches to a real embedded page (no
-   reader markdown fetch fires for it).
-3. Resize the window / toggle the right panel / change app zoom — the live
-   pane's webview stays aligned to the pane's rect.
-4. Click a link inside the live page — the address bar tracks the in-page
-   navigation without a page reload.
-5. Close the tab (✕ in the tab strip) — the child webview is destroyed, not
-   just hidden.
-6. Scroll a live page and type into a form, switch the right panel to another
-   tab and back (or leave the Browser page and return) — the page is still
-   there, scrolled and filled in, not reloaded.
-7. Back / Forward / Reload / Stop act on the live page.
+1. Sign in to a site with a sign-in window (Google, GitHub): the window shows
+   the address, closes itself and the page behind it is signed in.
+2. Allow and refuse the camera and microphone on a call page.
+3. Save a page as PDF, print one, and put a video in full screen.
+4. Resize the window, slide the side panel and change Otto's zoom: the page stays
+   aligned. Open a menu or dialog over it: the page does not cover it.
+5. Open a local HTML report, write the file again: it reloads.
 
 ### Element picker overlay (live tabs)
 

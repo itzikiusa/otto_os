@@ -3,16 +3,23 @@
   import { nativeBrowserAvailable } from '../../lib/nativeBrowser';
   import { browserBookmarks, shortHostLabel } from './bookmarks.svelte';
   import { browser } from '../../lib/stores/browser.svelte';
+  import { withoutLogin } from '../../lib/webAddress';
 
-  let { pick, browse, navigate, live }: {
+  let { pick, browse, navigate, live, isPrivate = false }: {
     pick: () => void; browse: () => void; navigate: (url: string) => void; live: boolean;
+    /** The next address opens in a private tab. */
+    isPrivate?: boolean;
   } = $props();
 </script>
 
 <div class="start">
   <section aria-label="New tab">
-    <h2>Open a page</h2>
-    <p>Enter a website or a file path above. {live ? 'Websites open in Live view.' : 'Websites open in Reader view.'}</p>
+    {#if isPrivate}
+      <h2><Icon name="eyeOff" size={24} /> Private tab</h2>
+      <p>Enter a website above. Otto keeps no history, cookies, sign-ins or marks of this tab, does not share it with agents and does not restore it. Sites, your employer and your network can still see the visit. Downloads stay in your Downloads folder.</p>
+    {:else}
+      <h2>Open a page</h2>
+      <p>Enter a website or a file path above. {live ? 'Websites open as full pages.' : 'Websites open in Reader view.'}</p>
     <div class="choices">
       <button onclick={browse}>
         <Icon name="folder" size={24} />
@@ -27,18 +34,19 @@
       <h3>Bookmarks</h3>
       <div class="choices">
         {#each browserBookmarks.items as b (b.url)}
-          <button title={b.url} onclick={() => navigate(b.url)}><Icon name="star" /><span>{b.title}<small>{shortHostLabel(b.url)}</small></span></button>
+          <button title={withoutLogin(b.url)} onclick={() => navigate(b.url)}><Icon name="star" /><span>{b.title}<small>{shortHostLabel(b.url)}</small></span></button>
         {/each}
       </div>
     {/if}
     {#if browser.tabs.length}
       <h3>Open tabs</h3>
       {#each browser.tabs as tab (tab.id)}
-        <button class="recent" title={tab.url} onclick={() => browser.select(tab.id)}>
+        <button class="recent" title={withoutLogin(tab.url)} onclick={() => browser.select(tab.id)}>
           <Icon name={tab.mode === 'live' ? 'globe' : 'file'} />
-          <span>{tab.title || tab.url}<small>{shortHostLabel(tab.url)}</small></span>
+          <span>{withoutLogin(tab.title || tab.url)}<small>{shortHostLabel(tab.url)}</small></span>
         </button>
       {/each}
+    {/if}
     {/if}
   </section>
 </div>

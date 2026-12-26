@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { resolve } from 'node:path';
+import { mockNativeBrowser, nativeCalls, pageSays } from './native-browser-mock';
 import { pathToFileURL } from 'node:url';
 import { taskEvidence, taskTheme } from './task-evidence';
 import { apiCtx, seedWorkspace } from './seed';
@@ -20,7 +21,7 @@ async function open(page: Page) {
     }, id);
   } finally { await ctx.dispose(); }
   await page.goto('/#/browser');
-  await expect(page.getByRole('textbox', { name: 'Address' })).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'Address' })).toBeVisible();
 }
 const fixture = (name: string, s: string) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(s) });
 
@@ -67,114 +68,78 @@ test('local file picker preserves exact JSON, Markdown and source, including emp
   expect(privateRequests).toEqual([]);
 });
 
-test('desktop file URLs load via the local reader, reload changed content and recover after failure', async ({ page }, info) => {
-  const reads: string[] = [];
-  const address = 'file:///Users/demo/Downloads/Local%20status.html';
-  let text = '<h1>Local report</h1><script>document.querySelector("h1").textContent="Interactive"</script>';
-  await page.exposeFunction('fileRead', (path: string) => { reads.push(path); return text; });
-  await page.addInitScript(() => {
-    if (window.top !== window) return;
-    let seq = 0;
-    Object.assign(window, {
-      __OTTO_EVENTS__: { unregisterListener() {} },
-      __OTTO_DESKTOP__: {
-        metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
-        transformCallback() { return ++seq; }, unregisterCallback() {}, convertFileSrc: (p: string) => p,
-        async invoke(command: string, args: { address: string }) {
-          if (command === 'keep_awake_state') return { active: false, until_ms: null };
-          if (command === 'windows_registry') return ['main'];
-          if (command === 'browser_read_local_file') {
-            if (args.address.includes('missing')) throw new Error('File unavailable');
-            return (window as Window & { fileRead?: (path: string) => Promise<string> }).fileRead!(args.address);
-          }
-          return null;
-        },
-      },
-    });
-  });
+test('the desktop shows a local page itself, never through the daemon, and recovers after a failure', async ({ page }) => {
+  await mockNativeBrowser(page);
   await open(page);
   const requests: string[] = [];
   page.on('request', r => {
-    if ((r.url() + r.postData()).includes('Local%20status') || r.url().includes('/browser/page?')) requests.push(r.method());
+    if ((r.url() + r.postData()).includes('status.html')) requests.push(r.url());
   });
-  const bar = page.getByRole('textbox', { name: 'Address' });
-  await bar.fill(address);
+  // The one control both address bars share.
+  const bar = page.getByLabel('Address', { exact: true });
+  await bar.fill('file:///Users/demo/reports/Local%20status.html');
   await bar.press('Enter');
   const pane = page.getByRole('region', { name: 'Local file' });
-  const heading = pane.frameLocator('iframe').getByRole('heading');
-  await expect(heading).toHaveText('Local report');
-  await expect(pane.locator('iframe')).toHaveAttribute('sandbox', '');
-  await pane.getByRole('button', { name: 'Run scripts…' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Run scripts', exact: true }).click();
-  await expect(heading).toHaveText('Interactive');
-  await expect(pane.locator('iframe')).toHaveAttribute('sandbox', 'allow-scripts');
-  text = '<h1>Updated local report</h1>';
-  await pane.getByRole('button', { name: 'Reload file' }).click();
-  await expect(heading).toHaveText('Updated local report');
-  await expect(pane.locator('iframe')).toHaveAttribute('sandbox', '');
-  await page.screenshot({ path: info.outputPath('local-html.png') });
+  await expect(pane.getByTestId('native-page')).toBeVisible();
+  await expect(pane.locator('.tools-meta strong')).toHaveText('Title of Local status.html');
+  await expect(page.getByRole('button', { name: /Run scripts/ })).toHaveCount(0);
+  const opened = (await nativeCalls(page, 'browser_open_file'))[0];
+  const id = String(opened.id);
+  await pageSays(page, id, { kind: 'changed' });
+  await pane.getByTestId('page-changed').getByRole('button', { name: 'Reload' }).click();
+  await expect.poll(async () => (await nativeCalls(page, 'browser_action')).some(a => a.id === id && a.action === 'reload')).toBe(true);
+  await expect(pane.getByTestId('page-changed')).toHaveCount(0);
+  await pageSays(page, id, { kind: 'missing' });
+  await expect(pane.getByTestId('page-missing')).toContainText('The file is gone');
   await bar.fill('/Users/demo/missing file.html');
   await bar.press('Enter');
-  await expect(pane).toContainText('File unavailable');
-  await expect(pane.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(pane.getByTestId('page-problem')).toContainText('There is no file at this path.');
   await bar.fill('/Users/demo/local report.html');
   await bar.press('Enter');
-  await expect(heading).toHaveText('Updated local report');
-  expect(reads).toEqual([address, address, '/Users/demo/local report.html']);
+  await expect(pane.getByTestId('page-problem')).toHaveCount(0);
+  await expect(pane.locator('.tools-meta strong')).toHaveText('Title of local report.html');
   expect(requests).toEqual([]);
 });
 
-test('remote web opens an interactive design on the connected Mac only after script confirmation', async ({ page }) => {
+test('remote web runs a page of the connected Mac apart from Otto, tab by tab', async ({ page }) => {
   await taskTheme(page);
-  // Vite serves the fixtures without ottod's HTML policies. Enforce the
-  // restrictions that matter here, including the inherited srcdoc policy.
   await open(page);
-  await page.evaluate(() => {
-    const policy = document.createElement('meta');
-    policy.httpEquiv = 'Content-Security-Policy';
-    policy.content = "script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; frame-src 'self' blob: data: https: http:";
-    document.head.append(policy);
-  });
-  await page.route('**/file-preview.html*', async route => {
-    const response = await route.fetch();
-    const policy = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
-    await route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': policy } });
-  });
   await expect(page.getByRole('button', { name: /Connected Mac/ })).toBeVisible();
   await taskEvidence(page, 'browser-start', true);
   const file = resolve('../docs/design/browser-api-mcp.html');
-  const address = page.getByRole('textbox', { name: 'Address' });
+  const address = page.getByRole('combobox', { name: 'Address' });
   await address.fill(pathToFileURL(file).href);
-  const read = page.waitForResponse(r => new URL(r.url()).searchParams.get('path') === file);
+  const ticket = page.waitForResponse(r => r.url().endsWith('/browser/file-ticket') && r.request().method() === 'POST');
   await address.press('Enter');
-  expect((await read).ok()).toBe(true);
+  expect((await ticket).ok()).toBe(true);
   const pane = page.getByRole('region', { name: 'Local file' });
-  const frame = pane.frameLocator('iframe');
+  const frame = pane.frameLocator('[data-testid="local-page"]');
   await expect(frame.locator('header')).toContainText('Design review');
-  await expect(frame.locator('#modules button')).toHaveCount(0);
-  await pane.getByRole('button', { name: 'Run scripts…' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Run scripts', exact: true }).click();
   await frame.getByRole('button', { name: 'API', exact: true }).click();
   await frame.getByRole('button', { name: '03', exact: true }).click();
   await frame.getByRole('button', { name: 'Send' }).click();
   await expect(frame.locator('main')).toContainText('200 OK');
   expect(await frame.locator('main').evaluate(() => window.origin)).toBe('null');
+  await expect(pane.getByTestId('local-page')).toHaveAttribute('sandbox', 'allow-scripts');
   await taskEvidence(page, 'browser-preview', true);
   await page.getByRole('button', { name: 'New tab', exact: true }).first().click();
   await expect(pane).toHaveCount(0);
   await page.getByRole('tab', { name: 'browser-api-mcp.html' }).click();
   await expect(frame.locator('header')).toContainText('Design review');
-  await expect(pane.locator('iframe')).toHaveAttribute('sandbox', '');
   await page.getByRole('button', { name: 'Close tab browser-api-mcp.html' }).click();
   await expect(pane).toHaveCount(0);
 });
 
-test('a truncated host file cannot execute partial scripts', async ({ page }) => {
+test('the source of a page over 400 KiB says it was cut', async ({ page }) => {
   await open(page);
   await page.route('**/fs/read?*', r => r.fulfill({ json: { content: '<script>', truncated: true } }));
-  const address = page.getByRole('textbox', { name: 'Address' });
+  await page.route('**/browser/file-ticket', r => r.fulfill({ json: { url: '/browser/file/t/mock%20up.html', path: '/tmp/mock up.html', size: 900_000, version: '1', neighbours: true, alone: null, modules: false } }));
+  await page.route('**/browser/file/t/**', r => r.fulfill({ contentType: 'text/html', body: '<h1>Whole page</h1>' }));
+  const address = page.getByRole('combobox', { name: 'Address' });
   await address.fill('/tmp/mock up.html');
   await address.press('Enter');
-  await expect(page.getByRole('region', { name: 'Local file' })).toContainText('400 KiB');
-  await expect(page.getByRole('button', { name: /Run scripts/ })).toHaveCount(0);
+  const pane = page.getByRole('region', { name: 'Local file' });
+  await expect(pane.frameLocator('iframe').getByRole('heading')).toHaveText('Whole page');
+  await pane.getByRole('button', { name: 'Source', exact: true }).click();
+  await expect(pane).toContainText('400 KiB');
 });

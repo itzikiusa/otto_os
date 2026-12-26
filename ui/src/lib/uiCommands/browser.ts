@@ -10,10 +10,10 @@
 // attributed confirm the user may remember for the session.
 
 import { registerUiCommands, registerUiState, UiCommandError, whenMounted, type UiCommandCtx } from '../uiCommands';
-import { browser, buildSelector } from '../stores/browser.svelte';
+import { browser, type OpenTab } from '../stores/browser.svelte';
+import { buildSelector } from '../browserSelector';
 import { ws } from '../stores/workspace.svelte';
 import * as browserApi from '../api/browser';
-import type { BrowserTab } from '../api/types';
 import { asUiError, capList, highlightWhenReady, waitFor } from './pagePort';
 
 const PAGE_MAX_CHARS = 20_000;
@@ -37,13 +37,18 @@ async function ready(signal: AbortSignal): Promise<string> {
   return wid;
 }
 
-function tabFor(id: unknown): BrowserTab {
+/** What an agent may know of: a private tab is as if it were not there. */
+const visible = (): OpenTab[] => browser.tabs.filter((t) => !t.private);
+const shown = (): OpenTab | null => (browser.activeTab?.private ? null : browser.activeTab);
+
+function tabFor(id: unknown): OpenTab {
   if (id === undefined || id === null || id === '') {
-    const t = browser.activeTab;
+    const t = shown();
+    if (browser.activeTab?.private) throw new UiCommandError('not_found', 'The person is in a private tab, which agents cannot see. Open a tab with otto.ui_browser_open.');
     if (!t) throw new UiCommandError('not_found', 'No Browser tab is open — open one with otto.ui_browser_open.');
     return t;
   }
-  const t = browser.tabs.find((x) => x.id === id);
+  const t = visible().find((x) => x.id === id);
   if (!t) throw new UiCommandError('not_found', `No Browser tab “${String(id)}” — otto.ui_browser_state lists them.`);
   return t;
 }
@@ -54,7 +59,7 @@ async function settled(signal: AbortSignal): Promise<void> {
 }
 
 function pageSummary() {
-  const tab = browser.activeTab;
+  const tab = shown();
   return {
     tab_id: tab?.id ?? null,
     url: tab?.url ?? null,
@@ -67,8 +72,8 @@ function pageSummary() {
 }
 
 registerUiState('browser', () => ({
-  active_tab: browser.activeTab ? { id: browser.activeTab.id, url: browser.activeTab.url, mode: browser.activeTab.mode } : null,
-  tabs: browser.tabs.length,
+  active_tab: shown() ? { id: shown()!.id, url: shown()!.url, mode: shown()!.mode } : null,
+  tabs: visible().length,
   marks: browser.annotations.length,
   summary_shown: !!browser.summary,
 }));
@@ -77,7 +82,7 @@ registerUiCommands('browser', {
   async browser_state(_args: Record<string, never>, ctx: UiCommandCtx) {
     await ready(ctx.signal);
     return {
-      tabs: browser.tabs.map((t) => ({ id: t.id, url: t.url, title: t.title, mode: t.mode, active: t.id === browser.activeId })),
+      tabs: visible().map((t) => ({ id: t.id, url: t.url, title: t.title, mode: t.mode, active: t.id === browser.activeId })),
       ...pageSummary(),
       loading: browser.loadingPage,
       marks: capList(
@@ -107,8 +112,8 @@ registerUiCommands('browser', {
   async browser_navigate(args: { tab_id?: string; url: string }, ctx: UiCommandCtx) {
     await ready(ctx.signal);
     const url = normalizeUrl(args.url);
-    if (args.tab_id) {
-      const t = tabFor(args.tab_id);
+    if (args.tab_id || browser.activeTab?.private) {
+      const t = tabFor(args.tab_id); // refuses rather than move the person's private tab
       if (t.id !== browser.activeId) browser.select(t.id);
     }
     try {

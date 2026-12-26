@@ -9,7 +9,11 @@
   import { tick } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { browser } from '../../lib/stores/browser.svelte';
+  import { pageState } from './native/pageState.svelte';
+  import { addressOf } from './native/pageWords';
+  import { siteMemory } from './native/siteMemory';
   import { toastError } from '../../lib/toastError';
+  import { oneLine, withoutLogin } from '../../lib/webAddress';
 
   // inbar: rendered inside the PageHeader bar (no own border row / padding).
   let { files, onnew, inbar = false }: { files: ReturnType<typeof fileTabs>; onnew: () => void; inbar?: boolean } = $props();
@@ -72,6 +76,11 @@
   <div class="tabs-scroll scroll-thin" role="tablist" aria-label="Browser tabs"><!-- ui-guards: allow — closeable browser tab strip with roving focus and arrow keys -->
   {#each tabs as tab, idx (tab.id)}
     {@const selected = tab.id === activeId}
+    {@const page = pageState.get(tab.id)}
+    {@const at = tab.mode === 'live' && page ? addressOf(page, tab.url) : null}
+    {@const name = at?.pending && (!tab.title || tab.title === tab.url || tab.title === withoutLogin(tab.url)) ? `Loading ${at.pending}…` : oneLine(withoutLogin(tab.title || tab.url))}
+    {@const isPrivate = 'private' in tab && !!tab.private}
+    {@const icon = page?.icon ?? (isPrivate || tab.mode === 'file' ? undefined : siteMemory.icon(tab.url))}
     <!-- The tab is a wrapper holding TWO real buttons (select + close): a
          close control nested inside the select button was a clickable span
          no keyboard or screen reader could reach. Middle-click closes too. -->
@@ -85,16 +94,18 @@
         onclick={() => select(tab.id)}
         onkeydown={(e) => onTabKeydown(e, idx)}
         onauxclick={(e) => { if (e.button === 1) void close(e, tab.id); }}
-        title={tab.title ? `${tab.title}\n${tab.url}` : tab.url}
+        title={[name, oneLine(at ? at.address : withoutLogin(tab.url)), isPrivate && 'Private tab', page?.asleep && 'Asleep to save memory. Select it to wake it.'].filter(Boolean).join('\n')}
       >
-        <Icon name={tab.mode === 'live' ? 'globe' : 'file'} size={12} />
-        <span class="title">{tab.title || tab.url}</span>
+        {#if isPrivate}<Icon name="eyeOff" size={12} /><span class="sr-only">Private tab</span>
+        {:else if icon}<img src={icon} alt="" width="14" height="14" class:busy={page?.loading} />
+        {:else}<span class="glyph" class:busy={page?.loading}><Icon name={tab.mode === 'live' ? 'globe' : 'file'} size={12} /></span>{/if}
+        <span class="title" class:asleep={page?.asleep}>{name}</span>
       </button>
       <button
         class="close"
         onclick={(e) => void close(e, tab.id)}
-        aria-label="Close tab {tab.title || tab.url}"
-        title="Close tab {tab.title || tab.url}"
+        aria-label="Close tab {name}"
+        title="Close tab {name}"
       >
         <Icon name="x" size={12} />
       </button>
@@ -163,6 +174,10 @@
     cursor: pointer;
     border-radius: var(--radius-s);
   }
+  img { flex: none; border-radius: var(--radius-s); }
+  .glyph { flex: none; display: inline-flex; }
+  .busy { opacity: 0.5; }
+  .asleep { font-style: italic; }
   .title {
     min-width: 0;
     overflow: hidden;

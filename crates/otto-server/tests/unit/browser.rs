@@ -467,7 +467,7 @@ async fn create_tab_rejects_non_web_urls() {
             String::from_utf8_lossy(&body)
         );
     }
-    let huge = format!("https://a.io/?q={}", "x".repeat(TAB_URL_MAX_CHARS));
+    let huge = format!("https://a.io/?q={}", "x".repeat(8 * 1024));
     let (status, _) = post_json(
         &app,
         "/workspaces/ws1/browser/tabs",
