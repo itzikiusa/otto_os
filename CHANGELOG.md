@@ -7,7 +7,7 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
-#### 0.8.6-rc.19
+#### 0.8.6-rc.20
 
 - **Otto signs in for you.** Add a service behind **Cloudflare Access** and a Microsoft (Azure) account in **Settings → Sign-ins**. Otto opens the page, picks the provider and fills in the name and password; you only do the second factor, on the Mac or on a paired phone. Jenkins, Argo CD, Kubernetes and the API page then use that session, and Otto renews it in the background while that needs nobody. The password goes only to the hosts you confirm, and a wrong one is never tried twice. It needs Otto's own Chromium (**Settings → Browser**).
 - **The Browser is a full browser.** On the Mac a tab opens the whole page: sign-in windows, uploads, downloads with progress, camera and microphone, find, zoom, print, save as PDF, private tabs, history, suggestions in the address bar and developer tools. Browser extensions are not supported.
