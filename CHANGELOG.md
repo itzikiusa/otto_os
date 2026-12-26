@@ -7,6 +7,17 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.19
+
+- **Otto signs in for you.** Add a service behind **Cloudflare Access** and a Microsoft (Azure) account in **Settings → Sign-ins**. Otto opens the page, picks the provider and fills in the name and password; you only do the second factor, on the Mac or on a paired phone. Jenkins, Argo CD, Kubernetes and the API page then use that session, and Otto renews it in the background while that needs nobody. The password goes only to the hosts you confirm, and a wrong one is never tried twice. It needs Otto's own Chromium (**Settings → Browser**).
+- **The Browser is a full browser.** On the Mac a tab opens the whole page: sign-in windows, uploads, downloads with progress, camera and microphone, find, zoom, print, save as PDF, private tabs, history, suggestions in the address bar and developer tools. Browser extensions are not supported.
+- **Local HTML files run as real pages.** Scripts run, the files beside them load, there is no size limit, and a page reloads when its file is written. A page that came from the internet, or one directly in Desktop, Documents or Downloads, reads only itself until you choose **Allow its folder**.
+- **Status pages on Home.** An agent, or you, can pin an HTML file or a web address to the new **Status pages** box. The agent then only writes the file, and Home follows.
+- **Run on another Mac.** Send a build or a test run from the IDE or **Settings → Remote computers** to another Mac with Otto, follow its output here and get back the files you name. No Tailscale is needed on the same network. A Mac runs work only after a person there allowed it and both sides confirmed the same code. Commands run in a sandbox; ignored files and `.env` are never sent. Swift packages and simulators don't work there yet.
+- **Otto on your phone without Tailscale.** **Settings → Phone access** can use a Cloudflare tunnel of your own. It is off by default, and only paired phones get in.
+- **Much less memory and processor use.** Every switch between sessions left a terminal's graphics in memory, terminals kept drawing behind other pages, and with **Right-to-left text in the terminal** on, every row was built again on each frame. In our tests, switching between six sessions peaked at 218 MB instead of 624 MB, and a hidden terminal with a working agent used 1.5% of a core instead of 28%.
+- **Go debugging updates its own debugger.** When a project's Go is newer than Delve can debug, Otto builds the newest Delve for itself and starts the session, instead of stopping with **Update Delve**. The Delve you installed yourself stays as it is.
+
 #### 0.8.6-rc.18
 
 - **Factory works on several things at once.** Planning starts while the facts are still being looked up, and each answer reaches the agents that start after it. A finished repository is reviewed, fixed and checked while the others are still built, instead of after the whole build. A slow lookup, a long check or a request to change the plan holds up only what depends on it.
