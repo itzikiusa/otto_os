@@ -12,6 +12,7 @@
   import { UNITY_ATTACH_RUNNER, unityTargetLabel } from '../debug/ideUnityAttach';
   import { refreshUnityEditors, unityAttach } from '../debug/ideUnityState.svelte';
   import { attachDialog } from '../debug/ideAttachState.svelte';
+  import { openRunOnMac } from '../../../lib/remoteWork/runOnMacDialog.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
 
   interface Props {
@@ -277,6 +278,10 @@
       <button type="button" class="btn small" onclick={() => { onclose(); attachDialog.open = true; }} data-testid="ide-attach-open">
         <Icon name="bug" size={12} />
         <span>Attach to process…</span>
+      </button>
+      <button type="button" class="btn small" title="Run a command of this project on another Mac" onclick={() => { onclose(); openRunOnMac(ide.target.root, selectedConfig); }} data-testid="ide-run-on-mac">
+        <Icon name="external" size={12} />
+        <span>Run on another Mac…</span>
       </button>
     {/if}
     <button type="button" class="btn small" onclick={() => { onclose(); ide.openSettings('build.env'); }}>

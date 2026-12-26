@@ -9,6 +9,7 @@ import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import { auth } from '../../../lib/stores/auth.svelte';
 import { ide } from '../ideStore.svelte';
 import { attachDialog } from '../debug/ideAttachState.svelte';
+import { openRunOnMac } from '../../../lib/remoteWork/runOnMacDialog.svelte';
 import {
   CURRENT_FILE_CONFIG_ID,
   currentFileRunnable,
@@ -92,6 +93,9 @@ export function runTargetMenuItems(): MenuItem[] {
   }
   out.push({ separator: true }, { label: 'Edit run configurations…', icon: 'gear', action: () => ide.openEnvironmentsModal('configs') });
   // The daemon lists and attaches to processes for root only.
-  if (ide.target.kind === 'local' && auth.isRoot) out.push({ label: 'Attach to process…', icon: 'bug', action: () => { attachDialog.open = true; } });
+  if (ide.target.kind === 'local' && auth.isRoot) {
+    out.push({ label: 'Attach to process…', icon: 'bug', action: () => { attachDialog.open = true; } });
+    out.push({ label: 'Run on another Mac…', icon: 'external', action: () => openRunOnMac(ide.target.root, ide.runConfigs.find((c) => c.id === ide.selectedConfigId)) });
+  }
   return out;
 }

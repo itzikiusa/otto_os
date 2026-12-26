@@ -80,6 +80,9 @@ pub static SHARED: ProviderPaths = ProviderPaths {
         // Otto's own context bundles: every claude session is launched with
         // `--settings ~/.otto/context/claude/<cwd>/settings.json` (hooks).
         (Home, ".otto/context"),
+        // The projects and private git folders of other computers
+        // (otto-remote-work); Otto's own git runs in them.
+        (Home, ".otto/rw"),
     ],
     // Instruction files codex, agy, opencode, pi and Muse all obey.
     project_deny_literal: &["AGENTS.md", "AGENTS.override.md"],

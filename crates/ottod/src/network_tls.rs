@@ -242,13 +242,19 @@ pub(super) async fn load_or_make_tls_config(data_dir: &Path) -> Result<NetworkTl
     configure(cert, key, addresses).await
 }
 
+/// Both ring and aws-lc-rs are linked, so rustls cannot choose: every client that
+/// asks for its default (Slack's socket, a WebSocket dial) panics until one is
+/// installed. Calling it again changes nothing.
+pub(crate) fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 async fn configure(
     cert: Vec<u8>,
     key: Vec<u8>,
     mut addresses: Vec<Ipv4Addr>,
 ) -> Result<NetworkTls, String> {
-    // Both ring and aws-lc-rs are linked, so install a default explicitly.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    install_crypto_provider();
     let leaf = rustls_pemfile::certs(&mut cert.as_slice())
         .next()
         .ok_or("missing TLS certificate")?
@@ -269,6 +275,20 @@ async fn configure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wss dial (Slack's socket, a cluster published as TCP) asks rustls for
+    /// its default provider and panics when nobody named one.
+    #[test]
+    fn a_tls_client_works_without_the_network_listener() {
+        install_crypto_provider();
+        install_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        // First thing in main, before any runtime.
+        let main = include_str!("main.rs");
+        let installed = main.find("network_tls::install_crypto_provider();");
+        let runtime = main.find("tokio::runtime::Builder");
+        assert!(installed.is_some() && installed < runtime);
+    }
 
     const WIFI: Ipv4Addr = Ipv4Addr::new(192, 168, 60, 96);
     const WIRED: Ipv4Addr = Ipv4Addr::new(10, 20, 30, 40);

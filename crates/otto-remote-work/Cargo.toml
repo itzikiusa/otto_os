@@ -1,0 +1,37 @@
+[package]
+name = "otto-remote-work"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Remote work: run a command on another Mac that runs Otto, over a pinned TLS connection"
+
+[dependencies]
+otto-core = { workspace = true }
+otto-state = { workspace = true }
+otto-rbac = { workspace = true }
+otto-git-cmd = { workspace = true }
+otto-sandbox = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+futures-util = { workspace = true }
+tracing = { workspace = true }
+rustix = { workspace = true, features = ["process", "fs"] }
+# The pinned client: the same rustls and provider as the listener it talks to.
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs"] }
+x509-parser = "0.18.1"
+libc = "0.2.191"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tower = { version = "0.5.3", features = ["util"] }
+rcgen = "0.14.12"
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }

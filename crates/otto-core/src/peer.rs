@@ -11,6 +11,10 @@
 //! Tailscale ranges. A direct peer (the optional network listener) is judged
 //! by its own address. A process on this Mac can forge those headers — it is
 //! on this Mac, which is what the rule admits anyway.
+//!
+//! `cloudflared` is a loopback proxy too, for the whole internet. Its requests
+//! always carry `Cf-Ray` and `Cf-Connecting-Ip`, so a loopback request with one
+//! of them is never this Mac, whatever its `Host` says ([`through_cloudflare`]).
 
 use std::net::IpAddr;
 
@@ -22,6 +26,10 @@ pub enum PeerKind {
     Local,
     /// A device on the owner's tailnet (directly, or via `tailscale serve`).
     Tailnet,
+    /// Anyone on the internet, through the Cloudflare tunnel a person turned on
+    /// in Settings > Phone access. The host guard lets in a paired phone's
+    /// token, the pairing itself and the app's own files, nothing else.
+    Tunnel,
     /// Anything else: the LAN, a Cloudflare tunnel, Tailscale Funnel, …
     Other,
 }
@@ -36,10 +44,48 @@ pub struct RequestPeer {
 }
 
 impl RequestPeer {
-    /// The tailnet or this Mac — where a device token may be used from.
+    /// The tailnet, this Mac, or Otto's own tunnel — where a device token may
+    /// be used from.
     pub fn trusted_for_devices(&self) -> bool {
-        matches!(self.kind, PeerKind::Local | PeerKind::Tailnet)
+        matches!(
+            self.kind,
+            PeerKind::Local | PeerKind::Tailnet | PeerKind::Tunnel
+        )
     }
+}
+
+/// A request `cloudflared` on this Mac handed over; `None` when it did not come
+/// that way. `tunnel_host` is the public name of the tunnel Otto runs, `None`
+/// while it is off: a hidden `Host` is then somebody else's tunnel, and gets no
+/// more than any stranger. `cf_ip` is `Cf-Connecting-Ip`, which Cloudflare sets
+/// itself.
+pub fn through_cloudflare(
+    peer: IpAddr,
+    host: Option<&str>,
+    cf_ray: bool,
+    cf_ip: Option<&str>,
+    tunnel_host: Option<&str>,
+) -> Option<RequestPeer> {
+    if !peer.to_canonical().is_loopback() {
+        return None;
+    }
+    let ours = tunnel_host.is_some() && host == tunnel_host;
+    // Rewritten to a loopback name in the tunnel's settings. Another public
+    // name (a share link's domain) keeps the rules it has.
+    let hidden = (cf_ray || cf_ip.is_some()) && host.is_none_or(is_loopback_host);
+    if !ours && !hidden {
+        return None;
+    }
+    Some(RequestPeer {
+        ip: cf_ip
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+            .map_or(peer, |ip| ip.to_canonical()),
+        kind: if tunnel_host.is_some() {
+            PeerKind::Tunnel
+        } else {
+            PeerKind::Other
+        },
+    })
 }
 
 /// `100.64.0.0/10` (Tailscale's CGNAT range) or `fd7a:115c:a1e0::/48`.
@@ -186,6 +232,33 @@ mod tests {
         let lan = classify_peer(ip("192.168.1.9"), Some("192.168.1.2"), None, false);
         assert_eq!(lan.kind, PeerKind::Other);
         assert!(!lan.trusted_for_devices());
+    }
+
+    #[test]
+    fn the_tunnel_is_never_this_mac() {
+        let lo = ip("127.0.0.1");
+        let on = Some("phone.example.com");
+        let t = |host, ray, cf, tunnel| through_cloudflare(lo, host, ray, cf, tunnel);
+        // Its own name.
+        let p = t(on, true, Some("203.0.113.9"), on).unwrap();
+        assert_eq!((p.kind, p.ip), (PeerKind::Tunnel, ip("203.0.113.9")));
+        // The Host header rewritten to loopback in the tunnel's settings: with
+        // either header the request is still from the internet.
+        for (ray, cf) in [(true, None), (false, Some("203.0.113.9"))] {
+            let p = t(Some("localhost"), ray, cf, on).unwrap();
+            assert_eq!(p.kind, PeerKind::Tunnel);
+            // Otto's tunnel is off: somebody else's cloudflared.
+            let p = t(Some("127.0.0.1"), ray, cf, None).unwrap();
+            assert_eq!(p.kind, PeerKind::Other);
+        }
+        // No Host at all is not a way around it.
+        assert_eq!(t(None, true, None, on).unwrap().kind, PeerKind::Tunnel);
+        // Everything else is judged as before.
+        assert_eq!(t(Some("localhost"), false, None, on), None);
+        assert_eq!(t(Some("share.example.com"), true, None, on), None);
+        // Another machine cannot claim the name.
+        let lan = ip("192.168.1.9");
+        assert_eq!(through_cloudflare(lan, on, true, None, on), None);
     }
 
     #[test]

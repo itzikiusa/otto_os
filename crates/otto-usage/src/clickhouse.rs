@@ -1054,12 +1054,11 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Grab a free loopback TCP port by binding to `:0` and reading it back.
+/// A free loopback TCP port, of those set aside for Otto's own services: the
+/// server has no password and gets a new port at every wake, so commands of
+/// other computers are kept away from all of them.
 fn free_loopback_port() -> std::io::Result<u16> {
-    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = l.local_addr()?.port();
-    drop(l);
-    Ok(port)
+    otto_netguard::free_service_port()
 }
 
 /// Parse a `JSONEachRow` byte slice directly into typed rows with zero
