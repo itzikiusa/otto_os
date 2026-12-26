@@ -11,12 +11,14 @@
   import EnvBadge from '../../../lib/components/EnvBadge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import SigninPicker from '../../../lib/components/signin/SigninPicker.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { radioKey } from '../../../lib/radioKey';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { toastError } from '../../../lib/toastError';
   import { jenkinsApi } from '../../../lib/api/jenkins';
   import { JENKINS_DEFAULT_VERSION_PATTERN, type Environment, type JenkinsController, type JenkinsProof, type JenkinsTestResp } from '../../../lib/api/types';
 
@@ -44,6 +46,8 @@
   let allowPrivate = $state(false);
   let versionPattern = $state('');
   let prodPattern = $state('prod');
+  let picker = $state<ReturnType<typeof SigninPicker> | null>(null);
+  let signinProblem = $state('');
   let busy = $state(false);
   let error = $state('');
 
@@ -85,7 +89,7 @@
     editing !== null && editing !== 'new' && token.trim() === '' && originOf(url) !== null && originOf(url) !== originOf(editing.url),
   );
   const canSave = $derived(
-    !busy && name.trim() !== '' && url.trim() !== '' && username.trim() !== '' && (editing !== 'new' || token.trim() !== '') && !needsToken,
+    !busy && name.trim() !== '' && url.trim() !== '' && username.trim() !== '' && (editing !== 'new' || token.trim() !== '') && !needsToken && !signinProblem,
   );
 
   async function test(c: JenkinsController): Promise<void> {
@@ -125,6 +129,8 @@
         editing === 'new'
           ? await jenkinsApi.createController({ ...body, token: token.trim() })
           : await jenkinsApi.updateController((editing as JenkinsController).id, body);
+      // The controller is stored either way; a sign-in that isn't says so on its own.
+      await picker?.save(saved.id).catch((e: unknown) => toastError('Couldn’t set the sign-in', e));
       toasts.success(editing === 'new' ? 'Controller added' : 'Controller saved', saved.name);
       editing = null;
       token = '';
@@ -195,7 +201,9 @@
               <div class="meta mono" dir="ltr">{c.username} · {c.url}</div>
               {#if t && t !== 'running' && !t.ok}
                 <div data-testid="jenkins-test-result">
-                  <LoadState variant="compact" what="the connection test" errorTitle="Connection test failed" error={t.message} empty onretry={() => void test(c)} />
+                  <LoadState variant="compact" what="the connection test" errorTitle="Connection test failed" error={t.message} empty onretry={() => void test(c)}>
+                    {#snippet errorActions()}{#if t.problem === 'gated' && canAdmin}<button type="button" class="btn small" onclick={() => openForm(c)}>Choose a sign-in…</button>{/if}{/snippet}
+                  </LoadState>
                 </div>
               {:else if t && t !== 'running'}
                 <div class="result" data-testid="jenkins-test-result" use:announceShown={{ text: t.message }}>
@@ -252,6 +260,9 @@
           <span class="hint">Kept in the macOS Keychain; Otto never shows it again.</span>
         {/if}
       </div>
+      {#key editing}
+        <SigninPicker bind:this={picker} bind:problem={signinProblem} kind="jenkins" consumerId={editing === 'new' ? null : editing.id} {url} disabled={busy} />
+      {/key}
       <div class="field">
         <span class="field-label" id="jc-env-label">Environment</span>
         <div class="env-row" role="radiogroup" aria-labelledby="jc-env-label">
@@ -289,7 +300,7 @@
     {:else}
       <button type="button" class="btn ghost" disabled={busy} onclick={() => (editing = null)}>Back</button>
       <span class="spacer"></span>
-      <button type="button" class="btn primary" disabled={!canSave} title={busy || canSave ? undefined : needsToken ? 'Paste the API token again first' : 'Fill in the name, URL, username and API token'} onclick={() => void save()} data-testid="jenkins-save">
+      <button type="button" class="btn primary" disabled={!canSave} title={busy || canSave ? undefined : needsToken ? 'Paste the API token again first' : signinProblem || 'Fill in the name, URL, username and API token'} onclick={() => void save()} data-testid="jenkins-save">
         {busy ? 'Saving…' : 'Save & test'}
       </button>
     {/if}

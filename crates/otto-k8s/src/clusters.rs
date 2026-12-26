@@ -21,6 +21,7 @@ use chrono::{DateTime, Utc};
 use otto_core::domain::{Environment, User};
 use otto_core::event::Event;
 use otto_core::secrets::SecretStore;
+use otto_core::signin::SigninSource;
 use otto_core::{new_id, Error, Id, Result};
 use otto_state::{
     DbPool, K8sCluster, K8sClusterPatch, K8sClusterSource, K8sClustersRepo, NewK8sCluster,
@@ -34,6 +35,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 
 use crate::cli::{self, Kubectl};
+use crate::gate::{through_signin, Reader};
 use crate::install::{self, Tool};
 use crate::K8sCtx;
 
@@ -181,6 +183,8 @@ pub fn kubectl_program(data_dir: &Path) -> String {
 /// (see [`crate::eks_token`]) — no `aws eks get-token` process and no
 /// Keychain read per call; otherwise the AWS env is injected and, when the
 /// plugin can be run once here, a new overlay is minted for the next calls.
+///
+/// A cluster that uses a sign-in gets a kubeconfig through [`crate::gate`].
 pub async fn kubectl_for(ctx: &dyn K8sCtx, cluster: &K8sCluster) -> Result<Kubectl> {
     let program = kubectl_program(ctx.data_dir());
     if let Some(path) = crate::eks_token::cached(cluster) {
@@ -190,25 +194,42 @@ pub async fn kubectl_for(ctx: &dyn K8sCtx, cluster: &K8sCluster) -> Result<Kubec
         let data_dir = ctx.data_dir().to_path_buf();
         let pool = ctx.pool();
         let secrets = Arc::clone(ctx.secrets());
+        let signins = ctx.signins();
         let cluster2 = cluster.clone();
         let reauth = crate::cli::Reauth(Arc::new(move || {
-            let (data_dir, pool, secrets, cluster) = (
+            let (data_dir, pool, secrets, signins, cluster) = (
                 data_dir.clone(),
                 pool.clone(),
                 Arc::clone(&secrets),
+                signins.clone(),
                 cluster2.clone(),
             );
             let fut: crate::BoxFut<'static, Result<Kubectl>> = Box::pin(async move {
                 crate::eks_token::forget(cluster.id.as_str(), &data_dir);
-                kubectl_fresh_parts(&data_dir, &pool, &secrets, &cluster).await
+                kubectl_fresh_parts(&data_dir, &pool, &secrets, signins, &cluster).await
             });
             fut
         }));
-        return Ok(
-            Kubectl::new(program, &with_kubeconfig(cluster, &path), vec![]).with_reauth(reauth),
-        );
+        let cluster = with_kubeconfig(cluster, &path);
+        let cluster = through_signin(
+            ctx.signins(),
+            &program,
+            ctx.data_dir(),
+            &cluster,
+            &[],
+            Reader::Kubectl,
+        )
+        .await?;
+        return Ok(Kubectl::new(program, &cluster, vec![]).with_reauth(reauth));
     }
-    kubectl_fresh_parts(ctx.data_dir(), &ctx.pool(), ctx.secrets(), cluster).await
+    kubectl_fresh_parts(
+        ctx.data_dir(),
+        &ctx.pool(),
+        ctx.secrets(),
+        ctx.signins(),
+        cluster,
+    )
+    .await
 }
 
 /// [`kubectl_for`] without the cached-overlay shortcut: inject the AWS env and
@@ -217,16 +238,20 @@ async fn kubectl_fresh_parts(
     data_dir: &Path,
     pool: &DbPool,
     secrets: &Arc<dyn SecretStore>,
+    signins: Option<Arc<dyn SigninSource>>,
     cluster: &K8sCluster,
 ) -> Result<Kubectl> {
     let program = kubectl_program(data_dir);
     let env = aws_env_for_parts(pool, secrets, cluster).await?;
     // `Err`: the context's credential plugin is not allow-listed (S11-303) —
     // no kubectl runs for this cluster at all.
-    if let Some(path) = crate::eks_token::overlay_for(&program, cluster, &env, data_dir).await? {
-        return Ok(Kubectl::new(program, &with_kubeconfig(cluster, &path), env));
-    }
-    Ok(Kubectl::new(program, cluster, env))
+    let cluster = match crate::eks_token::overlay_for(&program, cluster, &env, data_dir).await? {
+        Some(path) => with_kubeconfig(cluster, &path),
+        None => cluster.clone(),
+    };
+    let reader = Reader::Kubectl;
+    let cluster = through_signin(signins, &program, data_dir, &cluster, &env, reader).await?;
+    Ok(Kubectl::new(program, &cluster, env))
 }
 
 /// S11-303: the kubeconfig exec-plugin allow-list
@@ -1007,6 +1032,7 @@ impl<'a> Clusters<'a> {
         crate::eks_token::forget(id.as_str(), self.ctx.data_dir());
         crate::pod_http::forget(id.as_str()).await;
         crate::forward::forget(id.as_str());
+        crate::gate::forget(id, self.ctx.data_dir());
     }
 
     /// `DELETE /k8s/clusters/{id}` — removes the Otto-owned kubeconfig file for
@@ -1069,6 +1095,7 @@ impl<'a> Clusters<'a> {
             let err = cli::classify_failure(&k.program, &out.stderr);
             match err {
                 Error::Invalid(m) if out.stderr.trim().is_empty() => m,
+                e if e.code() == "signed_out" => e.public_message(),
                 e => e.to_string(),
             }
         };

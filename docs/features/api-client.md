@@ -760,6 +760,10 @@ every reachable workspace. Exactly one can be **active** at a time, app-wide.
 - **Send requests through** — a Kubernetes route every request of the environment
   takes unless it has its own (see
   [Through a Kubernetes cluster](#through-a-kubernetes-cluster)).
+- **Sign-in** — for services behind Cloudflare Access: the session of one of your
+  [sign-ins](./sign-ins.md) goes with a request you send yourself, to the
+  sign-in's own host only. Agents, automation runs, streams and requests through
+  SSH or a cluster never get it. Shown when the environment sends directly.
 - **⋯ → Secure plaintext secrets…** — the one-pass Keychain sweep (see
   [§11](#11-security)), with a confirmation that says what moves.
 

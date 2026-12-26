@@ -106,6 +106,7 @@ pub async fn prepare_stream_leased(
         allow_local,
         false,
         checked.uses_env_secret,
+        None,
     )
     .await
     .map(|p| p.0)
@@ -133,6 +134,7 @@ pub async fn prepare_request(
         allow_local,
         whole_body_timeout,
         false,
+        None,
     )
     .await
 }
@@ -143,8 +145,9 @@ pub async fn prepare_request(
 /// reqwest does not strip on a cross-host hop the way it strips
 /// `Authorization` — is sent through a client that stops at a redirect to
 /// another host instead of carrying the credential there
-/// ([`credential_redirect_policy`]).
-pub async fn prepare_request_with(
+/// ([`credential_redirect_policy`]). `pass`: the cookies of a sign-in.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_request_with(
     wid: &Id,
     req: &ExecuteApiReq,
     vars: &serde_json::Map<String, Value>,
@@ -152,6 +155,7 @@ pub async fn prepare_request_with(
     allow_local: bool,
     whole_body_timeout: bool,
     credentialed: bool,
+    pass: Option<Arc<Pass>>,
 ) -> Result<(reqwest::RequestBuilder, String, usize), String> {
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
     let credentialed = credentialed || api_key_header_set(&req.auth);
@@ -213,7 +217,7 @@ pub async fn prepare_request_with(
 
     // Per-request settings: a custom client when any non-default is set or the
     // request is tunnelled, otherwise the workspace's shared pooled client.
-    let client = match build_settings_client_for(wid, req, via, allow_local, credentialed)? {
+    let client = match build_settings_client_for(wid, req, via, allow_local, credentialed, pass)? {
         Some(custom) => custom,
         None => http_client(wid, allow_local)?,
     };
@@ -353,10 +357,35 @@ pub async fn build_and_send_captured(
     credentialed: bool,
     capture: BodyCapture,
 ) -> Result<(ApiResponse, Vec<u8>), String> {
+    build_and_send_passing(
+        wid,
+        req,
+        vars,
+        via,
+        allow_local,
+        credentialed,
+        capture,
+        None,
+    )
+    .await
+}
+
+/// [`build_and_send_captured`] with the cookies of a sign-in ([`send_signed_in`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_and_send_passing(
+    wid: &Id,
+    req: &ExecuteApiReq,
+    vars: &serde_json::Map<String, Value>,
+    via: Via<'_>,
+    allow_local: bool,
+    credentialed: bool,
+    capture: BodyCapture,
+    pass: Option<Arc<Pass>>,
+) -> Result<(ApiResponse, Vec<u8>), String> {
     let credentialed = credentialed || api_key_header_set(&req.auth);
     let guarded = otto_netguard::Guard::for_fetch(!via.is_direct(), allow_local);
     let (builder, url, header_count) =
-        prepare_request_with(wid, req, vars, via, allow_local, true, credentialed).await?;
+        prepare_request_with(wid, req, vars, via, allow_local, true, credentialed, pass).await?;
     // Trace: resolved request + per-phase timing for the response "Trace" tab.
     let method_str = req.method.to_uppercase();
     let body_desc = match req.body_mode.as_str() {

@@ -9,6 +9,7 @@
   import { focusAfterRowRemoval, rowListOf } from '../../lib/rowFocus';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import SigninPicker from '../../lib/components/signin/SigninPicker.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
@@ -16,6 +17,7 @@
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import { toastError } from '../../lib/toastError';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
@@ -60,6 +62,7 @@
   /** The cluster its requests go through by default. */
   let route: K8sRoute | null = $state.raw(null);
   const internalUrl = $derived(rows.find((r) => !r.secret && routeFromUrl(r.value))?.value ?? '');
+  let picker = $state<ReturnType<typeof SigninPicker> | null>(null);
   let dirty = $state(false);
   let loadedFor = $state<string | null>(null);
 
@@ -92,6 +95,7 @@
     loadedFor = env?.id ?? null;
     dirty = false;
     route = env?.k8s_route ?? null;
+    picker?.reset();
     rows = env
       ? [
           ...Object.entries(env.variables).map(([key, value]) => ({ id: nextRowId++, key, value, secret: false, touched: false, storedKey: null })),
@@ -220,6 +224,14 @@
     saving = true;
     const saved = await apiClient.saveEnvironment({ name: env.name, variables, secret_keys, secret_values, secret_renames, k8s_route: route }, env.id);
     if (!saved || selected?.id !== env.id || loadedFor !== env.id || apiClient.wsId() !== workspaceId) return false;
+    try {
+      await picker?.save(env.id);
+    } catch (e) {
+      // The variables are stored; the draft stays unsaved for the sign-in alone.
+      toastError('Couldn’t set the sign-in', e);
+      return false;
+    }
+    if (selected?.id !== env.id || loadedFor !== env.id) return false;
     if ((rows === submittedRows && route === submittedRoute) || (editorGeneration !== submittedGeneration && !dirty)) {
       seed(saved);
     } else {
@@ -455,6 +467,7 @@
           <p class="foot">Use a variable as <code>{'{{base_url}}'}</code>. Session variables (set by scripts or in a request’s ⋯ menu) override these for the current session only.</p>
           {#key loadedFor}
             <EnvironmentRoute value={route} url={internalUrl} disabled={!canEdit} onchange={(next) => { route = next; markDirty(); }} />
+            {#if selected.id === loadedFor && !route}<div class="signin"><SigninPicker bind:this={picker} kind="api_env" consumerId={selected.id} disabled={!canEdit} onchange={markDirty} /></div>{/if}
           {/key}
         </section>
       {/if}
@@ -485,6 +498,9 @@
     font-family: var(--font-mono);
     font-size: var(--fs-s);
     color: var(--text);
+  }
+  .signin {
+    max-inline-size: 560px;
   }
   .editor {
     display: flex;

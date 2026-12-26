@@ -591,7 +591,7 @@ pub async fn execute_service(
             values.extend(sign_login(&mut r, &vars)?);
             Ok((r, values))
         });
-    let (mut exec_req, secret_values) = match resolved {
+    let (mut exec_req, mut secret_values) = match resolved {
         Ok(ready) => ready,
         Err(msg) => {
             let secret_values: Vec<String> = env_blob.values().cloned().collect();
@@ -640,16 +640,34 @@ pub async fn execute_service(
     let send = match route {
         Ok(route) => {
             route.record(&mut request_snapshot);
-            build_and_send_captured(
-                &jar_scope(wid, &user.id),
-                &exec_req,
-                &vars,
-                route.via(),
-                ws_allow_local,
-                credentialed,
-                capture,
-            )
-            .await
+            let scope = jar_scope(wid, &user.id);
+            // The person's own Send, straight to the service.
+            let own = !agent && auth.real_user.id == user.id;
+            let gate = if !own || !route.via().is_direct() {
+                None
+            } else {
+                let url = substitute(&exec_req.url, &vars);
+                gate_for(ctx, environment.as_ref(), user, &url).await
+            };
+            match gate {
+                Some(gate) => {
+                    let values = &mut secret_values;
+                    let local = ws_allow_local;
+                    send_signed_in(&gate, &scope, &exec_req, &vars, local, capture, values).await
+                }
+                None => {
+                    build_and_send_captured(
+                        &scope,
+                        &exec_req,
+                        &vars,
+                        route.via(),
+                        ws_allow_local,
+                        credentialed,
+                        capture,
+                    )
+                    .await
+                }
+            }
         }
         Err(error) if is_route_refusal(&error) => return Err(error),
         Err(error) => Err(route_error_text(error)),

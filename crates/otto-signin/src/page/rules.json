@@ -1,0 +1,134 @@
+{
+  "_": "What each sign-in page looks like. Selectors are matched against VISIBLE elements of the top document only. Ids are the ones Microsoft Entra ID, AD FS and Cloudflare Access put on their pages; text is matched case-insensitively and only where a page has no id for it.",
+  "username": [
+    "input[name='loginfmt']",
+    "#i0116",
+    "#userNameInput",
+    "input[autocomplete~='username']",
+    "input[type='email']"
+  ],
+  "password": [
+    "input[type='password']"
+  ],
+  "submit": [
+    "#idSIButton9",
+    "#submitButton",
+    "button[type='submit']",
+    "input[type='submit']"
+  ],
+  "error": [
+    "#passwordError",
+    "#usernameError",
+    "#i0118Error",
+    "#i0116Error",
+    "#errorText"
+  ],
+  "locked_text": [
+    "temporarily locked",
+    "account is locked",
+    "account has been locked",
+    "too many times"
+  ],
+  "account_tile": [
+    "[data-test-id]"
+  ],
+  "other_account": [
+    "#otherTile",
+    "#otherTileText"
+  ],
+  "stay_signed_in": [
+    "#KmsiCheckboxField",
+    "#KmsiDescription"
+  ],
+  "number": [
+    "#idRichContext_DisplaySign",
+    "#idRemoteNGC_DisplaySign"
+  ],
+  "push": [
+    "#idDiv_SAOTCAS_Title",
+    "#idDiv_SAOTCAS_Description",
+    "#idDiv_RemoteNGC_PollingDescription"
+  ],
+  "code": [
+    "#idTxtBx_SAOTCC_OTC",
+    "input[name='otc']",
+    "input[autocomplete~='one-time-code']"
+  ],
+  "code_submit": [
+    "#idSubmit_SAOTCC_Continue",
+    "#idSIButton9",
+    "button[type='submit']",
+    "input[type='submit']"
+  ],
+  "code_error": [
+    "#idSpan_SAOTCC_Error_OTC",
+    "#idSpan_SAOTCC_Error"
+  ],
+  "choose_method": [
+    "#idDiv_SAOTCS_Title",
+    "#idDiv_SAOTCS_Proofs"
+  ],
+  "denied": [
+    "#idDiv_SAASDS_Title"
+  ],
+  "expired": [
+    "#idDiv_SAASTO_Title"
+  ],
+  "consent": [
+    "form[action*='/Consent/' i]",
+    "form[action*='/consent' i]",
+    "#consentHeader",
+    "[data-testid='appConsentTitle']"
+  ],
+  "more_info": [
+    "#idSubmit_ProofUp_Redirect",
+    "#ProofUpDescription"
+  ],
+  "blocked": [
+    "#exceptionMessageContainer",
+    "#ConditionalAccess_Title",
+    "#idDiv_ConditionalAccess"
+  ],
+  "passkey": [
+    "#idDiv_SAFIDO_Title",
+    "#idDiv_FIDO_Title",
+    "[data-testid='fidoTitle']"
+  ],
+  "bot": [
+    "#challenge-form",
+    "#challenge-running",
+    "#challenge-stage",
+    "#cf-challenge-running",
+    ".g-recaptcha",
+    ".h-captcha",
+    ".cf-turnstile",
+    "input[name='HIPSolution']",
+    "#hipTemplateContainer"
+  ],
+  "bot_frame": [
+    "recaptcha/api2/bframe",
+    "recaptcha/api2/anchor",
+    "hcaptcha.com",
+    "challenges.cloudflare.com",
+    "arkoselabs.com",
+    "funcaptcha"
+  ],
+  "bot_title": [
+    "just a moment",
+    "attention required"
+  ],
+  "no_access_text": [
+    "does not have access",
+    "you don't have permission",
+    "forbidden"
+  ],
+  "choice": [
+    "a[href]",
+    "button",
+    "input[type='submit']",
+    "[role='button']"
+  ],
+  "cloudflare_path": [
+    "/cdn-cgi/access/"
+  ]
+}

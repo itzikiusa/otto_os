@@ -4,6 +4,7 @@
   import { ResponseDiffHistory } from './responseDiff';
   const LazyResponseDiffView = lazyComponent(() => import('./ResponseDiffView.svelte'));
   const StreamConsole = lazyComponent(() => import('./StreamConsole.svelte'));
+  const SignInAgain = lazyComponent(() => import('../../lib/components/signin/SignInAgain.svelte'));
   const SendToAgent = lazyComponent(() => import('../../lib/components/ContextPacketDialog.svelte'));
   const diffHistory = new ResponseDiffHistory();
   const lastRespByTab = new Map<string, ApiResponse>();
@@ -59,6 +60,7 @@
   import Tabs from '../../lib/components/Tabs.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { plainError, signedOut as signedOutOf } from '../../lib/signedOut';
   import StatusChip from './StatusChip.svelte';
   import JsonTree from './JsonTree.svelte';
   import ResponseBodyTools, { type BodyView } from './ResponseBodyTools.svelte';
@@ -480,8 +482,13 @@
   const blockedPrivate = $derived(!!failure && !/always blocked/i.test(failure) && /ssrf|blocked address|private|loopback/i.test(failure));
   const timedOut = $derived(!!failure && /timed? ?out/i.test(failure));
   const isScriptFailure = $derived(!!failure && /script|^Preset “/i.test(failure));
+  const signedOut = $derived(signedOutOf(failure));
+  /** The service answered, and its own session has ended (otto-apiclient's
+   *  "Session ended" step): the answer stays, with the way back in above it. */
+  const sessionEnded = $derived(resp?.trace?.find((s) => s.level === 'error' && signedOutOf(s.detail))?.detail ?? null);
   const failureTitle = $derived(
-    blockedPrivate ? 'Blocked: this address is on a private network'
+    signedOut ? `Signed out of ${signedOut.name}`
+      : blockedPrivate ? 'Blocked: this address is on a private network'
       : timedOut ? 'The request timed out'
       : isScriptFailure ? 'A script failed, so nothing was sent'
       : 'The request didn’t get a response',
@@ -512,12 +519,15 @@
     <LazyMount lazy={StreamConsole} what="the event console" variant="panel" props={{ streamKind, tabId: apiClient.draft.tabId }} />
   {:else if failure}
     {#if fromHistory}{@render historyBanner(fromHistory)}{/if}
-    <div class="failure" use:announceShown={{ text: `${failureTitle}. ${failure}`, assertive: true }}>
+    <div class="failure" use:announceShown={{ text: `${failureTitle}. ${plainError(failure)}`, assertive: true }}>
       <Icon name="warning" size={16} />
       <div class="f-body">
         <div class="f-title">{failureTitle}</div>
-        <p class="f-detail mono">{failure}</p>
-        {#if blockedPrivate}
+        <p class="f-detail mono">{plainError(failure)}</p>
+        {#if signedOut}
+          <p class="f-hint">Nothing reached the service. Sign in, then send again.</p>
+          <div class="f-actions"><LazyMount lazy={SignInAgain} what="the sign-in button" quiet props={{ error: failure, small: true }} /></div>
+        {:else if blockedPrivate}
           <p class="f-hint">Otto blocks localhost and private-network addresses by default, so a request can’t reach internal services by accident.</p>
           <div class="f-actions"><button class="btn small" onclick={allowPrivate}>Allow private addresses…</button></div>
         {:else if timedOut}
@@ -558,6 +568,13 @@
         <button class="icon-btn" onclick={moreMenu} aria-label="More response actions" title="More response actions"><Icon name="more" size={14} /></button>
       </div>
     </div>
+    {#if sessionEnded}
+      <div class="notice warn" data-testid="api-session-ended" use:announceShown={{ text: plainError(sessionEnded) }}>
+        <Icon name="warning" size={14} />
+        <span class="n-body">{plainError(sessionEnded)} Otto sent the request once.</span>
+        <LazyMount lazy={SignInAgain} what="the sign-in button" quiet props={{ error: sessionEnded, small: true }} />
+      </div>
+    {/if}
     <!-- The body's view menu and search sit in Tabs' `trailing` slot, OUTSIDE the
          tablist: a tablist may own only tabs (VoiceOver counted the group). -->
     <Tabs variant="pill" label="Response" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="api-resp">
@@ -663,7 +680,7 @@
             <li class="trace-step {step.level}">
               <span class="trace-dot" aria-hidden="true"></span>
               <span class="trace-label">{step.label}</span>
-              <span class="trace-detail mono">{step.detail}</span>
+              <span class="trace-detail mono">{plainError(step.detail)}</span>
               {#if step.ms != null}<span class="trace-ms">{step.ms} ms</span>{/if}
             </li>
           {/each}

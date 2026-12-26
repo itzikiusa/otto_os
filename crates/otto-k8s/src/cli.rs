@@ -420,6 +420,19 @@ pub fn is_credentials_rejected(e: &Error) -> bool {
 pub fn classify_failure(program: &str, stderr: &str) -> Error {
     let first = first_meaningful_line(stderr);
     let lower = first.to_ascii_lowercase();
+    // The sign-in relay's answer (gate.rs), wherever kubectl put it.
+    if let Some(message) = otto_core::signin::signed_out_in(stderr) {
+        return Error::Upstream(message.to_string());
+    }
+    // The relay could not connect. Behind an HTTP gate kubectl calls it Forbidden,
+    // which is not the cluster's word. The last one is kubectl's own summary.
+    if let Some(at) = stderr.rfind(crate::gate::UNREACHABLE) {
+        return Error::Upstream(redact(&first_meaningful_line(&stderr[at..])));
+    }
+    // No sign-in, and kubectl shows where the gate sent it.
+    if stderr.contains(".cloudflareaccess.com") {
+        return Error::Invalid(otto_core::signin::GATE_WITHOUT_SIGNIN.into());
+    }
     if is_unauthorized_stderr(stderr) {
         return Error::Invalid(format!("{CREDENTIALS_REJECTED_MSG}: {}", redact(&first)));
     }
@@ -687,6 +700,7 @@ impl Kubectl {
             }
             let e = classify_failure(program, &out.stderr);
             (is_credentials_rejected(&e)
+                || e.code() == "signed_out"
                 || out
                     .stderr
                     .as_bytes()

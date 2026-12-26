@@ -20,8 +20,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::future::{BoxFuture, FutureExt, Shared};
+use otto_core::signin::{self, Gate, GateError};
 use otto_netguard::Guard;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 
@@ -48,6 +49,10 @@ pub enum JenkinsError {
     NotFound(String),
     /// A redirect to another origin (followed only within the controller).
     Redirected(String),
+    /// The access gate in front of the controller wants its sign-in again.
+    SignedOut(String),
+    /// An access gate answered, and the controller has no sign-in chosen.
+    Gated(String),
     /// The body exceeded the cap.
     TooLarge(String),
     /// Any other non-2xx answer, or a body that was not what we expected.
@@ -64,6 +69,8 @@ impl JenkinsError {
             Self::Permission(_) => "permission",
             Self::NotFound(_) => "not_found",
             Self::Redirected(_) => "redirected",
+            Self::SignedOut(_) => "signed_out",
+            Self::Gated(_) => "gated",
             Self::TooLarge(_) => "too_large",
             Self::Upstream(_) => "upstream",
         }
@@ -77,6 +84,8 @@ impl JenkinsError {
             | Self::Permission(m)
             | Self::NotFound(m)
             | Self::Redirected(m)
+            | Self::SignedOut(m)
+            | Self::Gated(m)
             | Self::TooLarge(m)
             | Self::Upstream(m) => m,
         }
@@ -161,6 +170,8 @@ pub struct JenkinsClient {
     base: Url,
     username: String,
     token: String,
+    /// The sign-in that passes the access gate in front of the controller.
+    gate: Option<Gate>,
     /// Whose answers these are (base, user, a hash of the token): the key
     /// prefix of [`Self::shared`], so no answer crosses a credential.
     scope: Arc<str>,
@@ -268,6 +279,30 @@ fn http_client(guard: Guard) -> JResult<reqwest::Client> {
     .map_err(|e| JenkinsError::Unreachable(format!("Couldn't build the HTTP client ({e}).")))
 }
 
+/// A `Cookie` header no log prints.
+fn cookie_header(cookie: &str) -> Option<HeaderValue> {
+    let mut v = HeaderValue::from_str(cookie).ok()?;
+    v.set_sensitive(true);
+    Some(v)
+}
+
+fn who_answered(
+    asked: &Url,
+    resp: &reqwest::Response,
+    used: Option<&signin::SigninCookies>,
+) -> signin::Answer {
+    signin::who_answered(
+        resp.status().as_u16(),
+        asked,
+        resp.url(),
+        |name| {
+            let v = resp.headers().get(name)?;
+            v.to_str().ok().map(str::to_string)
+        },
+        used,
+    )
+}
+
 impl JenkinsClient {
     /// A client for `target` (URL normalised and pre-checked, no DNS).
     pub fn new(target: &Target) -> JResult<Self> {
@@ -292,7 +327,14 @@ impl JenkinsClient {
             base,
             username: target.username.clone(),
             token: target.token.clone(),
+            gate: None,
         })
+    }
+
+    /// The sign-in this controller uses, if any.
+    pub fn with_gate(mut self, gate: Option<Gate>) -> Self {
+        self.gate = gate;
+        self
     }
 
     /// Whose answers these are (controller URL, user, a hash of the token).
@@ -586,16 +628,7 @@ impl JenkinsClient {
         form: Option<&[(String, String)]>,
         timeout: Duration,
     ) -> JResult<reqwest::Response> {
-        let url = self.url(path)?;
-        let mut req = self
-            .http
-            .request(method, url)
-            .timeout(timeout)
-            .basic_auth(&self.username, Some(&self.token));
-        if let Some(form) = form {
-            req = req.form(form);
-        }
-        let resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+        let resp = self.pass(method, path, form, timeout).await?;
         if resp.status().is_redirection() {
             let to = resp
                 .headers()
@@ -608,6 +641,42 @@ impl JenkinsClient {
             )));
         }
         Ok(resp)
+    }
+
+    /// One request, past the access gate in front of the controller. A gate's
+    /// answer is never a Jenkins one: a caller that takes a redirect for
+    /// success must not see it.
+    async fn pass(
+        &self,
+        method: Method,
+        path: &str,
+        form: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> JResult<reqwest::Response> {
+        let url = self.url(path)?;
+        let send = |cookie: Option<String>| {
+            let mut req = self
+                .http
+                .request(method.clone(), url.clone())
+                .timeout(timeout)
+                .basic_auth(&self.username, Some(&self.token));
+            if let Some(cookie) = cookie.and_then(|c| cookie_header(&c)) {
+                req = req.header(reqwest::header::COOKIE, cookie);
+            }
+            if let Some(form) = form {
+                req = req.form(form);
+            }
+            req.send()
+        };
+        let who = |r: &_, used: Option<&_>| who_answered(&url, r, used);
+        signin::through(self.gate.as_ref(), &url, who, send)
+            .await
+            .map_err(|e| match e {
+                GateError::Send(e) => self.transport_error(&e),
+                GateError::NoSignin => JenkinsError::Gated(signin::GATE_WITHOUT_SIGNIN.into()),
+                GateError::SignedOut(m) => JenkinsError::SignedOut(m),
+                GateError::Refused(m) => JenkinsError::Refused(m),
+            })
     }
 
     /// [`Self::send`]; with `cut_at_cap` a body over `cap` is cut there
@@ -661,15 +730,7 @@ impl JenkinsClient {
     /// probes such as `GET {job}/build` (405 = may build, 403 = may not).
     /// Only a failed connection is an error.
     pub async fn probe_status(&self, path: &str) -> JResult<StatusCode> {
-        let url = self.url(path)?;
-        let resp = self
-            .http
-            .get(url)
-            .basic_auth(&self.username, Some(&self.token))
-            .send()
-            .await
-            .map_err(|e| self.transport_error(&e))?;
-        Ok(resp.status())
+        Ok(self.pass(Method::GET, path, None, TIMEOUT).await?.status())
     }
 
     /// GET a JSON document.
@@ -986,7 +1047,7 @@ mod tests {
     }
 
     /// A tiny HTTP server on loopback answering every request with
-    /// `reply(request line)`; returns its port and how many requests it got.
+    /// `reply(request head)`; returns its port and how many requests it got.
     async fn serve(
         reply: impl Fn(&str) -> String + Send + Sync + 'static,
     ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -1009,7 +1070,7 @@ mod tests {
                     }
                     seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let head = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let out = reply(head.lines().next().unwrap_or_default());
+                    let out = reply(&head);
                     let _ = s.write_all(out.as_bytes()).await;
                 });
             }
@@ -1043,6 +1104,178 @@ mod tests {
         assert!(matches!(e, JenkinsError::Redirected(_)), "{e:?}");
         assert_eq!(other_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(c.get("hop").await.unwrap().text(), "ok");
+    }
+
+    /// Hands out pass 1; a renewal gives pass 2.
+    struct Passes;
+
+    fn pass(generation: u64) -> signin::SigninCookies {
+        signin::SigninCookies::new(
+            format!("CF_Authorization=pass{generation}"),
+            generation,
+            "s1".into(),
+            "CI".into(),
+        )
+    }
+
+    impl signin::SigninSource for Passes {
+        fn cookies<'a>(
+            &'a self,
+            _: signin::SigninConsumer,
+            _: &'a str,
+            _: &'a Url,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Option<signin::SigninCookies>>>
+        {
+            Box::pin(async { Ok(Some(pass(1))) })
+        }
+        fn renew<'a>(
+            &'a self,
+            _: signin::SigninConsumer,
+            _: &'a str,
+            _: &'a Url,
+            _: u64,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<signin::SigninCookies>> {
+            Box::pin(async { Ok(pass(2)) })
+        }
+        fn used<'a>(
+            &'a self,
+            _: signin::SigninConsumer,
+            _: &'a str,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Option<signin::SigninUsed>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    const GATE: &str = "https://team.cloudflareaccess.com/cdn-cgi/access/login/ci.example.com";
+
+    /// The pass opens Jenkins; a refused one is renewed once; no other host
+    /// ever gets it.
+    #[tokio::test]
+    async fn a_controller_behind_an_access_gate_uses_its_sign_in() {
+        let (other, other_hits) =
+            serve(|_| "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into()).await;
+        let (port, hits) = serve(move |head| {
+            if head.starts_with("GET /away ") {
+                redirect_to(&format!("http://127.0.0.1:{other}/steal"))
+            } else if head
+                .to_ascii_lowercase()
+                .contains("cookie: cf_authorization=pass2")
+            {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()
+            } else {
+                redirect_to(GATE)
+            }
+        })
+        .await;
+        let gate = Gate::new(
+            std::sync::Arc::new(Passes),
+            signin::SigninConsumer::Jenkins,
+            "c1",
+        );
+        let c = JenkinsClient::new(&target(&format!("http://127.0.0.1:{port}/"), true))
+            .unwrap()
+            .with_gate(Some(gate));
+        assert_eq!(c.get("api/json").await.unwrap().text(), "ok");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let e = c.get("away").await.unwrap_err();
+        assert!(matches!(e, JenkinsError::Redirected(_)), "{e:?}");
+        assert_eq!(other_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A sign-in without Cloudflare: its pass is the session of Jenkins itself.
+    struct OwnSession;
+
+    impl signin::SigninSource for OwnSession {
+        fn cookies<'a>(
+            &'a self,
+            _: signin::SigninConsumer,
+            _: &'a str,
+            _: &'a Url,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Option<signin::SigninCookies>>>
+        {
+            Box::pin(async {
+                let mut own =
+                    signin::SigninCookies::new("JSESSIONID=x".into(), 1, "s1".into(), "CI".into());
+                own.identity_hosts = ["127.0.0.1".to_string()].into();
+                Ok(Some(own))
+            })
+        }
+        fn renew<'a>(
+            &'a self,
+            _: signin::SigninConsumer,
+            _: &'a str,
+            _: &'a Url,
+            _: u64,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<signin::SigninCookies>> {
+            panic!("nothing here came from a gate")
+        }
+        fn used<'a>(
+            &'a self,
+            _: signin::SigninConsumer,
+            _: &'a str,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Option<signin::SigninUsed>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// Without a gate in front, Jenkins itself says that the session ended; a
+    /// build it may have started is not started again.
+    #[tokio::test]
+    async fn an_ended_session_of_jenkins_itself_reads_signed_out() {
+        let (port, hits) = serve(move |head| {
+            if head.starts_with("GET /login") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nform".into()
+            } else if head.starts_with("GET ") {
+                redirect_to("/login?from=%2Fapi")
+            } else if head.starts_with("POST /moved ") {
+                // Its root URL has another port: not the gate, not repeated.
+                redirect_to("http://127.0.0.1:9/job/a/")
+            } else {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            }
+        })
+        .await;
+        let gate = Gate::new(
+            std::sync::Arc::new(OwnSession),
+            signin::SigninConsumer::Jenkins,
+            "c1",
+        );
+        let c = JenkinsClient::new(&target(&format!("http://127.0.0.1:{port}/"), true))
+            .unwrap()
+            .with_gate(Some(gate));
+        let e = c.get("api/json").await.unwrap_err();
+        assert_eq!(e.kind(), "signed_out", "{e:?}");
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+        let e = c.post_form("job/a/build", &[]).await.unwrap_err();
+        assert_eq!(e.kind(), "signed_out", "{e:?}");
+        let e = c.post_form("moved", &[]).await.unwrap_err();
+        assert_eq!(e.kind(), "redirected", "{e:?}");
+        let after = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(after - before, 2, "each sent once");
+    }
+
+    /// Several actions take a redirect as Jenkins' "done". The gate's redirect
+    /// must never pass for one.
+    #[tokio::test]
+    async fn the_gates_redirect_is_never_a_successful_action() {
+        let (port, _) = serve(|_| redirect_to(GATE)).await;
+        let c = JenkinsClient::new(&target(&format!("http://127.0.0.1:{port}/"), true)).unwrap();
+        let e = c.post_form("job/a/1/stop", &[]).await.unwrap_err();
+        assert_eq!(e.kind(), "gated", "{e:?}");
+        assert!(c.probe_status("me").await.is_err());
+
+        let gate = Gate::new(
+            std::sync::Arc::new(Passes),
+            signin::SigninConsumer::Jenkins,
+            "c1",
+        );
+        let e = c
+            .with_gate(Some(gate))
+            .post_form("job/a/1/stop", &[])
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), "signed_out", "{e:?}");
+        assert_eq!(otto_core::Error::from(e).code(), "signed_out");
     }
 
     /// A 11 MB stage log: a live follow from past the old 8 MiB read cap keeps
