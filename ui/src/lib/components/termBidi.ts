@@ -212,13 +212,17 @@ export function installBidi(term: Terminal): void {
     layer!.replaceChildren(boxes);
   }
 
+  // The first span of the painting each row was last checked for: a row that
+  // was not repainted (termRowCache.ts) keeps its direction.
+  const checked = new WeakMap<HTMLElement, ChildNode | null>();
   const renderRows = renderer.renderRows.bind(renderer);
   renderer.renderRows = (start, end) => {
     renderRows(start, end);
     if (!active()) return;
     for (let y = start; y <= end; y++) {
       const row = rows.children[y] as HTMLElement | undefined;
-      if (!row) continue;
+      if (!row || (checked.has(row) && checked.get(row) === row.firstChild)) continue;
+      checked.set(row, row.firstChild);
       const text = row.textContent ?? '', bidi = RTL_CHAR.test(text);
       row.classList.toggle(BIDI_ROW, bidi);
       row.style.direction = bidi && rtlBase(text) ? 'rtl' : '';

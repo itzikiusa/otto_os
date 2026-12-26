@@ -1,6 +1,6 @@
 <script module lang="ts">
   // ── GPU renderer budget (shared by every Terminal in this window) ─────────
-  import { MAX_WEBGL_TERMINALS, softwareRendering, gpuSlots, FORCE_DOM_RENDERER, watchTerminalFonts } from './termRenderer';
+  import { MAX_WEBGL_TERMINALS, disposeWebgl, softwareRendering, gpuSlots, FORCE_DOM_RENDERER, watchTerminalFonts } from './termRenderer';
   export { MAX_WEBGL_TERMINALS };
   let softwareGpu: boolean | undefined;
   const gpuLimit = () => gpuSlots(softwareGpu, gpuClients.size);
@@ -254,6 +254,7 @@
   import { terminalReply } from './terminalInput';
   import { guardSelection } from './termSelection';
   import { installBidi } from './termBidi';
+  import { installRowCache, setRenderPaused } from './termRowCache';
   import { attachTermWheel, syncViewportScroll } from './termWheel';
   import { plural } from '../plural';
 
@@ -1174,6 +1175,11 @@
     for (const c of gpuClients) if (c.lastFocus > gpuClient.lastFocus) return false;
     return true;
   }
+  /** Nobody sees a kept page under another one, or a hidden window: parse,
+   *  do not paint. Coming back paints once. */
+  function syncPainting(): void {
+    setRenderPaused(term, !onScreen || !isPageActive() || document.visibilityState === 'hidden');
+  }
   function syncAckHold(): void {
     flow.hold(!isPageActive() || (document.visibilityState === 'hidden' && !isFocusedPane()));
   }
@@ -1499,7 +1505,7 @@
     if (!webglAddon || webglIdleTimer !== null) return;
     webglIdleTimer = setTimeout(() => {
       webglIdleTimer = null;
-      if (webglAddon && (!onScreen || document.visibilityState !== 'visible')) {
+      if (webglAddon && (!onScreen || !isPageActive() || document.visibilityState !== 'visible')) {
         dropWebgl();
       }
     }, WEBGL_HIDDEN_DISPOSE_MS);
@@ -1510,11 +1516,7 @@
   function dropWebgl(which: WebglAddon | null = webglAddon): void {
     cancelWebglIdle();
     if (!which) return;
-    try {
-      which.dispose();
-    } catch {
-      /* already disposed */
-    }
+    disposeWebgl(which);
     if (webglAddon === which) {
       webglAddon = null;
       releaseGpuSlot();
@@ -1893,6 +1895,7 @@
     t.loadAddon(fit);
     t.loadAddon(search);
     t.open(container);
+    installRowCache(t);
     term = t;
   }
 
@@ -2321,6 +2324,7 @@
     const adopted = adoptEngine(sid);
     if (!adopted) buildTerm();
     bindTerm();
+    syncPainting();
     attachWebgl();
     if (adopted) afterAdopt();
     else connect();
@@ -2377,7 +2381,7 @@
     if (gpuLimit() === 0 && liveWebgl) stealGpuSlotFor(gpuClient);
     attachWebgl();
     const onGpuWake = (): void => { if (document.visibilityState === 'visible' && isPageActive()) { cancelWebglIdle(); if (onScreen) retryWebglNow(); } else if (webglAddon) disposeWebglAfterIdle(); };
-    const onPageVis = (): void => { syncAckHold(); if (document.visibilityState === 'visible' && isPageActive()) onCompactWake(); };
+    const onPageVis = (): void => { syncAckHold(); syncPainting(); if (document.visibilityState === 'visible' && isPageActive()) onCompactWake(); };
     document.addEventListener('visibilitychange', onPageVis);
     document.addEventListener('visibilitychange', onGpuWake);
     window.addEventListener('focus', onGpuWake);
@@ -2386,6 +2390,7 @@
     const gpuIo = typeof IntersectionObserver === 'function'
       ? new IntersectionObserver((entries) => {
           onScreen = entries[entries.length - 1].isIntersecting;
+          syncPainting(); // xterm's own observer ran first and knows only the viewport
           if (onScreen) {
             cancelWebglIdle();
             retryWebglNow();
@@ -2584,6 +2589,7 @@
     const active = isPageActive();
     if (!termDidInit || !term) return;
     untrack(() => {
+      syncPainting();
       if (!active) { onTermBlur(); flow.hold(true); if (webglAddon) disposeWebglAfterIdle(); return; }
       syncAckHold(); cancelWebglIdle(); if (onScreen && webglWanted && !webglAddon) retryWebglNow(); onCompactWake();
       requestAnimationFrame(() => { if (!term || !isPageActive()) return; safeFit(); sendResize(); forceViewportRefresh(); syncViewportScroll(term); wheelCtl?.syncScrollbar(); });
