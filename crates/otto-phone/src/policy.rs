@@ -36,9 +36,21 @@ fn approval_gate(p: &str) -> bool {
         || matches!(p.rsplit('/').next(), Some("approve" | "reject" | "decide"))
 }
 
+/// What the phone needs to answer a sign-in's second factor: its state, start,
+/// cancel and the code. Not creating or changing one, nor the connections.
+fn signin_answer(method: &Method, p: &str) -> bool {
+    match p {
+        "/signins" | "/signins/{id}" => method == Method::GET,
+        "/signins/{id}/start" | "/signins/{id}/cancel" | "/signins/{id}/code" => {
+            method == Method::POST
+        }
+        _ => false,
+    }
+}
+
 /// `Err(reason)` when a device token may not use `(method, template)`.
 pub fn device_gate(
-    _method: &Method,
+    method: &Method,
     template: &str,
     class: Sensitivity,
 ) -> Result<(), &'static str> {
@@ -61,6 +73,7 @@ pub fn device_gate(
     }
     match class {
         Sensitivity::Normal => Ok(()),
+        Sensitivity::Secret if signin_answer(method, p) => Ok(()),
         Sensitivity::Secret => {
             Err("a paired phone cannot reveal or mint credentials — use Otto on your Mac")
         }
@@ -128,6 +141,29 @@ mod tests {
             Sensitivity::Normal
         )
         .is_ok());
+    }
+
+    #[test]
+    fn a_phone_answers_a_sign_in_and_changes_none() {
+        let gate = |m: Method, p: &str| {
+            device_gate(&m, &format!("/api/v1/signins{p}"), Sensitivity::Secret)
+        };
+        assert!(gate(Method::GET, "").is_ok());
+        assert!(gate(Method::GET, "/{id}").is_ok());
+        for p in ["/{id}/start", "/{id}/cancel", "/{id}/code"] {
+            assert!(gate(Method::POST, p).is_ok(), "{p}");
+        }
+        for (m, p) in [
+            (Method::POST, ""),
+            (Method::PATCH, "/{id}"),
+            (Method::DELETE, "/{id}"),
+            (Method::POST, "/{id}/sign-out"),
+            (Method::PUT, "/bindings/{kind}/{consumer_id}"),
+            (Method::DELETE, "/bindings/{kind}/{consumer_id}"),
+            (Method::GET, "/bindings/{kind}/{consumer_id}"),
+        ] {
+            assert!(gate(m.clone(), p).is_err(), "{m} {p}");
+        }
     }
 
     #[test]

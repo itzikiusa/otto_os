@@ -287,6 +287,13 @@ impl AuthRepo {
         if crate::devices::is_device_token(token) {
             return self.authenticate_device_by_hash(&hash).await;
         }
+        // The internet, through Otto's tunnel: a paired phone and nothing else.
+        // The host guard says so first; this holds for a second credential too.
+        if otto_core::auth::request_peer()
+            .is_some_and(|p| p.kind == otto_core::peer::PeerKind::Tunnel)
+        {
+            return Err(Error::Unauthorized);
+        }
 
         // Cache fast-path: populated for login/api/mcp and managed-session
         // tokens (never for share or impersonation). A managed-session hit

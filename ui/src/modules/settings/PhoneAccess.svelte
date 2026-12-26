@@ -13,6 +13,7 @@
   import Badge from '../../lib/components/Badge.svelte';
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
+  import PhoneTunnel from './PhoneTunnel.svelte';
   import PhoneHandoffModal from '../../lib/components/PhoneHandoffModal.svelte';
   import { sectionLabel } from './sections';
   import { phoneApi } from '../../lib/api/phone';
@@ -257,9 +258,9 @@
 </script>
 
 <div class="settings-section">
-  <PageHeader title={sectionLabel('phone-access')} subtitle="Use Otto from your own phone over Tailscale">
+  <PageHeader title={sectionLabel('phone-access')} subtitle="Use Otto from your own phone">
     {#snippet actions()}
-      {#if status?.serving && !loading && !loadError && !phoneDevice.isPairedPhone}
+      {#if (status?.serving || status?.tunnel_url) && !loading && !loadError && !phoneDevice.isPairedPhone}
         <button class="btn primary" onclick={() => (pairOpen = true)}><Icon name="phone" size={13} /> Pair phone</button>
       {/if}
     {/snippet}
@@ -273,7 +274,7 @@
         </EmptyState>
       </SettingsGroup>
     {:else}
-      <SectionIntro>Use Otto from your phone over your own Tailscale network: turn on Phone access, then pair the phone with a QR code.</SectionIntro>
+      <SectionIntro>Use Otto from your phone over your own Tailscale network, or through a Cloudflare tunnel of your own if the phone has no Tailscale. Turn one on, then pair the phone with a QR code.</SectionIntro>
 
       <LoadState what="Tailscale and pairing status" variant="compact" {loading} error={loadError} empty={!status || !!loadError} onretry={() => void load(false)} rows={3}>
         {#if status && !status.installed}
@@ -356,6 +357,8 @@
         {/if}
       </LoadState>
 
+      <PhoneTunnel onchange={() => void refresh()} />
+
       <SettingsGroup title="Paired phones">
         {#snippet actions()}
           {#if devices.length > 1}
@@ -366,7 +369,7 @@
           onretry={() => void loadDevices()} rows={2}>
           {#snippet emptyView()}
             <EmptyState icon="phone" variant="panel" title="No paired phones"
-              body={status?.serving ? 'Use Pair phone to sign a phone in with a QR code.' : 'Turn on Phone access, then pair a phone.'} />
+              body={status?.serving || status?.tunnel_url ? 'Use Pair phone to sign a phone in with a QR code.' : 'Turn on Phone access, then pair a phone.'} />
           {/snippet}
           <div role="list" aria-label="Paired phones">
             {#each devices as d (d.id)}

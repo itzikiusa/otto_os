@@ -38,6 +38,31 @@ export interface PhoneAccessStatus {
   error: string | null;
   /** Root on a person's own desktop credential: may turn serving on/off. */
   can_manage: boolean;
+  /** `https://<hostname>` while the Cloudflare tunnel is on. */
+  tunnel_url: string | null;
+}
+
+/** Which address a pairing code opens. */
+export type PhonePairVia = 'tailscale' | 'tunnel';
+
+/** `GET /phone/tunnel`: Otto's own `cloudflared` with the person's tunnel token. */
+export interface PhoneTunnel {
+  /** `cloudflared` is on this Mac. */
+  installed: boolean;
+  cli_path: string | null;
+  hostname: string | null;
+  /** The token is in the Keychain; it is never sent here. */
+  has_token: boolean;
+  enabled: boolean;
+  state: 'off' | 'connecting' | 'connected' | 'failed';
+  detail: string | null;
+  /** Whether the hostname was seen to lead to this Otto; null = not asked. */
+  reachable: boolean | null;
+  reach_detail: string | null;
+  /** What the hostname's service must be in Cloudflare. */
+  service: string;
+  /** Root, on this Mac. */
+  can_manage: boolean;
 }
 
 /** `POST /phone/pairings` — a fresh one-time pairing code (shown once). */

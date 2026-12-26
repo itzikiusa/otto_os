@@ -7,12 +7,15 @@
 //!   storage is `otto_rbac::devices` (pairings + device tokens).
 //! * [`policy`] — the feature-guard hooks: `/phone/*` exemption and the
 //!   device-token narrowing ([`policy::device_gate`]).
+//! * [`tunnel`] — the other way in, without Tailscale: the person's own
+//!   Cloudflare tunnel, off by default and open to paired phones only.
 //! * [`ua`] — a human device label from a `User-Agent`.
 
 pub mod policy;
 pub mod routes;
 pub mod tailscale;
 pub mod throttle;
+pub mod tunnel;
 pub mod ua;
 
 use std::sync::Arc;
@@ -46,6 +49,7 @@ pub trait PhoneCtx: Send + Sync + 'static {
     fn tailscale(&self) -> Arc<dyn tailscale::TailscaleCli> {
         tailscale::system()
     }
+    fn tunnel(&self) -> &Arc<tunnel::Tunnel>;
     /// A person's own credential (not an agent session, MCP or share token).
     fn is_human(&self, auth: &AuthContext) -> bool;
     /// Best-effort audit append.
