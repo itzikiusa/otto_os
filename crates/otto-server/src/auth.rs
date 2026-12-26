@@ -12,10 +12,7 @@ use otto_core::{Error, Id};
 use crate::error::ApiError;
 use crate::state::ServerCtx;
 
-/// Raw bearer token of the current request, inserted by the middleware so
-/// logout can revoke it.
-#[derive(Debug, Clone)]
-pub struct BearerToken(pub String);
+pub use otto_core::auth::BearerToken;
 
 /// Middleware: validate `Authorization: Bearer <token>` and insert
 /// [`AuthUser`] (and [`BearerToken`]) into request extensions. Applied to
@@ -147,15 +144,7 @@ pub fn require_root(user: &User) -> Result<(), ApiError> {
 /// feature guard enforces the same rule from `policy::route_class`; this is
 /// the handler-side second layer.
 pub fn require_human(auth: &AuthContext) -> Result<(), ApiError> {
-    if crate::ui_bridge::is_human(auth) {
-        Ok(())
-    } else {
-        Err(ApiError(Error::Forbidden(
-            "a person signed in to Otto must do this — an agent session's, MCP or share \
-             credential cannot"
-                .into(),
-        )))
-    }
+    auth.require_human().map_err(ApiError)
 }
 
 /// Gate access to a session by ownership-or-admin.

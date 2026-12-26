@@ -45,6 +45,10 @@ interface Timer {
 }
 
 class ToastStore {
+  /** The way out of an error by its words ("Signed out of “X”" → Sign in), and
+   *  those words as a person reads them. The shell sets it (TaskDialogs): only a
+   *  window that can show the way has it. */
+  recovery: ((body: string) => { action: ToastAction; body: string } | undefined) | null = null;
   toasts: Toast[] = $state.raw([]);
   /** px the toast stack rises to clear the in-app floating command bar. */
   lift = $state(0);
@@ -146,7 +150,14 @@ class ToastStore {
     // Errors linger longer than the 4.5s default: git failures are often
     // multi-line instructions ("your changes remain stashed — …") that 7s
     // wasn't enough to actually read.
-    return this.push('error', title, body, 12000, { errorScope });
+    const way = body ? this.recovery?.(body) : undefined;
+    const action = way?.action;
+    // An action keeps a toast out of the ×N folding in `push`: a poll that
+    // finds the same session gone must not stack one "Sign in" per read.
+    const text = way?.body ?? body;
+    const up = action && this.toasts.find((t) => t.level === 'error' && t.title === title && t.body === text && t.action);
+    if (up) return up.id;
+    return this.push('error', title, text, 12000, { errorScope, action });
   }
 
   resolveErrors(scope: string): void {

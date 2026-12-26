@@ -862,6 +862,9 @@ pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router>, Vec<Router>) {
         otto_connections::api_router(shared.clone()),
         otto_aws::api_router(shared.clone()),
         otto_phone::protected_router(shared.clone()),
+        // Browser history, status pages and tickets for local pages.
+        otto_browser::pages::api_router(shared.clone()),
+        otto_remote_work::protected_router(shared.clone()),
         otto_ide::api_router(shared.clone()),
         otto_simulators::api_router(shared.clone()),
         otto_agent_protocol::api_router(shared.clone()),
@@ -899,10 +902,12 @@ pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router>, Vec<Router>) {
         otto_context::router(shared.clone()),
         otto_skills::http::router(shared.clone()),
         otto_insights::routes(shared.clone()),
+        // Sign-ins to services behind an access gate (`/signins*`, people only).
+        otto_signin::router::<ServerCtx>().with_state(ctx.clone()),
         local,
     ];
     let root = vec![
-        otto_sessions::ws_router(ctx.authenticator.clone(), shared),
+        otto_sessions::ws_router(ctx.authenticator.clone(), shared.clone()),
         crate::lsp::ws_router(ctx.authenticator.clone(), ctx.clone()),
         crate::routes::api_stream::ws_router(ctx.clone()),
         // Remote live browser viewer socket (`/ws/browser/{tab_id}/live`).
@@ -910,6 +915,8 @@ pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router>, Vec<Router>) {
         // Mobile simulator screencast + logs sockets (`/ws/simulators/{id}/stream|logs`).
         crate::routes::simulators_ws::ws_router(ctx.clone()),
         browser_proxy_router(),
+        // Local pages by ticket (`/browser/file/{ticket}/{*path}`).
+        otto_browser::pages::file_router(shared.clone()),
         // Runtime-plugin iframe assets: /plugins/{slug}/ui/* served as public
         // static files (root-mounted, outside /api/v1; the iframe's API calls are
         // the gated part). Listed last so it doesn't shadow other root routes.
@@ -917,6 +924,10 @@ pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router>, Vec<Router>) {
     ];
     (api, root)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/browser_pages.rs"]
+mod browser_pages_tests;
 
 #[cfg(test)]
 #[path = "../tests/unit/review_launch_recovery.rs"]

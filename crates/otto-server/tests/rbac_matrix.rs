@@ -445,6 +445,7 @@ fn class_app(pool: DbPool, user: User, cred: Cred) -> (Router, Vec<(Method, Stri
     for template in super::policy_coverage::registered_routes(&root) {
         if template.starts_with("/ws/")
             || template == "/browser/proxy"
+            || template.starts_with("/browser/file/")
             || template.starts_with("/plugins/")
         {
             continue;
@@ -678,6 +679,7 @@ async fn every_write_route_refuses_agent_root_authority_unless_allow_listed() {
         // Root-mounted (not behind the `/api/v1` guard) or plugin-proxied.
         if template.starts_with("/ws/")
             || template == "/browser/proxy"
+            || template.starts_with("/browser/file/")
             || template == "/health"
             || template == "/meta"
             || template.starts_with("/plugins/")

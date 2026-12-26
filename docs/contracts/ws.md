@@ -2220,7 +2220,7 @@ computer) shows in every other client without a reload.
   - a per-user kind (`api_token`, `name_theme`, `connection_check`,
     `api_cookie`, `jenkins_pin`, `slack_identity`, `provider_account`,
     `share_link`, `email_sender`, `phone`, `ide_debug_session`,
-    `room`, `room_recap`) → `user_id` =
+    `room`, `room_recap`, `signin`) → `user_id` =
     the actor (+ `id`), delivered to that user's own windows and devices only;
   - `memory` → `workspace_id` and never an `id`: a workspace's list also holds
     private entries, so its viewers learn only that the list changed;
@@ -2263,7 +2263,7 @@ computer) shows in every other client without a reload.
   repo rule added, switched or deleted: id-less, its route names no workspace),
   `memory` (remembered material: add, edit, state, forget, merge, import),
   `provider_account`, `share_link` (made, revoked), `email_sender`, `phone`
-  (paired devices, serving), `storage` (automatic clean-up settings),
+  (paired devices, serving, the tunnel), `storage` (automatic clean-up settings),
   `database_storage` (compacted, or a compaction scheduled),
   `telemetry_config` (local diagnostics: collection, retention, analysis),
   `usage_settings` (budgets, the unattended budget, retention, the engine),
@@ -2274,7 +2274,9 @@ computer) shows in every other client without a reload.
   voice), `media_clip`, `media_job` (3D and sound jobs; page-asset and film productions when
   a person starts, steers, edits or cancels one),
   `golden_task`, `eval_matrix`, `browser_tab`, `browser_annotation`,
-  `browser_credential`, `browser_settings`.
+  `browser_credential`, `signin` (a sign-in made, changed, pointed at a
+  connection, and every step of a run), `status_page` (pinned to Home or removed; a change of the
+  file itself has no event, Home asks the list), `browser_settings`.
 - **Sent by the daemon itself**, in the same shape and with no `origin`, when no
   request made the change: `plugin` when a plugin's process exits by itself,
   `settings` after the nightly CLI update records its run, `storage` after a
@@ -2293,6 +2295,14 @@ computer) shows in every other client without a reload.
     past the grace period, it expired, or it was ended from the room window);
   - `room_recap` — to the recap owner only: capture started, paused or stopped,
     or a draft summary finished or failed.
+- `signin` is also sent by the daemon to the sign-in's owner, id-less, at every
+  step of a run: it starts, waits for the person (`waiting_2fa`, `needs_you`),
+  ends, is renewed or expires. It carries no state: the page asks `GET /signins`.
+- `remote_work` is sent only by the daemon, id-less and to every client: another
+  Mac asks to run work here or was answered, a computer or a command changed, or a
+  run changed state. It carries nothing else: the pages ask `/remote-work/*`,
+  which answers root only. A run's output has no event: `GET
+  /remote-work/runs/{id}/output?wait=` waits for it.
 - `media_job`, `media_clip` and `product_story` are also sent by the daemon
   itself when it writes one without a request (a 3D or sound job ends, a sound
   job or a production saves a clip, a chat message or a watched change is

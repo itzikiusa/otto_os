@@ -114,6 +114,18 @@ the explanation of how to switch themes.
   optional expiry) and Linear accounts (label, API key, optional workspace
   URL). Expired or soon-to-expire tokens show a badge.
 
+**Sign-ins**
+- For services behind Cloudflare Access that ask for your Microsoft (Entra ID)
+  account. Otto opens the page and fills in your user name and password; you only
+  confirm the second factor: approve it, match the number or enter the code.
+- Otto types the password once, and only on the hosts you ticked. If it is
+  refused, Otto stops so that your account is not locked.
+- The session renews in the background as long as that needs nobody. Otherwise you
+  get a notification. **Open the page** shows a page Otto can't finish.
+- Choose the sign-in in a Jenkins, Argo CD or Kubernetes connection, or in an API
+  environment. Sign-ins are private to you, but everyone who may use a shared
+  connection goes through your session.
+
 **Channels** — see [Channels](#/walkthroughs/channels)
 - Slack, Telegram and inbound webhook integrations for the current workspace.
   Tokens and webhook keys are stored in the Keychain.

@@ -413,6 +413,11 @@ pub(super) fn base_tool_catalog() -> Value {
                 "inputSchema": { "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] }
             },
             {
+                "name": "browser_publish_status_page",
+                "description": "Pin a page to the Status box on the user's Home, to follow your progress or a result. Give `path`: the absolute path of an HTML file you wrote. Scripts run and CSS, images and scripts beside it load. fetch() of another file does not work: inline the data or use <script src>. <script type=\"module\"> files do not run, so a default Vite build stays blank: use plain or inline scripts. Home follows the file: write it again, no second call needed. Or give `url`: an http(s) address. It carries this session's name. The same target again updates the title; one that the user or another running session pinned is refused.",
+                "inputSchema": { "type": "object", "properties": { "path": { "type": "string", "description": "Absolute path of an .html file on this Mac." }, "url": { "type": "string", "description": "Instead of path: an http(s) address." }, "title": { "type": "string", "description": "Short name shown on Home." } }, "required": ["title"] }
+            },
+            {
                 "name": "browser_query",
                 "description": "Read-only: fetch a URL (netguard-checked, same as browser_page) and return every node matching a CSS `selector` — outer HTML and text content per match.",
                 "inputSchema": { "type": "object", "properties": { "url": { "type": "string" }, "selector": { "type": "string" } }, "required": ["url", "selector"] }
@@ -642,6 +647,8 @@ pub(super) const NARROW_HIDDEN_PREFIXES: &[&str] = &[
     "otto_ci_",
     "otto_argocd_",
     "otto_gha_",
+    // A review runs nothing on another Mac.
+    "otto_remote_",
     "otto_list_broker_",
     "otto_get_broker_",
     "otto_consume_broker_",

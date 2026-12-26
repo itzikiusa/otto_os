@@ -67,6 +67,7 @@ pub mod plugins;
 pub mod policy;
 pub mod product_host;
 pub mod provider_resolve;
+pub mod remote_work;
 pub mod repo_directory;
 pub use otto_automation::report_delivery;
 pub mod resource_sessions;
@@ -83,6 +84,7 @@ mod scheduled_tasks_engine_tests;
 pub mod secret_request;
 mod self_call;
 pub mod shutdown;
+pub mod signins;
 pub mod skill_eval;
 pub mod skill_review;
 pub mod spa;
@@ -198,7 +200,8 @@ pub fn build_router_with_assets(
         .merge(protected);
     let events_tx = ctx.events.clone();
     let ctx_for_scratch_api = ctx.clone();
-    let host_guard_state = host_guard::HostGuardState::new(ctx.pool.clone());
+    let host_guard_state =
+        host_guard::HostGuardState::new(ctx.pool.clone()).with_door(ctx.phone_tunnel.door());
     let telemetry_ctx = ctx.telemetry.clone();
 
     let mut app = FastRouter::new()
@@ -224,7 +227,7 @@ pub fn build_router_with_assets(
             telemetry_ctx,
             telemetry::middleware,
         ))
-        .layer(TraceLayer::new_for_http());
+        .layer(TraceLayer::new_for_http().make_span_with(request_span));
     // Before routing (a `Router::layer` runs after it): the app-wide API client
     // answers under the Scratch path as the caller's API home.
     Router::new()
@@ -244,6 +247,28 @@ pub fn build_router_with_assets(
             host_guard::host_guard_with_settings,
         ))
         .layer(cors_layer())
+}
+
+/// The span of one request in the log (shown at `RUST_LOG=debug`). A file
+/// ticket is as good as a login, so an address that carries one is cut.
+fn request_span<B>(req: &axum::http::Request<B>) -> tracing::Span {
+    tracing::debug_span!(
+        "request",
+        method = %req.method(),
+        uri = %logged_uri(req.uri()),
+        version = ?req.version(),
+    )
+}
+
+fn logged_uri(uri: &axum::http::Uri) -> std::borrow::Cow<'static, str> {
+    let path = uri.path();
+    if path.starts_with("/browser/file/") {
+        "/browser/file/…".into()
+    } else if path.starts_with("/browser/") {
+        path.to_owned().into() // the page proxy's `?ticket=`
+    } else {
+        uri.to_string().into()
+    }
 }
 
 /// CORS policy for the daemon.

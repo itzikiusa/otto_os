@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lazyModule } from '../src/lib/lazyModule.ts';
+import { announceModule, lazyModule, whenLoaded } from '../src/lib/lazyModule.ts';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -21,6 +21,19 @@ test('lazyModule: loads once, queues calls in order, then runs synchronously', a
   assert.deepEqual(seen, ['a', 'b', 'c']);
   assert.equal(loads, 1);
   assert.ok(m.peek());
+});
+
+test('whenLoaded: tells once a module loads, at once for a loaded one, and not after its stop', () => {
+  const seen: string[] = [];
+  const store = { name: 'store' };
+  whenLoaded<typeof store>('late', (m) => void seen.push(`a ${m.name}`));
+  const stop = whenLoaded<typeof store>('late', (m) => void seen.push(`b ${m.name}`));
+  stop();
+  assert.equal(seen.length, 0);
+  announceModule('late', store);
+  assert.deepEqual(seen, ['a store']);
+  whenLoaded<typeof store>('late', (m) => void seen.push(`c ${m.name}`));
+  assert.deepEqual(seen, ['a store', 'c store']);
 });
 
 test('lazyModule: a failed import drops its calls and retries on the next use', async () => {

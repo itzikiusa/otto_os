@@ -243,7 +243,7 @@ test('consumeBrowserDeepLink: strips hash, activates preset/live tab, and handle
   const browserStub = {
     activeTab: { id: 'tab-1', url: 'https://initial.test', mode: 'reader' },
     openLiveTab: async (url: string) => { liveUrls.push(url); },
-    navigate: async (url: string) => { readerUrls.push(url); },
+    open: async (url: string) => { readerUrls.push(url); },
     setMode: async (id: string, mode: string) => { modeCalls.push([id, mode]); },
   };
   const browserLiveStub: { renderer: string; override: string | null; setPref: (p: string) => void } = {

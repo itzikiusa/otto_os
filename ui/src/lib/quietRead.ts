@@ -57,3 +57,19 @@ export function keepRows<T>(prev: readonly T[], next: readonly T[], key: (row: T
   });
   return out.length === prev.length && out.every((row, i) => row === prev[i]) ? (prev as T[]) : out;
 }
+
+/** Accept remote changes without undoing local writes completed after a read began. */
+export function reconcileRead<T extends { id: string }>(before: T[], now: T[], rows: T[]): T[] {
+  if (before === now) return rows;
+  const start = new Map(before.map(t => [t.id, t]));
+  const current = new Map(now.map(t => [t.id, t]));
+  const seen = new Set(rows.map(t => t.id));
+  return [
+    ...rows.flatMap(t => {
+      const local = current.get(t.id);
+      if (!local) return start.has(t.id) ? [] : [t];
+      return [local !== start.get(t.id) ? local : t];
+    }),
+    ...now.filter(t => !seen.has(t.id) && t !== start.get(t.id)),
+  ];
+}

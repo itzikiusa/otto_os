@@ -121,7 +121,7 @@ fn workflows_tier(method: &Method, p: &str) -> Capability {
 /// `matched_path` is the Axum route **template** with `{id}`-style placeholders,
 /// including the `/api/v1` nest prefix the daemon mounts the API under — e.g.
 /// `/api/v1/connections/{id}/db/query`. Root-mounted WebSocket / proxy routers
-/// (`/ws/...`, `/browser/proxy`) self-authenticate via `?token=` / a single-use
+/// (`/ws/...`, `/browser/proxy`, `/browser/file/...`) self-authenticate via `?token=` / a single-use
 /// `?ticket=` and never reach
 /// the central guard, so they are not represented here.
 pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
@@ -144,6 +144,10 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
             Exempt
         }
         "phone" if otto_phone::policy::exempt(p) => Exempt,
+        // A paired computer's own token, checked in otto-remote-work.
+        "remote-work" if p.starts_with("/remote-work/worker/") => Exempt,
+        // Root only, and more, in the handlers.
+        "remote-work" => Require(Agents, rw),
         "room-recap-settings" | "room-settings"
             if matches!(p, "/room-recap-settings" | "/room-settings") =>
         {
@@ -459,6 +463,8 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
         },
         "personal-agents" | "agent-rooms" => personal_agents_policy(p, get).unwrap_or(Deny),
         "browser" => browser_policy(p, get),
+        // The person's own sign-ins (they use the Browser's site credentials).
+        "signins" => Require(Browser, rw),
         "simulators" => simulators_policy(p, get).unwrap_or(Deny),
         "aws" => aws_policy(p, method, get).unwrap_or(Deny),
         "k8s" => k8s_policy(p, get).unwrap_or(Deny),
@@ -590,11 +596,20 @@ fn browser_policy(p: &str, get: bool) -> PolicyDecision {
     match p {
         "/workspaces/{wid}/browser/tabs"
         | "/workspaces/{wid}/browser/annotations"
+        | "/workspaces/{wid}/browser/history"
+        | "/workspaces/{wid}/browser/status-pages"
         | "/browser/tabs/{id}/live" => Require(Browser, if get { View } else { Edit }),
-        "/browser/live/status" | "/workspaces/{wid}/browser/live" => Require(Browser, View),
+        "/browser/live/status"
+        | "/workspaces/{wid}/browser/live"
+        // Mints what Home's frame loads: a read, whatever its method.
+        | "/browser/status-pages/{id}/view" => Require(Browser, View),
+        // Reads a file of this Mac: the tier of `/fs/read`.
+        "/browser/file-ticket" => Require(Agents, Edit),
         "/browser/live/settings" | "/browser/live/install" => Require(Browser, Admin),
         "/browser/tabs/{id}"
         | "/browser/annotations/{id}"
+        | "/browser/history/{id}"
+        | "/browser/status-pages/{id}"
         | "/browser/proxy-ticket"
         | "/workspaces/{wid}/browser/page"
         | "/workspaces/{wid}/browser/query"
@@ -1090,6 +1105,10 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
     if p == "/ide/debug/sessions/{id}/port" {
         return Some(A);
     }
+    // Sign-ins (any method): a session of the person at a company service.
+    if p == "/signins" || p.starts_with("/signins/") {
+        return Some(S);
+    }
     // Security Review targets and accounts (any method): they authorize
     // requests to live systems and hold login secrets; a person's own.
     if p == "/workspaces/{wid}/security-targets"
@@ -1231,6 +1250,14 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/workspaces/{wid}/mcp/allowlist"
                     | "/mcp/otto-server/enabled"
             )
+            // Which computers may run commands here and which run this
+            // person's. A run itself is refused in its handler, like the CI
+            // actions: an agent starts one through the governed
+            // `otto.remote_run`.
+            || p == "/remote-work/preview"
+            || p == "/remote-work/computers"
+            || p.starts_with("/remote-work/computers/")
+            || (p.starts_with("/remote-work/host") && p != "/remote-work/host/jobs/{id}/stop")
             || matches!(p, "/jenkins/controllers" | "/jenkins/controllers/{id}")
             || matches!(p, "/argocd/connections" | "/argocd/connections/{id}")
             || matches!(p, "/gha/connections" | "/gha/connections/{id}")
@@ -2966,6 +2993,82 @@ mod tests {
             pol(Method::POST, "/api/v1/browser/proxy-ticket"),
             Require(Browser, Edit)
         );
+    }
+
+    #[test]
+    fn remote_work_is_a_persons_and_the_worker_checks_its_own_token() {
+        let class = |m: Method, p: &str| route_class(&m, &format!("/api/v1/remote-work{p}"));
+        for (m, p) in [
+            (Method::PUT, "/host"),
+            (Method::POST, "/host/clean"),
+            (Method::POST, "/host/pairings/{id}/approve"),
+            (Method::POST, "/host/pairings/{id}/deny"),
+            (Method::DELETE, "/host/clients/{id}"),
+            (Method::POST, "/computers"),
+            (Method::PATCH, "/computers/{id}"),
+            (Method::DELETE, "/computers/{id}"),
+            (Method::POST, "/preview"),
+        ] {
+            assert_eq!(class(m.clone(), p), Some(RouteClass::Admin), "{m} {p}");
+        }
+        for (m, p) in [
+            (Method::GET, "/runs"),
+            (Method::POST, "/runs"),
+            (Method::POST, "/runs/{id}/cancel"),
+            (Method::POST, "/host/jobs/{id}/stop"),
+        ] {
+            assert_eq!(class(m.clone(), p), None, "{m} {p}");
+        }
+        assert_eq!(
+            pol(Method::POST, "/api/v1/remote-work/runs"),
+            Require(Agents, Edit)
+        );
+        assert_eq!(pol(Method::POST, "/api/v1/remote-work/worker/jobs"), Exempt);
+        assert_ne!(pol(Method::POST, "/api/v1/remote-work/workers"), Exempt);
+    }
+
+    #[test]
+    fn browser_history_status_and_file_routes_are_classified() {
+        for p in ["history", "status-pages"] {
+            let route = format!("/api/v1/workspaces/{{wid}}/browser/{p}");
+            assert_eq!(pol(Method::GET, &route), Require(Browser, View));
+            assert_eq!(pol(Method::POST, &route), Require(Browser, Edit));
+        }
+        for p in ["history", "status-pages"] {
+            assert_eq!(
+                pol(Method::DELETE, &format!("/api/v1/browser/{p}/{{id}}")),
+                Require(Browser, Edit)
+            );
+        }
+        assert_eq!(
+            pol(Method::POST, "/api/v1/browser/status-pages/{id}/view"),
+            Require(Browser, View)
+        );
+        // A ticket hands out a file: never below the tier of /fs/read.
+        assert_eq!(
+            pol(Method::POST, "/api/v1/browser/file-ticket"),
+            pol(Method::GET, "/api/v1/fs/read")
+        );
+    }
+
+    /// A sign-in is a person's session at a company service: no route of it,
+    /// reads included, is open to an agent, MCP or shared credential.
+    #[test]
+    fn sign_ins_are_person_only() {
+        for (m, p) in [
+            (Method::GET, "/signins"),
+            (Method::POST, "/signins"),
+            (Method::GET, "/signins/{id}"),
+            (Method::POST, "/signins/{id}/start"),
+            (Method::POST, "/signins/{id}/code"),
+            (Method::GET, "/signins/bindings/{kind}/{consumer_id}"),
+            (Method::PUT, "/signins/bindings/{kind}/{consumer_id}"),
+        ] {
+            let p = format!("/api/v1{p}");
+            assert_eq!(route_class(&m, &p), Some(RouteClass::Secret), "{m} {p}");
+            let cap = if m == Method::GET { View } else { Edit };
+            assert_eq!(pol(m.clone(), &p), Require(Browser, cap), "{m} {p}");
+        }
     }
 
     #[test]

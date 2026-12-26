@@ -7,7 +7,7 @@ summary: Your personal desktop — a glance at what needs you today, plus up to 
 ---
 ## What it's for
 
-Home is the page to keep open when you want the whole picture at once. Its headline answers one question: what needs you? Below it is one list with three views: **Now** (what waits on you), **Catch up** (what changed since your last visit) and **Timeline** (everything in order of time). A quiet column beside the list shows what is **Working**, what is **Next** and what is left of your plan **Limits**. Under **Pinned** sit the active space's live widgets — tiles for Agents, DB dashboards, Kubernetes, Insights, Usage, PR review queue and Workflows.
+Home is the page to keep open when you want the whole picture at once. Its headline answers one question: what needs you? Below it is one list with three views: **Now** (what waits on you), **Catch up** (what changed since your last visit) and **Timeline** (everything in order of time). A quiet column beside the list shows what is **Working**, what is **Next** and what is left of your plan **Limits**. Under **Pinned** sit the active space's live widgets — tiles for Agents, DB dashboards, Kubernetes, Insights, Usage, Status pages, PR review queue and Workflows.
 
 Spaces 01–04 on Home are the same spaces as the floating command bar's 01–04, so switching in one switches the other. Home is always opt-in: Otto's default opening route stays **Agents**.
 
@@ -46,6 +46,7 @@ Spaces 01–04 on Home are the same spaces as the floating command bar's 01–04
 - **Kubernetes:** one row per registered cluster — health, pods, restarts, memory, requests per second, error rate. Window picker: 1h, 6h, 24h or 7d. Refreshes every 60 seconds.
 - **Insights:** the newest daily, weekly and monthly report summaries. Refreshes every 5 minutes.
 - **Usage:** spend, tokens and events per provider for the last 1, 7 or 30 days, the last 7 days at first. Point at the widget for the period buttons; zoom in for the figures and the daily-spend sparkline. Refreshes every 60 seconds.
+- **Status pages:** a page someone keeps up to date, such as a build report. An agent can publish one, or choose **Pin a page** and give an HTML file on the connected Mac or a web address. It follows every write to the file. Use the title to switch pages, **Open in Browser** for the full page, and **⋯ → Remove this page…** to take it off Home. The file stays.
 - **PR review queue:** open pull requests and active AI code reviews across your workspace repositories. Zoom in for the counts and every pull request's status.
 - **Workflows:** active workflow and goal runs alongside the workspace's workflows.
 - **Widget controls:** Refresh, Zoom in / Exit zoom, and **⋯** (or right-click) for Open *module*, Move left / right, Fill width, Reset size, Move to another space, and Remove box.
@@ -63,7 +64,7 @@ Spaces 01–04 on Home are the same spaces as the floating command bar's 01–04
 
 ## Tips and limits
 
-- Home is visible to everyone signed in. Each widget kind needs view access to the feature behind it (Agents, Database, Kubernetes, Insights, Usage, Git, Workflows). If a widget is missing from **Add widget**, your role can't view that feature.
+- Home is visible to everyone signed in. Each widget kind needs view access to the feature behind it (Agents, Database, Kubernetes, Insights, Usage, Browser, Git, Workflows). If a widget is missing from **Add widget**, your role can't view that feature.
 - Hard limits: 4 spaces, 8 widgets per space. **Add widget** is disabled when a space is full.
 - The layout is saved on this device only. It doesn't sync to your other Macs or to other people.
 - Cycling is fixed at 30 seconds.

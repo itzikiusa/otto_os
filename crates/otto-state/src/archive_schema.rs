@@ -123,6 +123,20 @@ pub fn excluded_table(name: &str, portable: bool) -> bool {
             | "phone_pairings"
             | "api_script_approvals"
             | "api_script_programs"
+            | "browser_history"
+            // Who may run commands on which Mac, and an open door for phones:
+            // decided on each Mac, with keys that stay in its Keychain.
+            | "remote_work_host"
+            | "remote_work_pairings"
+            | "remote_work_clients"
+            | "remote_work_jobs"
+            | "remote_work_computers"
+            | "remote_work_runs"
+            | "phone_tunnel"
+            // The cookies stay in this Mac's Keychain: set up again there.
+            | "signins"
+            | "signin_bindings"
+            | "signin_password_marks"
             | "transcript_index"
             | "provider_models"
             | "workflow_node_cache"

@@ -25,10 +25,28 @@ export interface LazyModule<T> {
 /** Modules that announced themselves at evaluation, by key. */
 const announced = new Map<string, unknown>();
 
+/** Who waits for a module to load, by its key. */
+const waiting = new Map<string, Set<(mod: unknown) => void>>();
+
 /** Called once at a store module's top level, so `peek()` on a handle with
  *  the same key sees it however it was first imported. */
 export function announceModule(key: string, mod: unknown): void {
   announced.set(key, mod);
+  for (const fn of waiting.get(key) ?? []) fn(mod);
+  waiting.delete(key);
+}
+
+/** Run `fn` with the module that announces itself under `key`: now if it is
+ *  loaded, else when something else loads it. Never imports. Returns a stop. */
+export function whenLoaded<T>(key: string, fn: (mod: T) => void): () => void {
+  if (announced.has(key)) {
+    fn(announced.get(key) as T);
+    return () => {};
+  }
+  const run = fn as (mod: unknown) => void;
+  const all = waiting.get(key) ?? new Set();
+  waiting.set(key, all.add(run));
+  return () => void all.delete(run);
 }
 
 export function lazyModule<T>(load: () => Promise<T>, key?: string): LazyModule<T> {

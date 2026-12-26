@@ -213,6 +213,14 @@ pub const GROUPS: &[ToolGroup] = &[
         exact: &["ci_environments"],
     },
     ToolGroup {
+        id: "remote",
+        label: "Remote work",
+        description: "Run a repository's command on another of your Macs, read its output, \
+            cancel it.",
+        prefixes: &["remote_"],
+        exact: &[],
+    },
+    ToolGroup {
         id: "browser",
         label: "Browser & Simulators",
         description: "The in-app browser and embedded iOS/Android simulators: navigate, read, screenshot, tap/swipe/type, and inspect logs.",

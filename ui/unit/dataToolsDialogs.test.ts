@@ -120,7 +120,7 @@ test('Recovery Refresh replaces stale first page and retains it on a later error
 function environmentEditor(saveEnvironment: (...args: any[]) => Promise<any>) {
   const env = { id: 'A', name: 'A', variables: { base_url: 'before' }, secret_keys: [] };
   const c = component('../src/modules/api/EnvironmentsView.svelte', {
-    selected: env, selectedId: 'A', loadedFor: null, rows: [], route: null, dirty: false, saving: false, canEdit: true, phoneOpen: false,
+    selected: env, selectedId: 'A', loadedFor: null, rows: [], route: null, picker: null, toastError() {}, dirty: false, saving: false, canEdit: true, phoneOpen: false,
     apiClient: { saveEnvironment }, ws: { currentId: 'workspace-A' }, confirmer: { ask: async () => true, choose: async () => ({ value: 'discard' }) },
   });
   c.seed(env);
@@ -145,6 +145,21 @@ test('environment save preserves newer typing and the next Save submits that dra
   assert.equal(bodies[0].variables.base_url, 'first');
   assert.equal(bodies[1].variables.base_url, 'second');
   assert.equal(c.dirty, false);
+});
+
+test('environment sign-in is stored after the environment, and a refused one keeps the draft', async () => {
+  const c = environmentEditor(async (body: any, id: string) => ({ id, ...body }));
+  const order: string[] = [];
+  let refuse = true;
+  c.picker = { reset() { order.push('reset'); }, save: async (id: string) => { order.push(`save ${id}`); if (refuse) throw Error('not yours'); } };
+  c.updateRow(0, { value: 'after' });
+  assert.equal(await c.save(), false);
+  assert.equal(c.dirty, true);
+  assert.deepEqual(order, ['save A']);
+  refuse = false;
+  assert.equal(await c.save(), true);
+  assert.equal(c.dirty, false);
+  assert.deepEqual(order, ['save A', 'save A', 'reset']);
 });
 
 test('environment save completion cannot replace a newly selected environment', async () => {

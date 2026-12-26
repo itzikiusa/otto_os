@@ -41,6 +41,8 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("prewarm-exec") {
         return ExitCode::SUCCESS;
     }
+    // Before any thread or client: a TLS client without it panics.
+    network_tls::install_crypto_provider();
     // `ottod lsp jenkinsfile`: the Jenkinsfile language server (otto_jenkins::lsp),
     // spawned over stdio by the IDE's language-server pool. It needs none of the
     // daemon's setup and stays small (design jenkins-devops.md §6: under 60 MiB).
@@ -224,6 +226,12 @@ fn main() -> ExitCode {
     install_panic_hook();
 
     raise_nofile_limit();
+
+    // Before any service asks for a port: a command of another computer may
+    // still run from before, and is refused the ports of that time only.
+    if let Err(e) = otto_netguard::keep_service_ports(&cfg.data_dir.join("service-ports")) {
+        tracing::warn!("the ports of Otto's services were not saved: {e}");
+    }
 
     // Cap worker threads (4..=6 by default, overridable via OTTO_TOKIO_WORKERS)
     // and blocking pool (64) so an idle daemon on high-core Macs doesn't hold

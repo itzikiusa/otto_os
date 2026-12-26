@@ -92,6 +92,7 @@ pub async fn posture(
         async { plugins_repo.list_enabled().await.unwrap_or_default() },
     );
     let listener = listener?;
+    let work = ctx.remote_work.host_view(false).await?;
     let active_api_tokens = active_api_tokens?;
     let configured_enabled = listener
         .as_ref()
@@ -127,6 +128,12 @@ pub async fn posture(
         allowed_hosts_env: std::env::var("OTTO_ALLOWED_HOSTS").ok(),
         active_shares,
         active_phone_devices,
+        phone_tunnel_host: ctx.phone_tunnel.door().host(),
+        remote_work_clients: if work.enabled {
+            work.clients.len() as i64
+        } else {
+            0
+        },
         active_api_tokens,
         enabled_plugins: enabled_plugins.len(),
         unrestricted_plugins: fs_facts.unrestricted_plugins,

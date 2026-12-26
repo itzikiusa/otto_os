@@ -47,6 +47,10 @@ impl ApiClientCtx for ServerCtx {
         &self.secrets
     }
 
+    fn signins(&self) -> Option<Arc<dyn otto_core::signin::SigninSource>> {
+        Some(self.signins.clone())
+    }
+
     fn live_debug_session(&self, user: &User, debug_id: &str) -> bool {
         self.ide.live_debug_session(user, debug_id)
     }

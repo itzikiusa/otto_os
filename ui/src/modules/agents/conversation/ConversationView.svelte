@@ -206,7 +206,7 @@
         const { browser } = await import('../../../lib/stores/browser.svelte');
         await browser.loadTabs(workspaceId);
         router.go('browser');
-        await browser.openTab(url);
+        await browser.open(url);
       } catch (e) {
         toastError('Couldn’t open it in Otto’s browser', e);
       }

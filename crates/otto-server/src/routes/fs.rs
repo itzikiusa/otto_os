@@ -20,6 +20,11 @@ use serde::{Deserialize, Serialize};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiResult};
 use crate::state::ServerCtx;
+use otto_core::fs_work::file_version;
+use otto_core::served_files::{
+    is_in_safe_media_subtree, is_private_state, is_raw_denied_file, non_root_canonical_denied,
+    state_dirs,
+};
 use otto_core::Error;
 
 pub(crate) mod sandbox {
@@ -40,18 +45,8 @@ fn is_missing_err(e: &std::io::Error) -> bool {
     )
 }
 
-/// Keep OS errors actionable, rather than turning denied access into "not found".
 fn filesystem_error(action: &str, path: &std::path::Path, error: std::io::Error) -> ApiError {
-    let message = format!("cannot {action} {}: {error}", path.display());
-    ApiError(match error.kind() {
-        std::io::ErrorKind::PermissionDenied => {
-            Error::Forbidden(format!("OS permission denied: {message}"))
-        }
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-            Error::NotFound(message)
-        }
-        _ => Error::Invalid(message),
-    })
+    ApiError(otto_core::fs_work::filesystem_error(action, path, error))
 }
 
 #[derive(Deserialize)]
@@ -140,19 +135,6 @@ pub struct FsRead {
     pub version: Option<String>,
 }
 
-/// Tells one content of a file from the next without reading it: its
-/// modification time and size. `None` for anything but a regular file.
-fn file_version(metadata: &std::fs::Metadata) -> Option<String> {
-    if !metadata.is_file() {
-        return None;
-    }
-    let modified = metadata.modified().ok()?;
-    let at = modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    Some(format!("{at:x}-{:x}", metadata.len()))
-}
-
 /// [`otto_core::paths::expand_home_strict`] (`~`, `~/…`; `~user/…` refused)
 /// as a 400.
 fn expand_home(path: &str) -> ApiResult<std::path::PathBuf> {
@@ -194,17 +176,7 @@ pub(crate) fn lang_from_path(path: &std::path::Path) -> String {
     .to_string()
 }
 
-/// Request lifetime is separate from the lifetime of an in-flight OS syscall.
-struct BrowseCancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
-impl Drop for BrowseCancel {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// Run blocking filesystem work under `admission` (busy → 409), a `deadline`
-/// (→ 504) and a cancel flag the request's drop sets. Shared with the
-/// session-scoped Files routes (`session_files`).
+/// [`otto_core::fs_work::filesystem_work`] for handlers.
 pub(crate) async fn filesystem_work<T, F>(
     admission: std::sync::Arc<tokio::sync::Semaphore>,
     deadline: std::time::Duration,
@@ -214,30 +186,10 @@ where
     T: Send + 'static,
     F: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> ApiResult<T> + Send + 'static,
 {
-    let permit = admission.try_acquire_owned().map_err(|_| {
-        ApiError(Error::Conflict(
-            "Filesystem access is busy. Retry shortly.".into(),
-        ))
-    })?;
-    let cancel = BrowseCancel(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-        false,
-    )));
-    let flag = cancel.0.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        // A canceled/timed-out request cannot release capacity while its actual
-        // blocking operation is still running. There is no unbounded task queue.
-        let _permit = permit;
-        work(flag)
-    });
-    match tokio::time::timeout(deadline, task).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => Err(ApiError(Error::Internal(format!(
-            "Filesystem task failed: {error}"
-        )))),
-        Err(_) => Err(ApiError(Error::Upstream(
-            "Filesystem access timed out. Retry or choose another path.".into(),
-        ))),
-    }
+    let work = move |cancel| work(cancel).map_err(|e| e.0);
+    otto_core::fs_work::filesystem_work(admission, deadline, work)
+        .await
+        .map_err(ApiError)
 }
 
 pub(crate) fn browse_canceled(flag: &std::sync::atomic::AtomicBool) -> ApiResult<()> {
@@ -261,20 +213,6 @@ fn non_root_fs_denied(raw: &str) -> ApiResult<Option<std::path::PathBuf>> {
     };
     non_root_canonical_denied(&canonical)?;
     Ok(Some(canonical))
-}
-
-/// [`non_root_canonical_denied`] checks an ALREADY-canonicalized path so
-/// `/fs/browse`, `/fs/stat`, and `/fs/read` validate the exact path they open
-/// with zero double-`canonicalize` TOCTOU window.
-fn non_root_canonical_denied(canonical: &std::path::Path) -> ApiResult<()> {
-    use otto_core::secret_paths as sp;
-    if sp::in_protected_dir(canonical) || sp::is_denied_file(canonical) {
-        return Err(ApiError(Error::Forbidden(format!(
-            "{} holds credentials or Otto's own state; only the root user can open it",
-            canonical.display()
-        ))));
-    }
-    Ok(())
 }
 
 pub(crate) const MAX_BROWSE_ENTRIES: usize = 5_000;
@@ -711,90 +649,6 @@ pub(crate) fn raw_mime_for_path(path: &std::path::Path) -> Option<&'static str> 
     }
 }
 
-/// Files that `/fs/raw` refuses unconditionally — even for the root user:
-/// Otto's SQLite DB, secret sidecars, private keys/certs, and everything in
-/// [`otto_core::secret_paths::is_denied_file`].
-fn is_raw_denied_file(canonical: &std::path::Path) -> bool {
-    let name = canonical
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    name.starts_with("otto.db")
-        || name.starts_with("secrets")
-        || name.ends_with(".key")
-        || name.ends_with(".pem")
-        || otto_core::secret_paths::is_denied_file(canonical)
-}
-
-/// Canonicalizes `p` when present and folds away macOS `/System/Volumes/Data`
-/// firmlinks so prefix comparisons agree across spellings.
-#[allow(clippy::disallowed_methods)] // sync helper: runs on the blocking pool
-fn canon_folded(p: &std::path::Path) -> std::path::PathBuf {
-    let resolved = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    otto_core::secret_paths::strip_firmlink(&resolved)
-}
-
-/// Media subtrees inside otherwise-protected directories (`data_dir`,
-/// `~/.gemini`, `~/.config`) that `/fs/raw` explicitly permits for inline
-/// conversation/artifact previews:
-/// - `<data_dir>/snips/<file...>`
-/// - `<data_dir>/sessions/<safe_sid>/inbox/<file...>` (never session logs/tokens)
-/// - `<data_dir>/e2e-transcripts/<file...>`
-/// - `~/.gemini/antigravity*/brain/<file...>`
-/// - `~/.config/antigravity/brain/<file...>`
-#[allow(clippy::disallowed_methods)] // sync helper: runs on the blocking pool
-fn is_in_safe_media_subtree(canonical: &std::path::Path, data_dirs: &[std::path::PathBuf]) -> bool {
-    use std::path::Component;
-    let folded = otto_core::secret_paths::strip_firmlink(canonical);
-    for base in data_dirs {
-        let snips = base.join("snips");
-        if folded.starts_with(&snips) && folded != snips {
-            return true;
-        }
-        let e2e = base.join("e2e-transcripts");
-        if folded.starts_with(&e2e) && folded != e2e {
-            return true;
-        }
-        if let Ok(rel) = folded.strip_prefix(base.join("sessions")) {
-            let mut comps = rel.components();
-            if let (
-                Some(Component::Normal(sid)),
-                Some(Component::Normal(inbox)),
-                Some(Component::Normal(_)),
-            ) = (comps.next(), comps.next(), comps.next())
-            {
-                if inbox == "inbox"
-                    && otto_core::paths::safe_component(&sid.to_string_lossy()).is_some()
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    if let Some(home) = otto_core::secret_paths::home_dir() {
-        if let Ok(rel) = folded.strip_prefix(home.join(".gemini")) {
-            let mut comps = rel.components();
-            if let (
-                Some(Component::Normal(app_dir)),
-                Some(Component::Normal(brain)),
-                Some(Component::Normal(_)),
-            ) = (comps.next(), comps.next(), comps.next())
-            {
-                if app_dir.to_string_lossy().starts_with("antigravity") && brain == "brain" {
-                    return true;
-                }
-            }
-        }
-        if let Ok(rel) = folded.strip_prefix(home.join(".config/antigravity/brain")) {
-            if matches!(rel.components().next(), Some(Component::Normal(_))) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn build_raw_response(mime: &'static str, bytes: Vec<u8>) -> ApiResult<Response> {
     Response::builder()
         .status(StatusCode::OK)
@@ -903,12 +757,7 @@ fn raw_file_sync(
         ))));
     }
 
-    let mut data_dirs = vec![canon_folded(data_dir)];
-    for d in otto_core::secret_paths::otto_data_dirs() {
-        if !data_dirs.contains(&d) {
-            data_dirs.push(d);
-        }
-    }
+    let data_dirs = state_dirs(data_dir);
     let folded_canonical = otto_core::secret_paths::strip_firmlink(&canonical);
     let in_safe_subtree = is_in_safe_media_subtree(&canonical, &data_dirs);
 
@@ -936,19 +785,11 @@ fn raw_file_sync(
         // Root may read any non-secret file on disk (like `/fs/read`), except
         // inside Otto's own state directory where only `snips/`,
         // `sessions/*/inbox/`, `e2e-transcripts/`, and agent work areas are served.
-        let in_data_dir = data_dirs.iter().any(|d| folded_canonical.starts_with(d));
-        if in_data_dir && !in_safe_subtree {
-            let in_agent_work_area = data_dirs.iter().any(|d| {
-                otto_sandbox::AGENT_DATA_SUBDIRS
-                    .iter()
-                    .any(|sub| folded_canonical.starts_with(d.join(sub)))
-            });
-            if !in_agent_work_area {
-                return Err(ApiError(Error::Forbidden(format!(
-                    "{} is inside Otto's state directory outside allowed media folders",
-                    canonical.display()
-                ))));
-            }
+        if is_private_state(&canonical, &data_dirs, otto_sandbox::AGENT_DATA_SUBDIRS) {
+            return Err(ApiError(Error::Forbidden(format!(
+                "{} is inside Otto's state directory outside allowed media folders",
+                canonical.display()
+            ))));
         }
     }
 
@@ -1151,64 +992,6 @@ mod tests {
             entered.path,
             target.path().canonicalize().unwrap().to_string_lossy()
         );
-    }
-
-    #[tokio::test]
-    async fn filesystem_work_keeps_capacity_until_canceled_blocking_job_exits() {
-        use std::sync::{Arc, Condvar, Mutex};
-        use std::time::Duration;
-        let admission = Arc::new(tokio::sync::Semaphore::new(1));
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let (started_tx, started) = tokio::sync::oneshot::channel();
-        let worker_gate = gate.clone();
-        let worker_admission = admission.clone();
-        let caller = tokio::spawn(async move {
-            super::filesystem_work(worker_admission, Duration::from_secs(10), move |cancel| {
-                let _ = started_tx.send(cancel.clone());
-                let (lock, wake) = &*worker_gate;
-                let mut ready = lock.lock().unwrap();
-                while !*ready {
-                    ready = wake.wait(ready).unwrap();
-                }
-                Ok(())
-            })
-            .await
-        });
-        let cancel = started.await.unwrap();
-        caller.abort();
-        let _ = caller.await;
-        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(admission.available_permits(), 0);
-        let busy = super::filesystem_work(admission.clone(), Duration::from_secs(1), |_| Ok(()))
-            .await
-            .unwrap_err();
-        assert!(matches!(busy.0, otto_core::Error::Conflict(_)));
-        let (lock, wake) = &*gate;
-        *lock.lock().unwrap() = true;
-        wake.notify_one();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while admission.available_permits() != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn filesystem_work_timeout_leaves_async_runtime_responsive() {
-        use std::sync::Arc;
-        use std::time::Duration;
-        let admission = Arc::new(tokio::sync::Semaphore::new(1));
-        let result = super::filesystem_work(admission, Duration::from_millis(10), |_| {
-            std::thread::sleep(Duration::from_millis(100));
-            Ok(())
-        })
-        .await;
-        assert!(matches!(
-            result.unwrap_err().0,
-            otto_core::Error::Upstream(_)
-        ));
     }
 
     #[tokio::test]
@@ -1459,19 +1242,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn os_permission_errors_keep_the_attempted_path() {
-        let path = std::path::Path::new("/synthetic/denied");
-        let error = super::filesystem_error(
-            "list directory",
-            path,
-            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-        );
-        assert!(
-            matches!(error.0, otto_core::Error::Forbidden(ref message) if message.contains("OS permission denied") && message.contains("/synthetic/denied"))
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn os_denied_temporary_files_and_directories_are_not_bypassed() {
@@ -1504,52 +1274,6 @@ mod tests {
                 browse.unwrap_err().0,
                 otto_core::Error::Forbidden(_)
             ));
-        }
-    }
-
-    #[test]
-    fn non_root_deny_covers_otto_data_dir_and_its_secrets() {
-        // The default data dir is refused even when `$OTTO_DATA_DIR` points
-        // elsewhere (the shared list in `otto_core::secret_paths`).
-        let Some(home) = otto_core::secret_paths::home_dir() else {
-            return;
-        };
-        let data = home.join("Library/Application Support/Otto");
-        for rel in [
-            "",
-            "secrets.json",
-            "otto.db",
-            "tls/key.pem",
-            "logs/ottod.log",
-        ] {
-            assert!(
-                super::non_root_canonical_denied(&data.join(rel)).is_err(),
-                "{rel} must be denied"
-            );
-        }
-        let other = tempfile::tempdir().unwrap();
-        assert!(super::non_root_canonical_denied(&other.path().canonicalize().unwrap()).is_ok());
-    }
-
-    /// S7-301: the `/System/Volumes/Data` firmlink spelling of the data dir,
-    /// `~/.ssh` or `/private/etc` is refused like the short one.
-    #[test]
-    fn non_root_deny_covers_firmlink_spellings() {
-        let Some(home) = otto_core::secret_paths::home_dir() else {
-            return;
-        };
-        let fl = std::path::Path::new("/System/Volumes/Data").join(home.strip_prefix("/").unwrap());
-        for p in [
-            fl.join("Library/Application Support/Otto/otto.db"),
-            fl.join(".ssh/config"),
-            fl.join(".codex/auth.json"),
-            std::path::PathBuf::from("/System/Volumes/Data/private/etc/hosts"),
-        ] {
-            assert!(
-                super::non_root_canonical_denied(&p).is_err(),
-                "{} must be denied",
-                p.display()
-            );
         }
     }
 

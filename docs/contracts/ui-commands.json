@@ -593,9 +593,9 @@
         "zoom": { "type": "boolean" } },
         "additionalProperties": false } },
     { "name": "home_add_box", "module": "home", "route": "home", "risk": "local_write", "timeout_ms": 120000,
-      "description": "Add a live box to a Home view (default the active one) after the user's attributed confirm. Kinds: sessions, db-dashboard, k8s, insights, usage (only those the user may view).",
+      "description": "Add a live box to a Home view (default the active one) after the user's attributed confirm. Kinds: sessions, db-dashboard, k8s, insights, usage, status-pages (only those the user may view).",
       "input_schema": { "type": "object", "required": ["kind"], "properties": {
-        "kind": { "type": "string", "enum": ["sessions", "db-dashboard", "k8s", "insights", "usage"] },
+        "kind": { "type": "string", "enum": ["sessions", "db-dashboard", "k8s", "insights", "usage", "status-pages"] },
         "view": { "type": "string", "description": "1-based index, id or name." },
         "config": { "type": "object", "description": "Kind-specific settings (e.g. a DB dashboard id)." } },
         "additionalProperties": false } },

@@ -170,6 +170,8 @@ type CachedGuardSettings = (std::time::Instant, Option<String>, ClientIpTrust);
 pub struct HostGuardState {
     pool: otto_state::DbPool,
     cache: std::sync::Arc<std::sync::Mutex<Option<CachedGuardSettings>>>,
+    /// The public name of the phones' tunnel, while it is on.
+    door: otto_phone::tunnel::Door,
 }
 
 impl HostGuardState {
@@ -178,6 +180,60 @@ impl HostGuardState {
         Self {
             pool,
             cache: Default::default(),
+            door: Default::default(),
+        }
+    }
+
+    pub fn with_door(mut self, door: otto_phone::tunnel::Door) -> Self {
+        self.door = door;
+        self
+    }
+
+    /// What a request through the tunnel needs to get in. Read before any
+    /// `await`: a borrowed `Request` is not `Send`.
+    fn knock(&self, req: &Request) -> Knock {
+        use otto_phone::tunnel::{file_ticket, may_enter, Entry};
+        self.door.passed(req.uri().query());
+        let path = req.uri().path();
+        match may_enter(req.method(), path) {
+            Entry::Open => Knock::Open,
+            Entry::Paired => Knock::Paired(device_token(req.headers())),
+            // The phone that was given this ticket is who knocks. A ticket of
+            // any other login does not open this door.
+            Entry::Ticket => Knock::Paired(
+                file_ticket(path)
+                    .and_then(otto_browser::pages::ticket_login)
+                    .filter(|t| otto_rbac::devices::is_device_token(t)),
+            ),
+        }
+    }
+
+    /// The internet knocks: who is it? `Ok` = let it in.
+    async fn through_the_tunnel(&self, knock: Knock) -> Result<(), Response> {
+        let token = match knock {
+            Knock::Open => return Ok(()),
+            Knock::Paired(token) => token,
+        };
+        let paired = match token {
+            Some(token) => otto_rbac::AuthRepo::new(self.pool.clone())
+                .authenticate(&token)
+                .await
+                .is_ok_and(|auth| auth.device_id.is_some()),
+            None => false,
+        };
+        if paired {
+            Ok(())
+        } else {
+            Err((
+                StatusCode::UNAUTHORIZED,
+                axum::Json(otto_core::api::Problem {
+                    code: "paired_phones_only".into(),
+                    message: "Through this address only a paired phone can use Otto. Pair it \
+                              from Settings > Phone access on your Mac."
+                        .into(),
+                }),
+            )
+                .into_response())
         }
     }
 
@@ -211,6 +267,24 @@ impl HostGuardState {
     }
 }
 
+/// A request from the internet: open to anyone, or only with this phone token.
+enum Knock {
+    Open,
+    Paired(Option<String>),
+}
+
+/// A phone's token, from where a client puts it: the bearer header or the
+/// WebSocket subprotocol.
+fn device_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| t.trim().to_string())
+        .or_else(|| crate::ws_events::token_from_subprotocol(headers))
+        .filter(|t| otto_rbac::devices::is_device_token(t))
+}
+
 /// Production middleware: the static rules, plus the Public link domain host.
 ///
 /// It also stamps the request with the tunnel-aware
@@ -230,6 +304,19 @@ pub async fn host_guard_with_settings(
         Ok(v) => v.map(host_of),
         Err(()) => return misdirected(),
     };
+    if let Some(peer) = stamp_cloudflare(&mut req, host.as_deref(), st.door.host().as_deref()) {
+        let tunnel = peer.kind == otto_core::peer::PeerKind::Tunnel;
+        let knock = tunnel.then(|| st.knock(&req));
+        return otto_core::auth::with_request_peer(peer, async {
+            if let Some(knock) = knock {
+                if let Err(refused) = st.through_the_tunnel(knock).await {
+                    return refused;
+                }
+            }
+            next.run(req).await
+        })
+        .await;
+    }
     if let Some(ref name) = host {
         let statically_ok = host_allowed(name);
         let tunnel_candidate = !is_loopback_name(name) && !is_ip_literal(name);
@@ -253,6 +340,34 @@ pub async fn host_guard_with_settings(
         Some(peer) => otto_core::auth::with_request_peer(peer, next.run(req)).await,
         None => next.run(req).await,
     }
+}
+
+/// The peer of a request `cloudflared` handed over for the phones' tunnel, or
+/// under a loopback name (`otto_core::peer::through_cloudflare`): from the
+/// internet, never this Mac.
+fn stamp_cloudflare(
+    req: &mut Request,
+    host: Option<&str>,
+    tunnel_host: Option<&str>,
+) -> Option<otto_core::peer::RequestPeer> {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip())?;
+    let header = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok());
+    let classified = otto_core::peer::through_cloudflare(
+        peer,
+        host,
+        req.headers().contains_key("cf-ray"),
+        header("cf-connecting-ip"),
+        tunnel_host,
+    )?;
+    req.extensions_mut()
+        .insert(otto_sessions::share_throttle::ClientIp {
+            ip: classified.ip,
+            local: false,
+        });
+    Some(classified)
 }
 
 /// Insert the resolved [`otto_sessions::share_throttle::ClientIp`] and return

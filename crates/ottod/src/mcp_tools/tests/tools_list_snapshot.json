@@ -20,6 +20,7 @@
     "browser_marks",
     "browser_navigate",
     "browser_page",
+    "browser_publish_status_page",
     "browser_query",
     "browser_summarize",
     "canvas_create_scene",
@@ -178,6 +179,10 @@
     "otto_rebuild_production_scene",
     "otto_redraw_production_item",
     "otto_reject_improvement_edit",
+    "otto_remote_computers",
+    "otto_remote_run",
+    "otto_remote_run_cancel",
+    "otto_remote_run_output",
     "otto_remove_personal_agent_schedule",
     "otto_report_flow_finding",
     "otto_request_secret",
@@ -419,6 +424,7 @@
     "browser_marks",
     "browser_navigate",
     "browser_page",
+    "browser_publish_status_page",
     "browser_query",
     "browser_summarize",
     "canvas_create_scene",
@@ -577,6 +583,10 @@
     "otto_rebuild_production_scene",
     "otto_redraw_production_item",
     "otto_reject_improvement_edit",
+    "otto_remote_computers",
+    "otto_remote_run",
+    "otto_remote_run_cancel",
+    "otto_remote_run_output",
     "otto_remove_personal_agent_schedule",
     "otto_report_flow_finding",
     "otto_request_secret",
@@ -760,6 +770,10 @@
     "otto_rebuild_production_scene",
     "otto_redraw_production_item",
     "otto_reject_improvement_edit",
+    "otto_remote_computers",
+    "otto_remote_run",
+    "otto_remote_run_cancel",
+    "otto_remote_run_output",
     "otto_remove_personal_agent_schedule",
     "otto_report_flow_finding",
     "otto_request_secret",
@@ -1318,6 +1332,26 @@
       },
       "required": [
         "url"
+      ]
+    },
+    "browser_publish_status_page": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path of an .html file on this Mac."
+        },
+        "url": {
+          "type": "string",
+          "description": "Instead of path: an http(s) address."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short name shown on Home."
+        }
+      },
+      "required": [
+        "title"
       ]
     },
     "browser_query": {
@@ -6612,6 +6646,65 @@
         },
         "dry_run": {
           "type": "boolean"
+        }
+      }
+    },
+    "otto_remote_computers": {
+      "type": "object",
+      "properties": {}
+    },
+    "otto_remote_run": {
+      "type": "object",
+      "required": [
+        "folder",
+        "command"
+      ],
+      "properties": {
+        "folder": {
+          "type": "string",
+          "description": "Full path inside the repository; the command starts there"
+        },
+        "command": {
+          "type": "string"
+        },
+        "computer": {
+          "type": "string",
+          "description": "Name or id; omit = least busy"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "File names from the repository's top folder; * allowed"
+        }
+      }
+    },
+    "otto_remote_run_output": {
+      "type": "object",
+      "required": [
+        "run_id"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "wait": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_remote_run_cancel": {
+      "type": "object",
+      "required": [
+        "run_id"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
         }
       }
     },

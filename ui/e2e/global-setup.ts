@@ -143,6 +143,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
       // Phone access: never read or change the host's real tailnet (a path
       // that is not a file reads as "Tailscale not installed").
       OTTO_TAILSCALE_CLI: join(dataDir, 'no-tailscale'),
+      OTTO_CLOUDFLARED_CLI: join(dataDir, 'no-cloudflared'),
       // Route agent turns (Discovery Chat, Canvas assist) through the orchestrator's
       // deterministic offline E2E stub instead of spawning a real `claude` PTY, so
       // those feature flows are reproducible + network-free. The stub branches on an

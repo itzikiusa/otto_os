@@ -43,12 +43,13 @@ pub async fn restart_impact(
     // Session titles, phones and rooms of every user: root's own person only.
     crate::auth::require_root(&auth.effective_user)?;
     crate::auth::require_human(&auth)?;
-    let (mut items, rt_items, ctr_items, room_items, phone_items) = tokio::join!(
+    let (mut items, rt_items, ctr_items, room_items, phone_items, remote_items) = tokio::join!(
         ctx.manager.restart_impact(),
         ctx.agent_runtime.restart_impact(),
         ctx.containers.restart_impact(),
         ctx.rooms.restart_impact(),
         otto_phone::restart_impact(&ctx.pool),
+        otto_remote_work::restart_impact(&ctx.remote_work),
     );
     items.extend(rt_items);
     items.extend(ctx.ide.restart_impact());
@@ -62,6 +63,7 @@ pub async fn restart_impact(
             .unwrap_or_default(),
     );
     items.extend(phone_items);
+    items.extend(remote_items);
     items.extend(ctx.db_explorer.restart_impact());
     let docs = ctx.vault_docs_runs.lock().map_or(0, |r| {
         r.values().filter(|e| e.run.finished_at.is_none()).count()

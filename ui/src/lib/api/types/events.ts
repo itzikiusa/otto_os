@@ -766,6 +766,7 @@ export const LIVE_RESOURCE_KINDS = [
   'share_link',
   'email_sender',
   'phone',
+  'remote_work',
   'storage',
   'database_storage',
   'telemetry_config',
@@ -782,6 +783,8 @@ export const LIVE_RESOURCE_KINDS = [
   'browser_tab',
   'browser_annotation',
   'browser_credential',
+  'signin',
+  'status_page',
   'browser_settings',
 ] as const;
 export type LiveResourceKind = (typeof LIVE_RESOURCE_KINDS)[number];

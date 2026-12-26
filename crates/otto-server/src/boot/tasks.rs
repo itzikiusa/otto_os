@@ -95,6 +95,8 @@ pub async fn spawn_background(
     bg.keep(AbortOnDrop(spawn_orphan_session_files_sweep(ctx)));
     bg.keep(AbortOnDrop(spawn_idle_session_suspender(ctx)));
     bg.keep(AbortOnDrop(spawn_nested_agent_capture(ctx)));
+    // Sign-ins a connection uses are renewed before they end, silently.
+    bg.keep(AbortOnDrop(ctx.signins.spawn_renewals()));
     bg.keep(AbortOnDrop(spawn_stale_session_archiver(ctx)));
     // Embedded threads (PR / connection pages) close after their idle hours.
     ctx.agent_runtime
@@ -188,6 +190,11 @@ pub async fn spawn_background(
     )));
     bg.keep(AbortOnDrop(spawn_mcp_health_sweep(ctx)));
     bg.keep(AbortOnDrop(spawn_idle_cache_janitor(ctx)));
+    // What other Macs run here and what runs on them goes on from where it was.
+    bg.keep(AbortOnDrop(supervise::spawn_boxed(
+        Arc::clone(&ctx.remote_work).run(),
+    )));
+    start_phone_tunnel(ctx, Arc::clone(&listen_ready));
     bg.keep(IdeShutdownOnDrop(Arc::clone(&ctx.ide)));
     bg
 }
@@ -758,6 +765,19 @@ fn start_notices(ctx: &ServerCtx, listen_ready: Arc<tokio::sync::Notify>) {
     spawn_session_event_listener(ctx.clone());
     crate::ui_bridge::spawn_session_watch(ctx.clone());
     tracing::info!("credential monitor + session-event notices started");
+}
+
+/// Phones without Tailscale come in through the person's own Cloudflare tunnel,
+/// when they turned it on.
+fn start_phone_tunnel(ctx: &ServerCtx, listen_ready: Arc<tokio::sync::Notify>) {
+    let tunnel = Arc::clone(&ctx.phone_tunnel);
+    spawn_after_listen(listen_ready, 1, move || {
+        supervise::spawn_boxed(async move {
+            if let Err(e) = tunnel.apply().await {
+                tracing::error!(error = %e, "phone tunnel: could not start");
+            }
+        });
+    });
 }
 
 fn start_conversation_view(ctx: &ServerCtx) -> impl Send + 'static {

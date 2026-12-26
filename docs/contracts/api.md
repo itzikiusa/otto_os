@@ -543,7 +543,8 @@ therefore also reads a **credential class** for each `(method, route)`
   `/auth/shares/revoke-all` and `/skill-reviews/{id}/apply` (S8-304).
 - **`Secret`** — plaintext credentials or credential minting (any method):
   `/browser/credentials/{id}/reveal`, `/containers/{id}/secrets/reveal`,
-  `/state/connections/export`, `/state/archive`, `/admin/secrets/*`; writes to
+  `/state/connections/export`, `/state/archive`, `/admin/secrets/*`,
+  `/signins*`; writes to
   `/auth/tokens`, `/mcp/tokens*`, `/sessions/{id}/share`.
 - **`Outward`** — tag only, **not enforced** (pending a product decision; the
   `otto-pr` skill drives PRs with its session token): PR create / merge /
@@ -785,15 +786,19 @@ code in `crates/otto-phone` (routes, tailscale, policy) and
 loopback name — the desktop app), `Tailnet` (a direct `100.64.0.0/10` /
 `fd7a:115c:a1e0::/48` peer, or a loopback peer whose `Host` is `*.ts.net`, with
 no `Tailscale-Funnel-Request` header and whose LAST `X-Forwarded-For` entry is a
-tailnet address — how `tailscale serve` forwards), else `Other`.
+tailnet address — how `tailscale serve` forwards), `Tunnel` (a loopback peer
+whose `Host` is the hostname of Otto's own Cloudflare tunnel while that is on;
+`ip` = `CF-Connecting-IP`), else `Other`.
 
 **Device tokens.** A paired phone signs in with a device token (64 hex, only
 its SHA-256 stored, never cached). It authenticates as its owner with
-`AuthContext.device_id` set, is refused (401) from an `Other` peer whenever the
+`AuthContext.device_id` set, is refused (401) from an `Other` peer (not from a
+`Tunnel` one) whenever the
 peer is known, slides a 30-day idle expiry (capped by a 180-day absolute one)
 and records `last_seen_at` / `last_ip`. The feature guard narrows it
 (`otto_phone::policy::device_gate`): no `/auth/tokens*`, `/mcp/tokens*`,
-`/auth/shares*` (not even GET), no `Secret`-class route, no `Admin`-class route
+`/auth/shares*` (not even GET), no `Secret`-class route except the person's own sign-ins
+(`GET /signins`, `GET /signins/{id}`, `POST …/start|cancel|code`), no `Admin`-class route
 except human approval gates (`/runtime-sessions/{id}/requests/{request_id}`,
 `/mcp/approvals/{id}/decide`, `/workflow-runs/{id}/approve`,
 `/database-changes/{id}/approve`, `…/approve|reject|decide`), and no `/phone/*`
@@ -807,11 +812,25 @@ session / MCP / share token (403), not a device token (403), not an
 impersonation overlay (403). Routes marked *on the Mac* additionally refuse a
 known non-`Local` peer (a password login from the phone cannot pair phones).
 
+**The Cloudflare tunnel** (off by default; migration `0332`, table
+`phone_tunnel`; code `crates/otto-phone/src/tunnel.rs`). Otto runs the installed
+`cloudflared` with the person's own tunnel token, kept in the Keychain. Through
+the tunnel's hostname the host guard lets in without a paired phone only: the
+app's own files (GET), `GET /health`, `GET /meta` and `POST
+/phone/pair/claim|poll`. Every other request there needs a paired phone's device
+token, else 401 with code `paired_phones_only`: no password sign-in, API token,
+MCP token, share link, plugin page or `/browser/*` ticket page.
+
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| GET /api/v1/phone/status | owner | — | `PhoneAccessStatus {installed, cli_path, backend_state, logged_in, tailnet, magic_dns, self_name, self_ips[], devices: TailnetDevice[] {name, dns_name, os, online, ips[]}, serving: {url, https, port} \| null, other_serves, note, error, can_manage}` — `can_manage` = root on the Mac |
+| GET /api/v1/phone/status | owner | — | `PhoneAccessStatus {installed, cli_path, backend_state, logged_in, tailnet, magic_dns, self_name, self_ips[], devices: TailnetDevice[] {name, dns_name, os, online, ips[]}, serving: {url, https, port} \| null, other_serves, note, error, can_manage, tunnel_url}` — `can_manage` = root on the Mac; `tunnel_url` = the tunnel's address while it is connected, else null |
 | POST /api/v1/phone/serve | owner, root, on the Mac | `{enabled: bool}` | `PhoneAccessStatus`. On: `tailscale serve --bg --yes --https=443 http://127.0.0.1:<port>`, verified with an HTTPS GET of `/api/v1/health` through the Mac's own tailnet address; on failure that entry is removed and `--http=80` is used (`note` says why). Off: `serve --yes --https=<p>\|--http=<p> off` for Otto's own mounts only. A port another config uses is never touched (502 when both are taken). Never Funnel. 502 on CLI failure. Audited `phone.serve.on/off` |
-| POST /api/v1/phone/pairings | owner, on the Mac | `{next?: string}` | `PairingCreated {id, code, url, expires_at}` — `url` = `<serving url>/#/pair/<code>[/<next>]`; the code (32 random bytes, hex) is single-use, hashed at rest, expires in 2 min; creating one expires the user's previous outstanding pairing. `next` must pass `otto_core::phone::validate_next_route` (`''`, `home`, `agents`, `threads`, `agents/<id>`, `threads/<id>`; id `[A-Za-z0-9_-]{1,64}`) → else 400. 409 when Phone access is off. Audited `phone.pair.create` |
+| GET /api/v1/phone/tunnel | owner | — | `PhoneTunnel {installed, cli_path, hostname, has_token, enabled, state: off\|connecting\|connected\|failed, detail, reachable, reach_detail, service, can_manage}` — never the token. `service` = what the hostname must point to in Cloudflare; `reachable` = null until checked |
+| PUT /api/v1/phone/tunnel | owner, root, on the Mac | `{hostname, token?}` | `PhoneTunnel`. Saves it and turns nothing on; without `token` the saved one is kept. 400 for `trycloudflare.com`, `*.ts.net`, a local name or an IP address; 409 for the address of the share links. Audited `phone.tunnel.setup` |
+| DELETE /api/v1/phone/tunnel | owner, root, on the Mac | — | 204 — off, and hostname and token are deleted. Audited `phone.tunnel.remove` |
+| POST /api/v1/phone/tunnel/enable | owner, root, on the Mac | `{enabled}` | `PhoneTunnel`. 409 without hostname, token or `cloudflared`. A token Cloudflare refuses ends in `failed` and is not tried again; a lost connection is. Audited `phone.tunnel.on/off` |
+| POST /api/v1/phone/tunnel/check | owner, root, on the Mac | — | `PhoneTunnel` with `reachable` and `reach_detail`: Otto asks its own health page at the public address and looks whether the request came in here. 409 while off |
+| POST /api/v1/phone/pairings | owner, on the Mac | `{next?: string, via?: tailscale\|tunnel}` | `PairingCreated {id, code, url, expires_at}` — `url` = `<serving url>/#/pair/<code>[/<next>]`, over Tailscale when it serves Otto, else the tunnel, or as `via` says; the code (32 random bytes, hex) is single-use, hashed at rest, expires in 2 min; creating one expires the user's previous outstanding pairing. `next` must pass `otto_core::phone::validate_next_route` (`''`, `home`, `agents`, `threads`, `agents/<id>`, `threads/<id>`; id `[A-Za-z0-9_-]{1,64}`) → else 400. 409 when Phone access is off. Audited `phone.pair.create` |
 | GET /api/v1/phone/pairings/{id} | owner, on the Mac | — | `PairingView {id, status: waiting\|claimed\|approved\|denied\|consumed\|expired, expires_at, device_label, peer_ip, confirm_code}` (`confirm_code` once claimed). 404 for another user's pairing |
 | POST /api/v1/phone/pairings/{id}/approve | owner, on the Mac | — | `PairingView`; only a `claimed`, unexpired pairing moves (else 409). Audited `phone.pair.approve` |
 | POST /api/v1/phone/pairings/{id}/deny | owner, on the Mac | — | `PairingView` (same rules). Audited `phone.pair.deny` |
@@ -821,8 +840,8 @@ known non-`Local` peer (a password login from the phone cannot pair phones).
 | POST /api/v1/phone/devices/revoke-all | owner | — | `{revoked: n}` (also expires outstanding pairings). Audited `phone.device.revoke_all` |
 | GET /api/v1/phone/device/me | any credential | — | `{device: PhoneDevice \| null}` — non-null (with `current: true`) iff the caller is a device token |
 | DELETE /api/v1/phone/device/me | device token | — | 204 — the phone unpairs itself (400 for any other credential). Audited `phone.device.unpair` |
-| POST /api/v1/phone/pair/claim | **public**, tailnet peer only (403 otherwise) | `{code, claim_nonce?}` | `PairClaimResult {pairing_id, poll_secret, confirm_code, expires_at}` — atomic `waiting → claimed`; the device label comes from `User-Agent`; the approval window is 2 min. A bad / used / expired code → 404 (one answer for all), counted per peer; 5 bad codes or 300 requests per 10 min → 429 `rate_limited`. Audited `phone.pair.claim` / `phone.pair.refused` (never the code). A 16–128 byte ASCII nonce lets the same tailnet peer retry for 2 minutes and receive the same pairing and poll credentials. Claim retries leave approval available to poll. |
-| POST /api/v1/phone/pair/poll | **public**, tailnet peer only | `{pairing_id, poll_secret}` | `PairPollResult {status: pending\|approved\|denied\|expired, token?, next?, device?}`. Approval consumes the pairing and creates one device token in the same transaction. Retrying with the same poll secret can recover the same token for 30 seconds, until the device first authenticates or is revoked. After that a replay returns `expired`. A wrong secret returns 404. Audited `phone.device.paired`. |
+| POST /api/v1/phone/pair/claim | **public**, tailnet or tunnel peer only (403 otherwise) | `{code, claim_nonce?}` | `PairClaimResult {pairing_id, poll_secret, confirm_code, expires_at}` — atomic `waiting → claimed`; the device label comes from `User-Agent`; the approval window is 2 min. A bad / used / expired code → 404 (one answer for all), counted per peer; 5 bad codes or 300 requests per 10 min → 429 `rate_limited`. Audited `phone.pair.claim` / `phone.pair.refused` (never the code). A 16–128 byte ASCII nonce lets the same tailnet peer retry for 2 minutes and receive the same pairing and poll credentials. Claim retries leave approval available to poll. |
+| POST /api/v1/phone/pair/poll | **public**, tailnet or tunnel peer only | `{pairing_id, poll_secret}` | `PairPollResult {status: pending\|approved\|denied\|expired, token?, next?, device?}`. Approval consumes the pairing and creates one device token in the same transaction. Retrying with the same poll secret can recover the same token for 30 seconds, until the device first authenticates or is revoked. After that a replay returns `expired`. A wrong secret returns 404. Audited `phone.device.paired`. |
 
 ---
 
@@ -4191,7 +4210,7 @@ Workspace-independent: one Mac, one daemon. `busy` / `busy_reason` = the machine
 |---|---|---|---|
 | GET /system/restart-impact | root, a person's own credential (policy `Settings:Admin` + handler `require_root` / `require_human`: an agent, MCP or share credential is refused) | — | RestartImpact `{keeps: RestartImpactItem[], ends: RestartImpactItem[]}`; `RestartImpactItem` = `{kind, label, count, detail?: string[]}` |
 
-Asked by the update dialog before "Restart to update" (and usable by any restart prompt), so it tells the truth about what ends. Each crate counts the work it owns, the way the daemon's shutdown treats it: PTY sessions in a holder (setting `session_persistence`, default on) and structured threads in a runtime-holder are `keeps` (`kind` `sessions` / `background_agents`); every other live session ends — `connection_terminals`, `background_agents` (`meta.source` in `BACKGROUND_SESSION_SOURCES`, or a `meta.work.origin` other than `manual`), unheld `sessions`. Also ending: running IDE runs and dev servers (`ide_runs`), live debug sessions (`debug_sessions`), Otto's own container runtime when it started it (`container_runtime`; an external Docker keeps running), Kafka tunnels (`broker_tunnels`), live Database Explorer SSH tunnels (`db_tunnels`), Database Explorer queries running with a query id (`db_queries`) and running multi-runs (`db_multi_runs`), the daemon's own in-memory jobs (`daemon_jobs`: Blender renders and Vault docs runs; `detail` = e.g. `"docs run × 2"`), every session room (`session_rooms`, in memory), live browser sessions (`live_browser`), and phones used in the last 10 minutes (`phones`; a phone's last use is recorded at most every 5 minutes, so this is "recently", not "connected now"). `label` already agrees with `count`; `detail` holds up to 5 titles; kinds with a zero count are omitted. Types: `crates/otto-core/src/restart.rs`, mirrored in `ui/src/lib/api/types/machine.ts`.
+Asked by the update dialog before "Restart to update" (and usable by any restart prompt), so it tells the truth about what ends. Each crate counts the work it owns, the way the daemon's shutdown treats it: PTY sessions in a holder (setting `session_persistence`, default on) and structured threads in a runtime-holder are `keeps` (`kind` `sessions` / `background_agents`); every other live session ends — `connection_terminals`, `background_agents` (`meta.source` in `BACKGROUND_SESSION_SOURCES`, or a `meta.work.origin` other than `manual`), unheld `sessions`. Also ending: running IDE runs and dev servers (`ide_runs`), live debug sessions (`debug_sessions`), Otto's own container runtime when it started it (`container_runtime`; an external Docker keeps running), Kafka tunnels (`broker_tunnels`), live Database Explorer SSH tunnels (`db_tunnels`), Database Explorer queries running with a query id (`db_queries`) and running multi-runs (`db_multi_runs`), the daemon's own in-memory jobs (`daemon_jobs`: Blender renders and Vault docs runs; `detail` = e.g. `"docs run × 2"`), every session room (`session_rooms`, in memory), live browser sessions (`live_browser`), phones used in the last 10 minutes (`phones`; a phone's last use is recorded at most every 5 minutes, so this is "recently", not "connected now"). Commands other Macs run here (`remote_jobs`) and runs on other Macs (`remote_runs`) are `keeps`: they go on and are found again. `label` already agrees with `count`; `detail` holds up to 5 titles; kinds with a zero count are omitted. Types: `crates/otto-core/src/restart.rs`, mirrored in `ui/src/lib/api/types/machine.ts`.
 
 ## Database maintenance
 
@@ -4438,7 +4457,7 @@ Filesystem paths are on the **daemon host**, including when the caller uses a re
 
 ## Root-level routers (NOT under /api/v1; self-authenticating)
 
-These self-authenticate (WS: the `otto-bearer` subprotocol; `/browser/proxy`: a single-use `?ticket=`) and are merged at the server root
+These self-authenticate (WS: the `otto-bearer` subprotocol; `/browser/proxy`: a single-use `?ticket=`; `/browser/file`: the ticket in its path) and are merged at the server root
 (not under the `/api/v1` nest). The two terminal/event WebSockets are specified in detail in
 `ws.md`.
 
@@ -4448,6 +4467,7 @@ These self-authenticate (WS: the `otto-bearer` subprotocol; `/browser/proxy`: a 
 | GET /ws/events | `Sec-WebSocket-Protocol: otto-bearer, <token>` only — keeps the token out of the URL (`?token=` → 401); member | daemon event stream (see ws.md) |
 | GET /ws/lsp?lang=&root=&connection_id=&file= | `otto-bearer` subprotocol only (echoed; `?token=` → 401); local: root account (else `403` `lsp_requires_root`); remote (`?connection_id=`): authorized SSH connection (`discover` + `shell`); `lang=zig` additionally requires explicit project-execution trust (`OTTO_IDE_TRUST_ZIG_BUILD=1` or `OTTO_IDE_TRUST_PROJECT_EXECUTION=1`, else `403` `zig_lsp_requires_trust`); `lang=kotlin` additionally requires explicit project-execution trust (`OTTO_IDE_TRUST_KOTLIN_LSP=1` or `OTTO_IDE_TRUST_PROJECT_EXECUTION=1`, else `403` `kotlin_lsp_requires_trust`); `lang=vue` additionally requires explicit project-execution trust (`OTTO_IDE_TRUST_VUE_LSP=1` or `OTTO_IDE_TRUST_PROJECT_EXECUTION=1`, else `403` `vue_lsp_requires_trust`) because the standalone server loads Vue language plugins named by the project's `tsconfig.json`, and `503` when no managed or globally installed TypeScript (`typescript/lib`) exists on the server's host; `lang=csharp` / `lang=fsharp` additionally require explicit project-execution trust (`OTTO_IDE_TRUST_DOTNET_LSP=1` or `OTTO_IDE_TRUST_PROJECT_EXECUTION=1`, else `403` `dotnet_lsp_requires_trust`) because the server loads the MSBuild project, whose design-time build runs the project's targets; `lang=eslint` (`vscode-eslint-language-server`, local only: `400` with `connection_id`) needs `file` and serves the nearest `package.json` at or above it (never above `root`) that lists `eslint` (`404` `eslint_not_configured`; `404` `eslint_not_installed` when no `node_modules/eslint` is installed inside the project — Otto never fetches one) and requires project-execution trust (`OTTO_IDE_TRUST_PROJECT_EXECUTION=1`, else `403` `eslint_requires_trust`) because an ESLint config is JavaScript; ESLint servers count against their own `MAX_ESLINT_SERVERS = 2` and never evict another language's server; share / MCP-only / agent-session tokens → 403 | LSP WebSocket bridge (`ws.md` §1c). Discovers binaries in `<data_dir>/toolchains/**/bin`, developer PATH dirs, and enabled runtime IDE plugin LSP servers (`IdePluginRegistry`), inheriting the cached login-shell + project SDK environment on local targets and applying crash-safe per-language heap tuning (`gopls` `GOMEMLIMIT=512MiB`/`GOGC=75` + `-mod=mod`, `jdtls` `-Xms128m -Xmx768m` + G1 periodic heap return + persistent `-data` cache, `rust-analyzer` `RA_LRU_CAP=128`, Node LSPs `--max-old-space-size=384`) scoped to the active file's module root (when optional `file` is supplied inside `root` or an authorized sibling repo, walks up from `file` to its nearest manifest such as `go.mod`/`Cargo.toml`/`pom.xml`/`package.json`; lightweight formats `markdown`/`csv`/`sql`/`json`/`yaml` rejected without spawning). When `connection_id` is omitted, the caller must hold human `root_authority` and canonical `root` must be inside an existing non-secret directory (never inside Otto's data dir or `~/.ssh`/key files); `400` for missing/unknown `lang` or missing/non-directory `root`, `503` `server_unavailable` when no local binary is found. When `connection_id` names an authorized SSH connection, `root` must be a non-empty absolute remote path (`400` otherwise) and the server spawns over `ssh -T` in `root`. Sockets share ONE server process per `(user, lang, root, ssh_target)` — never across users (capped at `MAX_SERVERS_PER_OWNER = 3`, `MAX_GLOBAL_SERVERS = 3`, and `1.2 GiB` combined child RSS budget, evicting `active_clients == 0` servers first and reaping after `450ms` when detached with 0 open docs or `45s` idle): request ids are rewritten per socket, `initialize` injects multi-root `workspaceFolders` (`additional_roots`) and is answered from the first result, `didOpen`/`didClose` are ref-counted per URI, `publishDiagnostics` goes to sockets holding the URI, and build-manifest writes emit `workspace/didChangeWatchedFiles`; stdout frames are capped at 8 KiB headers / 16 MiB body and stdin backlog at 8 MiB. |
 | GET /ws/api-client/stream?workspace_id= | `otto-bearer` subprotocol only (echoed; `?token=` → 401); ws editor + API Client Edit (else 403 "API Client edit access is required in this workspace") | API-client streaming-response bridge; `?workspace_id=` is required (400 without). Same route as the API-client row above |
+| GET /browser/file/{ticket}/{path} | the ticket in the path (from `POST /api/v1/browser/file-ticket` or `…/status-pages/{id}/view`); 401 when unknown, ended, or the login behind it or its access did. Through the phones' Cloudflare tunnel only a ticket given to a paired phone opens | a local page and the files beside it; `206` for one `Range`, `304` for a known `ETag`, `416`; always, refusals included, `Content-Security-Policy: sandbox allow-scripts` and `Referrer-Policy: no-referrer` |
 | GET /browser/proxy?url=&ticket= | single-use `?ticket=` (from `POST /api/v1/browser/proxy-ticket`, bound to `url`, 60 s TTL; `?token=` is NOT accepted) | in-app browser "Take over" HTTP proxy. Every response (HTML, pass-through bytes, errors) carries `Content-Security-Policy: sandbox allow-scripts` (opaque origin — never same-origin with the daemon), `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`. HTML gets an HTML-escaped `<base href>` + the element-picker script (posts `otto-element` to `parent`) |
 
 ## Ingest (per-session token, unauthenticated by bearer)
@@ -6409,9 +6429,61 @@ budget is wall-clock for the whole fetch (head + body). Broadcasts `browser_tab_
 | PATCH /api/v1/browser/credentials/{id} | ws editor · Browser Edit | `{username?, allow_agent_use?, notes?, password?}` | `BrowserCredential` — an included `password` stages a new secret and commits its reference with the row patch |
 | DELETE /api/v1/browser/credentials/{id} | ws editor · Browser Edit | — | 204 — also deletes the Keychain entry |
 | POST /api/v1/browser/credentials/{id}/reveal | ws editor · Browser Edit | `{confirm: true}` (else 400) | `{password}` — the ONLY route that returns the plaintext password; audit-logs the credential id only (`tracing::info!`, never the domain/username/password) |
+| GET /api/v1/workspaces/{wid}/browser/history?q=&limit=&offset= | ws viewer · Browser View; a person only | — | `BrowserHistoryEntry[]` — the caller's own addresses in this workspace, newest first; with `q` those whose address or title holds every word, most visited first. `limit` 1–200 (default 50) |
+| POST /api/v1/workspaces/{wid}/browser/history | ws viewer · Browser Edit; a person only | `{url, title?, retitle?}` (`retitle: true` adds the title of a visit already recorded) | 204 — also when the address is not one that is kept |
+| DELETE /api/v1/workspaces/{wid}/browser/history?since= | ws viewer · Browser Edit; a person only | `since` (RFC 3339; absent: everything) | 204 |
+| DELETE /api/v1/browser/history/{id} | the row's owner · Browser Edit; a person only | — | 204 (404 for anyone else's row) |
+| GET /api/v1/workspaces/{wid}/browser/status-pages | ws viewer · Browser View | — | `StatusPageItem[]`, oldest first |
+| POST /api/v1/workspaces/{wid}/browser/status-pages | ws editor · Browser Edit (a `path` also needs Agents Edit) | `{path \| url, title?}` | `StatusPageItem` — pins an HTML file (absolute or `~/`) or an `http(s)` address; the same target again updates its one page. 415 not an HTML file, 403 a key file, Otto's own state or a protected folder, 409 over 40 pages, or when an agent session gives a target that a person or another session pinned (it may take over the page of an ended session of the same person) |
+| DELETE /api/v1/browser/status-pages/{id} | ws editor · Browser Edit; an agent session only for a page it published | — | 204 — the file stays |
+| POST /api/v1/browser/status-pages/{id}/view | ws viewer · Browser View; a person only | — | `{url, version, embed, alone, modules}` — what Home's frame loads: a ticketed `/browser/file/…` path for a file, the address itself otherwise. `embed`: `allowed`, `refused` (the site's `X-Frame-Options` / `frame-ancestors`) or `unknown`; `alone` and `modules` as in `file-ticket` |
+| POST /api/v1/browser/file-ticket | Agents Edit (as `/fs/read`); a person only | `{path, neighbours?}` | `{url, path, size, version, neighbours, alone, modules}` — `url` is `/browser/file/{ticket}/<name>` below the daemon's address; see below |
 | POST /api/v1/workspaces/{wid}/browser/login | ws editor · Browser Edit | `{domain}` | `{logged_in, engine}` — governed agent sign-in; see below |
 
 `BrowserTab {id, workspace_id, url, title, mode, created_at}`.
+`BrowserHistoryEntry {id, workspace_id, url, title, visits, last_visited_at}`.
+`StatusPageItem {id, workspace_id, title, kind: "file"|"url", target, session_id,
+publisher: "agent"|"person", publisher_name, created_by, created_at, updated_at,
+state: "ready"|"missing"|"refused", version}` — `version` changes when the file
+does (`null` for an address); `publisher_name` is the agent session's title or
+the person's name, taken from the credential, never from the request.
+
+**History** stores no sign-in material: `http(s)` only, without
+`user:password@`, without a query that names a code, token, key or signature,
+and without a fragment unless it is a page's own route (`#/…`). It is capped at
+5 000 addresses per person and workspace and 180 days, is left out of state
+exports, and private tabs and local files are never sent. An agent session's
+credential is refused on every history route.
+
+**Local pages.** `GET /browser/file/{ticket}/{path}` (root-level, below) streams
+the page from disk at any size, with single byte ranges, an `ETag` and
+`If-Range`. The ticket is 256 random bits, lives in daemon memory, ends after 30
+minutes unused or 12 hours, and stands for the login that asked: every request
+checks again that this login is good (signing out, an expired session and
+removing the phone end it), that the person is enabled, still holds the feature
+and may read the file (the non-root rules of `/fs/read`; key files and Otto's
+own state are refused to everyone). The ticket of a status page is also bound to
+that page and its workspace: it ends when the page is unpinned or the person
+leaves the workspace. The ticket is a bearer key: a request is not asked who
+sends it, so whoever holds the address can open that page, and with
+`neighbours` the files beside it, until the ticket ends. A page's own scripts can
+read its address. A client must not show, copy, store or log it. Beside the page itself only files below its folder with a
+web type (HTML, CSS, JS, JSON, text, images, fonts, audio, video, PDF, WASM) are
+served: no hidden name, no `..`, no link that leads out; every refusal is the
+same 404. On a status page someone without Agents Edit gets only what a page is
+drawn with: CSS, JS, images, fonts, audio, video, captions and WASM. Request
+logs show the path as `/browser/file/…`, without the ticket.
+
+`neighbours: false` means the page is served without the files beside it, and
+`alone` says why, by the desktop app's own rule: `wide` (the home folder or
+above it, a disk, or Otto's own data), `downloaded` (it came from the internet)
+or `shared` (directly in Desktop, Documents or Downloads). For the last two
+`neighbours: true`, after the person agrees, serves them; a status page never
+gets them. `modules: true` means the page loads scripts with
+`type="module"` from beside it, as a default Vite build does. They do not run
+in a page without an origin, so it may stay blank. All answers carry `sandbox allow-scripts`
+(an opaque origin), `nosniff`, `no-referrer` and no CORS grant, so a page cannot
+read other files with `fetch`, call Otto as the person, or leave its frame.
 `BrowserAnnotation {id, workspace_id, tab_id, url, selector, excerpt, text,
 comment, color, created_at}`.
 `BrowserCredential {id, workspace_id, domain, username, keychain_ref,
@@ -6696,6 +6768,113 @@ chooser is intercepted and refused). Page-initiated popups are closed and
 reported as a `popup` frame instead of opening. Only main-frame *document*
 POST/PUT/PATCH/DELETE requests are held for approval while an agent drives —
 XHR/fetch posts are not.
+
+## Sign-ins (`/signins*`)
+
+Otto signs in to a service behind Cloudflare Access and Entra ID by itself and
+keeps the session, for Jenkins, Argo CD, Kubernetes and the API client
+(docs/features/sign-ins.md). Code: `crates/otto-signin` (routes, engine, page
+recognition), `crates/otto-core/src/signin.rs` (what a consumer sees); tables
+`signins` + `signin_bindings` + `signin_password_marks` (migration
+`0330_signins`), left out of state exports. The session cookies are in the Keychain only.
+
+**Who.** A sign-in belongs to one person. Every route, reads included, is class
+`Secret`: an agent session, an MCP or share credential and an impersonating
+administrator get `403`; another person, root included, gets `404`. A paired
+phone may only read, start, cancel and send a code.
+
+**What Otto never does.** The password is typed only in a top-level https page
+whose host is exactly one of `hosts`, once per run. Before typing it, Otto notes
+the credential and the version of its password; the note goes when the page moves
+on to something only an accepted password leads to. While it stands, no sign-in
+that uses the credential types that password again by itself (`password_refused`),
+whatever became of the run: refused, cancelled, or cut off. A second factor is
+never answered: `two_factor` says what the person has to do, and only a top-level
+https page whose host is one of `hosts` can ask for it (`at_host`, also named in
+the notification). The same request from another host is `needs_you`. A bot check, a consent
+page or a page Otto does not know ends in `needs_you` with the page kept open
+(`page_id`). No response, event, log line or audit entry holds a password, a code
+or a cookie.
+
+| Method & path | Auth | Request | Response |
+|---|---|---|---|
+| GET /api/v1/signins | a person · Browser View | — | `Signin[]` — the caller's own |
+| POST /api/v1/signins | a person · Browser Edit | `{name, url, credential_id, hosts, provider?}` | `Signin` — `url` https; `credential_id` a Site Credential the caller may use; `hosts` 1–8 exact host names, as the person confirmed them (no wildcard, port or address, and never Cloudflare Access's own host: 400) |
+| GET /api/v1/signins/{id} | its owner · Browser View | — | `Signin` |
+| PATCH /api/v1/signins/{id} | its owner · Browser Edit | any field of the create body (`provider: ""` clears it) | `Signin` — another `url` or `credential_id` signs out, as `sign-out` does |
+| DELETE /api/v1/signins/{id} | its owner · Browser Edit | — | 204 — with its cookies and bindings; closes open cluster connections as `sign-out` does |
+| POST /api/v1/signins/{id}/start | its owner · Browser Edit | `{retry_refused_password?}` | `Signin`, at once in `signing_in`; a run under way is joined, a renewal under way ends first. 409 `password_refused` when Otto typed the stored password before, nothing showed that it was accepted, and the flag is absent (one attempt, so that the account is never locked). 409 `conflict` while another sign-in runs with the same credential |
+| POST /api/v1/signins/{id}/cancel | its owner · Browser Edit | — | `Signin` — closes the page, also one that is still opening |
+| POST /api/v1/signins/{id}/code | its owner · Browser Edit | `{code}` (4–12 letters or digits) | `Signin` — typed once in the page that waits for it; 409 when none does |
+| POST /api/v1/signins/{id}/sign-out | its owner · Browser Edit | — | `Signin` — deletes the cookies here and closes what they still hold open in a cluster (TCP tunnel, exec, port-forward, followed log). Finished also when the caller disconnects. The service's own session may go on |
+| GET /api/v1/signins/bindings/{kind}/{consumer_id} | a person who may see the connection | — | `SigninBinding`, or `null` when it uses none |
+| PUT /api/v1/signins/bindings/{kind}/{consumer_id} | the sign-in's owner, who may also edit the connection | `{signin_id, options?: {tcp?: bool}}` | `SigninBinding` — 400 when a Jenkins or Argo CD address is not the sign-in's own https origin |
+| DELETE /api/v1/signins/bindings/{kind}/{consumer_id} | a person who may edit the connection | — | 204 |
+
+`Signin {id, name, url, credential: {id, workspace_id, domain, username} | null,
+hosts: string[], provider, state, two_factor, reason, message, at_host,
+error_code, options: string[], page_id, renewing, last_success_at, expires_at,
+used_by: {kind, id, name}[], created_at, updated_at}`.
+
+- `state`: `signed_out` · `signing_in` · `waiting_2fa` · `needs_you` ·
+  `signed_in` · `failed`.
+- `two_factor {kind: "push" | "number" | "code", number?, refused}` while
+  `waiting_2fa`. `number` is the one to enter on the phone; `refused`: the last
+  code was not accepted. `at_host` is then the host that asks.
+- `reason` is the stable code and `message` its sentence. `needs_you`:
+  `bot_check`, `consent`, `more_info`, `choose_method`, `passkey`, `new_password`,
+  `choose_provider` (`options` has the names for `provider`), `host_not_allowed`
+  (`at_host`), `unsafe_form`, `unknown_page`, `stuck`. `failed`: `wrong_password`,
+  `account_locked`, `password_asked_again`, `username_refused`, `twofa_denied`,
+  `twofa_expired`, `no_access`, `blocked`, `timed_out`, `page_closed`,
+  `browser_unavailable`, `unreachable`, `credential_missing`. `signed_out`:
+  `expired`, `renewal_needs_you`, `signed_out_by_you`, `changed`,
+  `credential_missing` (the credential is gone, or its owner may no longer use it).
+- `page_id`: the open page for the live view (as the `{id}` of
+  `POST /browser/tabs/{id}/live`), for the owner only; it is in no tab list. From the
+  moment the person opens it Otto only watches.
+- `SigninBinding {kind, consumer_id, signin_id, signin_name, state, yours,
+  options: {tcp}}`. `kind`: `jenkins` | `argocd` | `k8s` | `api_env`. `tcp`
+  (Kubernetes): the API server is published as TCP.
+
+**Changes** arrive as `resource_changed` kind `signin` for the owner (ws.md). A run
+that waits for the person also raises a notification with
+`open_route: settings/sign-ins`; those left from before a restart are cleared when
+the daemon starts.
+
+**Consumers.** The cookies (`CF_Authorization`, and `CF_Binding` when the gate sets
+it) go to the sign-in's exact https host only, never with a redirect to another
+one. Each time, Otto first checks that the owner may still use the credential; if
+not, the sign-in is signed out (`credential_missing`) and its cookies are deleted.
+When the gate refuses them (a redirect to its sign-in page, or a 401/403 that
+carries its headers), Otto renews once in the background, without the password and
+without causing a prompt, and repeats the request. Only such an answer is repeated:
+a redirect to the service's own host is the service's, unless it leads to
+`/cdn-cgi/access/`. If that does not help, the problem is `{code: "signed_out",
+message: "Signed out of “<name>” (<end of id>). Sign in again to continue."}` with
+status 502, on every route that reaches the service; the last six characters of the
+sign-in's id tell two of one name apart, and the app does not show them. A sign-in
+without Cloudflare's cookie holds a session of the service itself: a 401 or a
+redirect to a login page of the service gives the same problem, and the request,
+which the service may have seen, is not repeated (nor is this concluded in the
+first five minutes after signing in, when the reason is another one). A Keychain
+that cannot be read is `502 upstream` and changes no state. A gate in
+front of a connection that has no sign-in says so too (problem `gated` in the test
+answers of Jenkins and Argo CD). Per kind:
+
+- Jenkins, Argo CD: every request of the connection.
+- Kubernetes: kubectl gets a kubeconfig of its own (0600) that leads to a relay on
+  127.0.0.1. HTTP: a TLS relay adds the cookie; it answers only a caller that names
+  its random server name. `tcp`: a proxy with a random password carries kubectl's
+  own TLS connection in a WebSocket, as `cloudflared access tcp` does. A cluster
+  that signs in with a client certificate needs `tcp`. A plain 401 goes on to
+  kubectl, which renews its own token; only a redirect to a login page reads
+  `signed_out`.
+- API client: `POST …/api-client/execute` by the sign-in's owner, straight to the
+  sign-in's host, with TLS verification on. Agents, runs, streams and other people
+  never get it; the cookies are cut out of the answer and the history. When the
+  service ended its own session, its answer is kept and the trace has a step
+  `Session ended` whose `detail` is the `signed_out` message.
 
 ## AWS console (`/aws/*`)
 
@@ -7225,7 +7404,7 @@ build's copies. Bounded at 256 MB and 14 days; Settings ▸ Storage category
 | GET /jenkins/controllers/{id} | ci:View | — | `JenkinsController` |
 | PATCH /jenkins/controllers/{id} | ci:Admin | partial `{ name?, url?, username?, token?, workspace_id?, environment?, color?, allow_private? }` (`token` absent or empty keeps the stored one; `""` clears `color`) | `JenkinsController` — the URL rules are re-checked on the merged values. A `url` on another origin (scheme, host or port) needs `token` again: without one, 400 "The address changed: paste the API token again…" and nothing changes (a stored token is sent only to the address it was saved for) |
 | DELETE /jenkins/controllers/{id} | ci:Admin | — | 204 — also deletes the Keychain item |
-| POST /jenkins/controllers/{id}/test | ci:View | — | `JenkinsTestResp { ok, latency_ms, message, problem?, version?, user?: { id, full_name }, permissions: { read, build, replay, administer }, plugins: { graph_view, stage_view }, probe_job? }` — always 200; a failure is `ok:false` with the next step in `message` and `problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|too_large\|upstream`. Each permission / plugin is `"yes"\|"no"\|"unknown"`: read = the root API answered; build = `GET {probe_job}/build` (405 yes, 403 no); replay = the probe job's last build's Replay form posts to `run` (Rebuild-only or 404 = no); administer = `GET /pluginManager/api/json` answered; plugins = the last build's `stages/tree` (Graph View) / `wfapi/describe` (Stage View) answered (404 = no). `probe_job` is the first Pipeline found two levels deep, preferring one with a build; no job ⇒ build / replay `unknown` |
+| POST /jenkins/controllers/{id}/test | ci:View | — | `JenkinsTestResp { ok, latency_ms, message, problem?, version?, user?: { id, full_name }, permissions: { read, build, replay, administer }, plugins: { graph_view, stage_view }, probe_job? }` — always 200; a failure is `ok:false` with the next step in `message` and `problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|signed_out\|gated\|too_large\|upstream`. Each permission / plugin is `"yes"\|"no"\|"unknown"`: read = the root API answered; build = `GET {probe_job}/build` (405 yes, 403 no); replay = the probe job's last build's Replay form posts to `run` (Rebuild-only or 404 = no); administer = `GET /pluginManager/api/json` answered; plugins = the last build's `stages/tree` (Graph View) / `wfapi/describe` (Stage View) answered (404 = no). `probe_job` is the first Pipeline found two levels deep, preferring one with a build; no job ⇒ build / replay `unknown` |
 | GET /jenkins/controllers/{id}/jobs?folder=&depth= | ci:View | — | `JenkinsJob[]` — the jobs under `folder` (slash path, e.g. `team/svc`; root when absent), `depth` levels (1–4, default 2; the page loads deeper folders as they are opened) in ONE request, each level at most 500 jobs: `{ name, full_name, kind: "folder"\|"multibranch"\|"org_folder"\|"pipeline"\|"freestyle"\|"other", class, color?, children?, last_build? }`. `children` absent = not loaded (expand with `folder`), `[]` = empty. `last_build: JenkinsBuildSummary { number, result?, building, timestamp, duration_ms }` is the job's newest build (the console opens on the most recent failed or running one). `offset`, `limit`, and `paged=true` select `{jobs, has_more, next_offset}`. Nested folders may carry `children_has_more` and `children_next_offset`. Legacy arrays may carry `X-Jenkins-Next-Offset`. |
 | GET /jenkins/controllers/{id}/status | ci:View | — | `JenkinsStatus { queue: [{ id, task, why?, blocked, stuck, in_queue_since }], agents: { busy_executors, total_executors, agents: [{ name, offline, temporarily_offline, offline_reason?, executors, idle, labels }] } }` — the "Queue n · Agents x/y online" strip and its popover. `summary=true` sets `summary_only` and returns count projections. Full reads accept `queue_offset`, `queue_limit`, `agent_offset`, `agent_limit`. The projections and paging can return `queue_count`, `agents_online`, `agents_total`, `queue_has_more`, and `agents_has_more`. Both forms carry `waiting_input: [{ job, number }]` — the builds paused on an input step (the jobs pane's "Waiting for input"), read in the same `computer/api/json` request (each running Pipeline's one-off executor, `InputAction.waitingForInput`): no request of its own |
 | GET /jenkins/controllers/{id}/queue/{item} | ci:View | — | `{ id, task, why?, blocked, stuck, in_queue_since, cancelled, build_number? }` — a triggered build's queue item; `build_number` once an executor took it |
@@ -7305,6 +7484,96 @@ The git cache's size and clear are functions for the Storage settings page: `ott
 
 **MCP:** `otto.ci_environments { controller_id, job }` (category "Jenkins", read-only, default-enabled, controller rows global) → `GET …/environments?job=`; sessions see `otto_ci_environments`; review sessions do not list it.
 
+## Remote work (`/remote-work/*`)
+
+Run a command of a repository on another of your Macs
+(docs/features/remote-work.md). Storage: `remote_work_host`,
+`remote_work_pairings`, `remote_work_clients`, `remote_work_jobs` (the Mac that
+runs work), `remote_work_computers`, `remote_work_runs` (the Mac that sends it),
+migration `0332_remote_work`. Code: `crates/otto-remote-work`, behind
+`RemoteWorkCtx`. Types: `types.rs`, mirrored in
+`ui/src/lib/api/types/remoteWork.ts`.
+
+**Who may call.** Root's own credential, never while impersonating and never a
+share or MCP token. The *Auth* column adds:
+
+- *read* — also a paired phone, and an agent session's credential, which sees
+  only runs an agent started (another run: 403).
+- *person* — a person signed in to Otto. Not an agent session, not a paired
+  phone (403).
+- *on this Mac* — a person whose window talks to this daemon over loopback. A
+  password used from another computer is not enough (403).
+
+An agent starts a run only through the governed `otto.remote_run`: after a
+person's approval, or that person's own standing rule, the call is replayed as
+the person with `by_agent: true`. The card ends with a line of Otto's own,
+`Repository: <top folder> (<files>, <size>)`; a folder that is in no repository
+is denied without a card. An approved call is held to the repository its card
+names (`repository`).
+
+| Method & path | Auth | Request | Response |
+|---|---|---|---|
+| GET /remote-work/host | read | — | `HostView {supported, enabled, can_manage, max_jobs, cpu_limit, cores, name, addresses: string[], fingerprint, pending: PendingClient[] {id, name, peer_ip, code, expires_at}, clients: AllowedClient[] {id, name, created_at, last_seen_at, last_ip}, jobs: HostJob[] {id, client_name, repo_name, command, state, created_at, started_at}}` — this Mac as a worker. `addresses` is empty while the network listener is off; `can_manage` = a person on this Mac |
+| PUT /remote-work/host | person; `enabled: true` on this Mac | `{enabled?, max_jobs? (1–8), cpu_limit? (0–256, 0 = half the cores)}` | `HostView`. Off by default. Turning it off ends the commands that run here. Audited `remote_work.host` |
+| GET /remote-work/host/disk | read | — | `HostFolder[] {kind: repository\|runs\|snapshot, client_id, client_name, repo_key, repo_name, bytes, in_use}`, the largest first: everything remote work keeps on this Mac. `repository` = the files and caches of another computer's repository; `runs` = output and result files of the commands one computer ran here (`repo_key` is empty; an empty `client_id` = left by computers no longer in the list); `snapshot` = a copy of one of this Mac's own repositories, made to send changes only (`client_id` is empty) |
+| POST /remote-work/host/clean | person | one of the list, `{kind: "repository", client_id, repo_key}`, `{kind: "runs", client_id}` or `{kind: "snapshot", repo_key}`, or `{}` for every folder not in use | `HostFolder[]`, what is left. 409 while a command, a transfer or a run uses the named folder; of `runs` only ended ones go. Audited `remote_work.clean` |
+| POST /remote-work/host/pairings/{id}/approve | person, on this Mac | — | `HostView`. 409 while this Mac does not run work, 404 when the request has ended. Audited `remote_work.pair.approve` |
+| POST /remote-work/host/pairings/{id}/deny | person, on this Mac | — | `HostView`. Audited `remote_work.pair.deny` |
+| DELETE /remote-work/host/clients/{id} | person | — | `HostView`. Its token is dead at once, its commands end and its folders are deleted. Audited `remote_work.client.remove` |
+| POST /remote-work/host/jobs/{id}/stop | person, or a paired phone | — | `{ok: true}` — ends one command of another Mac, with everything it started. Audited `remote_work.job.stop` |
+| GET /remote-work/computers | read | — | `Computer[] {id, name, address, fingerprint, created_at, last_seen_at, state: online\|offline\|identity_changed\|refused, detail, status: {name, os, arch, load: {cores, load1, memory_pressure, ram_bytes, disk_free_bytes}, running, queued, max_jobs, cpu_limit} \| null, least_busy}`. Each is asked now. `identity_changed`: another certificate answered and nothing was sent to it |
+| POST /remote-work/computers | person | `{address, fingerprint?, name?}` | `Asking {id, name, address, fingerprint, code, expires_at, status: waiting\|allowed\|approved\|denied\|expired\|failed, confirmed, error, computer_id}` — asks that Mac to accept this one. Both show the same 6-digit `code`. `allowed` = that Mac said yes and the person here has not confirmed the code; `approved` = both did, and only now the computer is in the list. With `fingerprint` any other certificate is refused before anything is sent. Audited `remote_work.computer.ask` |
+| GET /remote-work/computers/pairings/{id} | read | — | `Asking`; 404 once it is forgotten (also by a restart) |
+| POST /remote-work/computers/pairings/{id}/confirm | person | `{matches}` | `Asking` — the person here compared the codes, before or after the other side answered. Without `matches: true` the computer is never stored and nothing can be sent to it, whatever it answers. `false` ends the pairing (`denied`) and gives its token back. 404 when it has ended. Audited `remote_work.computer.confirm` |
+| PATCH /remote-work/computers/{id} | person | `{name?, address?}` | `{ok: true}` — the pinned certificate must still answer at a new address. Audited `remote_work.computer.change` |
+| DELETE /remote-work/computers/{id} | person | — | `{ok: true}`, and tells the other Mac when it answers. 409 while a run is open there. Audited `remote_work.computer.remove` |
+| GET /remote-work/nearby | read | — | `Nearby[] {name, address, fingerprint, paired}` — Macs on this network that offer to run work (Bonjour `_otto-work._tcp`); takes about 2.5 s |
+| POST /remote-work/preview | person | `{folder}` | `SendPreview {root, repo_name, subdir, file_count, total_bytes, files (first 500), skipped: {path, reason}[] (first 200), skipped_count}` — what a run would send; nothing is sent. 400 when the folder is not in a git repository, or when the repository's settings (`core.worktree`) point to another folder |
+| GET /remote-work/runs | read | `?limit=` (1–200, default 50) | `Run[]`, newest first |
+| POST /remote-work/runs | person | `{folder, command, computer? (id or name; none = least busy), results?: string[], by_agent?, repository?}` | 201 `Run`, at once and in `preparing`. With `repository` (the `root` a person saw) the run fails and sends nothing when `folder` belongs to another one by then. Results: ≤ 32 names from the repository's top folder, `*` within one path part; no `**`, absolute path or `..` (400). 404 for an unknown computer, 409 when none is paired; when none answers the run itself becomes `failed` and says why. Audited `remote_work.run` |
+| GET /remote-work/runs/{id} | read | — | `Run {id, by_agent, computer_id, computer_name, folder, repo_name, command, results, state, exit_code, error, sent_files, sent_bytes, transfer_bytes, output_bytes, files: {path, bytes, sha256}[], created_at, started_at, finished_at, reconnecting_since, cancelling}` |
+| DELETE /remote-work/runs/{id} | person | — | `{ok: true}` — an ended run with its output and result files; 409 while it is open |
+| GET /remote-work/runs/{id}/output | read | `?offset=&wait= (s, max 25)&known= (state)` | `OutputPiece {offset, next, total, data, run}`, ≤ 256 KB. With `wait` it answers when there is more output, when the state is no longer `known`, or when the wait is over |
+| POST /remote-work/runs/{id}/cancel | person, a paired phone, or an agent for an agent's run | `{give_up?}` | `Run` with `cancelling`. `give_up` stops waiting for a computer that does not answer: the run becomes `lost` and may still go on there (never for an agent). Audited `remote_work.run.cancel` |
+| GET /remote-work/runs/{id}/results/{n} | read | — | the n-th of `files` as a download (`application/octet-stream`, `nosniff`) |
+
+`Run.state`: `preparing → sending → queued → running → collecting`, then `done`
+(it has an `exit_code`, whatever it is), `failed` (it never ran, or it was ended
+there), `cancelled` or `lost` (Otto cannot tell how it ended).
+`reconnecting_since` is set while the other Mac does not answer; the run goes on
+there and is picked up again. **No run is ever started twice**: when the answer
+to a submission is lost, Otto asks for the run by its id, and a computer that
+does not know it makes it `lost`.
+
+### What another Mac may ask (`/remote-work/worker/*`)
+
+Outside Otto's sign-in. Each request must reach the TLS listener directly: one
+that passed a proxy (Tailscale serve, Cloudflare) or whose peer is unknown gets
+403. Pairing answers only while this Mac runs work. The rest needs a **worker
+token** (`otto_wrk_…`, only its SHA-256 stored in `remote_work_clients`, dead
+after 90 days without use). No other route accepts that token, and these routes
+accept no other token. Every id, folder and file is looked up inside the token's
+own computer. What it sent lies in `~/.otto/rw/<8 hex>/` (`<data dir>/rw/` when
+the data folder is not the usual one): `s` files, `c` caches, `t` temporary
+files, `g` Otto's own git (closed to commands); its output and results in
+`<data dir>/remote-work/worker/jobs/`. A command finds `s/.git`, a copy made for each
+run with one commit of the files that were sent; Otto never reads it.
+After 30 wrong tokens in a minute an address gets 409 for the rest of it.
+
+| Method & path | Auth | Request | Response |
+|---|---|---|---|
+| POST /remote-work/worker/pair/start | public, direct | `{name, commitment}` | `{pairing_id, name, nonce}` — `commitment` = SHA-256 of the asking side's nonce, so neither side can choose the code. Ends after 30 seconds without the next step. ≤ 6 a minute per address, and none while 5 requests in total or 2 of this address wait for the person (409); 403 while this Mac does not run work |
+| POST /remote-work/worker/pair/reveal | public, direct | `{pairing_id, nonce}` | `{poll_secret, expires_at}` — only now is the person here asked. Each side makes the code from both nonces and the certificate key: this Mac from its own key, the other from the key it saw, so someone in between gets two different codes. Audited `remote_work.pair.asked` |
+| POST /remote-work/worker/pair/poll | public, direct | `{pairing_id, poll_secret}` | `{status: waiting\|approved\|denied\|expired, token?}` — the token once, with `approved`. Requests end 5 minutes after the person was asked. Audited `remote_work.pair.done` |
+| GET /remote-work/worker/status | worker token | — | `WorkerStatus` (`Computer.status` above) |
+| GET /remote-work/worker/repos/{repo} | worker token | — | `{head}` — the snapshot this Mac has, or null |
+| POST /remote-work/worker/repos/{repo}/pack | worker token | `?commit=`; a git pack (≤ 8 GB) | `{head}`. One at a time per computer, the next one waits. The files must also be ≤ 8 GB and 2,000,000 written out (400). Ends when the computer is removed, the work is turned off or the disk is nearly full; what arrived is then deleted |
+| POST /remote-work/worker/jobs | worker token | `{id, repo, repo_name, subdir, commit, command (≤ 32 KB), results}` | `JobView {id, state, exit_code, error, output_bytes, started_at, finished_at, files}`. The same `id` again answers with the job there is and starts nothing. ≤ 50 waiting per computer. Audited `remote_work.job` |
+| GET /remote-work/worker/jobs/{id} | worker token | `?offset=&wait=&known=` | `{job, next, data}` — `data` is base64 |
+| POST /remote-work/worker/jobs/{id}/cancel | worker token | — | `JobView` |
+| GET /remote-work/worker/jobs/{id}/results/{n} | worker token | — | the file |
+| DELETE /remote-work/worker/me | worker token | — | `{ok: true}` — the other Mac removed this one: its token, commands and folders go. Audited `remote_work.client.left` |
+
 ## Argo CD (`/argocd/*`)
 
 Argo CD servers Otto talks to over their REST API (`crates/otto-argocd`;
@@ -7340,7 +7609,7 @@ addressed with `?app_namespace=` on every per-app route.
 | GET /argocd/connections/{id} | ci:View | — | `ArgoCdConnection` |
 | PATCH /argocd/connections/{id} | ci:Admin | partial `{ name?, url?, token?, workspace_id?, environment?, color?, allow_private? }` (`token` absent or empty keeps the stored one; `""` clears `color`) | `ArgoCdConnection` — a `url` on another origin needs `token` again (400 otherwise, nothing changes). A new token is written under a fresh Keychain item that replaces the old one only after the row update succeeds (a failed save leaves URL and token as they were; same for Jenkins controllers and Message Brokers clusters) |
 | DELETE /argocd/connections/{id} | ci:Admin | — | 204 — also deletes the Keychain item |
-| POST /argocd/connections/{id}/test | ci:View | — | `ArgoCdTestResp { ok, latency_ms, message, problem?, version?, username?, can_sync: "yes"\|"no"\|"unknown" }` — always 200; `GET /api/version`, `GET /api/v1/session/userinfo` (`loggedIn: false` = the token was not accepted, `problem: "auth"`) and `GET /api/v1/account/can-i/applications/sync/*`; `problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|too_large\|upstream` |
+| POST /argocd/connections/{id}/test | ci:View | — | `ArgoCdTestResp { ok, latency_ms, message, problem?, version?, username?, can_sync: "yes"\|"no"\|"unknown" }` — always 200; `GET /api/version`, `GET /api/v1/session/userinfo` (`loggedIn: false` = the token was not accepted, `problem: "auth"`) and `GET /api/v1/account/can-i/applications/sync/*`; `problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|signed_out\|gated\|too_large\|upstream` |
 | GET /argocd/connections/{id}/apps?project=&q= | ci:View | — | `ArgoCdApp[]` (name-sorted) — `GET /api/v1/applications` (`projects=` when `project` is given; `q` = case-insensitive substring of the name, applied here), each mapped to only what a list shows: `{ name, app_namespace?, project, sync, health, health_message?, revision?, repo?, path?, chart?, target_revision?, images, destination: { server?, name?, namespace? }, auto_sync, operation?: { phase, message?, started_at?, finished_at? }, reconciled_at? }` — `sync` = `status.sync.status` (Synced, OutOfSync, Unknown), `health` = `status.health.status` (Healthy, Progressing, Degraded, Suspended, Missing, Unknown), `revision` = `status.sync.revision` (the first of `revisions` for a multi-source app), `repo`/`path`/`chart`/`target_revision` from `spec.source` (else the first of `spec.sources`), `images` = `status.summary.images`, `auto_sync` = `spec.syncPolicy.automated` present and not `enabled: false`, `operation` = `status.operationState` |
 | GET /argocd/connections/{id}/apps/{app} | ci:View | `?app_namespace=` | `ArgoCdAppDetail` = `ArgoCdApp` + `{ history: [{ id, revision, deployed_at?, deploy_started_at?, initiated_by?: { username?, automated }, source?: { repo?, path?, chart?, target_revision? } }] (newest first), conditions: [{ type, message, last_transition? }], resources: [{ group?, version, kind, namespace?, name, status?, health?, health_message?, hook, requires_pruning }], last_operation?: { phase, message?, started_at?, finished_at?, revision?, dry_run, prune, initiated_by?, results: [{ group?, kind, namespace?, name, status?, message?, hook_phase?, sync_phase? }] }, external_urls, sync_policy: { automated, prune, self_heal } }` |
 | GET /argocd/connections/{id}/apps/{app}/tree | ci:View | `?app_namespace=` | `ArgoCdTree { nodes: [{ uid, group?, version, kind, namespace?, name, parents: string[] (uids), health?: { status, message? }, images, info: [{ name, value }], created_at? }] }` — `resource-tree` without orphaned nodes. A Rollout's AnalysisRuns, Experiments and ReplicaSets are nodes like any other |

@@ -203,6 +203,7 @@ mod tests {
             "update_workflow",
             "argocd_action",
             "jenkins_build",
+            "remote_run",
             "approve_improvement_edit",
             "slack_upload_file",
         ] {

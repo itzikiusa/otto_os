@@ -129,6 +129,9 @@ pub fn public_routes(ctx: ServerCtx) -> Router {
         // Phone pairing claim + poll: the code / poll secret in the body is
         // the credential; tailnet peers only (otto-phone routes.rs).
         .merge(otto_phone::public_router(shared.clone()))
+        // What a paired computer may ask of this Mac: run work, nothing else.
+        // Its own kind of token, checked in the crate (otto-remote-work wire.rs).
+        .merge(otto_remote_work::public_router(shared.clone()))
         // IDE live collaborative editing guest capability-token endpoints
         // (`/ide/collab/guest/*`; token verified per request inside handler).
         .merge(otto_ide::public_router(shared))

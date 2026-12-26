@@ -72,6 +72,7 @@ Everything is scoped to the current workspace: collections, requests, environmen
 **Environments**
 - Switch the active one from the environment button beside the title, choose **Look inside** to see its values without leaving the request, or open **Manage environments…** to edit them in the main area.
 - A variables table with a **Secret** toggle per row. Secret values move to the macOS Keychain on save and show masked afterwards.
+- **Sign-in** is for services behind Cloudflare Access. It is used when you press Send yourself, never by agents or runs. After **Signed out**, sign in and send again.
 - **Send requests through** gives an environment a Kubernetes route. Requests without their own choice take it.
 - ⋯ on an environment: **Rename…**, **Secure plaintext secrets…** (moves every plaintext credential in the workspace into the Keychain) and **Delete…**.
 

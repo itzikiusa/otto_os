@@ -35,6 +35,8 @@ commit.
    treatment and typed confirmations). For a controller on `localhost` or
    your network, turn on **Allow a private or local address**; a controller on
    another machine needs `https`.
+   If the server is behind Cloudflare Access, choose a **Sign-in** or add one
+   there. See [Settings](#/walkthroughs/settings).
 5. **Save & test** shows the Jenkins version, the user and what it may do:
    read, build, replay.
 6. Jenkins remembers the build you were viewing. To open the latest failed or running build on reload, turn on **Open on the latest failed or running build** in the jobs pane menu.

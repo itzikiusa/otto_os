@@ -12,7 +12,8 @@ pub const DETAIL_MAX: usize = 5;
 pub struct ImpactItem {
     /// Stable id: `sessions`, `background_agents`, `connection_terminals`,
     /// `ide_runs`, `debug_sessions`, `container_runtime`,
-    /// `broker_tunnels`, `session_rooms`, `live_browser`, `phones`.
+    /// `broker_tunnels`, `session_rooms`, `live_browser`, `phones`,
+    /// `remote_jobs`, `remote_runs`.
     pub kind: &'static str,
     /// Noun phrase for `count` ("1 debug session", "2 debug sessions").
     pub label: &'static str,

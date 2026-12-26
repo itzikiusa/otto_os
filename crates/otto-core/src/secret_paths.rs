@@ -104,7 +104,17 @@ pub const DENY_FILE_NAMES: &[&str] = &[
 ];
 
 /// File-name suffixes marking a likely secret (private keys, keystores).
-pub const DENY_FILE_SUFFIXES: &[&str] = &[".pem", ".key", ".pfx", ".p12", ".keystore"];
+pub const DENY_FILE_SUFFIXES: &[&str] = &[
+    ".pem",
+    ".key",
+    ".pfx",
+    ".p12",
+    ".keystore",
+    ".jks",
+    ".p8",
+    ".ppk",
+    ".kdbx",
+];
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
