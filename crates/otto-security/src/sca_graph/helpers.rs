@@ -365,6 +365,8 @@ pub(crate) fn extract_manifest_semver(raw: &str) -> Option<String> {
     if first_clause.starts_with('<')
         || first_clause.starts_with('!')
         || first_clause.starts_with("> ")
+        || ((first_clause.starts_with(">=") || first_clause.starts_with('>'))
+            && !first_branch.contains('<'))
     {
         return None;
     }

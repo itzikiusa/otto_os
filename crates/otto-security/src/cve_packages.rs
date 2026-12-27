@@ -435,7 +435,8 @@ pub(crate) fn lockfiles(root: &Path, settings: &ScanSettings) -> Vec<(String, Lo
 
 /// Filter manifest fallbacks so a manifest (`package.json`, `build.gradle`, `*.csproj`,
 /// `composer.json`, `pyproject.toml`) is only included when no primary lockfile for the
-/// same ecosystem family exists in the same directory.
+/// same ecosystem family exists in the same directory or any ancestor directory (e.g., a
+/// workspace root `pnpm-lock.yaml` covers every `packages/*/package.json` member).
 pub(crate) fn combine_lockfiles_and_fallbacks(
     mut primary: Vec<(String, LockfileEcosystem)>,
     fallbacks: Vec<(String, LockfileEcosystem)>,
@@ -448,8 +449,20 @@ pub(crate) fn combine_lockfiles_and_fallbacks(
         if primary.len() >= MAX_LOCKFILES_PER_ROOT {
             break;
         }
-        let key = (parent_dir(&path).to_owned(), manifest_family(kind));
-        if !locked_dirs.contains(&key) {
+        let family = manifest_family(kind);
+        let mut dir = parent_dir(&path);
+        let mut covered = false;
+        loop {
+            if locked_dirs.contains(&(dir.to_owned(), family)) {
+                covered = true;
+                break;
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent_dir(dir);
+        }
+        if !covered {
             primary.push((path, kind));
         }
     }

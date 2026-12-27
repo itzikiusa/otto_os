@@ -1413,7 +1413,8 @@ impl LockfileGraph {
             if spec.is_empty() {
                 continue;
             }
-            let (name, version) = parse_python_requirement_spec(spec);
+            let (name, raw_ver, _, is_bounded) = parse_python_requirement_detailed(spec);
+            let version = if is_bounded { raw_ver } else { String::new() };
             if !name.is_empty() {
                 let id =
                     graph.add_node_with_dev(name, version, Some(line_no), false, true, file_is_dev);
@@ -1754,7 +1755,8 @@ impl LockfileGraph {
                 extract_single_quoted_strings(trimmed, &mut specs);
                 for spec in specs {
                     let clean = spec.split(';').next().unwrap_or("").trim();
-                    let (name, ver) = parse_python_requirement_spec(clean);
+                    let (name, raw_ver, _, is_bounded) = parse_python_requirement_detailed(clean);
+                    let ver = if is_bounded { raw_ver } else { String::new() };
                     if !name.is_empty() {
                         entries.push((name, ver, line_no, array_is_dev));
                     }
@@ -1787,7 +1789,9 @@ impl LockfileGraph {
                             extract_single_quoted_strings(rhs, &mut specs);
                             for spec in specs {
                                 let clean = spec.split(';').next().unwrap_or("").trim();
-                                let (name, ver) = parse_python_requirement_spec(clean);
+                                let (name, raw_ver, _, is_bounded) =
+                                    parse_python_requirement_detailed(clean);
+                                let ver = if is_bounded { raw_ver } else { String::new() };
                                 if !name.is_empty() {
                                     entries.push((name, ver, line_no, false));
                                 }
@@ -1812,7 +1816,9 @@ impl LockfileGraph {
                         extract_single_quoted_strings(rhs, &mut specs);
                         for spec in specs {
                             let clean = spec.split(';').next().unwrap_or("").trim();
-                            let (name, ver) = parse_python_requirement_spec(clean);
+                            let (name, raw_ver, _, is_bounded) =
+                                parse_python_requirement_detailed(clean);
+                            let ver = if is_bounded { raw_ver } else { String::new() };
                             if !name.is_empty() {
                                 entries.push((name, ver, line_no, is_dev));
                             }
@@ -1913,10 +1919,11 @@ impl LockfileGraph {
         let root_id = graph.add_node(root_name, root_ver, Some(1), true, false);
 
         let mut seen_prod: HashSet<String> = HashSet::new();
+        // Exclude `peerDependencies`: those express host compatibility ranges (e.g. `^3.0.1`),
+        // not installed versions.
         for (field, is_dev) in [
             ("dependencies", false),
             ("optionalDependencies", false),
-            ("peerDependencies", false),
             ("devDependencies", true),
         ] {
             let Some(deps) = root_val.get(field).and_then(Value::as_object) else {
@@ -4268,5 +4275,49 @@ DEPENDENCIES
             .shortest_path("minimist", Some("1.2.5"))
             .expect("minimist");
         assert!(mini.nodes.last().unwrap().is_dev);
+
+        // peerDependencies must NOT be treated as installed packages (avoids monorepo FPs).
+        let peer_pkg = r#"{"name":"ui","version":"1.0.0","peerDependencies":{"@sveltejs/kit":"^3.0.1"},"dependencies":{"zod":"3.23.8"}}"#;
+        let gpeer = LockfileGraph::parse_package_json("packages/ui/package.json", peer_pkg);
+        assert!(gpeer.shortest_path("@sveltejs/kit", None).is_none());
+        assert!(gpeer.shortest_path("zod", Some("3.23.8")).is_some());
+
+        // Unbounded `>=` ranges in requirements.txt / pyproject.toml / package.json must not
+        // invent an installed lower-bound version (e.g. `pydantic>=2.0` resolves to latest, not 2.0).
+        let reqs = "transformers==5.10.1\npydantic>=2.0\nrequests>=2.25.0,<2.30.0\n";
+        let greq = LockfileGraph::parse_requirements_txt("requirements.txt", reqs);
+        assert!(greq.shortest_path("transformers", Some("5.10.1")).is_some());
+        assert!(greq.shortest_path("requests", Some("2.25.0")).is_some());
+        let pyd = greq.shortest_path("pydantic", None).expect("pydantic node");
+        assert!(
+            pyd.nodes.last().unwrap().version.is_empty(),
+            "unbounded pydantic>=2.0 must not fabricate an installed version"
+        );
+        assert_eq!(extract_manifest_semver(">=2.0.0"), None);
+        assert_eq!(
+            extract_manifest_semver(">=1.2.3 <2.0.0").as_deref(),
+            Some("1.2.3")
+        );
+    }
+
+    #[test]
+    fn ancestor_lockfile_suppresses_workspace_member_manifest_fallbacks() {
+        let combined = crate::cve_packages::combine_lockfiles_and_fallbacks(
+            vec![("pnpm-lock.yaml".into(), LockfileEcosystem::Pnpm)],
+            vec![
+                ("package.json".into(), LockfileEcosystem::Npm),
+                ("packages/ui/package.json".into(), LockfileEcosystem::Npm),
+                (
+                    "packages/features/package.json".into(),
+                    LockfileEcosystem::Npm,
+                ),
+                (
+                    "services/api/pyproject.toml".into(),
+                    LockfileEcosystem::Python,
+                ),
+            ],
+        );
+        let paths: Vec<&str> = combined.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["pnpm-lock.yaml", "services/api/pyproject.toml"]);
     }
 }
