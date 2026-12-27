@@ -104,11 +104,12 @@ pub fn reach(origin: &str) -> RoomReach {
     }
 }
 /// Where an invitation sends a guest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct InviteAddress {
     pub origin: String,
     /// SHA-256 of the network listener's self-signed certificate, for the
     /// invite to carry (`…/<code>/<sha256>`); `None` for any other address.
+    #[serde(skip)]
     pub pin: Option<String>,
     pub reach: RoomReach,
 }
@@ -123,25 +124,40 @@ async fn configured_origin(ctx: &dyn RoomsCtx) -> Result<Option<String>> {
     let origin = valid_origin(origin)?;
     Ok((reach(&origin) != RoomReach::ThisMac).then_some(origin))
 }
-/// The address invites point at, best first: the configured one, the network
-/// listener's Tailscale address, its local network address, this Mac only.
-pub async fn invite_address(ctx: &dyn RoomsCtx) -> Result<InviteAddress> {
-    let (origin, listener) = match configured_origin(ctx).await? {
-        Some(origin) => (origin, false),
-        None => match ctx.tailnet_origin().or_else(|| ctx.lan_origin()) {
-            Some(origin) => (valid_origin(&format!("{origin}/"))?, true),
-            None => (valid_origin(ctx.base_url())?, false),
-        },
-    };
-    let pin = listener
-        .then(|| ctx.lan_certificate_sha256())
-        .flatten()
-        .filter(|fp| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit()));
-    Ok(InviteAddress {
+/// The addresses an invite can point at, best first and never none. A configured
+/// one is the only one. Else the network listener's: the local network before
+/// Tailscale, because somebody next to you need not be in your tailnet, and the
+/// person can pick the other. Else this Mac only.
+pub async fn invite_addresses(ctx: &dyn RoomsCtx) -> Result<Vec<InviteAddress>> {
+    let plain = |origin: String| InviteAddress {
         reach: reach(&origin),
         origin,
-        pin,
-    })
+        pin: None,
+    };
+    if let Some(origin) = configured_origin(ctx).await? {
+        return Ok(vec![plain(origin)]);
+    }
+    let mut found: Vec<InviteAddress> = vec![];
+    for origin in [ctx.lan_origin(), ctx.tailnet_origin()]
+        .into_iter()
+        .flatten()
+    {
+        let address = plain(valid_origin(&format!("{origin}/"))?);
+        // With an exit node both lookups can answer with a tailnet address.
+        if found.iter().all(|other| other.reach != address.reach) {
+            found.push(address);
+        }
+    }
+    if found.is_empty() {
+        return Ok(vec![plain(valid_origin(ctx.base_url())?)]);
+    }
+    let pin = ctx
+        .lan_certificate_sha256()
+        .filter(|fp| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit()));
+    for address in &mut found {
+        address.pin.clone_from(&pin);
+    }
+    Ok(found)
 }
 /// Lowercase-hex SHA-256 of the first certificate (DER) in a PEM file — the
 /// network listener's self-signed leaf, pinned by LAN invites.
@@ -164,19 +180,18 @@ pub fn pem_sha256(pem: &str) -> Option<String> {
             .collect(),
     )
 }
-/// What **Check connection** needs: where invitations point now, and the same
+/// What **Check connection** needs: where invitations can point now, and the same
 /// short-lived servers a member would get, so the owner's own window can try
 /// them. Root-only, like the settings (the handler checks).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ConnectionCheck {
-    pub origin: String,
-    pub reach: RoomReach,
+    pub addresses: Vec<InviteAddress>,
     pub ice_servers: Vec<RoomIceServer>,
     pub relay_configured: bool,
     pub relay_only: bool,
 }
 pub async fn check(ctx: &dyn RoomsCtx) -> Result<ConnectionCheck> {
-    let address = invite_address(ctx).await?;
+    let addresses = invite_addresses(ctx).await?;
     let RoomEvent::Ice {
         ice_servers,
         relay_configured,
@@ -187,15 +202,14 @@ pub async fn check(ctx: &dyn RoomsCtx) -> Result<ConnectionCheck> {
         return Err(Error::Internal("unexpected ICE answer".into()));
     };
     Ok(ConnectionCheck {
-        origin: address.origin,
-        reach: address.reach,
+        addresses,
         ice_servers,
         relay_configured,
         relay_only,
     })
 }
 /// The operator's room settings (root-only routes; the handler checks). An
-/// empty `public_origin` means Otto picks the address ([`invite_address`]).
+/// empty `public_origin` means Otto finds the addresses ([`invite_addresses`]).
 pub async fn settings(ctx: &dyn RoomsCtx) -> Result<RoomSettings> {
     let ice = ctx.setting("room_ice").await?.unwrap_or_default();
     Ok(RoomSettings {

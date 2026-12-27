@@ -171,6 +171,7 @@ async fn invites_use_the_best_address_say_who_it_reaches_and_are_audited() {
         .url
         .starts_with(&format!("http://127.0.0.1:7700/#/room/{}/", host.room_id)));
     assert_eq!(invite.reach, RoomReach::ThisMac);
+    assert_eq!(invite.choices.len(), 1);
     // A serving LAN listener beats loopback: another computer can reach it.
     *ctx.lan.lock().unwrap() = Some("https://192.168.1.20:7701".into());
     let invite = lifecycle::invite(&ctx, &host.room_id, "owner", "real", RoomRole::Viewer)
@@ -183,18 +184,40 @@ async fn invites_use_the_best_address_say_who_it_reaches_and_are_audited() {
         host.room_id
     )));
     assert_eq!(invite.reach, RoomReach::Network);
-    // Tailscale beats the local network: it works from anywhere, same listener
-    // and so the same pinned certificate.
+    // Tailscale is a second choice and never replaces the first: a guest on the
+    // same network need not be in the tailnet.
     *ctx.tailnet.lock().unwrap() = Some("https://100.101.102.103:7701".into());
     let invite = lifecycle::invite(&ctx, &host.room_id, "owner", "real", RoomRole::Viewer)
         .await
         .unwrap();
-    assert!(invite.url.starts_with(&format!(
-        "https://100.101.102.103:7701/#/room/{}/",
-        host.room_id
-    )));
-    assert!(invite.url.ends_with(&format!("/{}", "ab".repeat(32))));
-    assert_eq!(invite.reach, RoomReach::Tailscale);
+    assert_eq!(invite.reach, RoomReach::Network);
+    // One invitation, the same pinned certificate, two addresses.
+    let link = |address: &str, reach| RoomInviteChoice {
+        reach,
+        url: format!(
+            "https://{address}:7701/#/room/{}/{}/{}",
+            host.room_id,
+            invite.invite,
+            "ab".repeat(32)
+        ),
+    };
+    assert_eq!(
+        invite.choices,
+        [
+            link("192.168.1.20", RoomReach::Network),
+            link("100.101.102.103", RoomReach::Tailscale),
+        ]
+    );
+    assert_eq!(invite.url, invite.choices[0].url);
+    // Off the local network, or with an exit node that answers for it, the
+    // tailnet address is the only one.
+    for lan in [None, Some("https://100.101.102.103:7701".to_owned())] {
+        *ctx.lan.lock().unwrap() = lan;
+        let found = ice::invite_addresses(&ctx).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].reach, RoomReach::Tailscale);
+    }
+    *ctx.lan.lock().unwrap() = Some("https://192.168.1.20:7701".into());
     ctx.put_setting(
         "room_public_origin",
         &serde_json::json!("https://rooms.example.test/"),
@@ -208,6 +231,8 @@ async fn invites_use_the_best_address_say_who_it_reaches_and_are_audited() {
     // A real certificate there: nothing to pin.
     assert!(!invite.url.contains(&"ab".repeat(32)));
     assert_eq!(invite.reach, RoomReach::Public);
+    // An address somebody set is the only one offered.
+    assert_eq!(invite.choices.len(), 1);
     // Only the room owner may invite; the refusal is not audited.
     assert!(lifecycle::invite(
         &ctx,
@@ -238,12 +263,12 @@ async fn a_saved_loopback_address_hides_nothing_and_an_empty_one_means_automatic
     .unwrap();
     assert_eq!(ice::settings(&ctx).await.unwrap().public_origin, "");
     assert_eq!(
-        ice::invite_address(&ctx).await.unwrap(),
-        ice::InviteAddress {
+        ice::invite_addresses(&ctx).await.unwrap(),
+        [ice::InviteAddress {
             origin: "https://192.168.1.20:7701".into(),
             pin: Some("ab".repeat(32)),
             reach: RoomReach::Network,
-        }
+        }]
     );
     let mut req = RoomSettingsReq {
         public_origin: "https://rooms.example.test".into(),
@@ -259,8 +284,10 @@ async fn a_saved_loopback_address_hides_nothing_and_an_empty_one_means_automatic
     let saved = ice::put_settings(&ctx, req.clone()).await.unwrap();
     assert_eq!(saved.public_origin, "");
     let check = ice::check(&ctx).await.unwrap();
-    assert_eq!(check.origin, "https://192.168.1.20:7701");
-    assert_eq!(check.reach, RoomReach::Network);
+    assert_eq!(
+        serde_json::to_value(&check.addresses).unwrap(),
+        serde_json::json!([{"origin":"https://192.168.1.20:7701","reach":"network"}])
+    );
     assert!(check.ice_servers.is_empty() && !check.relay_configured && !check.relay_only);
     // A path or a sign-in in the address is still refused, and nothing changes.
     req.public_origin = "https://host.test/path".into();

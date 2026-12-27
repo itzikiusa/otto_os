@@ -146,18 +146,28 @@ pub async fn invite(
     actor: &str,
     role: RoomRole,
 ) -> Result<RoomInvite> {
-    let address = ice::invite_address(ctx).await?;
-    let origin = &address.origin;
+    let addresses = ice::invite_addresses(ctx).await?;
     let invite = ctx.rooms().invite(id, owner, role).await?;
-    let url = match &address.pin {
-        Some(sha256) => format!("{origin}/#/room/{id}/{invite}/{sha256}"),
-        None => format!("{origin}/#/room/{id}/{invite}"),
-    };
+    let choices: Vec<RoomInviteChoice> = addresses
+        .into_iter()
+        .map(|address| RoomInviteChoice {
+            reach: address.reach,
+            url: match (&address.origin, &address.pin) {
+                (origin, Some(sha256)) => format!("{origin}/#/room/{id}/{invite}/{sha256}"),
+                (origin, None) => format!("{origin}/#/room/{id}/{invite}"),
+            },
+        })
+        .collect();
+    let best = choices
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::Internal("no address for this invitation".into()))?;
     authority::audit(ctx, id, Some(actor.into()), None, "invite").await;
     Ok(RoomInvite {
         invite,
-        url,
-        reach: address.reach,
+        url: best.url,
+        reach: best.reach,
+        choices,
         expires_at: (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339(),
     })
 }

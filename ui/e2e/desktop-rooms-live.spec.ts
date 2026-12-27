@@ -436,6 +436,16 @@ test.describe('room parity, live', () => {
       await expect(guest.getByText(/^\d+\/\d+$/).first()).toBeVisible({timeout: 10_000});
       await shot(guest, 'guest-find');
       await shot(host, 'host-final');
+
+      // 8. Ended from elsewhere (the owner's other window): the host's own tab
+      // says so too, and does not send them to look for the room.
+      const ended = await ctx.delete(`${base}/api/v1/rooms/${roomId}`);
+      expect(ended.ok(), await ended.text()).toBeTruthy();
+      await expect(guest.getByRole('heading', {name: 'Room closed'})).toBeVisible();
+      await expect(host.getByRole('heading', {name: 'Room closed'})).toBeVisible();
+      await expect(host.getByRole('button', {name: 'Back to Rooms', exact: true})).toBeVisible();
+      await expect(host.getByText('Open in another window')).toHaveCount(0);
+      await shot(host, 'host-room-closed');
       expect(errors).toEqual([]);
     } finally {
       await guestContext.close();

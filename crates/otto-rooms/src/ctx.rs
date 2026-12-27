@@ -41,15 +41,15 @@ pub trait RoomsCtx: Send + Sync + 'static {
     /// reaches this Mac.
     fn base_url(&self) -> &str;
     /// `https://<lan-ip>:<port>` of the TLS network listener when it is
-    /// actually serving — the invite origin when no public origin is set and
-    /// Tailscale is off, so a second computer on the same network can reach the room (a loopback
-    /// invite only ever points the guest at their OWN daemon).
+    /// actually serving — the first choice for an invite when no public origin
+    /// is set, so a second computer on the same network can reach the room (a
+    /// loopback invite only ever points the guest at their OWN daemon).
     fn lan_origin(&self) -> Option<String> {
         None
     }
     /// `https://<tailnet-ip>:<port>` of the same listener while Tailscale is
-    /// connected on this Mac: tried before the LAN address, because it also
-    /// works when the other computer is on another network.
+    /// connected on this Mac: the other choice, which also works when the other
+    /// computer is on another network but only inside the same tailnet.
     fn tailnet_origin(&self) -> Option<String> {
         None
     }

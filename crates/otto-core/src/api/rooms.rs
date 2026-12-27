@@ -43,6 +43,15 @@ pub struct RoomInvite {
     pub url: String,
     pub expires_at: String,
     pub reach: RoomReach,
+    /// The same invitation at every address it can be opened at, best first:
+    /// `url` and `reach` are those of the first. The code in all of them is one,
+    /// so picking another needs no new invitation.
+    pub choices: Vec<RoomInviteChoice>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomInviteChoice {
+    pub reach: RoomReach,
+    pub url: String,
 }
 /// Who can open an invitation link, judged from its address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

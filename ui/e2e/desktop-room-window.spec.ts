@@ -73,7 +73,7 @@ async function nativeFixture(page: Page, host = false) {
 async function roomCalls(page: Page, command: string) {
   return page.evaluate(cmd => (window as unknown as {__roomNative: Fixture}).__roomNative.calls.filter(c => c.command === cmd), command);
 }
-const invitation = { invite: 'invite_1234567890', url: 'http://127.0.0.1:7700/#/room/fixture-room/invite_1234567890', expires_at: '2099-01-01T00:00:00Z', reach: 'this_mac' };
+const invitation = { invite: 'invite_1234567890', url: 'http://127.0.0.1:7700/#/room/fixture-room/invite_1234567890', expires_at: '2099-01-01T00:00:00Z', reach: 'this_mac', choices: [{reach: 'this_mac', url: 'http://127.0.0.1:7700/#/room/fixture-room/invite_1234567890'}] };
 /** An empty session id is a room without a session. */
 async function startSheet(page: Page, sessionId = 'fixture-session') {
   await page.route('**/api/v1/rooms/fixture-room/invites', route => route.fulfill({json: invitation}));
@@ -147,6 +147,39 @@ test('a room without a session starts with its invitation and says who can open 
   await expect(sheet).toHaveCount(0);
 });
 
+test('an invitation goes to this network or to Tailscale, and the choice is remembered', async ({ page }) => {
+  await nativeFixture(page);
+  await page.route('**/api/v1/rooms', route => route.fulfill({json: route.request().method() === 'POST' ? credential : []}));
+  await page.goto('/#/agents');
+  await expect(page.locator('.shell-main')).toBeVisible({timeout: 30_000});
+  await startSheet(page, '');
+  let invites = 0;
+  const link = (host: string) => `https://${host}:7701/#/room/fixture-room/invite_1234567890`;
+  // Registered last, so it answers before the sheet's own fixture.
+  await page.route('**/api/v1/rooms/fixture-room/invites', route => { invites++; return route.fulfill({json: {...invitation, reach: 'network', url: link('192.168.1.20'),
+    choices: [{reach: 'network', url: link('192.168.1.20')}, {reach: 'tailscale', url: link('100.101.102.103')}]}}); });
+  await page.getByRole('button', {name: 'Start room', exact: true}).click();
+  const sheet = page.getByRole('dialog', {name: 'Your room is open'});
+  const who = sheet.getByRole('group', {name: 'Who is it for?'});
+  await expect(who.getByRole('button', {name: 'People on this network'})).toHaveAttribute('aria-pressed', 'true');
+  await expect(sheet.getByLabel('Invitation link')).toHaveValue(link('192.168.1.20'));
+  await who.getByRole('button', {name: 'People in my Tailscale'}).click();
+  await expect(sheet.getByLabel('Invitation link')).toHaveValue(link('100.101.102.103'));
+  await expect(sheet.getByText('People in your Tailscale network can open this link.', {exact: true})).toBeVisible();
+  await expect(sheet.getByRole('button', {name: 'Make it reachable…'})).toHaveCount(0);
+  expect(invites).toBe(1);
+  await sheet.getByRole('button', {name: 'Done', exact: true}).click();
+
+  await page.evaluate(async () => {
+    const path = '/e2e/fixtures/start-room.ts';
+    (await import(path)).showStartRoom('');
+  });
+  await page.getByLabel('Your display name').fill('Maya');
+  await page.getByRole('button', {name: 'Start room', exact: true}).click();
+  await expect(sheet.getByLabel('Invitation link')).toHaveValue(link('100.101.102.103'));
+  await expect(who.getByRole('button', {name: 'People in my Tailscale'})).toHaveAttribute('aria-pressed', 'true');
+});
+
 for (const scheme of ['light', 'dark'] as const) {
   test(`host window loads only the room, with isolated credentials and retry (${scheme})`, async ({ page }, info) => {
     await nativeFixture(page, true);
@@ -193,6 +226,21 @@ test('the people of a room without a session are offered no control', async ({ p
   await expect(people.getByRole('combobox')).toHaveCount(0);
   await people.getByRole('button', {name: 'Admit', exact: true}).click();
   await expect.poll(() => sent.find(a => a.type === 'admit')).toMatchObject({member_id: 'waiting', role: 'viewer'});
+});
+
+test('a room that ends while its host looks at it says Room closed, not that it is open elsewhere', async ({ page }) => {
+  await nativeFixture(page, true);
+  let end = () => {};
+  await page.routeWebSocket('**/ws/rooms/fixture-room', socket => {
+    end = () => socket.send(JSON.stringify({type: 'ended', reason: 'The room reached its time limit'}));
+    socket.send(JSON.stringify({type: 'snapshot', room: {room_id: 'fixture-room', member_id: 'host-member', host_member_id: 'host-member', admission: 'admitted', session_title: 'Design talk', members: [], messages: []}}));
+  });
+  await page.goto('/#/room-host/fixture-room');
+  await expect(page.getByRole('button', {name: 'Invite someone…', exact: true})).toBeVisible();
+  end();
+  await expect(page.getByRole('heading', {name: 'Room closed'})).toBeVisible();
+  await expect(page.getByText('The room reached its time limit')).toBeVisible();
+  await expect(page.getByText('Open in another window')).toHaveCount(0);
 });
 
 // Browser (no Rune): a hosted room opens in its own tab and receives the

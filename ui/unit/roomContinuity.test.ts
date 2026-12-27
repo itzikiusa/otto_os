@@ -47,7 +47,7 @@ test('changing invitation role before generation finishes cannot surface the old
   const response = deferred<unknown>();
   const s = componentFunctions(room, ['makeInvite'], {
     roomId: 'r', inviteOpen: true, inviteRole: 'editor', inviting: false, copied: false,
-    invitation: null, invitationRole: null, inviteError: '', inviteVersion: 0,
+    invitation: null, invitationRole: null, inviteError: '', inviteVersion: 0, aimInvite: (invite: unknown) => invite,
   }, { '../../lib/api/client': {api: {post: () => response.promise}} });
   const pending = s.makeInvite();
   await new Promise(resolve => setImmediate(resolve));

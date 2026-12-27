@@ -1154,8 +1154,10 @@ async fn the_connection_check_is_root_only_and_uses_the_saved_settings_alone() {
             .unwrap();
         assert_eq!(response.status(), 200, "{url}");
         let answer: Value = response.json().await.unwrap();
-        assert_eq!(answer["origin"], "https://rooms.example.test");
-        assert_eq!(answer["reach"], "public");
+        assert_eq!(
+            answer["addresses"],
+            json!([{"origin":"https://rooms.example.test","reach":"public"}])
+        );
         assert_eq!(answer["relay_configured"], true);
         assert_eq!(answer["relay_only"], true);
         let servers = answer["ice_servers"].as_array().unwrap();

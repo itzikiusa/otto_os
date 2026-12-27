@@ -5,7 +5,10 @@ export type RoomAdmission = 'pending' | 'admitted';
 export interface RoomCredential { room_id: string; member_id: string; token: string }
 /** Who can open an invitation link, judged from its address. */
 export type RoomReach = 'public' | 'tailscale' | 'network' | 'this_mac';
-export interface RoomInvite { invite: string; url: string; expires_at: string; reach: RoomReach }
+/** The same invitation at one of the addresses it can be opened at. */
+export interface RoomInviteChoice { reach: RoomReach; url: string }
+/** `choices` has every address, best first; `url` and `reach` are those of the first. */
+export interface RoomInvite { invite: string; url: string; expires_at: string; reach: RoomReach; choices: RoomInviteChoice[] }
 export interface RoomMember {
   id: string; name: string; role: RoomRole; admission: RoomAdmission; connected: boolean;
   generation: number; control_requested: boolean; audio_joined: boolean; muted: boolean;
@@ -58,7 +61,7 @@ export type RoomEvent =
   | { type: 'error'; code: string; message: string };
 
 export interface RoomIceServer { urls: string[]; username?: string; credential?: string }
-/** `GET /room-settings/check`: where invitations point, and short-lived servers to try from this window. */
-export interface RoomConnectionCheck { origin: string; reach: RoomReach; ice_servers: RoomIceServer[]; relay_configured: boolean; relay_only: boolean }
+/** `GET /room-settings/check`: where invitations can point, best first, and short-lived servers to try from this window. */
+export interface RoomConnectionCheck { addresses: { origin: string; reach: RoomReach }[]; ice_servers: RoomIceServer[]; relay_configured: boolean; relay_only: boolean }
 export interface RoomSettings { public_origin: string; stun_urls: string[]; turn_urls: string[]; relay_only: boolean; turn_secret_configured: boolean }
 export interface RoomSettingsUpdate { public_origin: string; stun_urls: string[]; turn_urls: string[]; relay_only: boolean; turn_secret?: string }

@@ -21,7 +21,7 @@
   let loadSeq = 0;
   let loadAbort: AbortController | null = null;
   /** What the last check found, for the saved version it was made with. */
-  let checked = $state.raw<{of: RoomSettings | null; verdict: ConnectionVerdict; reach: RoomConnectionCheck['reach']; origin: string} | null>(null);
+  let checked = $state.raw<{of: RoomSettings | null; verdict: ConnectionVerdict; addresses: RoomConnectionCheck['addresses']} | null>(null);
   let checking = $state(false), checkError = $state('');
   onMount(() => { void load(); });
   onDestroy(() => {
@@ -72,7 +72,7 @@
       const { findRoutes } = await import('./room-media');
       const found = await findRoutes({iceServers: c.ice_servers, iceTransportPolicy: c.relay_only ? 'relay' : 'all'});
       const lookup = c.ice_servers.some(s => s.urls.some(url => url.startsWith('stun')));
-      checked = {of, reach: c.reach, origin: c.origin, verdict: connectionVerdict({reach: c.reach, lookup, relayConfigured: c.relay_configured, relayWithoutSecret: !c.relay_configured && !!of?.turn_urls.length, relayOnly: c.relay_only, ...found})};
+      checked = {of, addresses: c.addresses, verdict: connectionVerdict({reaches: c.addresses.map(a => a.reach), lookup, relayConfigured: c.relay_configured, relayWithoutSecret: !c.relay_configured && !!of?.turn_urls.length, relayOnly: c.relay_only, ...found})};
     } catch (e) { checkError = `Couldn’t check the connection. ${loadErrorText(e)}`; }
     finally { checking = false; }
   }
@@ -117,10 +117,14 @@
       {#if dirty}<p>Save your changes first. The check uses the saved settings.</p>{/if}
       {#if checkError}<p class="form-error" use:announceShown={{ text: checkError, assertive: true }}>{checkError}</p>{/if}
       {#if result}
-        <ul use:announceShown={`${reachLine(result.reach)} ${result.verdict.text}`}>
-          <li class={result.reach === 'this_mac' ? 'bad' : 'good'}><Icon name={result.reach === 'this_mac' ? 'warning' : 'check'} size={14} />
-            <div><strong>Invitations</strong><span>{reachLine(result.reach)}</span>
-              {#if result.reach === 'this_mac'}<button class="btn small" onclick={makeReachable}>Make it reachable…</button>{:else}<bdi class="mono" dir="ltr">{result.origin}</bdi>{/if}</div></li>
+        {@const onlyHere = result.addresses.every(a => a.reach === 'this_mac')}
+        <ul use:announceShown={`${result.addresses.map(a => reachLine(a.reach)).join(' ')} ${result.verdict.text}`}>
+          <li class={onlyHere ? 'bad' : 'good'}><Icon name={onlyHere ? 'warning' : 'check'} size={14} />
+            <div><strong>Invitations</strong>
+              {#if result.addresses.length > 1}<span>For each invitation you choose one of these:</span>{/if}
+              {#each result.addresses as address (address.reach)}<span>{reachLine(address.reach)}</span>
+                {#if address.reach !== 'this_mac'}<bdi class="mono" dir="ltr">{address.origin}</bdi>{/if}{/each}
+              {#if onlyHere}<button class="btn small" onclick={makeReachable}>Make it reachable…</button>{/if}</div></li>
           <li class={result.verdict.tone}><Icon name={result.verdict.tone === 'good' ? 'check' : 'warning'} size={14} />
             <div><strong>Voice and screens</strong><span>{result.verdict.text}</span></div></li>
         </ul>
@@ -128,7 +132,7 @@
     </section>
     <div class="fields">
       <label>Address for invitations <input class="input mono" dir="ltr" type="url" bind:value={origin} placeholder="https://otto.example.com" aria-describedby="room-address-help" /></label>
-      <p id="room-address-help">Leave this empty to let Otto choose: your Tailscale address first, then this Mac’s address on the local network. Fill it in only if you gave Otto a public web address.</p>
+      <p id="room-address-help">Leave this empty to use this Mac’s address on the local network, or its Tailscale address when you choose that for an invitation. Fill it in only if you gave Otto a public web address.</p>
       <details>
         <summary>Advanced</summary>
         <div class="fields">

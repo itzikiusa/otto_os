@@ -30,8 +30,9 @@
   import { applyRoomEvent, hostRequests } from './room-state';
   import { RoomClient, joinRoom, pasteRoomImage, type RoomConnection } from './room-client';
   import { recallRoom, rememberRoom, forgetRoom, roomInvite } from './room-access';
-  import { reachLine } from './room-reach';
-  import type { RoomSnapshot, RoomAction, RoomEvent, RoomInvite } from '../../lib/api/room-types';
+  import { aimInvite, rememberReach } from './room-reach';
+  import RoomInviteReach from './RoomInviteReach.svelte';
+  import type { RoomSnapshot, RoomAction, RoomEvent, RoomInvite, RoomReach } from '../../lib/api/room-types';
   let { roomId, guest = false }: {roomId: string; guest?: boolean} = $props();
   let mediaPanel: RoomMedia | undefined = $state();
   let room = $state<RoomSnapshot | null>(null), connection = $state<RoomConnection>('connecting');
@@ -259,11 +260,18 @@
       if (!current()) return;
       const link = await api.post<RoomInvite>(`/rooms/${encodeURIComponent(roomId)}/invites`, {role: roleForInvite});
       if (!current()) return;
-      invitation = link;
+      invitation = aimInvite(link);
       invitationRole = roleForInvite;
     }
     catch (e) { if (current()) inviteError = e instanceof Error ? e.message : 'Couldn’t create an invitation. Try again.'; }
     finally { inviting = false; }
+  }
+  /** The same invitation at another address; a link copied before follows it. */
+  function pickReach(reach: RoomReach) {
+    if (!invitation) return;
+    rememberReach(reach);
+    invitation = aimInvite(invitation, reach);
+    if (copied) { copied = false; void copyInvite(); }
   }
   let roomPageEl = $state<HTMLDivElement | null>(null);
   let inviteDoneEl = $state<HTMLButtonElement | null>(null);
@@ -314,7 +322,7 @@
       <form onsubmit={(event) => { event.preventDefault(); void join(); }}><label>Your display name <input dir="auto" bind:value={name} maxlength="80" autocomplete="nickname" /></label>
         {#if error}<p class="alert-text">{error}</p>{/if}<button type="submit" class="btn primary" disabled={joining || !name.trim()}>{joining ? 'Requesting entry…' : 'Request entry'}</button>
       </form></div>
-    {:else if ended}<EmptyState variant="page" icon="people" title={guest ? 'Room closed' : 'Open in another window'} body={ended} actionLabel={guest ? undefined : 'Back to Rooms'} onaction={guest ? undefined : () => router.go('rooms')} />
+    {:else if ended}<EmptyState variant="page" icon="people" title={guest || client ? 'Room closed' : 'Open in another window'} body={ended} actionLabel={guest ? undefined : 'Back to Rooms'} onaction={guest ? undefined : () => router.go('rooms')} />
     {:else if !room}{#if error}<p class="error">{error}</p>{/if}
       {#if connection === 'connecting'}<div><EmptyState variant="page" icon="people" title="Connecting to the room…" body="This usually takes a few seconds." /></div>
       {:else}<EmptyState variant="page" icon="people" tone="error" title="Connection interrupted" body="You are back in the room as soon as the connection works again." actionLabel="Retry" onaction={() => client?.connect()} />{/if}
@@ -354,7 +362,7 @@
 {#if inviteOpen}<Modal title="Invite someone" onclose={() => inviteOpen = false}>
   <p>One person can use an invitation, within ten minutes. You still decide who enters{room?.session_id ? ' and who controls the terminal' : ''}.</p>
   {#if room?.session_id}<label>Maximum access <select class="input" bind:value={inviteRole} onchange={resetInvite}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>{/if}
-  {#if invitation}<label>Invitation link {room?.session_id ? invitationRole === 'editor' ? '(May be granted control)' : '(View only)' : ''} <input class="input mono" dir="ltr" readonly value={invitation.url} aria-label="Invitation link" /></label><p class="reach">{reachLine(invitation.reach)}</p>
+  {#if invitation}<label>Invitation link {room?.session_id ? invitationRole === 'editor' ? '(May be granted control)' : '(View only)' : ''} <input class="input mono" dir="ltr" readonly value={invitation.url} aria-label="Invitation link" /></label><RoomInviteReach {invitation} onpick={pickReach} />
     {#if invitation.reach === 'this_mac'}<p>To let other computers in, open Rooms in Otto and choose Connection settings.</p>{/if}<p>Expires {formatTime(invitation.expires_at)}.</p>{/if}
   {#if inviteError}<p class="alert-text">{inviteError}<button class="btn small" type="button" onclick={dismissInviteError}>Dismiss</button></p>{/if}
   {#snippet footer()}<button class="btn" bind:this={inviteDoneEl} onclick={() => inviteOpen = false}>Done</button>{#if invitation}<button class="btn primary" onclick={copyInvite}>{copied ? 'Copied' : 'Copy invitation'}</button>{:else}<button class="btn primary" disabled={inviting} onclick={makeInvite}>{inviting ? 'Creating…' : 'Create invitation'}</button>{/if}{/snippet}
@@ -368,7 +376,7 @@
   .requests { display: inline-flex; align-items: center; gap: 8px; color: var(--warning); }
   .count { display: inline-block; margin-inline-start: 6px; min-width: 18px; padding-inline: 4px; border-radius: var(--radius-l); background: var(--warning-soft); color: var(--text); font-size: var(--fs-xs); } .error, .alert-text { color: var(--danger); }
   .room-workspace { flex: 1; min-height: 0; display: flex; }
-  main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; } .reach { font-weight: 500; } .terminal-pane { flex: 1; min-height: 160px; }
+  main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; } .terminal-pane { flex: 1; min-height: 160px; }
   /* Chat is drawn OVER the terminal: the terminal keeps its real size while
      hidden (display:none gave it zero width — it shrank its font to fit 80
      columns and came back tiny, and could resize the shared PTY grid). */

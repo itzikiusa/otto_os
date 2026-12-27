@@ -33,7 +33,7 @@ have several.
 | POST `/rooms` | `{name}` | `{room_id,member_id,token}`, a room without a session |
 | GET `/rooms` | — | admitted host `RoomSnapshot[]`, owned rooms only |
 | DELETE `/rooms/{id}` | — | 204 |
-| POST `/rooms/{id}/invites` | `{role:"viewer"\|"editor"}` | `{invite,url,reach,expires_at}` |
+| POST `/rooms/{id}/invites` | `{role:"viewer"\|"editor"}` | `{invite,url,reach,expires_at,choices:[{reach,url}]}` |
 | POST `/room-join` | `{room_id,invite,name}` | `{room_id,member_id,token}` |
 | GET `/room-settings/check` | — | root only, see [below](#reachability-relay-setup-and-audio-moderation) |
 
@@ -47,17 +47,21 @@ Credentials contain 256 random bits; only SHA256 hashes stay in the registry.
 They are never stored in AuthRepo and cannot authenticate ordinary Otto APIs.
 
 Invitation URLs use an explicit origin and a fragment containing room ID and
-invitation. The origin is the first of these that exists:
+invitation. `choices` has the same invitation at every address it can be opened
+at, best first, one for each `reach` and never none:
 
-1. the configured `public_origin`, unless it is a loopback address;
-2. the network listener's Tailscale address, while Tailscale is connected;
-3. the network listener's local network address;
-4. this daemon's loopback address.
+1. the configured `public_origin` alone, unless it is a loopback address;
+2. otherwise the network listener's local network address, then its Tailscale
+   address while Tailscale is connected;
+3. without either, this daemon's loopback address.
 
-The network listener counts only while it is really serving. No route turns it
-on. `reach` says who can open the link, judged from the address itself:
-`public`, `tailscale` (a Tailscale address or `*.ts.net`), `network` (a
-private, link-local or `.local` address) or `this_mac` (loopback).
+`url` and `reach` are those of the first. All choices carry the same single-use
+code, so a client switches between them without another invitation; the UI
+remembers the person's last choice and starts with it when it is offered. The
+network listener counts only while it is really serving. No route turns it on.
+`reach` says who can open the link, judged from the address itself: `public`,
+`tailscale` (a Tailscale address or `*.ts.net`), `network` (a private,
+link-local or `.local` address) or `this_mac` (loopback).
 Invites are copied, never automatically sent. Normal errors use `{code,message}`.
 
 ## WebSockets
@@ -139,7 +143,7 @@ Root-only `PUT /api/v1/room-settings` accepts
 Omitting the secret retains it; an empty string removes it. The shared secret
 is stored in Keychain under `otto:rooms:turn-shared-secret`, and never returned
 or stored in settings JSON. Settings contain only the opaque key reference.
-An empty `public_origin` means the address is chosen automatically (see HTTP
+An empty `public_origin` means the addresses are found automatically (see HTTP
 above); a saved loopback address reads back as empty. Any other origin must be
 HTTPS or loopback HTTP, with no credentials/path/query/fragment;
 `tauri.localhost` is not a remote room origin. Invitation links have the exact
@@ -147,10 +151,10 @@ format `https://host/#/room/<room_id>/<invite>`, followed by
 `/<sha256 of the certificate>` when they point at the network listener.
 
 Root-only `GET /api/v1/room-settings/check` returns
-`{origin,reach,ice_servers,relay_configured,relay_only}`: where invitations
-point now, and the same ten-minute servers a member receives. It takes no
-parameters and reads the saved settings only, and the daemon itself contacts
-none of these addresses. The settings page tries them from the owner's own
+`{addresses:[{origin,reach}],ice_servers,relay_configured,relay_only}`: where
+invitations can point now, in the order of `choices` above, and the same
+ten-minute servers a member receives. It takes no parameters and reads the saved
+settings only, and the daemon itself contacts none of these addresses. The settings page tries them from the owner's own
 window. It is only as strong as that: it proves that the servers answer this
 computer, not that a guest's network allows them.
 

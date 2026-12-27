@@ -3,15 +3,16 @@
   // invitation is already copied, with one line saying who can open it.
   import { onDestroy } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
-  import { announceShown } from '../../lib/announce.svelte';
+  import { announce, announceShown } from '../../lib/announce.svelte';
   import { api, baseUrl } from '../../lib/api/client';
   import { COPY_FAILED_BODY, copyText } from '../../lib/clipboard';
   import { loadErrorText } from '../../lib/loadError';
   import { router } from '../../lib/router.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
-  import type { RoomCredential, RoomInvite } from '../../lib/api/room-types';
+  import type { RoomCredential, RoomInvite, RoomReach } from '../../lib/api/room-types';
   import { rememberRoom } from './room-access';
-  import { reachLine } from './room-reach';
+  import { aimInvite, reachLine, rememberReach } from './room-reach';
+  import RoomInviteReach from './RoomInviteReach.svelte';
   import { openHostedRoom } from './room-window';
   let { sessionId, onclose }: {sessionId?: string; onclose: () => void} = $props();
   let name = $state((auth.me?.display_name ?? '').slice(0, 80));
@@ -59,14 +60,26 @@
   /** A failed invitation never stops the room: another can be made inside it. */
   async function invite(roomId: string) {
     inviteError = '';
-    try { invitation = await api.post<RoomInvite>(`/rooms/${encodeURIComponent(roomId)}/invites`, {role: 'viewer'}); }
+    try { invitation = aimInvite(await api.post<RoomInvite>(`/rooms/${encodeURIComponent(roomId)}/invites`, {role: 'viewer'})); }
     catch (e) { inviteError = loadErrorText(e); return; }
     copied = await copyText(invitation.url);
   }
   async function copyAgain() {
+    const link = invitation;
+    if (!link) return;
+    const done = await copyText(link.url);
+    // Another address was picked meanwhile: its own copy answers.
+    if (link !== invitation) return;
+    copied = done;
+    copyFailed = !done;
+  }
+  /** The link was copied already, so the copy follows the choice. */
+  async function pick(reach: RoomReach) {
     if (!invitation) return;
-    copied = await copyText(invitation.url);
-    copyFailed = !copied;
+    rememberReach(reach);
+    invitation = aimInvite(invitation, reach);
+    await copyAgain();
+    if (copied) announce(`${reachLine(reach)} The new link is copied.`);
   }
   function makeReachable() {
     onclose();
@@ -79,7 +92,7 @@
       {@const line = copied ? 'The invitation is copied. Send it to the person you want in the room.' : 'Copy this invitation and send it to the person you want in the room.'}
       <p use:announceShown={`${line} ${reachLine(invitation.reach)}`}>{line}</p>
       <label>Invitation link <input class="input mono" dir="ltr" readonly value={invitation.url} onfocus={(e) => e.currentTarget.select()} /></label>
-      <p class="reach" class:warn={invitation.reach === 'this_mac'}>{reachLine(invitation.reach)}</p>
+      <RoomInviteReach {invitation} onpick={(reach) => void pick(reach)} />
       {#if invitation.reach === 'this_mac' && auth.isRoot}<p class="dim">You can let other computers in. Otto restarts for that and this room ends, so start it again afterwards.</p>{/if}
       <p class="dim">One person can use it, within ten minutes, and can only look. You let them in from the room.</p>
       {#if copyFailed}<p class="form-error" use:announceShown={{ text: COPY_FAILED_BODY, assertive: true }}>{COPY_FAILED_BODY}</p>{/if}
@@ -115,8 +128,6 @@
   p { line-height: 1.5; margin-block: 0 16px; }
   label { display: grid; gap: 8px; }
   input { width: 100%; }
-  .reach { margin-block: 12px 4px; font-weight: 500; }
-  .reach.warn { color: var(--warning); }
   .dim { color: var(--text-dim); font-size: var(--fs-s); margin-block: 0 8px; }
   .after { margin-block-start: 12px; }
   .form-error { color: var(--danger); margin-block-start: 12px; }
