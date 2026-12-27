@@ -191,7 +191,7 @@
           {#each list as l (l.id)}
             <li data-testid="check-{l.id}" data-done={l.done}>
               <span class="mark" class:done={l.done}><Icon name={l.done ? 'check' : 'dot'} size={14} /></span>
-              <span class="text"><span class="name">{l.title}{#if l.optional && !l.done}<span class="about"> · Optional</span>{/if}{#if l.done}<span class="sr-only"> (done)</span>{/if}</span>{#if !l.done}<span class="about">{l.hint}</span>{/if}</span>
+              <span class="text"><span class="name">{l.title}{#if l.optional && !l.done}{' '}<span class="about">· Optional</span>{/if}{#if l.done}<span class="sr-only"> (done)</span>{/if}</span>{#if !l.done}<span class="about">{l.hint}</span>{/if}</span>
               {#if !l.done && l.button && (here || l.id === 'reach')}
                 <button type="button" class="btn small" disabled={busy} onclick={() => fix(l)} aria-label="{l.button} ({l.title})">{l.button}</button>
               {/if}
