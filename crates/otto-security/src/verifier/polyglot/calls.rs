@@ -441,12 +441,22 @@ impl<'a> PolyEvaluator<'a> {
         }
         if self.lang == PolyLang::Rust && !is_macro && !self.file_ctx.defined_fns.contains(mname) {
             let receiver = recv_node.map(|_| &recv_val);
+            if matches!(mname, "and_then" | "map") && receiver.is_some() {
+                if let Some(val) = self.eval_rust_combinator_closure(raw_arg_node, &recv_val, env) {
+                    return val;
+                }
+            }
             if let Some(moved) =
-                super::super::rust_flow::moved_value(func_txt, mname, receiver, &args)
+                super::super::rust_flow::moved_value(func_txt, mname, receiver, &args, &raw_args)
             {
                 // Not reported as a path or HTML, but not proven safe there either.
                 self.analysis.incomplete |= super::super::rust_flow::is_download(func_txt);
                 return moved;
+            }
+        }
+        if self.lang == PolyLang::Rust && !is_macro {
+            if let Some(val) = self.eval_same_file_rust_call(node, func_txt, mname, &args) {
+                return val;
             }
         }
 
@@ -534,12 +544,25 @@ impl<'a> PolyEvaluator<'a> {
 
         // 5. Conservative fallback for unknown calls: never preserve `Sanitized` masks through
         //    unknown functions (e.g. `he.decode(escapeHtml(x))`).
+        //    When all tainted inputs are already `LOOKED_UP` store/DB records (e.g. passing a
+        //    DB-loaded `account` into a helper), keep `LOOKED_UP` instead of stripping it.
+        if (self.is_js() || self.lang == PolyLang::Rust)
+            && !recv_val.is_unprotected()
+            && !args.iter().any(AbstractValue::is_unprotected)
+            && (carries_input(&recv_val) || args.iter().any(carries_input))
+            && std::iter::once(&recv_val)
+                .chain(args.iter())
+                .filter(|v| carries_input(v))
+                .all(super::super::js_url::is_lookup)
+        {
+            return super::super::js_url::lookup_value();
+        }
         let own = self.file_ctx.defined_fns.contains(mname) && !self.js_calls_elsewhere(func_txt);
         let known = own || self.hands_on_text(func_txt) || args.iter().all(|a| !carries_input(a));
         if recv_val.is_unprotected() || (known && args.iter().any(AbstractValue::is_unprotected)) {
             AbstractValue::Tainted
         } else if carries_input(&recv_val) || args.iter().any(carries_input) {
-            if self.is_js() && !carries_input(&recv_val) {
+            if (self.is_js() || self.lang == PolyLang::Rust) && !carries_input(&recv_val) {
                 super::super::js_url::unread_answer(func_txt, &raw_args)
             } else {
                 AbstractValue::Sanitized(GUESSED)
@@ -839,6 +862,8 @@ impl<'a> PolyEvaluator<'a> {
         }
         // Go built-in type conversions (`string(x)`, `[]byte(x)`, `[]rune(x)`) preserve inner
         // taint/safety, and `len(...)`/`cap(...)` return injection-safe integers.
+        // `sqlx.In(sqlTemplate, boundArgs...)` / `sqlx.Named(sqlTemplate, arg)` / `db.Rebind(q)`
+        // return the SQL template without propagating taint from bound slice/struct arguments.
         if self.lang == PolyLang::Go && !shadowed_locally {
             if matches!(trimmed_func, "string" | "[]byte" | "[]rune") && args.len() == 1 {
                 return Some(args[0].clone());
@@ -848,6 +873,16 @@ impl<'a> PolyEvaluator<'a> {
             }
             if let ("append", Some((list, items))) = (trimmed_func, args.split_first()) {
                 return Some(super::super::go_safety::appended(list, items));
+            }
+            let real_go = self.go_real_callee(trimmed_func);
+            if matches!(real_go.as_ref(), "sqlx.In" | "sqlx.Named") && !args.is_empty() {
+                return Some(args[0].clone());
+            }
+            if real_go.as_ref() == "sqlx.Rebind" && args.len() >= 2 {
+                return Some(args[1].clone());
+            }
+            if mname == "Rebind" && args.len() == 1 {
+                return Some(args[0].clone());
             }
         }
         // JS/TS `String(x)` and regex-escaping sanitizers (`escapeRegExp`, `escapeStringRegexp`, `RegExp.escape`).
@@ -876,6 +911,21 @@ impl<'a> PolyEvaluator<'a> {
             && args.len() == 1
         {
             return Some(args[0].clone());
+        }
+        // Qualified Rust path-confinement helpers (`otto_core::paths::confine_join`,
+        // `path_jail::join`, `*::safe_join`, `*::safe_component`) confine joins inside a safe base.
+        if self.lang == PolyLang::Rust && !shadowed_locally && trimmed_func.contains("::") {
+            if matches!(
+                mname,
+                "confine_join" | "confined_join" | "jailed_join" | "safe_join" | "join_confined"
+            ) || (trimmed_func.contains("path_jail::") && mname == "join")
+            {
+                if args.len() >= 2 && !args[0].is_any_tainted() {
+                    return Some(args[1].with_sanitized(CWE_MASK_PATH));
+                }
+            } else if mname == "safe_component" && !args.is_empty() {
+                return Some(args[0].with_sanitized(CWE_MASK_PATH));
+            }
         }
         // Rust `format!(...)` macro: detect dynamic SQL DML string interpolation (CWE-89) and
         // treat `{ident}` captures or empty arg lists conservatively as Unknown (never silently Clean!).
@@ -1059,7 +1109,9 @@ impl<'a> PolyEvaluator<'a> {
         } else if self.lang == PolyLang::CSharp {
             own = cs_flow::visible_args(hit.cwe, args);
             &own
-        } else if self.is_js() && hit.cwe == "CWE-22" {
+        } else if (self.is_js() && hit.cwe == "CWE-22")
+            || (self.lang == PolyLang::Rust && matches!(hit.cwe, "CWE-22" | "CWE-78" | "CWE-918"))
+        {
             own = super::super::js_url::without_lookups(args);
             &own
         } else {
@@ -1203,10 +1255,14 @@ impl<'a> PolyEvaluator<'a> {
                 frameworks::csharp::match_cs_sink(func_txt, mname, recv_type, args, raw_args)
             }
             PolyLang::C | PolyLang::Cpp => {
-                frameworks::c_cpp::match_c_sink(func_txt, mname, args, raw_args).or_else(|| {
-                    let typed = self.c_typed_callee(func_txt)?;
-                    frameworks::c_cpp::match_c_sink(&typed, mname, args, raw_args)
-                })
+                if self.file_ctx.defined_fns.contains(func_txt) {
+                    None
+                } else {
+                    frameworks::c_cpp::match_c_sink(func_txt, mname, args, raw_args).or_else(|| {
+                        let typed = self.c_typed_callee(func_txt)?;
+                        frameworks::c_cpp::match_c_sink(&typed, mname, args, raw_args)
+                    })
+                }
             }
             PolyLang::Zig => None,
         };
@@ -1338,6 +1394,100 @@ impl<'a> PolyEvaluator<'a> {
                     false
                 });
                 if has_dynamic_format_arg {
+                    self.record_sink_args(line, hit.mask, args);
+                    self.analysis.detected_sinks.push(SinkObservation {
+                        line,
+                        cwe: hit.cwe,
+                        rule_id: hit.rule_id,
+                        message: hit.message,
+                    });
+                    return true;
+                }
+            }
+            // C# dynamic SQL concatenation (`ExecuteSqlRaw("SELECT ... " + id)`) and shell
+            // command concatenation (`Process.Start("cmd.exe", "/c ping " + host)`) are real
+            // injection bugs even in service/repository classes without `[ApiController]`.
+            if self.lang == PolyLang::CSharp
+                && matches!(hit.cwe, "CWE-89" | "CWE-78")
+                && !self.cs_hit_is_harmless(hit.cwe, mname, raw_args)
+            {
+                let has_dynamic_concat = raw_args.iter().zip(args.iter()).any(|(raw, val)| {
+                    if val.is_provably_safe_for(hit.mask) {
+                        return false;
+                    }
+                    let has_concat = raw.contains('+') || raw.trim_start().starts_with("$\"");
+                    if !has_concat {
+                        return false;
+                    }
+                    // Skip concatenations whose dynamic expressions are strictly safe numeric/scalar
+                    // C# types (e.g. `int id`, `Guid`, `bool`), which cannot carry SQL/shell payloads.
+                    let has_non_scalar_dynamic = raw.split('+').any(|part| {
+                        let p = part.trim();
+                        if p.is_empty()
+                            || (p.starts_with('"') && p.ends_with('"'))
+                            || (p.starts_with('\'') && p.ends_with('\''))
+                            || p.chars().all(|c| c.is_ascii_digit() || c == '_')
+                        {
+                            return false;
+                        }
+                        if is_plain_ident(p) {
+                            let is_safe_scalar = self.var_types.get(p).is_some_and(|ty| {
+                                matches!(
+                                    ty.trim_end_matches('?'),
+                                    "int"
+                                        | "Int32"
+                                        | "long"
+                                        | "Int64"
+                                        | "short"
+                                        | "Int16"
+                                        | "byte"
+                                        | "sbyte"
+                                        | "uint"
+                                        | "ulong"
+                                        | "ushort"
+                                        | "bool"
+                                        | "Boolean"
+                                        | "double"
+                                        | "float"
+                                        | "decimal"
+                                        | "Guid"
+                                        | "DateTime"
+                                        | "DateTimeOffset"
+                                        | "DateOnly"
+                                        | "TimeOnly"
+                                        | "TimeSpan"
+                                )
+                            });
+                            return !is_safe_scalar;
+                        }
+                        true
+                    });
+                    if !has_non_scalar_dynamic {
+                        return false;
+                    }
+                    let lower = raw.to_ascii_lowercase();
+                    if hit.cwe == "CWE-89" {
+                        ["select ", "insert ", "update ", "delete ", " where "]
+                            .iter()
+                            .any(|kw| lower.contains(kw))
+                    } else {
+                        let is_shell_exe = raw_args.first().is_some_and(|exe| {
+                            let e = exe.to_ascii_lowercase();
+                            e.contains("cmd.exe")
+                                || e.contains("\"cmd\"")
+                                || e.contains("/sh\"")
+                                || e.contains("\"sh\"")
+                                || e.contains("bash")
+                                || e.contains("powershell")
+                                || e.contains("pwsh")
+                        });
+                        is_shell_exe
+                            && (lower.contains("/c ")
+                                || lower.contains("-c ")
+                                || lower.contains("-command "))
+                    }
+                });
+                if has_dynamic_concat {
                     self.record_sink_args(line, hit.mask, args);
                     self.analysis.detected_sinks.push(SinkObservation {
                         line,

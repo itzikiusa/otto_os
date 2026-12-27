@@ -359,7 +359,7 @@ fn enqueue_callees(
                 .collect();
             if !exact.is_empty() {
                 exact
-            } else if matching.len() <= 2 {
+            } else if loaded[caller_file_idx].lang != PolyLang::Rust && matching.len() <= 2 {
                 matching
             } else {
                 continue;
@@ -496,12 +496,22 @@ fn collect_file_fns(
     let bytes = lf.source.as_bytes();
     let mut stack = vec![lf.tree.root_node()];
     while let Some(node) = stack.pop() {
+        if lf.lang == PolyLang::Rust && super::super::rust_flow::is_rust_cfg_test_item(node, bytes)
+        {
+            continue;
+        }
         if is_function_node(node.kind()) {
             let fn_txt = node.utf8_text(bytes).unwrap_or("");
             let name = extract_fn_name(lf.lang, node, bytes).unwrap_or_default();
             let owners_lower = extract_owners_lower(lf.lang, node, bytes);
             let params = extract_fn_params(lf.lang, node, bytes);
-            let is_entrypoint = is_fn_entrypoint(lf.lang, node, fn_txt, &lf.source);
+            let is_entrypoint = is_fn_entrypoint(
+                lf.lang,
+                node,
+                fn_txt,
+                &lf.source,
+                &lf.file_ctx.rust_type_aliases,
+            );
             let has_sink_token = lf.lang.might_contain_sink(fn_txt);
             let idx = all_fns.len();
             all_fns.push(FnMeta {
@@ -727,7 +737,13 @@ fn is_rust_scalar_type(ty: &str) -> bool {
     )
 }
 
-fn is_fn_entrypoint(lang: PolyLang, node: Node<'_>, fn_txt: &str, file_src: &str) -> bool {
+fn is_fn_entrypoint(
+    lang: PolyLang,
+    node: Node<'_>,
+    fn_txt: &str,
+    file_src: &str,
+    rust_type_aliases: &HashMap<String, String>,
+) -> bool {
     match lang {
         PolyLang::CSharp => {
             if matches!(
@@ -784,6 +800,12 @@ fn is_fn_entrypoint(lang: PolyLang, node: Node<'_>, fn_txt: &str, file_src: &str
                 || fn_txt.contains("req.")
                 || fn_txt.contains("request.")
                 || fn_txt.contains("multipart")
+                || rust_type_aliases.iter().any(|(alias, target)| {
+                    fn_txt.contains(&format!("{alias}<"))
+                        && super::super::frameworks::rust::is_rust_source_param(&format!(
+                            "{target}<String>"
+                        ))
+                })
             {
                 return true;
             }

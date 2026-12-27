@@ -22,6 +22,8 @@ pub const TEST_EXCLUDE_GLOBS: &[&str] = &[
     "**/test_*.py",
     "**/*_test.py",
     "**/*_test.rs",
+    "**/*_tests.rs",
+    "**/tests.rs",
 ];
 
 fn default_true() -> bool {

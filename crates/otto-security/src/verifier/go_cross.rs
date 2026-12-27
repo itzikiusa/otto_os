@@ -27,7 +27,7 @@ use super::eval::{
 use super::flows::type_name;
 use super::frameworks::go::{
     go_sanitizer_mask, is_go_binder, is_go_decoder, is_go_scalar_type, is_go_source_call,
-    is_go_source_member, match_go_sink,
+    is_go_source_member, is_query_clause, match_go_sink,
 };
 use super::frameworks::SinkArgScope;
 use super::js_project::CrossFileHit;
@@ -40,6 +40,8 @@ const MAX_HOPS: u8 = 6;
 const MAX_WORKLIST: usize = 4_096;
 const MAX_PARAM_INDEX: usize = 15;
 const SRC_BIT: u32 = 1 << 31;
+/// Set alongside `SRC_BIT` when source taint flowed back through a resolved project helper's return value.
+const CROSS_RET_BIT: u32 = 1 << 30;
 const ALL_PARAM_BITS: u32 = (1 << 16) - 1;
 
 const TOOLING_DIRS: &[&str] = &[
@@ -107,6 +109,7 @@ struct GoParamSink {
     param_bits: u32,
     sanitized_mask: u32,
     sink_mask: u32,
+    local_callee: Option<(String, String)>,
     sink: SinkObservation,
 }
 
@@ -123,12 +126,23 @@ struct GoCallEdge {
 #[derive(Default)]
 struct GoFnSummary {
     file_rel: String,
+    fn_line: u64,
     param_sinks: Vec<GoParamSink>,
     edges: Vec<GoCallEdge>,
+    /// Taint of return value 0 in terms of `ALL_PARAM_BITS` and/or `SRC_BIT`.
+    return_val: GoFlowVal,
+    /// Sinks reached inside this function via cross-file helper return values (`SRC_BIT | CROSS_RET_BIT`).
+    direct_cross_sinks: Vec<(SinkObservation, String, u64)>,
+    /// Resolved project callees invoked by this function (for fixed-point return propagation).
+    called_targets: Vec<(String, String)>,
 }
 
 /// Maps `(pkg_dir, struct_name, field_name) -> (target_pkg_dir, target_type_name)`.
 type StructFields = HashMap<(String, String, String), (String, String)>;
+/// Maps `(pkg_dir, var_name) -> (target_pkg_dir, target_type_name)` for package-level vars.
+type PkgVars = HashMap<(String, String), (String, String)>;
+/// Maps `(pkg_dir, fn_key) -> (return_taint, file_rel, fn_line)`.
+type FnReturnMap = HashMap<(String, String), (GoFlowVal, String, u64)>;
 
 /// Discovers cross-file and multi-function Go vulnerabilities across packages in `root`.
 pub(super) fn cross_file_sinks(
@@ -166,11 +180,12 @@ pub(super) fn cross_file_sinks(
         pkg_dirs.insert(pkg_dir_of(rel));
     }
 
-    // Pass 1: Read files and collect imports, struct field types, and factory return types.
+    // Pass 1: Read files and collect imports, struct field types, package vars, and factory return types.
     let mut parsed_files: Vec<(String, String, HashMap<String, String>, tree_sitter::Tree)> =
         Vec::with_capacity(go_files.len());
     let mut struct_fields: StructFields = HashMap::new();
     let mut fn_return_types: HashMap<(String, String), (String, String)> = HashMap::new();
+    let mut pkg_vars: PkgVars = HashMap::new();
 
     for (rel, abs) in &go_files {
         if super::is_cancelled(opts.cancel) {
@@ -204,15 +219,14 @@ pub(super) fn cross_file_sinks(
             &imports,
             &mut fn_return_types,
         );
+        collect_pkg_vars(&pkg, &source, tree.root_node(), &imports, &mut pkg_vars);
         parsed_files.push((rel.clone(), source, imports, tree));
     }
 
-    // Pass 2: Extract function summaries (param->sink and outgoing call edges) per file.
-    let mut functions: HashMap<(String, String), GoFnSummary> = HashMap::new();
-    // Map `(pkg, method_name)` -> unique `Type.method` when unambiguous in a package (handles interfaces!).
+    // Pass 1b: Pre-index all function/method keys & unique package methods (for interface dispatch).
+    let mut all_fn_keys: HashSet<(String, String)> = HashSet::new();
     let mut pkg_unique_methods: HashMap<(String, String), Option<String>> = HashMap::new();
-
-    for (rel, source, imports, tree) in &parsed_files {
+    for (rel, source, _imports, tree) in &parsed_files {
         let pkg = pkg_dir_of(rel);
         let root_node = tree.root_node();
         let mut cursor = root_node.walk();
@@ -220,7 +234,7 @@ pub(super) fn cross_file_sinks(
             if !matches!(node.kind(), "function_declaration" | "method_declaration") {
                 continue;
             }
-            let Some((fn_key, recv_info)) = go_fn_key(node, source) else {
+            let Some((fn_key, _)) = go_fn_key(node, source) else {
                 continue;
             };
             if let Some((_, mname)) = fn_key.split_once('.') {
@@ -229,6 +243,35 @@ pub(super) fn cross_file_sinks(
                     .and_modify(|entry| *entry = None)
                     .or_insert_with(|| Some(fn_key.clone()));
             }
+            all_fn_keys.insert((pkg.clone(), fn_key));
+        }
+    }
+    let mut global_unique_methods: HashMap<String, Option<(String, String)>> = HashMap::new();
+    for (pkg, fn_key) in &all_fn_keys {
+        if let Some((_, mname)) = fn_key.split_once('.') {
+            global_unique_methods
+                .entry(mname.to_owned())
+                .and_modify(|entry| *entry = None)
+                .or_insert_with(|| Some((pkg.clone(), fn_key.clone())));
+        }
+    }
+
+    // Pass 2: Extract function summaries and converge return-value taint summaries (bounded fixed point).
+    let mut functions: HashMap<(String, String), GoFnSummary> = HashMap::new();
+    let mut fn_returns: FnReturnMap = HashMap::new();
+    let mut fn_locs: HashMap<(String, String), (usize, usize)> = HashMap::new();
+
+    for (file_idx, (rel, source, imports, tree)) in parsed_files.iter().enumerate() {
+        let pkg = pkg_dir_of(rel);
+        let root_node = tree.root_node();
+        let mut cursor = root_node.walk();
+        for (child_idx, node) in root_node.named_children(&mut cursor).enumerate() {
+            if !matches!(node.kind(), "function_declaration" | "method_declaration") {
+                continue;
+            }
+            let Some((fn_key, recv_info)) = go_fn_key(node, source) else {
+                continue;
+            };
             let summary = summarize_go_fn(
                 rel,
                 &pkg,
@@ -238,8 +281,136 @@ pub(super) fn cross_file_sinks(
                 imports,
                 &struct_fields,
                 &fn_return_types,
+                &pkg_vars,
+                &all_fn_keys,
+                &pkg_unique_methods,
+                &global_unique_methods,
+                &fn_returns,
             );
-            functions.insert((pkg.clone(), fn_key), summary);
+            let key = (pkg.clone(), fn_key);
+            if summary.return_val.bits != 0 {
+                fn_returns.insert(
+                    key.clone(),
+                    (
+                        summary.return_val,
+                        summary.file_rel.clone(),
+                        summary.fn_line,
+                    ),
+                );
+            }
+            fn_locs.insert(key.clone(), (file_idx, child_idx));
+            functions.insert(key, summary);
+        }
+    }
+
+    // Bounded fixed-point rounds for multi-hop cross-file return propagation:
+    // only re-summarize callers of functions whose `return_val` changed in the previous round.
+    if !fn_returns.is_empty() {
+        let mut callers_of: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+        for (caller_key, fsum) in &functions {
+            for (tpkg, tfn) in &fsum.called_targets {
+                if let Some(resolved) = resolve_go_target_keys(
+                    &all_fn_keys,
+                    &pkg_unique_methods,
+                    &global_unique_methods,
+                    tpkg,
+                    tfn,
+                ) {
+                    callers_of
+                        .entry(resolved)
+                        .or_default()
+                        .push(caller_key.clone());
+                }
+            }
+        }
+        let mut changed: HashSet<(String, String)> = fn_returns.keys().cloned().collect();
+        for _round in 0..4 {
+            let mut to_rerun: HashSet<(String, String)> = HashSet::new();
+            for target in &changed {
+                if let Some(callers) = callers_of.get(target) {
+                    for c in callers {
+                        to_rerun.insert(c.clone());
+                    }
+                }
+            }
+            if to_rerun.is_empty() {
+                break;
+            }
+            let mut next_changed: HashSet<(String, String)> = HashSet::new();
+            for caller_key in to_rerun {
+                let Some(&(file_idx, child_idx)) = fn_locs.get(&caller_key) else {
+                    continue;
+                };
+                let (rel, source, imports, tree) = &parsed_files[file_idx];
+                let Some(node) = u32::try_from(child_idx)
+                    .ok()
+                    .and_then(|i| tree.root_node().named_child(i))
+                else {
+                    continue;
+                };
+                let Some((_fn_key, recv_info)) = go_fn_key(node, source) else {
+                    continue;
+                };
+                let pkg = pkg_dir_of(rel);
+                let summary = summarize_go_fn(
+                    rel,
+                    &pkg,
+                    node,
+                    recv_info,
+                    source,
+                    imports,
+                    &struct_fields,
+                    &fn_return_types,
+                    &pkg_vars,
+                    &all_fn_keys,
+                    &pkg_unique_methods,
+                    &global_unique_methods,
+                    &fn_returns,
+                );
+                let prev_ret = fn_returns
+                    .get(&caller_key)
+                    .map(|(v, _, _)| *v)
+                    .unwrap_or(GoFlowVal::CLEAN);
+                if summary.return_val != prev_ret {
+                    if summary.return_val.bits != 0 {
+                        fn_returns.insert(
+                            caller_key.clone(),
+                            (
+                                summary.return_val,
+                                summary.file_rel.clone(),
+                                summary.fn_line,
+                            ),
+                        );
+                    } else {
+                        fn_returns.remove(&caller_key);
+                    }
+                    next_changed.insert(caller_key.clone());
+                }
+                functions.insert(caller_key, summary);
+            }
+            changed = next_changed;
+            if changed.is_empty() {
+                break;
+            }
+        }
+    }
+
+    // Emit sinks reached via cross-file helper return values (`SRC_BIT | CROSS_RET_BIT`).
+    let mut emitted: HashSet<(String, u64, &'static str)> = HashSet::new();
+    for fsum in functions.values() {
+        if let Some(ref sel) = selected_set {
+            if !sel.contains(fsum.file_rel.as_str()) {
+                continue;
+            }
+        }
+        for (sink, helper_file, helper_line) in &fsum.direct_cross_sinks {
+            if emitted.insert((fsum.file_rel.clone(), sink.line, sink.cwe)) {
+                result.entry(fsum.file_rel.clone()).or_default().push((
+                    sink.clone(),
+                    Some(helper_file.clone()),
+                    Some(*helper_line),
+                ));
+            }
         }
     }
 
@@ -279,7 +450,6 @@ pub(super) fn cross_file_sinks(
         }
     }
 
-    let mut emitted: HashSet<(String, u64, &'static str)> = HashSet::new();
     let mut steps = 0usize;
     while let Some((pkg, fn_key, param_idx, san_mask, orig_file, orig_line, hops)) =
         queue.pop_front()
@@ -296,6 +466,13 @@ pub(super) fn cross_file_sinks(
         for ps in &fsum.param_sinks {
             if (ps.param_bits & bit) == 0 {
                 continue;
+            }
+            if let Some((ref target_pkg, ref target_fn)) = ps.local_callee {
+                if resolve_go_target(&functions, &pkg_unique_methods, target_pkg, target_fn)
+                    .is_some()
+                {
+                    continue;
+                }
             }
             let combined_san = san_mask | ps.sanitized_mask;
             let blocked = ps.sink_mask != 0 && (combined_san & ps.sink_mask) == ps.sink_mask;
@@ -572,6 +749,79 @@ fn go_fn_key(node: Node<'_>, source: &str) -> Option<(String, Option<(String, St
     Some((name.to_owned(), None))
 }
 
+fn collect_pkg_vars(
+    pkg: &str,
+    source: &str,
+    root: Node<'_>,
+    imports: &HashMap<String, String>,
+    out: &mut PkgVars,
+) {
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        if node.kind() != "var_declaration" {
+            continue;
+        }
+        let mut sc = node.walk();
+        for spec in node.named_children(&mut sc) {
+            if spec.kind() != "var_spec" {
+                continue;
+            }
+            let resolved = spec
+                .child_by_field_name("type")
+                .and_then(|t| source.get(t.byte_range()))
+                .and_then(|ty_raw| {
+                    let clean = ty_raw.trim().trim_start_matches('*');
+                    if clean.is_empty() || is_go_scalar_type(clean) || clean == "error" {
+                        return None;
+                    }
+                    match clean.split_once('.') {
+                        Some((alias, t)) => imports
+                            .get(alias)
+                            .map(|dir| (dir.clone(), type_name(t).to_owned())),
+                        None if is_plain_ident(clean) => {
+                            Some((pkg.to_owned(), type_name(clean).to_owned()))
+                        }
+                        _ => None,
+                    }
+                });
+            let Some(target_ty) = resolved else {
+                continue;
+            };
+            let mut nc = spec.walk();
+            for name_n in spec.children_by_field_name("name", &mut nc) {
+                if let Some(vname) = source.get(name_n.byte_range()) {
+                    if is_plain_ident(vname) {
+                        out.insert((pkg.to_owned(), vname.to_owned()), target_ty.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_go_target_keys(
+    all_fn_keys: &HashSet<(String, String)>,
+    pkg_unique_methods: &HashMap<(String, String), Option<String>>,
+    global_unique_methods: &HashMap<String, Option<(String, String)>>,
+    pkg: &str,
+    fn_key: &str,
+) -> Option<(String, String)> {
+    let exact = (pkg.to_owned(), fn_key.to_owned());
+    if all_fn_keys.contains(&exact) {
+        return Some(exact);
+    }
+    let method = fn_key.rsplit('.').next().unwrap_or(fn_key);
+    if let Some(Some(unique)) = pkg_unique_methods.get(&(pkg.to_owned(), method.to_owned())) {
+        return Some((pkg.to_owned(), unique.clone()));
+    }
+    if fn_key.contains('.') {
+        if let Some(Some(unique)) = global_unique_methods.get(method) {
+            return Some(unique.clone());
+        }
+    }
+    None
+}
+
 fn resolve_go_target(
     functions: &HashMap<(String, String), GoFnSummary>,
     pkg_unique_methods: &HashMap<(String, String), Option<String>>,
@@ -606,10 +856,20 @@ struct GoFnAnalyzer<'a> {
     imports: &'a HashMap<String, String>,
     struct_fields: &'a StructFields,
     fn_return_types: &'a HashMap<(String, String), (String, String)>,
+    pkg_vars: &'a PkgVars,
+    all_fn_keys: &'a HashSet<(String, String)>,
+    pkg_unique_methods: &'a HashMap<(String, String), Option<String>>,
+    global_unique_methods: &'a HashMap<String, Option<(String, String)>>,
+    fn_returns: &'a FnReturnMap,
     receiver: Option<(String, String)>,
     vars: HashMap<String, GoFlowVal>,
     var_types: HashMap<String, (String, String)>,
+    param_raw_types: HashMap<String, String>,
     normalized_vars: HashSet<String>,
+    query_builder_vars: HashSet<String>,
+    guarded_bits: u32,
+    cross_ret_origin: HashMap<String, (String, u64)>,
+    last_cross_origin: Option<(String, u64)>,
     summary: GoFnSummary,
     steps: u32,
 }
@@ -624,6 +884,11 @@ fn summarize_go_fn(
     imports: &HashMap<String, String>,
     struct_fields: &StructFields,
     fn_return_types: &HashMap<(String, String), (String, String)>,
+    pkg_vars: &PkgVars,
+    all_fn_keys: &HashSet<(String, String)>,
+    pkg_unique_methods: &HashMap<(String, String), Option<String>>,
+    global_unique_methods: &HashMap<String, Option<(String, String)>>,
+    fn_returns: &FnReturnMap,
 ) -> GoFnSummary {
     let mut analyzer = GoFnAnalyzer {
         pkg,
@@ -631,12 +896,23 @@ fn summarize_go_fn(
         imports,
         struct_fields,
         fn_return_types,
+        pkg_vars,
+        all_fn_keys,
+        pkg_unique_methods,
+        global_unique_methods,
+        fn_returns,
         receiver,
         vars: HashMap::new(),
         var_types: HashMap::new(),
+        param_raw_types: HashMap::new(),
         normalized_vars: HashSet::new(),
+        query_builder_vars: HashSet::new(),
+        guarded_bits: 0,
+        cross_ret_origin: HashMap::new(),
+        last_cross_origin: None,
         summary: GoFnSummary {
             file_rel: file_rel.to_owned(),
+            fn_line: fn_node.start_position().row as u64 + 1,
             ..GoFnSummary::default()
         },
         steps: 0,
@@ -691,6 +967,11 @@ impl<'a> GoFnAnalyzer<'a> {
             for name_n in names {
                 let name = self.text(name_n);
                 if idx <= MAX_PARAM_INDEX && is_plain_ident(name) {
+                    let trimmed_ty = ty_raw.trim();
+                    if !trimmed_ty.is_empty() {
+                        self.param_raw_types
+                            .insert(name.to_owned(), trimmed_ty.to_owned());
+                    }
                     if let Some(ref rt) = resolved_ty {
                         self.var_types.insert(name.to_owned(), rt.clone());
                     }
@@ -726,13 +1007,18 @@ impl<'a> GoFnAnalyzer<'a> {
                 let rhs_nodes: Vec<Node<'_>> = right.named_children(&mut right.walk()).collect();
                 for (i, &l) in lhs_nodes.iter().enumerate() {
                     let r_node = rhs_nodes.get(i).or_else(|| rhs_nodes.first()).copied();
+                    self.last_cross_origin = None;
                     let val = r_node
                         .map(|r| self.eval_expr(r))
                         .unwrap_or(GoFlowVal::CLEAN);
+                    let origin = self.last_cross_origin.take();
                     let lname = self.text(l).trim();
                     if is_plain_ident(lname) && lname != "_" {
                         if r_node.is_some_and(|r| is_go_path_clean(self.text(r))) {
                             self.normalized_vars.insert(lname.to_owned());
+                        }
+                        if i == 0 && r_node.is_some_and(|r| self.is_go_query_builder_expr(r)) {
+                            self.query_builder_vars.insert(lname.to_owned());
                         }
                         if i == 0 {
                             if let Some(ty) = r_node.and_then(|r| self.infer_expr_type(r)) {
@@ -740,6 +1026,9 @@ impl<'a> GoFnAnalyzer<'a> {
                             }
                         }
                         if i == 0 || rhs_nodes.len() > i {
+                            if let Some(orig) = origin {
+                                self.cross_ret_origin.insert(lname.to_owned(), orig);
+                            }
                             self.vars.insert(lname.to_owned(), val);
                         }
                     }
@@ -769,8 +1058,28 @@ impl<'a> GoFnAnalyzer<'a> {
             }
             "return_statement" => {
                 let mut c = node.walk();
+                let mut first_ret: Option<GoFlowVal> = None;
                 for ch in node.named_children(&mut c) {
-                    let _ = self.eval_expr(ch);
+                    if ch.kind() == "expression_list" {
+                        let mut ec = ch.walk();
+                        for (idx, expr) in ch.named_children(&mut ec).enumerate() {
+                            let val = self.eval_expr(expr);
+                            if idx == 0 && first_ret.is_none() {
+                                first_ret = Some(val);
+                            }
+                        }
+                    } else {
+                        let val = self.eval_expr(ch);
+                        if first_ret.is_none() {
+                            first_ret = Some(val);
+                        }
+                    }
+                }
+                if let Some(mut rv) = first_ret {
+                    rv.bits &= !self.guarded_bits;
+                    if rv.bits != 0 {
+                        self.summary.return_val = self.summary.return_val.join(rv);
+                    }
                 }
             }
             "if_statement" => {
@@ -784,6 +1093,12 @@ impl<'a> GoFnAnalyzer<'a> {
                     let _ = self.eval_expr(c);
                 }
                 let cons_exits = cons.is_some_and(go_block_exits);
+                let alt_exits = alt.is_some_and(go_block_exits);
+                if let Some(c) = cond {
+                    if (cons_exits || alt_exits) && !is_trivial_go_guard(self.text(c)) {
+                        self.guarded_bits |= self.collect_cond_bits(c) & (ALL_PARAM_BITS | SRC_BIT);
+                    }
+                }
                 if let Some(c) = cond {
                     if cons_exits && alt.is_none() {
                         self.apply_guard(c, false);
@@ -814,10 +1129,18 @@ impl<'a> GoFnAnalyzer<'a> {
                     }
                 }
             }
-            "for_statement"
-            | "expression_switch_statement"
-            | "expression_case"
-            | "default_case" => {
+            "expression_switch_statement" => {
+                if let Some(val_n) = node.child_by_field_name("value") {
+                    self.guarded_bits |= self.collect_cond_bits(val_n) & (ALL_PARAM_BITS | SRC_BIT);
+                }
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() != "func_literal" {
+                        self.exec_node(ch);
+                    }
+                }
+            }
+            "for_statement" | "expression_case" | "default_case" => {
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
                     if ch.kind() != "func_literal" {
@@ -886,11 +1209,13 @@ impl<'a> GoFnAnalyzer<'a> {
             | "true"
             | "false"
             | "nil" => GoFlowVal::CLEAN,
-            "identifier" => self
-                .vars
-                .get(self.text(node))
-                .copied()
-                .unwrap_or(GoFlowVal::CLEAN),
+            "identifier" => {
+                let ident = self.text(node);
+                if let Some(orig) = self.cross_ret_origin.get(ident) {
+                    self.last_cross_origin = Some(orig.clone());
+                }
+                self.vars.get(ident).copied().unwrap_or(GoFlowVal::CLEAN)
+            }
             "selector_expression" => {
                 let txt = self.text(node);
                 if is_go_source_member(txt) {
@@ -913,18 +1238,44 @@ impl<'a> GoFnAnalyzer<'a> {
                 .named_child(0)
                 .map(|ch| self.eval_expr(ch))
                 .unwrap_or(GoFlowVal::CLEAN),
+            "type_conversion_expression" => {
+                let target_ty = node
+                    .child_by_field_name("type")
+                    .map(|n| self.text(n).trim())
+                    .unwrap_or("");
+                if is_go_scalar_type(target_ty) {
+                    GoFlowVal::CLEAN
+                } else {
+                    node.child_by_field_name("operand")
+                        .map(|o| self.eval_expr(o))
+                        .unwrap_or(GoFlowVal::CLEAN)
+                }
+            }
             "binary_expression" => {
-                let l = node
-                    .child_by_field_name("left")
+                let left_n = node.child_by_field_name("left");
+                let l = left_n
                     .map(|n| self.eval_expr(n))
                     .unwrap_or(GoFlowVal::CLEAN);
-                let r = node
+                let mut r = node
                     .child_by_field_name("right")
                     .map(|n| self.eval_expr(n))
                     .unwrap_or(GoFlowVal::CLEAN);
+                if left_n.is_some_and(|n| is_fixed_host_or_rooted_path_literal(self.text(n))) {
+                    r = r.with_sanitized(CWE_MASK_REDIRECT | CWE_MASK_SSRF);
+                }
                 l.join(r)
             }
             "composite_literal" => {
+                // Parameterized Masterminds/squirrel predicate maps (`squirrel.Eq`, `squirrel.Like`,
+                // `squirrel.GtOrEq`, etc.) always bind values as SQL placeholders, never raw SQL.
+                // `squirrel.And{...}` / `squirrel.Or{...}` still inspect their elements so raw
+                // string predicates appended into them remain tainted.
+                if let Some(ty_node) = node.child_by_field_name("type") {
+                    let ty = self.text(ty_node).trim();
+                    if is_squirrel_param_predicate(ty) {
+                        return GoFlowVal::CLEAN;
+                    }
+                }
                 let mut acc = GoFlowVal::CLEAN;
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
@@ -960,12 +1311,14 @@ impl<'a> GoFnAnalyzer<'a> {
                 let saved_vars = self.vars.clone();
                 let saved_types = self.var_types.clone();
                 let saved_norm = self.normalized_vars.clone();
+                let saved_qb = self.query_builder_vars.clone();
                 if let Some(body) = node.child_by_field_name("body") {
                     self.exec_node(body);
                 }
                 self.vars = saved_vars;
                 self.var_types = saved_types;
                 self.normalized_vars = saved_norm;
+                self.query_builder_vars = saved_qb;
                 GoFlowVal::CLEAN
             }
             _ => GoFlowVal::CLEAN,
@@ -1017,7 +1370,13 @@ impl<'a> GoFnAnalyzer<'a> {
                     .get(&(op_pkg, op_ty, field.to_owned()))
                     .cloned()
             }
-            "identifier" => self.var_types.get(self.text(node).trim()).cloned(),
+            "identifier" => {
+                let ident = self.text(node).trim();
+                self.var_types
+                    .get(ident)
+                    .or_else(|| self.pkg_vars.get(&(self.pkg.to_owned(), ident.to_owned())))
+                    .cloned()
+            }
             _ => None,
         }
     }
@@ -1061,6 +1420,7 @@ impl<'a> GoFnAnalyzer<'a> {
             }
         }
 
+        let local_callee = self.resolve_go_callee(func_txt);
         // 1. Check Go framework sinks reachable via parameter taint!
         if let Some(hit) = match_go_sink(func_txt, mname, &args_txt) {
             let relevant: Vec<GoFlowVal> = match hit.scope {
@@ -1092,13 +1452,45 @@ impl<'a> GoFnAnalyzer<'a> {
                             && !matches!(p, "sh" | "bash" | "zsh" | "/bin/sh" | "/bin/bash" | "cmd")
                     })
                 };
-            if !is_fixed_ssrf && !is_safe_exec {
-                for rv in relevant {
+            // A Go struct/non-string parameter (`query domain.RuleAuditQuery`) passed to
+            // `dao.Query(ctx, query)` cannot be a raw SQL text template.
+            let is_non_string_sql_arg = hit.cwe == "CWE-89"
+                && matches!(hit.scope, SinkArgScope::Index(i) if args_txt.get(i).is_some_and(|arg| {
+                    let ident = arg.trim();
+                    is_plain_ident(ident)
+                        && self.param_raw_types.get(ident).is_some_and(|ty| {
+                            let clean = ty.trim().trim_start_matches('*');
+                            !matches!(clean, "string" | "[]byte" | "any" | "interface{}")
+                        })
+                }));
+            // Generic `io.Writer` / `bytes.Buffer` / `os.File` serializer parameters are not
+            // HTTP HTML response writers (`http.ResponseWriter`).
+            let is_non_http_writer = hit.cwe == "CWE-79" && {
+                let writer_ident = match func_txt {
+                    "fmt.Fprintf" | "fmt.Fprint" | "fmt.Fprintln" | "io.WriteString" => {
+                        args_txt.first().map(|a| a.trim())
+                    }
+                    _ if matches!(mname, "Write" | "WriteString") => {
+                        func_txt.rsplit_once('.').map(|(o, _)| o.trim())
+                    }
+                    _ => None,
+                };
+                writer_ident.is_some_and(|ident| {
+                    is_plain_ident(ident)
+                        && self
+                            .param_raw_types
+                            .get(ident)
+                            .is_some_and(|ty| is_non_http_writer_type(ty))
+                })
+            };
+            if !is_fixed_ssrf && !is_safe_exec && !is_non_string_sql_arg && !is_non_http_writer {
+                for rv in &relevant {
                     if (rv.bits & ALL_PARAM_BITS) != 0 && rv.is_tainted_for(hit.mask) {
                         self.summary.param_sinks.push(GoParamSink {
                             param_bits: rv.bits & ALL_PARAM_BITS,
                             sanitized_mask: rv.sanitized,
                             sink_mask: hit.mask,
+                            local_callee: local_callee.clone(),
                             sink: SinkObservation {
                                 line: self.line_of(node),
                                 cwe: hit.cwe,
@@ -1109,11 +1501,48 @@ impl<'a> GoFnAnalyzer<'a> {
                         break;
                     }
                 }
+                // Also record sinks reached via cross-file helper return values (`SRC_BIT | CROSS_RET_BIT`).
+                let is_local_call = local_callee.as_ref().is_some_and(|(tp, tf)| {
+                    resolve_go_target_keys(
+                        self.all_fn_keys,
+                        self.pkg_unique_methods,
+                        self.global_unique_methods,
+                        tp,
+                        tf,
+                    )
+                    .is_some()
+                });
+                if !is_local_call && (self.guarded_bits & SRC_BIT) == 0 {
+                    for rv in relevant {
+                        if (rv.bits & (SRC_BIT | CROSS_RET_BIT)) == (SRC_BIT | CROSS_RET_BIT)
+                            && rv.is_tainted_for(hit.mask)
+                        {
+                            let (orig_file, orig_line) =
+                                self.last_cross_origin.clone().unwrap_or_else(|| {
+                                    (self.summary.file_rel.clone(), self.line_of(node))
+                                });
+                            self.summary.direct_cross_sinks.push((
+                                SinkObservation {
+                                    line: self.line_of(node),
+                                    cwe: hit.cwe,
+                                    rule_id: hit.rule_id,
+                                    message: hit.message,
+                                },
+                                orig_file,
+                                orig_line,
+                            ));
+                            break;
+                        }
+                    }
+                }
             }
         }
 
         // 2. Record outgoing call edges (same-package, cross-package, struct field, receiver method).
-        if let Some((target_pkg, target_fn)) = self.resolve_go_callee(func_txt) {
+        if let Some((ref target_pkg, ref target_fn)) = local_callee {
+            self.summary
+                .called_targets
+                .push((target_pkg.clone(), target_fn.clone()));
             let call_line = self.line_of(node);
             for (i, &av) in arg_vals.iter().enumerate() {
                 if av.bits != 0 && i <= MAX_PARAM_INDEX {
@@ -1130,6 +1559,27 @@ impl<'a> GoFnAnalyzer<'a> {
         }
 
         // 3. Return value of this call.
+        // `sqlx.In(sqlTemplate, boundArgs...)` / `sqlx.Named(sqlTemplate, arg)` expand `?`/`:name`
+        // placeholders without interpolating bound values into SQL; only `arg_vals[0]` is SQL text.
+        // `db.Rebind(query)` / `sqlx.Rebind(bindType, query)` rewrite placeholder syntax only.
+        if matches!(func_txt, "sqlx.In" | "sqlx.Named") && !arg_vals.is_empty() {
+            return arg_vals[0];
+        }
+        if func_txt == "sqlx.Rebind" && arg_vals.len() >= 2 {
+            return arg_vals[1];
+        }
+        if mname == "Rebind" && arg_vals.len() == 1 {
+            return arg_vals[0];
+        }
+        let owner = func_txt.rsplit_once('.').map_or("", |(o, _)| o);
+        if is_query_clause(owner, mname)
+            || (self.query_builder_vars.contains(owner) && is_query_clause("db", mname))
+        {
+            // Query-builder clauses (`squirrel.Select(...).Where(squirrel.Eq{...})`,
+            // `db.Where(&User{...})`, `.Values(...)`, `.Set(...)`) are already checked
+            // for raw SQL at Step 1; bound parameter values never taint the SQL template.
+            return recv_val;
+        }
         if is_go_source_call(func_txt, mname) {
             return GoFlowVal::SOURCE;
         }
@@ -1158,31 +1608,124 @@ impl<'a> GoFnAnalyzer<'a> {
                 .unwrap_or(recv_val)
                 .with_sanitized(mask);
         }
-        // String formatting & path building preserve taint (`fmt.Sprintf`, `filepath.Join`, `[]byte(...)`).
+        // `fmt.Sprintf`: propagate arg taint, sanitizing redirect/SSRF when the format string
+        // begins with a fixed URL host (`"https://app.com/reset?h=%s"`) or rooted path (`"/reset?h=%s"`).
+        if func_txt == "fmt.Sprintf" {
+            let mut acc = arg_vals
+                .iter()
+                .skip(1)
+                .fold(GoFlowVal::CLEAN, |acc, &v| acc.join(v));
+            if args_txt
+                .first()
+                .is_some_and(|fmt_arg| is_fixed_host_or_rooted_path_fmt(fmt_arg))
+            {
+                acc = acc.with_sanitized(CWE_MASK_REDIRECT | CWE_MASK_SSRF);
+            }
+            return acc;
+        }
+        // String formatting & path building preserve taint (`filepath.Join`, `strings.*`, `[]byte(...)`).
         if matches!(
             func_txt,
-            "fmt.Sprintf"
-                | "filepath.Join"
+            "filepath.Join"
                 | "filepath.Clean"
                 | "path.Join"
                 | "path.Clean"
                 | "strings.TrimSpace"
+                | "strings.Trim"
+                | "strings.TrimPrefix"
+                | "strings.TrimSuffix"
                 | "strings.ToLower"
                 | "strings.ToUpper"
                 | "strings.Replace"
                 | "strings.ReplaceAll"
+                | "strings.Join"
                 | "string"
                 | "[]byte"
+                | "append"
         ) {
             return arg_vals
                 .iter()
                 .fold(GoFlowVal::CLEAN, |acc, &v| acc.join(v));
         }
-        let mut combined = recv_val;
-        for &av in &arg_vals {
-            combined = combined.join(av);
+        // Resolved project-local callee: use its converged return summary instead of blind tainting.
+        if let Some((ref target_pkg, ref target_fn)) = local_callee {
+            if let Some(resolved) = resolve_go_target_keys(
+                self.all_fn_keys,
+                self.pkg_unique_methods,
+                self.global_unique_methods,
+                target_pkg,
+                target_fn,
+            ) {
+                if let Some(&(ret_sum, ref callee_file, callee_line)) =
+                    self.fn_returns.get(&resolved)
+                {
+                    let mut out = GoFlowVal::CLEAN;
+                    if (ret_sum.bits & SRC_BIT) != 0 {
+                        out = out.join(GoFlowVal {
+                            bits: SRC_BIT | CROSS_RET_BIT,
+                            sanitized: ret_sum.sanitized,
+                        });
+                    }
+                    for (i, &av) in arg_vals.iter().enumerate() {
+                        if i <= MAX_PARAM_INDEX && (ret_sum.bits & (1u32 << i)) != 0 && av.bits != 0
+                        {
+                            let mut mapped = av.with_sanitized(ret_sum.sanitized);
+                            if (mapped.bits & SRC_BIT) != 0 {
+                                mapped.bits |= CROSS_RET_BIT;
+                            }
+                            out = out.join(mapped);
+                        }
+                    }
+                    if (out.bits & CROSS_RET_BIT) != 0 {
+                        self.last_cross_origin = Some((callee_file.clone(), callee_line));
+                    }
+                    return out;
+                }
+                return GoFlowVal::CLEAN;
+            }
         }
-        combined
+        // Unknown external library calls (`config.GetKeyFromMap`, `redis.Get`, `svc.Lookup`) do
+        // not blindly taint return values unless the receiver itself is tainted (fluent builder).
+        recv_val
+    }
+
+    fn collect_cond_bits(&self, node: Node<'_>) -> u32 {
+        let mut bits = 0u32;
+        let mut stack = vec![node];
+        while let Some(cur) = stack.pop() {
+            if cur.kind() == "identifier" {
+                if let Some(val) = self.vars.get(self.text(cur)) {
+                    bits |= val.bits;
+                }
+            } else {
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    stack.push(ch);
+                }
+            }
+        }
+        bits
+    }
+
+    fn is_go_query_builder_expr(&self, node: Node<'_>) -> bool {
+        let txt = self.text(node).trim();
+        let Some((call_head, _)) = txt.split_once('(') else {
+            return false;
+        };
+        let Some((owner, method)) = call_head.rsplit_once('.') else {
+            return false;
+        };
+        let owner = owner.trim();
+        let method = method.trim();
+        is_query_clause(owner, method)
+            || (self.query_builder_vars.contains(owner) && is_query_clause("db", method))
+            || matches!(
+                (owner, method),
+                (
+                    "squirrel" | "sq",
+                    "Select" | "Insert" | "Update" | "Delete" | "StatementBuilder"
+                )
+            )
     }
 
     fn resolve_go_callee(&self, func_txt: &str) -> Option<(String, String)> {
@@ -1205,6 +1748,12 @@ impl<'a> GoFnAnalyzer<'a> {
                 if let Some((tpkg, tty)) = self.var_types.get(*owner) {
                     return Some((tpkg.clone(), format!("{tty}.{method}")));
                 }
+                if let Some((tpkg, tty)) = self
+                    .pkg_vars
+                    .get(&(self.pkg.to_owned(), (*owner).to_owned()))
+                {
+                    return Some((tpkg.clone(), format!("{tty}.{method}")));
+                }
                 None
             }
             // Case C: `h.store.FindUser(id)` (struct field delegation!)
@@ -1215,10 +1764,22 @@ impl<'a> GoFnAnalyzer<'a> {
                     if rname == owner {
                         Some((self.pkg.to_owned(), rty.clone()))
                     } else {
-                        self.var_types.get(*owner).cloned()
+                        self.var_types
+                            .get(*owner)
+                            .or_else(|| {
+                                self.pkg_vars
+                                    .get(&(self.pkg.to_owned(), (*owner).to_owned()))
+                            })
+                            .cloned()
                     }
                 } else {
-                    self.var_types.get(*owner).cloned()
+                    self.var_types
+                        .get(*owner)
+                        .or_else(|| {
+                            self.pkg_vars
+                                .get(&(self.pkg.to_owned(), (*owner).to_owned()))
+                        })
+                        .cloned()
                 };
                 if let Some((opkg, oty)) = owner_ty {
                     if let Some((fpkg, fty)) =
@@ -1232,6 +1793,101 @@ impl<'a> GoFnAnalyzer<'a> {
             _ => None,
         }
     }
+}
+
+fn is_trivial_go_guard(cond_txt: &str) -> bool {
+    cond_txt.split("&&").flat_map(|p| p.split("||")).all(|raw| {
+        let mut c = raw.trim();
+        while let Some(inner) = c.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            c = inner.trim();
+        }
+        let stripped = c.trim_start_matches('!').trim();
+        stripped.ends_with("== \"\"")
+            || stripped.ends_with("!= \"\"")
+            || stripped.ends_with("== nil")
+            || stripped.ends_with("!= nil")
+            || stripped.starts_with("len(")
+            || c.strip_prefix('!').is_some_and(|rest| {
+                let rest = rest.trim();
+                rest.strip_prefix("strings.HasPrefix(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|inner| inner.rsplit_once(','))
+                    .is_some_and(|(_, p)| {
+                        matches!(
+                            p.trim().to_ascii_lowercase().as_str(),
+                            "\"http://\"" | "\"https://\"" | "\"ws://\"" | "\"wss://\""
+                        )
+                    })
+            })
+    })
+}
+
+fn is_fixed_host_or_rooted_path_literal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+    else {
+        return false;
+    };
+    has_fixed_host_url_prefix(inner)
+        || (inner.starts_with('/') && inner.len() >= 2 && !inner.starts_with("//"))
+}
+
+fn is_fixed_host_or_rooted_path_fmt(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+    else {
+        return false;
+    };
+    let prefix = inner.split('%').next().unwrap_or("");
+    has_fixed_host_url_prefix(prefix)
+        || (prefix.starts_with('/') && prefix.len() >= 2 && !prefix.starts_with("//"))
+}
+
+fn is_squirrel_param_predicate(ty: &str) -> bool {
+    let Some((pkg, kind)) = ty.split_once('.') else {
+        return false;
+    };
+    matches!(pkg, "squirrel" | "sq")
+        && matches!(
+            kind,
+            "Eq" | "NotEq"
+                | "Lt"
+                | "LtOrEq"
+                | "Gt"
+                | "GtOrEq"
+                | "Like"
+                | "NotLike"
+                | "ILike"
+                | "NotILike"
+        )
+}
+
+fn is_non_http_writer_type(ty: &str) -> bool {
+    let clean = ty.trim().trim_start_matches('*');
+    matches!(
+        clean,
+        "io.Writer"
+            | "io.StringWriter"
+            | "io.ReadWriter"
+            | "io.WriteCloser"
+            | "io.ReadWriteCloser"
+            | "bytes.Buffer"
+            | "strings.Builder"
+            | "bufio.Writer"
+            | "os.File"
+            | "hash.Hash"
+            | "gzip.Writer"
+            | "zip.Writer"
+            | "tar.Writer"
+            | "csv.Writer"
+            | "json.Encoder"
+    )
 }
 
 fn is_go_framework_param_type(ty: &str) -> bool {
@@ -1407,6 +2063,440 @@ func readSafe(name string) {
         assert!(
             !hits.iter().any(|(p, l, _, _)| p == "files.go" && *l == 18),
             "guarded path must stay clean: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn cross_file_squirrel_parameterized_eq_is_safe_and_raw_where_is_caught() {
+        let hits = run_go_project(&[
+            ("go.mod", "module example.com/currency\n\ngo 1.24\n"),
+            (
+                "controller/currency.go",
+                r#"package controller
+
+import (
+	"context"
+	"net/http"
+	"example.com/currency/dao"
+)
+
+type Ctrl struct {
+	d *dao.CurrencyDao
+}
+
+func (c *Ctrl) Handle(w http.ResponseWriter, r *http.Request) {
+	country := r.URL.Query().Get("country")
+	_, _ = c.d.GetSafe(context.Background(), 1, country)
+	_, _ = c.d.GetUnsafe(context.Background(), country)
+}
+"#,
+            ),
+            (
+                "dao/currency_dao.go",
+                r#"package dao
+
+import (
+	"context"
+	"github.com/Masterminds/squirrel"
+)
+
+type CurrencyDao struct {
+	conn DB
+}
+
+func (d *CurrencyDao) GetSafe(ctx context.Context, brandID int, country string) (string, error) {
+	query, args, err := squirrel.Select("currency_code").From("brand_country_currency").
+		Where(squirrel.Eq{"brand_id": []int{brandID, -1}, "iso2_country_code": country}).
+		OrderBy("brand_id DESC").Limit(1).ToSql()
+	if err != nil {
+		return "", err
+	}
+	var out string
+	err = d.conn.GetContext(ctx, &out, query, args...)
+	return out, err
+}
+
+func (d *CurrencyDao) GetUnsafe(ctx context.Context, country string) (string, error) {
+	query, args, err := squirrel.Select("currency_code").From("brand_country_currency").
+		Where("iso2_country_code = '" + country + "'").ToSql()
+	if err != nil {
+		return "", err
+	}
+	var out string
+	err = d.conn.GetContext(ctx, &out, query, args...)
+	return out, err
+}
+"#,
+            ),
+        ]);
+        assert!(
+            !hits
+                .iter()
+                .any(|(p, l, _, _)| p == "dao/currency_dao.go" && *l <= 22),
+            "parameterized squirrel.Eq cross-file query must stay clean: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(p, l, cwe, _)| p == "dao/currency_dao.go" && *l >= 24 && cwe == "CWE-89"),
+            "raw string concat in cross-file squirrel.Where must be caught: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn dao_query_struct_and_io_writer_serializer_are_not_fp_while_real_sinks_stay_caught() {
+        let hits = run_go_project(&[
+            ("go.mod", "module example.com/catalog\n\ngo 1.24\n"),
+            (
+                "app/handler.go",
+                r#"package app
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"example.com/catalog/store"
+)
+
+type Handler struct {
+	hist *store.History
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	before := r.URL.Query().Get("before")
+	_, _ = h.hist.ReadSafe(context.Background(), store.AuditQuery{Before: before})
+	_, _ = h.hist.ReadUnsafe(context.Background(), store.AuditQuery{Before: before})
+	var buf bytes.Buffer
+	_ = store.WriteKeyValue(&buf, []byte(before))
+	store.RenderHtml(w, []byte(before))
+}
+"#,
+            ),
+            (
+                "store/history.go",
+                r#"package store
+
+import (
+	"context"
+	"database/sql"
+	"io"
+	"net/http"
+)
+
+type AuditQuery struct {
+	Before string
+}
+
+type SafeDao interface {
+	Query(ctx context.Context, q AuditQuery) ([]string, error)
+}
+
+type SqlSafeDao struct {
+	db *sql.DB
+}
+
+func (d *SqlSafeDao) Query(ctx context.Context, q AuditQuery) ([]string, error) {
+	_, err := d.db.QueryContext(ctx, "SELECT id FROM audit WHERE id < ?", q.Before)
+	return nil, err
+}
+
+type SqlUnsafeDao struct {
+	db *sql.DB
+}
+
+func (d *SqlUnsafeDao) QueryUnsafe(ctx context.Context, q AuditQuery) ([]string, error) {
+	_, err := d.db.QueryContext(ctx, "SELECT id FROM audit WHERE id < '"+q.Before+"'")
+	return nil, err
+}
+
+type History struct {
+	safe   SafeDao
+	unsafe *SqlUnsafeDao
+}
+
+func (h *History) ReadSafe(ctx context.Context, q AuditQuery) ([]string, error) {
+	return h.safe.Query(ctx, q)
+}
+
+func (h *History) ReadUnsafe(ctx context.Context, q AuditQuery) ([]string, error) {
+	return h.unsafe.QueryUnsafe(ctx, q)
+}
+
+func WriteKeyValue(w io.Writer, key []byte) error {
+	_, err := w.Write(key)
+	return err
+}
+
+func RenderHtml(w http.ResponseWriter, body []byte) {
+	_, _ = w.Write(body)
+}
+"#,
+            ),
+        ]);
+        assert!(
+            !hits
+                .iter()
+                .any(|(p, l, _, _)| p == "store/history.go" && (*l == 42 || *l == 50)),
+            "DAO delegation with struct query and io.Writer serializer must not FP: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(p, l, cwe, _)| p == "store/history.go" && *l == 32 && cwe == "CWE-89"),
+            "real SQLi inside callee DAO must stay caught: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(p, l, cwe, _)| p == "store/history.go" && *l == 55 && cwe == "CWE-79"),
+            "real http.ResponseWriter XSS must stay caught: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn squirrel_and_or_predicate_vars_are_safe_while_raw_string_element_is_caught() {
+        let hits = run_go_project(&[
+            ("go.mod", "module example.com/jira\n\ngo 1.24\n"),
+            (
+                "app/handler.go",
+                r#"package app
+
+import (
+	"context"
+	"net/http"
+	"example.com/jira/dao"
+)
+
+type H struct{ d *dao.JiraDao }
+
+func (h *H) Handle(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("search")
+	_ = h.d.ListSafe(context.Background(), q)
+	_ = h.d.ListUnsafe(context.Background(), q)
+}
+"#,
+            ),
+            (
+                "dao/jira_dao.go",
+                r#"package dao
+
+import (
+	"context"
+	"github.com/Masterminds/squirrel"
+)
+
+type JiraDao struct{ db DB }
+
+func (d *JiraDao) ListSafe(ctx context.Context, search string) error {
+	where := squirrel.And{}
+	like := "%" + search + "%"
+	where = append(where, squirrel.Or{
+		squirrel.Like{"customer_name": like},
+		squirrel.Like{"epic_key": like},
+	})
+	where = append(where, squirrel.Eq{"status": search})
+	q, args, _ := squirrel.Select("id").From("runs").Where(where).ToSql()
+	_, err := d.db.QueryContext(ctx, q, args...)
+	return err
+}
+
+func (d *JiraDao) ListUnsafe(ctx context.Context, search string) error {
+	where := squirrel.And{}
+	where = append(where, "customer_name = '"+search+"'")
+	q, args, _ := squirrel.Select("id").From("runs").Where(where).ToSql()
+	_, err := d.db.QueryContext(ctx, q, args...)
+	return err
+}
+"#,
+            ),
+        ]);
+        assert!(
+            !hits
+                .iter()
+                .any(|(p, l, _, _)| p == "dao/jira_dao.go" && *l <= 21),
+            "parameterized squirrel.And/Or/Like/Eq predicate slice must not FP: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(p, l, cwe, _)| p == "dao/jira_dao.go" && *l >= 23 && cwe == "CWE-89"),
+            "raw string predicate appended to squirrel.And must stay caught: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn sqlx_in_and_scalar_int_slice_are_safe_while_tainted_template_stays_caught() {
+        let hits = run_go_project(&[
+            ("go.mod", "module example.com/billboard\n\ngo 1.24\n"),
+            (
+                "app/handler.go",
+                r#"package app
+
+import (
+	"context"
+	"net/http"
+	"example.com/billboard/dao"
+)
+
+type H struct{ d *dao.BillboardDAO }
+
+func (h *H) Handle(w http.ResponseWriter, r *http.Request) {
+	raw := r.URL.Query().Get("filter")
+	ids := []int{1, 2}
+	_, _ = h.d.SafeByIntSlice(context.Background(), ids)
+	_, _ = h.d.SafeByStringSlice(context.Background(), []string{raw})
+	_, _ = h.d.UnsafeTemplate(context.Background(), raw, ids)
+}
+"#,
+            ),
+            (
+                "dao/billboard_dao.go",
+                r#"package dao
+
+import (
+	"context"
+	"github.com/jmoiron/sqlx"
+)
+
+type BillboardDAO struct{ db *sqlx.DB }
+
+func (d *BillboardDAO) SafeByIntSlice(ctx context.Context, playerIDs []int) ([]string, error) {
+	query, args, err := sqlx.In("SELECT id FROM players WHERE RefId IN (?)", playerIDs)
+	if err != nil {
+		return nil, err
+	}
+	query = d.db.Rebind(query)
+	var rows []string
+	err = d.db.SelectContext(ctx, &rows, query, args...)
+	return rows, err
+}
+
+func (d *BillboardDAO) SafeByStringSlice(ctx context.Context, names []string) ([]string, error) {
+	query, args, err := sqlx.In("SELECT id FROM players WHERE name IN (?)", names)
+	if err != nil {
+		return nil, err
+	}
+	query = d.db.Rebind(query)
+	var rows []string
+	err = d.db.SelectContext(ctx, &rows, query, args...)
+	return rows, err
+}
+
+func (d *BillboardDAO) UnsafeTemplate(ctx context.Context, filter string, playerIDs []int) ([]string, error) {
+	query, args, err := sqlx.In("SELECT id FROM players WHERE "+filter+" AND RefId IN (?)", playerIDs)
+	if err != nil {
+		return nil, err
+	}
+	query = d.db.Rebind(query)
+	var rows []string
+	err = d.db.SelectContext(ctx, &rows, query, args...)
+	return rows, err
+}
+"#,
+            ),
+        ]);
+        assert!(
+            !hits
+                .iter()
+                .any(|(p, l, _, _)| p == "dao/billboard_dao.go" && *l <= 30),
+            "parameterized sqlx.In + Rebind must not FP: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(p, l, cwe, _)| p == "dao/billboard_dao.go" && *l >= 32 && cwe == "CWE-89"),
+            "tainted SQL template in sqlx.In must stay caught: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn cross_file_return_taint_catches_open_redirect_and_respects_guards_and_fixed_host() {
+        let hits = run_go_project(&[
+            ("go.mod", "module example.com/admission\n\ngo 1.24\n"),
+            (
+                "resources/init.go",
+                r#"package resources
+
+import "example.com/admission/services"
+
+var ForgotService services.ForgotPasswordService
+"#,
+            ),
+            (
+                "resources/handler.go",
+                r#"package resources
+
+import "github.com/gofiber/fiber/v2"
+
+func ForgotUnsafe(ctx *fiber.Ctx) error {
+	domain := ctx.Query("domain")
+	hash := ctx.Query("hash")
+	u, _ := ForgotService.BuildUnsafeURL(domain, hash)
+	return ctx.Redirect(u, 303)
+}
+
+func ForgotFixedHost(ctx *fiber.Ctx) error {
+	hash := ctx.Query("hash")
+	u := ForgotService.BuildFixedHostURL(hash)
+	return ctx.Redirect(u, 303)
+}
+
+func ForgotGuarded(ctx *fiber.Ctx) error {
+	domain := ctx.Query("domain")
+	u, err := ForgotService.BuildGuardedURL(domain)
+	if err != nil {
+		return err
+	}
+	return ctx.Redirect(u, 303)
+}
+"#,
+            ),
+            (
+                "services/forgot.go",
+                r#"package services
+
+import (
+	"errors"
+	"fmt"
+)
+
+type ForgotPasswordService interface {
+	BuildUnsafeURL(domain, hash string) (string, error)
+	BuildFixedHostURL(hash string) string
+	BuildGuardedURL(domain string) (string, error)
+}
+
+type ForgotPasswordServiceImpl struct{}
+
+func (s *ForgotPasswordServiceImpl) BuildUnsafeURL(domain, hash string) (string, error) {
+	uri := s.getUri(domain, hash)
+	return fmt.Sprintf("https://%s", uri), nil
+}
+
+func (s *ForgotPasswordServiceImpl) getUri(domain, hash string) string {
+	return domain + "/reset?h=" + hash
+}
+
+func (s *ForgotPasswordServiceImpl) BuildFixedHostURL(hash string) string {
+	return fmt.Sprintf("https://casino.example.com/reset?h=%s", hash)
+}
+
+func (s *ForgotPasswordServiceImpl) BuildGuardedURL(domain string) (string, error) {
+	if domain != "trusted.example.com" {
+		return "", errors.New("forbidden")
+	}
+	return "https://" + domain, nil
+}
+"#,
+            ),
+        ]);
+        assert!(
+            hits.iter().any(|(p, l, cwe, state)| p == "resources/handler.go"
+                && *l == 9
+                && cwe == "CWE-601"
+                && *state == Some(ReachState::FlowReported)),
+            "multi-hop cross-file return-value open redirect must be caught with FlowReported: {hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(p, l, _, _)| p == "resources/handler.go" && *l > 11),
+            "fixed-host and guarded return helpers must not FP: {hits:?}"
         );
     }
 }

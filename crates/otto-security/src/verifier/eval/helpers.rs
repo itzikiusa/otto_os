@@ -553,6 +553,106 @@ pub(super) fn find_method_in_tree<'a>(
     found.next().is_none().then_some(method)
 }
 
+/// Resolves a method by `(name, arity)`, disambiguating same-arity Java overloads using known
+/// argument values/types (e.g., `(String, int, String, String)` vs `(int, String, String, Status)`).
+pub(super) fn find_method_in_tree_matching<'a>(
+    root: Node<'a>,
+    source: &'a str,
+    name: &str,
+    args: &[AbstractValue],
+    arg_types: &[Option<String>],
+) -> Option<Node<'a>> {
+    let arity = args.len();
+    let candidates: Vec<Node<'a>> = declarations_named(root, source, "method_declaration", name)
+        .filter(|m| {
+            m.child_by_field_name("parameters").is_some_and(|p| {
+                p.named_children(&mut p.walk())
+                    .filter(|c| matches!(c.kind(), "formal_parameter" | "spread_parameter"))
+                    .count()
+                    == arity
+            })
+        })
+        .collect();
+    disambiguate_overload(candidates, source, args, arg_types)
+}
+
+pub(super) fn disambiguate_overload<'a>(
+    mut candidates: Vec<Node<'a>>,
+    source: &str,
+    args: &[AbstractValue],
+    arg_types: &[Option<String>],
+) -> Option<Node<'a>> {
+    if candidates.len() <= 1 {
+        return candidates.pop();
+    }
+    let mut matched: Vec<Node<'a>> = candidates
+        .into_iter()
+        .filter(|m| {
+            let Some(params) = m.child_by_field_name("parameters") else {
+                return false;
+            };
+            let param_tys: Vec<String> = params
+                .named_children(&mut params.walk())
+                .filter(|c| matches!(c.kind(), "formal_parameter" | "spread_parameter"))
+                .map(|c| {
+                    c.child_by_field_name("type")
+                        .and_then(|t| t.utf8_text(source.as_bytes()).ok())
+                        .map(simple_type_name)
+                        .unwrap_or_default()
+                })
+                .collect();
+            param_tys.len() == args.len()
+                && param_tys.iter().enumerate().all(|(i, p)| {
+                    let arg_val = &args[i];
+                    let arg_ty = arg_types.get(i).and_then(|o| o.as_deref());
+                    overload_param_compatible(p, arg_val, arg_ty)
+                })
+        })
+        .collect();
+    (matched.len() == 1).then(|| matched.remove(0))
+}
+
+fn overload_param_compatible(
+    param_ty: &str,
+    arg_val: &AbstractValue,
+    arg_ty: Option<&str>,
+) -> bool {
+    if param_ty.is_empty() || param_ty == "Object" {
+        return true;
+    }
+    let arg_is_str = matches!(arg_val, AbstractValue::ConstStr(_)) || arg_ty == Some("String");
+    let arg_is_num =
+        matches!(arg_val, AbstractValue::ConstInt(_)) || arg_ty.is_some_and(is_numeric_type);
+    let arg_is_bool = matches!(arg_val, AbstractValue::ConstBool(_))
+        || matches!(arg_ty, Some("boolean" | "Boolean"));
+    if arg_is_str
+        && (is_numeric_type(param_ty)
+            || matches!(param_ty, "boolean" | "Boolean" | "char" | "Character"))
+    {
+        return false;
+    }
+    if arg_is_num && param_ty == "String" {
+        return false;
+    }
+    if arg_is_bool && (param_ty == "String" || is_numeric_type(param_ty)) {
+        return false;
+    }
+    if arg_is_str
+        && !matches!(
+            param_ty,
+            "String" | "CharSequence" | "Comparable" | "Serializable"
+        )
+    {
+        return false;
+    }
+    if param_ty == "String"
+        && arg_ty.is_some_and(|at| !matches!(at, "String" | "Object" | "CharSequence"))
+    {
+        return false;
+    }
+    true
+}
+
 pub(super) fn has_class_body(node: Node<'_>) -> Option<Node<'_>> {
     let mut c = node.walk();
     let found = node

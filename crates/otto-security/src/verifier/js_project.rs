@@ -1374,6 +1374,7 @@ struct FnAnalyzer<'a> {
     vars: HashMap<String, FlowVal>,
     local_instances: HashMap<String, String>,
     normalized_vars: HashSet<String>,
+    plain_responses: HashSet<String>,
     summary: FnSummary,
     steps: u32,
 }
@@ -1389,6 +1390,7 @@ fn summarize_function(
         vars: HashMap::new(),
         local_instances: HashMap::new(),
         normalized_vars: HashSet::new(),
+        plain_responses: HashSet::new(),
         summary: FnSummary::default(),
         steps: 0,
     };
@@ -1895,11 +1897,19 @@ impl<'a> FnAnalyzer<'a> {
         let raw_call = self.text(node);
 
         // 1. Check if this call is a security sink reachable via parameter taint!
+        let raw_args: Vec<&str> = arg_nodes.iter().map(|&n| self.text(n)).collect();
         let abs_args: Vec<AbstractValue> = arg_vals
             .iter()
             .zip(arg_nodes.iter())
             .map(|(v, n)| v.to_abstract(self.text(*n)))
             .collect();
+        super::response_type::note_content_type_set(
+            &mut self.plain_responses,
+            func_txt,
+            mname,
+            &abs_args,
+            &raw_args,
+        );
         let sink_hit = js_ts::match_jsts_sink(func_txt, mname, &abs_args, raw_call).or_else(|| {
             self.ctx
                 .is_svelte_kit
@@ -1907,6 +1917,9 @@ impl<'a> FnAnalyzer<'a> {
                 .flatten()
         });
         if let Some(hit) = sink_hit {
+            let is_plain_xss = hit.cwe == "CWE-79"
+                && hit.scope != SinkArgScope::Unconditional
+                && super::response_type::is_plain_response_set(&self.plain_responses, func_txt);
             let relevant_vals: Vec<FlowVal> = match hit.scope {
                 SinkArgScope::All => arg_vals.clone(),
                 SinkArgScope::Index(i) => arg_vals.get(i).copied().into_iter().collect(),
@@ -1925,7 +1938,7 @@ impl<'a> FnAnalyzer<'a> {
                         .first()
                         .is_some_and(|n| js_ts::is_fixed_host_url_expr(self.text(*n))),
                 };
-            if !is_fixed_ssrf {
+            if !is_fixed_ssrf && !is_plain_xss {
                 for rv in relevant_vals {
                     if (rv.bits & ALL_PARAM_BITS) != 0 && rv.is_tainted_for(hit.mask) {
                         self.summary.param_sinks.push(ParamSink {

@@ -56,7 +56,7 @@ pub(crate) use helpers::{
 };
 
 const MAX_LIST_SLOTS: usize = 64;
-const MAX_CALL_DEPTH: u8 = 4;
+const MAX_CALL_DEPTH: u8 = 6;
 const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
 const MAX_EVAL_DEPTH: u16 = 160;
 const MAX_GUARD_DEPTH: u8 = 64;
@@ -239,10 +239,11 @@ impl AbstractValue {
                 Self::Sanitized(*m)
             }
             // What an unread function made of the input is still input next to other text.
+            // Keep any extra marker bits (such as `LOOKED_UP` for a database/store record).
             (Self::Unknown, Self::Sanitized(m)) | (Self::Sanitized(m), Self::Unknown)
                 if m & (CWE_MASK_ALL_INJECTION | CWE_MASK_SSRF) == GUESSED =>
             {
-                Self::Sanitized(GUESSED)
+                Self::Sanitized(*m)
             }
             (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
             // Unknown text that only carries marker bits is still unknown text.
@@ -265,6 +266,13 @@ impl AbstractValue {
                 let mut both = a & b;
                 // Next to escaped text a guess stays a guess, never a proof.
                 let guess = |m: &u32| m & (CWE_MASK_ALL_INJECTION | CWE_MASK_SSRF) == GUESSED;
+                // A DB/store-looked-up record joined with a path-confined value is path-safe on both arms.
+                let looked_up = |m: &u32| guess(m) && (*m & super::js_url::LOOKED_UP != 0);
+                if (looked_up(a) && (b & CWE_MASK_PATH != 0))
+                    || (looked_up(b) && (a & CWE_MASK_PATH != 0))
+                {
+                    both |= CWE_MASK_PATH;
+                }
                 if (guess(a) || guess(b)) && both & GUESSED != 0 {
                     return Self::Sanitized(both | GUESSED);
                 }
@@ -776,6 +784,8 @@ pub(crate) struct MethodEvaluator<'a> {
     /// Tracks OWASP-sound XXE hardening state for `DocumentBuilderFactory` / `SAXParserFactory` /
     /// `XMLInputFactory` and derived parsers.
     xxe_factories: helpers::JavaXxeFactoryState,
+    /// Simple name of the currently analyzed method (for security-context checks like `generateSalt`).
+    method_name: String,
 }
 
 impl<'a> MethodEvaluator<'a> {
@@ -804,6 +814,7 @@ impl<'a> MethodEvaluator<'a> {
             return_val: None,
             return_concrete_class: None,
             xxe_factories: helpers::JavaXxeFactoryState::default(),
+            method_name: String::new(),
         }
     }
 
@@ -840,6 +851,10 @@ impl<'a> MethodEvaluator<'a> {
         method_node: Node<'a>,
         initial_env: Env,
     ) -> (MethodAnalysis, Option<AbstractValue>, Option<String>) {
+        self.method_name = method_node
+            .child_by_field_name("name")
+            .map(|n| self.text(n).to_owned())
+            .unwrap_or_default();
         let mut env = initial_env;
         self.seed_enclosing_class_fields(method_node, &mut env);
         if let Some(params) = method_node.child_by_field_name("parameters") {
@@ -1789,6 +1804,7 @@ impl<'a> MethodEvaluator<'a> {
                         &cls,
                         explicit_pkg.as_deref(),
                         self.text(mname),
+                        &[],
                         &[],
                         false,
                         exact,
@@ -2960,11 +2976,13 @@ impl<'a> MethodEvaluator<'a> {
                 });
                 let explicit_pkg = obj_node.and_then(|o| self.explicit_receiver_package(o, env));
                 // Next check concrete class in ProjectIndex (strictly respecting imports & overrides).
+                let arg_types = self.collect_arg_types(node.child_by_field_name("arguments"), env);
                 if let Some((ret, _)) = self.invoke_project_method(
                     &cls,
                     explicit_pkg.as_deref(),
                     mname,
                     &args,
+                    &arg_types,
                     has_req,
                     is_exact_concrete,
                 ) {
@@ -3115,17 +3133,26 @@ impl<'a> MethodEvaluator<'a> {
             return hit.clone();
         }
         let root = self.file_tree.root_node();
+        let arg_types = self.collect_arg_types(arg_list, caller_env);
         let target = match (inner_class, arg_list) {
-            (Some(cls), _) => find_method_in_tree(
+            (Some(cls), _) => find_method_in_tree_matching(
                 find_class_in_tree(root, self.source, cls)?,
                 self.source,
                 method_name,
-                args.len(),
+                args,
+                &arg_types,
             ),
-            (None, Some(call)) => {
-                java_rules::find_called_method(call, root, self.source, method_name, args.len())
+            (None, Some(call)) => java_rules::find_called_method(
+                call,
+                root,
+                self.source,
+                method_name,
+                args,
+                &arg_types,
+            ),
+            (None, None) => {
+                find_method_in_tree_matching(root, self.source, method_name, args, &arg_types)
             }
-            (None, None) => find_method_in_tree(root, self.source, method_name, args.len()),
         };
         let Some(target) = target else {
             self.same_file_cache.insert(cache_key, None);
@@ -3187,12 +3214,40 @@ impl<'a> MethodEvaluator<'a> {
         super::frameworks::java::extract_type_package(self.text(obj))
     }
 
+    fn collect_arg_types(&self, arg_list: Option<Node<'a>>, env: &Env) -> Vec<Option<String>> {
+        arg_list
+            .map(|al| {
+                let mut c = al.walk();
+                al.named_children(&mut c)
+                    .map(|arg_n| match arg_n.kind() {
+                        "string_literal" => Some("String".to_owned()),
+                        "decimal_integer_literal" | "hex_integer_literal" => Some("int".to_owned()),
+                        "true" | "false" => Some("boolean".to_owned()),
+                        "identifier" => {
+                            let name = self.text(arg_n);
+                            env.obj_concrete
+                                .get(name)
+                                .or_else(|| env.var_types.get(name))
+                                .cloned()
+                        }
+                        "object_creation_expression" => arg_n
+                            .child_by_field_name("type")
+                            .map(|t| simple_type_name(self.text(t))),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn invoke_project_method(
         &mut self,
         class_name: &str,
         explicit_pkg: Option<&str>,
         method_name: &str,
         args: &[AbstractValue],
+        arg_types: &[Option<String>],
         instance_has_request: bool,
         is_exact_concrete: bool,
     ) -> Option<(AbstractValue, Option<String>)> {
@@ -3206,11 +3261,12 @@ impl<'a> MethodEvaluator<'a> {
         {
             return None;
         }
-        let target = find_method_in_tree(
+        let target = find_method_in_tree_matching(
             parsed.tree.root_node(),
             &parsed.source,
             method_name,
-            args.len(),
+            args,
+            arg_types,
         )?;
         target.child_by_field_name("body")?;
         if !is_exact_concrete && self.may_be_overridden(target, &parsed.source) {
@@ -3224,6 +3280,7 @@ impl<'a> MethodEvaluator<'a> {
                 explicit_pkg,
                 method_name,
                 args,
+                arg_types,
                 instance_has_request,
                 true,
             );

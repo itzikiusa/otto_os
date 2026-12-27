@@ -61,7 +61,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-22";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-44";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG configuration findings (CWE-326/327/328/330) are never refuted by dataflow
@@ -234,6 +234,16 @@ pub fn verify_sast_findings_with_files(
     let mut kept = Vec::with_capacity(findings.len());
     let mut sources: HashMap<String, String> = HashMap::new();
     for finding in findings.drain(..) {
+        if finding.check == Check::Sast && finding.engine == "opengrep" {
+            if let Some(line) = finding.line {
+                if let Some(reason) = refute_static_opengrep_fp(&finding, line, root, &mut sources)
+                {
+                    stats.refuted_safe_args += 1;
+                    stats.refuted.push(refuted(finding, reason));
+                    continue;
+                }
+            }
+        }
         if !is_refutable_finding(&finding) {
             kept.push(finding);
             continue;
@@ -555,25 +565,25 @@ fn collect_cross_file_sinks(
     for (rel, hits) in js_project::cross_file_sinks(root, all_supported_files, opts, exclude_set) {
         record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
     }
-    // 4. Go cross-file & cross-package sinks
+    // 4. Go project-wide config & template-text checks (before go_cross so the specific
+    //    `template-injection` rule_id is preferred over generic `code-injection` on the same line)
+    for (rel, sinks) in
+        go_project::answers(root, all_supported_files, file_analyses, opts, exclude_set)
+    {
+        let hits = sinks.into_iter().map(|s| (s, None, None)).collect();
+        record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
+    }
+    // 4b. Go cross-file & cross-package sinks
     for (rel, hits) in go_cross::cross_file_sinks(root, all_supported_files, opts, exclude_set) {
         record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
     }
-    // 4b. Systems languages cross-file sinks (C#, Rust, C, C++, Zig)
+    // 4c. Systems languages cross-file sinks (C#, Rust, C, C++, Zig)
     for (rel, sinks) in polyglot::sys_cross_file_sinks(root, all_supported_files, opts) {
         let hits = sinks.into_iter().map(|s| (s, None, None)).collect();
         record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
     }
-    // 5. JS rate-limiting & Go project-wide config checks
+    // 5. JS rate-limiting checks
     for (rel, sinks) in js_rate::missing_limits(root, all_supported_files, opts, exclude_set) {
-        called
-            .entry(rel)
-            .or_default()
-            .extend(sinks.into_iter().map(|s| (s, None)));
-    }
-    for (rel, sinks) in
-        go_project::answers(root, all_supported_files, file_analyses, opts, exclude_set)
-    {
         called
             .entry(rel)
             .or_default()
@@ -854,6 +864,67 @@ fn all_statements_safe(
         checked |= has_sink;
     }
     checked
+}
+
+fn refute_static_opengrep_fp(
+    finding: &Finding,
+    line: u64,
+    root: &Path,
+    sources: &mut HashMap<String, String>,
+) -> Option<&'static str> {
+    let is_timer_eval = finding.rule.contains("detect-eval-with-expression");
+    let is_py_chmod =
+        finding.path.ends_with(".py") && finding.rule.contains("insecure-file-permissions");
+    if !is_timer_eval && !is_py_chmod {
+        return None;
+    }
+    let source = sources
+        .entry(finding.path.clone())
+        .or_insert_with(|| std::fs::read_to_string(root.join(&finding.path)).unwrap_or_default());
+    let text = source.lines().nth(line.saturating_sub(1) as usize)?.trim();
+    if is_timer_eval {
+        if text.contains("eval(") || text.contains("Function(") {
+            return None;
+        }
+        for needle in ["setTimeout(", "setInterval("] {
+            if let Some(pos) = text.find(needle) {
+                let after = text[pos + needle.len()..].trim_start();
+                let is_fn_literal = after.starts_with("function")
+                    || after.starts_with("async ")
+                    || after.starts_with("async(")
+                    || (after.starts_with('(')
+                        && after
+                            .find("=>")
+                            .is_some_and(|arrow| !after[..arrow].contains(['"', '\'', '`'])));
+                if is_fn_literal {
+                    return Some(
+                        "Otto's code check: timer receives a function callback, not evaluated code.",
+                    );
+                }
+            }
+        }
+        return None;
+    }
+    if is_py_chmod {
+        let pos = text.find("chmod(")?;
+        let args = text[pos + "chmod(".len()..].split(')').next()?;
+        let mode_str = args.split(',').nth(1)?.trim();
+        let mode = if let Some(oct) = mode_str
+            .strip_prefix("0o")
+            .or_else(|| mode_str.strip_prefix("0O"))
+        {
+            u32::from_str_radix(oct, 8).ok()?
+        } else {
+            mode_str.parse::<u32>().ok()?
+        };
+        // Owner-only permissions (`0o700`, `0o600`, `0o500`, `0o400`, etc.) grant zero group/world access.
+        if (mode & 0o077) == 0 {
+            return Some(
+                "Otto's code check: file mode restricts access to owner only (no group or world bits).",
+            );
+        }
+    }
+    None
 }
 
 fn is_refutable_finding(f: &Finding) -> bool {
@@ -1281,7 +1352,10 @@ fn collect_target_files(
                 break;
             }
             let rel_str = raw.trim_start_matches('/').replace('\\', "/");
-            if !is_supported_source_path(&rel_str) {
+            if !is_supported_source_path(&rel_str)
+                || crate::audit_notes::is_test_file(&rel_str)
+                || rel_str.ends_with("_test.go")
+            {
                 continue;
             }
             let rel_path = Path::new(&rel_str);
@@ -1330,7 +1404,10 @@ fn collect_target_files(
                 continue;
             }
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if is_supported_source_path(&rel_str) {
+            if is_supported_source_path(&rel_str)
+                && !crate::audit_notes::is_test_file(&rel_str)
+                && !rel_str.ends_with("_test.go")
+            {
                 files.push((rel_str, path.to_path_buf()));
             }
         }

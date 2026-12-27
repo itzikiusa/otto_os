@@ -274,9 +274,12 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
         if names_cache_tag(src, &f.path, line) {
             return Some(CACHE_TAG);
         }
+        let hash_line = src.line(&f.path, line).to_ascii_lowercase();
         let near = (line.saturating_sub(3).max(1)..line + 5).map(|l| src.line(&f.path, l));
         let near: Vec<String> = near.map(|l| l.to_ascii_lowercase()).collect();
-        if let Some(why) = harmless_hash(&near) {
+        if let Some(why) = harmless_hash(&hash_line, &near)
+            .or_else(|| harmless_hash_helper(src, &f.path, line, &hash_line))
+        {
             return Some(why);
         }
         if near.iter().any(|l| l.contains("gravatar")) {
@@ -321,9 +324,12 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
         return Some(STAYS_IN_APP);
     }
     if rule == "unsanitized-html" && f.path.ends_with(".svelte") {
-        if let Some(why) = svelte_html_cleaned_note(src, &f.path, line) {
+        if let Some(why) = super::svelte_html::svelte_html_cleaned_note(src, &f.path, line) {
             return Some(why);
         }
+    }
+    if rule == "xss" && is_sandboxed_angular_srcdoc(src, &f.path, line) {
+        return Some(SANDBOXED);
     }
     // These depend on data flow, so they need proof that input reaches the line.
     let outside = matches!(rule, "js-open-redirect" | "express-res-sendfile");
@@ -463,890 +469,6 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
         "require-request" => is_listed_module(src, &f.path, line).then_some(LISTED_MODULE),
         _ => None,
     }
-}
-
-/// Cross-file HTML sanitizer check for Svelte `{@html <expr>}` findings (`unsanitized-html`).
-/// Returns `Some(CLEANED_MARKUP)` ONLY when every `{@html ...}` expression on `line` is produced
-/// by a sanitizer call or an imported/local helper whose implementation genuinely sanitizes or
-/// HTML-escapes its output (e.g. `DOMPurify.sanitize`, `sanitizeHtml`, `sanitizeMermaidSvg`,
-/// `escapeHtml`, `hljs.highlight` — never unsanitized `marked()` or raw `data.*`/`$page.*`).
-fn svelte_html_cleaned_note(src: &mut Sources<'_>, path: &str, line: u64) -> Option<&'static str> {
-    let raw_line = src.line(path, line);
-    if !raw_line.contains("{@html") {
-        return None;
-    }
-    // Include up to 4 continuation lines so multi-line `{@html hl.html(\n...\n)}` parses cleanly.
-    let mut window = raw_line.clone();
-    for extra in 1..=4 {
-        let next = src.line(path, line + extra);
-        if next.is_empty() {
-            break;
-        }
-        window.push('\n');
-        window.push_str(&next);
-    }
-    let exprs = extract_svelte_html_exprs(&window, raw_line.len());
-    if exprs.is_empty() {
-        return None;
-    }
-    let file_lines = src.lines(path).to_vec();
-    let mut script = extract_svelte_script_text(&file_lines);
-    // Append nearby Svelte `{@const name = expr}` bindings above `line` so they resolve identically.
-    if !file_lines.is_empty() {
-        let line_idx = (line as usize).saturating_sub(1).min(file_lines.len() - 1);
-        let start_idx = line_idx.saturating_sub(15);
-        for l in &file_lines[start_idx..=line_idx] {
-            let mut rest = l.as_str();
-            while let Some(pos) = rest.find("{@const ") {
-                let after = &rest[pos + "{@const ".len()..];
-                if let Some(end) = after.find('}') {
-                    script.push_str("const ");
-                    script.push_str(after[..end].trim());
-                    script.push('\n');
-                    rest = &after[end + 1..];
-                } else {
-                    break;
-                }
-            }
-        }
-        let each_bindings = extract_enclosing_svelte_each_bindings(&file_lines, line_idx);
-        for expr in &exprs {
-            if !svelte_expr_is_sanitized(src, path, &script, &each_bindings, expr, 0) {
-                return None;
-            }
-        }
-        return Some(CLEANED_MARKUP);
-    }
-    None
-}
-
-/// Extracts `{@html ...}` expressions whose opening tag starts within the first `first_line_len`
-/// bytes of `window`, matching balanced `{ ... }` across multi-line calls.
-fn extract_svelte_html_exprs(window: &str, first_line_len: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut offset = 0usize;
-    while offset < first_line_len {
-        let Some(rel_pos) = window[offset..first_line_len].find("{@html") else {
-            break;
-        };
-        let pos = offset + rel_pos;
-        let after = &window[pos + "{@html".len()..];
-        let trimmed = after.trim_start();
-        if after.len() == trimmed.len() {
-            offset = pos + "{@html".len();
-            continue;
-        }
-        let bytes = trimmed.as_bytes();
-        let mut depth = 0usize;
-        let mut quote: Option<u8> = None;
-        let mut end = None;
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'\'' | b'"' | b'`' => quote = Some(b),
-                b'{' => depth += 1,
-                b'}' => {
-                    if depth == 0 {
-                        end = Some(i);
-                        break;
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        let Some(end_idx) = end else {
-            break;
-        };
-        out.push(trimmed[..end_idx].trim().to_owned());
-        let consumed = (pos + "{@html".len()) + (after.len() - trimmed.len()) + end_idx + 1;
-        offset = consumed;
-    }
-    out
-}
-
-/// Extracts `(loop_var, collection_var)` pairs from `{#each <coll> as <var>}` blocks enclosing `line_idx`.
-fn extract_enclosing_svelte_each_bindings(
-    lines: &[String],
-    line_idx: usize,
-) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let start = line_idx.saturating_sub(25);
-    let end = line_idx.min(lines.len().saturating_sub(1));
-    for l in &lines[start..=end] {
-        let mut rest = l.as_str();
-        while let Some(pos) = rest.find("{#each ") {
-            let after = &rest[pos + "{#each ".len()..];
-            let Some(close) = after.find('}') else {
-                break;
-            };
-            let header = after[..close].trim();
-            if let Some((coll_raw, as_part)) = header.split_once(" as ") {
-                let coll = coll_raw.trim();
-                if coll.chars().all(is_word) && !coll.is_empty() {
-                    let binding = as_part.split([',', '(']).next().unwrap_or("").trim();
-                    if binding.chars().all(is_word) && !binding.is_empty() {
-                        out.push((binding.to_owned(), coll.to_owned()));
-                    }
-                }
-            }
-            rest = &after[close + 1..];
-        }
-    }
-    out
-}
-
-fn extract_svelte_script_text(lines: &[String]) -> String {
-    let mut out = String::new();
-    let mut in_script = false;
-    for l in lines {
-        let trimmed = l.trim();
-        if !in_script && trimmed.starts_with("<script") && trimmed.contains('>') {
-            in_script = true;
-            if let Some((_, after)) = l.split_once('>') {
-                if let Some((body, _)) = after.split_once("</script>") {
-                    out.push_str(body);
-                    out.push('\n');
-                    in_script = false;
-                } else {
-                    out.push_str(after);
-                    out.push('\n');
-                }
-            }
-            continue;
-        }
-        if in_script {
-            if let Some((body, _)) = l.split_once("</script>") {
-                out.push_str(body);
-                out.push('\n');
-                in_script = false;
-            } else {
-                out.push_str(l);
-                out.push('\n');
-            }
-        }
-    }
-    out
-}
-
-/// Strips a safe literal fallback (`expr || ''` / `expr ?? ''`) from a Svelte `{@html ...}` expr.
-fn strip_literal_fallback(expr: &str) -> &str {
-    let t = expr.trim();
-    for op in ["||", "??"] {
-        if let Some((lhs, rhs)) = t.rsplit_once(op) {
-            let r = rhs.trim();
-            if (r.starts_with('\'') && r.ends_with('\''))
-                || (r.starts_with('"') && r.ends_with('"'))
-            {
-                return lhs.trim();
-            }
-        }
-    }
-    t
-}
-
-fn is_safe_string_literal(s: &str) -> bool {
-    let t = s.trim();
-    let inner = t
-        .strip_prefix('\'')
-        .and_then(|r| r.strip_suffix('\''))
-        .or_else(|| t.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
-        .or_else(|| t.strip_prefix('`').and_then(|r| r.strip_suffix('`')));
-    inner.is_some_and(|v| !v.contains('<') && !v.contains("${"))
-}
-
-fn split_top_level_ternary(expr: &str) -> Option<(&str, &str)> {
-    let bytes = expr.as_bytes();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut q_idx = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'?' if depth == 0 && q_idx.is_none() => {
-                // Skip optional chaining `?.` and nullish coalescing `??`
-                let next = bytes.get(i + 1).copied();
-                if !matches!(next, Some(b'.' | b'?')) {
-                    q_idx = Some(i);
-                } else {
-                    i += 1;
-                }
-            }
-            b':' if depth == 0 && q_idx.is_some() => {
-                let q = q_idx.unwrap();
-                return Some((expr[q + 1..i].trim(), expr[i + 1..].trim()));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn svelte_expr_is_sanitized(
-    src: &mut Sources<'_>,
-    path: &str,
-    script: &str,
-    each_bindings: &[(String, String)],
-    raw_expr: &str,
-    depth: u8,
-) -> bool {
-    if depth > 3 {
-        return false;
-    }
-    let expr = strip_literal_fallback(raw_expr);
-    if expr.is_empty() {
-        return false;
-    }
-    if is_safe_string_literal(expr) || is_cleaned(expr) {
-        return true;
-    }
-    // 0. Inline ternary `cond ? highlightLine(...) : ''`
-    if let Some((t_branch, f_branch)) = split_top_level_ternary(expr) {
-        return svelte_expr_is_sanitized(src, path, script, each_bindings, t_branch, depth + 1)
-            && svelte_expr_is_sanitized(src, path, script, each_bindings, f_branch, depth + 1);
-    }
-    // 1. Direct call expression: `renderPrMarkdown(c.body)`, `hl.html(code, lang)`,
-    //    `markWords(hl.html(content, lang), words)`.
-    if let Some((callee_raw, args_raw)) = expr.split_once('(') {
-        let callee = callee_raw.trim();
-        if !callee.is_empty() && callee.chars().all(|c| is_word(c) || c == '.') {
-            if is_sanitizing_call_in_file(src, path, script, callee, 0) {
-                return true;
-            }
-            // Wrapper around an already-sanitized HTML arg (e.g. `markWords(hl.html(...), words)`).
-            let inner_arg = first_argument(args_raw).trim();
-            if !inner_arg.is_empty()
-                && inner_arg != expr
-                && svelte_expr_is_sanitized(src, path, script, each_bindings, inner_arg, depth + 1)
-                && is_non_raw_html_wrapper(src, path, script, callee)
-            {
-                return true;
-            }
-            return false;
-        }
-    }
-    // 2. Indexed array access `renderedSections[idx]` -> prove `renderedSections` comes from a sanitizer.
-    if let Some((base, rest)) = expr.split_once('[') {
-        let base = base.trim();
-        if rest.ends_with(']') && !base.is_empty() && base.chars().all(is_word) {
-            return svelte_var_is_sanitized(src, path, script, base, depth + 1);
-        }
-    }
-    // 3. Member access `obj.html` / `obj.svg` / `r.html`:
-    //    either `obj` is a `{#each coll as obj}` loop var whose collection is sanitized,
-    //    or `obj` is a local `<script>` var produced by a sanitizing call.
-    if let Some((obj, prop)) = expr.split_once('.') {
-        let obj = obj.trim();
-        let prop = prop.trim();
-        if !obj.is_empty()
-            && !prop.is_empty()
-            && obj.chars().all(is_word)
-            && prop.chars().all(is_word)
-        {
-            if let Some((_, coll)) = each_bindings.iter().find(|(v, _)| v == obj) {
-                if svelte_var_is_sanitized(src, path, script, coll, depth + 1) {
-                    return true;
-                }
-            }
-            if svelte_var_is_sanitized(src, path, script, obj, depth + 1) {
-                return true;
-            }
-        }
-    }
-    // 4. Plain identifier (`html`, `svg`, `newerNotes`, `bodyHtml`, `rendered`, `codeHtml`, `part`):
-    //    either a `{#each coll as part}` loop var or a `<script>` / `{@const}` variable whose
-    //    producers all sanitize HTML.
-    if expr.chars().all(is_word) {
-        if let Some((_, coll)) = each_bindings.iter().find(|(v, _)| v == expr) {
-            if svelte_var_is_sanitized(src, path, script, coll, depth + 1) {
-                return true;
-            }
-        }
-        return svelte_var_is_sanitized(src, path, script, expr, depth + 1);
-    }
-    false
-}
-
-fn svelte_var_is_sanitized(
-    src: &mut Sources<'_>,
-    path: &str,
-    script: &str,
-    var: &str,
-    depth: u8,
-) -> bool {
-    if depth > 4 || script.contains(&format!("export let {var}")) {
-        return false;
-    }
-    let producers = find_script_var_producers(script, var);
-    if producers.is_empty() {
-        return false;
-    }
-    producers.iter().all(|p| {
-        if let Some(upstream_var) = p.strip_prefix("var:") {
-            upstream_var != var
-                && svelte_var_is_sanitized(src, path, script, upstream_var, depth + 1)
-        } else {
-            is_sanitizing_call_in_file(src, path, script, p, 0)
-        }
-    })
-}
-
-/// True when `callee` is a local/imported helper that does not inject raw unescaped markup
-/// (e.g. `markWords` highlighting ranges inside already-escaped HTML).
-fn is_non_raw_html_wrapper(src: &mut Sources<'_>, path: &str, script: &str, callee: &str) -> bool {
-    if callee.contains('.') {
-        return false;
-    }
-    if let Some((target_path, _orig)) = resolve_js_import_symbol(src, path, script, callee) {
-        let text = src.lines(&target_path).join("\n");
-        let unsafe_md = ["marked(", "marked.parse(", "markdownIt", "showdown"]
-            .iter()
-            .any(|w| text.contains(w));
-        return !unsafe_md;
-    }
-    false
-}
-
-/// Finds all callee names producing `var` in `<script>` (supports `const v = $derived(fn(...))`,
-/// `$derived.by(() => { return fn(...); })`, `$: v = fn(...)`, `v = fn(...)`, and
-/// `fn(...).then((r) => { ... v = r.svg; })`). Returns empty if any assignment writes an
-/// unrecognized / raw value.
-fn find_script_var_producers(script: &str, var: &str) -> Vec<String> {
-    let mut producers = Vec::new();
-    let lines: Vec<&str> = script.lines().collect();
-    for (idx, &raw) in lines.iter().enumerate() {
-        let trimmed = raw.trim();
-        // Match `const var = ...`, `let var = ...`, `$: var = ...`, or `var = ...`
-        let rhs_opt = trimmed
-            .strip_prefix("const ")
-            .or_else(|| trimmed.strip_prefix("let "))
-            .or_else(|| trimmed.strip_prefix("var "))
-            .or_else(|| trimmed.strip_prefix("$:"))
-            .unwrap_or(trimmed)
-            .trim_start()
-            .strip_prefix(var)
-            .and_then(|after| {
-                // Allow optional `: Type` annotation before `=`
-                let after = after.trim_start();
-                let after = if let Some(rest) = after.strip_prefix(':') {
-                    let eq = rest.find('=')?;
-                    &rest[eq..]
-                } else {
-                    after
-                };
-                after
-                    .strip_prefix('=')
-                    .filter(|r| !r.starts_with('='))
-                    .map(str::trim)
-            });
-        let Some(rhs) = rhs_opt else {
-            continue;
-        };
-        // Ignore initialization to empty/null/state defaults: `let svg = $state<string | null>(null)`
-        if rhs.starts_with("$state")
-            || rhs.starts_with("null")
-            || rhs.starts_with("undefined")
-            || rhs.starts_with("''")
-            || rhs.starts_with("\"\"")
-        {
-            continue;
-        }
-        // Unwrap `$derived(...)` and `await ...`
-        let mut inner = rhs.trim_start_matches("await ").trim();
-        if let Some(rest) = inner.strip_prefix("$derived.by(") {
-            let _ = rest;
-            // Scan forward in the `$derived.by` block for `return <callee>(...)`
-            let mut found_in_block = false;
-            for line in lines.iter().skip(idx + 1).take(30) {
-                let lt = line.trim();
-                if let Some(ret) = lt.strip_prefix("return ") {
-                    let ret = ret.trim().trim_end_matches(';');
-                    if ret == "''" || ret == "\"\"" || ret == "null" {
-                        continue;
-                    }
-                    if let Some(c) = extract_leading_callee(ret) {
-                        producers.push(c);
-                        found_in_block = true;
-                    } else {
-                        return Vec::new();
-                    }
-                }
-                if lt == "});" {
-                    break;
-                }
-            }
-            if !found_in_block {
-                return Vec::new();
-            }
-            continue;
-        }
-        if let Some(rest) = inner.strip_prefix("$derived(") {
-            inner = rest.trim();
-        }
-        // Multi-line `$derived(\n  ...map((s) => renderMarkdown(s.body)),\n)`
-        let joined_rhs: String;
-        if inner.is_empty() || !inner.contains(')') {
-            let mut buf = inner.to_owned();
-            for next_line in lines.iter().skip(idx + 1).take(4) {
-                buf.push(' ');
-                buf.push_str(next_line.trim());
-                if next_line.contains(';') {
-                    break;
-                }
-            }
-            joined_rhs = buf;
-            inner = joined_rhs.trim();
-        }
-        // Handle ternary `cond ? fn(...) : ''` or `cond ? [] : fn(...)`
-        if let Some((t_branch, f_branch)) = split_top_level_ternary(inner) {
-            let tb = t_branch.trim();
-            let fb = f_branch.trim().trim_end_matches([')', ';']).trim();
-            let is_empty_branch =
-                |s: &str| matches!(s, "''" | "\"\"" | "null" | "undefined" | "[]");
-            let active = if is_empty_branch(fb) {
-                Some(tb)
-            } else if is_empty_branch(tb) {
-                Some(fb)
-            } else {
-                None
-            };
-            if let Some(branch) = active {
-                if let Some(p) = extract_rhs_producer(branch) {
-                    producers.push(p);
-                    continue;
-                }
-            }
-        }
-        // Handle promise callback assignment `svg = r.svg` inside `renderMermaid(...).then((r) => ...)`
-        if inner.ends_with(".svg;")
-            || inner.ends_with(".svg")
-            || inner.ends_with(".html;")
-            || inner.ends_with(".html")
-        {
-            let mut found_promise = false;
-            for prev in lines[idx.saturating_sub(8)..idx].iter().rev() {
-                if let Some((before_then, _)) = prev.split_once(".then(") {
-                    let cleaned = before_then
-                        .trim()
-                        .trim_start_matches("void ")
-                        .trim_start_matches("return ")
-                        .trim();
-                    if let Some(c) = extract_leading_callee(cleaned) {
-                        producers.push(c);
-                        found_promise = true;
-                        break;
-                    }
-                }
-            }
-            if found_promise {
-                continue;
-            }
-            return Vec::new();
-        }
-        if let Some(p) = extract_rhs_producer(inner) {
-            producers.push(p);
-        } else {
-            return Vec::new();
-        }
-    }
-    producers
-}
-
-/// Extracts a producer callee (or `"var:<upstream>"` for `.map(...)` over an already-sanitized array)
-/// from an RHS expression, handling `(void dep, callee(...))` comma wrappers and `.map((...) => ...)`.
-fn extract_rhs_producer(expr: &str) -> Option<String> {
-    let e = expr.trim().trim_end_matches(';').trim();
-    if let Some(c) = extract_leading_callee(e) {
-        return Some(c);
-    }
-    // Array `.map(...)` producer:
-    // - `(arr ?? []).map((s) => renderMarkdown(s.body))` -> callee `renderMarkdown`
-    // - `lines.map((html, i) => ({ html, n: i + start }))` -> upstream `var:lines`
-    if let Some((before_map, after_map)) = e.split_once(".map(") {
-        if let Some((_, arrow_body)) = after_map.split_once("=>") {
-            let body = arrow_body.trim();
-            if let Some(c) = extract_leading_callee(body) {
-                return Some(c);
-            }
-        }
-        let recv = before_map.trim();
-        if !recv.is_empty() && recv.chars().all(is_word) {
-            return Some(format!("var:{recv}"));
-        }
-    }
-    None
-}
-
-fn extract_leading_callee(expr: &str) -> Option<String> {
-    let mut e = expr.trim().trim_start_matches("await ").trim();
-    // Unwrap parenthesized comma expression `(void hl.v, highlightLine(loaded.text, lang))`.
-    if let Some(inner) = e.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-        if let Some(last) = split_top_level_last_comma(inner) {
-            e = last.trim();
-        }
-    }
-    let (callee, _) = e.split_once('(')?;
-    let callee = callee.trim();
-    (!callee.is_empty() && callee.chars().all(|c| is_word(c) || c == '.'))
-        .then(|| callee.to_owned())
-}
-
-fn split_top_level_last_comma(expr: &str) -> Option<&str> {
-    let bytes = expr.as_bytes();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut last_comma = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => last_comma = Some(i),
-            _ => {}
-        }
-        i += 1;
-    }
-    last_comma.map(|idx| &expr[idx + 1..])
-}
-
-fn is_sanitizing_call_in_file(
-    src: &mut Sources<'_>,
-    path: &str,
-    file_text: &str,
-    callee: &str,
-    depth: u8,
-) -> bool {
-    if depth > 3 {
-        return false;
-    }
-    let sym = callee.split('.').next().unwrap_or(callee);
-    if callee.to_ascii_lowercase().contains("unsanitized")
-        || sym.to_ascii_lowercase().contains("unsanitized")
-    {
-        return false;
-    }
-    if is_cleaned(&format!("{callee}()")) {
-        return true;
-    }
-    // Check if `sym` is a local instance `const hl = new DeferredHighlighter(...)`
-    let resolved_sym = if callee.contains('.') {
-        find_ctor_class_in_text(file_text, sym).unwrap_or_else(|| sym.to_owned())
-    } else {
-        sym.to_owned()
-    };
-    let cache_key = (path.to_owned(), resolved_sym.clone());
-    if let Some(&cached) = src.html_sanitizer_cache.get(&cache_key) {
-        return cached;
-    }
-    // Prevent recursion cycles by temporarily caching `false`.
-    src.html_sanitizer_cache.insert(cache_key.clone(), false);
-
-    let result = if let Some((target_path, orig_sym)) =
-        resolve_js_import_symbol(src, path, file_text, &resolved_sym)
-    {
-        if orig_sym.to_ascii_lowercase().contains("unsanitized") {
-            false
-        } else {
-            let target_text = src.lines(&target_path).join("\n");
-            module_symbol_sanitizes_html(src, &target_path, &target_text, &orig_sym, depth + 1)
-        }
-    } else {
-        // Local helper defined in the same file
-        local_fn_sanitizes_html(src, path, file_text, &resolved_sym, depth + 1)
-    };
-    src.html_sanitizer_cache.insert(cache_key, result);
-    result
-}
-
-fn find_ctor_class_in_text(text: &str, var: &str) -> Option<String> {
-    let needle = format!("{var} = new ");
-    for line in text.lines() {
-        if let Some((_, after)) = line.split_once(&needle) {
-            let cls = after
-                .split(['(', '<', ' ', ';'])
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !cls.is_empty() && cls.chars().all(is_word) {
-                return Some(cls.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn text_has_html_sanitizer_primitive(text: &str) -> bool {
-    const PRIMITIVES: &[&str] = &[
-        "DOMPurify.sanitize(",
-        "sanitizeHtml(",
-        "sanitizeSvg(",
-        "sanitizeMermaidSvg(",
-        "escapeHtml(",
-        "escHtml(",
-        "escapeXml(",
-        "escapeAttr(",
-        "he.encode(",
-        "hljs.highlight(",
-        "hljs.highlightAuto(",
-        "DOMParser(",
-    ];
-    PRIMITIVES.iter().any(|p| text.contains(p))
-        || (text.contains(".replace(/&/g") && text.contains(".replace(/</g"))
-        || text.contains("const esc = escapeHtml")
-}
-
-fn local_fn_sanitizes_html(
-    src: &mut Sources<'_>,
-    path: &str,
-    text: &str,
-    sym: &str,
-    depth: u8,
-) -> bool {
-    let fn_body = extract_fn_snippet(text, sym);
-    let body = fn_body.as_deref().unwrap_or("");
-    if body.is_empty() {
-        return false;
-    }
-    if text_has_html_sanitizer_primitive(body) {
-        return true;
-    }
-    // Check if the local helper delegates to an imported sanitizing helper
-    for imported in extract_imported_names(text) {
-        if body.contains(&format!("{imported}("))
-            && is_sanitizing_call_in_file(src, path, text, &imported, depth)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn module_symbol_sanitizes_html(
-    src: &mut Sources<'_>,
-    target_path: &str,
-    target_text: &str,
-    orig_sym: &str,
-    depth: u8,
-) -> bool {
-    let snippet = extract_fn_snippet(target_text, orig_sym);
-    let scope = snippet.as_deref().unwrap_or(target_text);
-    // Reject unsanitized markdown renderers that call marked/markdown-it without any sanitizer.
-    let uses_raw_md = ["marked(", "marked.parse(", "markdownIt", "showdown"]
-        .iter()
-        .any(|w| scope.contains(w));
-    if text_has_html_sanitizer_primitive(scope) {
-        return true;
-    }
-    // Check if the module's own body calls a sanitizer (e.g. `renderMarkdown` -> `tinyCache` -> `renderMarkdownUncached` -> `esc(md)`).
-    if text_has_html_sanitizer_primitive(target_text)
-        && !orig_sym.to_ascii_lowercase().contains("unsanitized")
-    {
-        return true;
-    }
-    if uses_raw_md {
-        return false;
-    }
-    // Follow up to 3 hops of imported helpers referenced by `scope` (e.g. `prMarkdown.ts` -> `lib/md.ts` -> `sanitize.ts`).
-    if depth <= 3 {
-        for imported in extract_imported_names(target_text) {
-            if scope.contains(&format!("{imported}("))
-                && is_sanitizing_call_in_file(src, target_path, target_text, &imported, depth)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn extract_fn_snippet(text: &str, sym: &str) -> Option<String> {
-    let patterns = [
-        format!("export function {sym}("),
-        format!("export async function {sym}("),
-        format!("function {sym}("),
-        format!("async function {sym}("),
-        format!("export const {sym} ="),
-        format!("const {sym} ="),
-        format!("export class {sym}"),
-        format!("class {sym}"),
-    ];
-    let lines: Vec<&str> = text.lines().collect();
-    for (idx, &l) in lines.iter().enumerate() {
-        let t = l.trim();
-        if patterns.iter().any(|p| t.starts_with(p)) {
-            let end = (idx + 60).min(lines.len());
-            return Some(lines[idx..end].join("\n"));
-        }
-    }
-    None
-}
-
-fn extract_imported_names(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.lines().take(80) {
-        let t = line.trim();
-        if !t.starts_with("import ") || t.starts_with("import type ") {
-            continue;
-        }
-        let Some((lhs, _)) = t
-            .strip_prefix("import ")
-            .and_then(|r| r.split_once(" from "))
-        else {
-            continue;
-        };
-        let lhs = lhs.trim();
-        if let Some(inner) = lhs.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
-            for part in inner.split(',') {
-                let p = part.trim().strip_prefix("type ").unwrap_or(part.trim());
-                let local = p.split(" as ").last().unwrap_or(p).trim();
-                if !local.is_empty() && local.chars().all(is_word) {
-                    out.push(local.to_owned());
-                }
-            }
-        } else if lhs.chars().all(is_word) {
-            out.push(lhs.to_owned());
-        }
-    }
-    out
-}
-
-fn resolve_js_import_symbol(
-    src: &Sources<'_>,
-    from_path: &str,
-    file_text: &str,
-    local_sym: &str,
-) -> Option<(String, String)> {
-    for line in file_text.lines().take(120) {
-        let t = line.trim();
-        if !t.starts_with("import ") || t.starts_with("import type ") {
-            continue;
-        }
-        let Some((lhs, rhs)) = t
-            .strip_prefix("import ")
-            .and_then(|r| r.split_once(" from "))
-        else {
-            continue;
-        };
-        let spec = rhs
-            .trim()
-            .trim_end_matches(';')
-            .trim()
-            .trim_matches(['\'', '"']);
-        if !spec.starts_with('.') && !spec.starts_with("$lib/") && !spec.starts_with("@/") {
-            continue;
-        }
-        let lhs = lhs.trim();
-        let mut orig_name: Option<&str> = None;
-        if let Some(inner) = lhs.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
-            for part in inner.split(',') {
-                let p = part.trim();
-                if p.starts_with("type ") {
-                    continue;
-                }
-                let (orig, local) = match p.split_once(" as ") {
-                    Some((o, a)) => (o.trim(), a.trim()),
-                    None => (p, p),
-                };
-                if local == local_sym {
-                    orig_name = Some(orig);
-                    break;
-                }
-            }
-        } else if lhs == local_sym {
-            orig_name = Some(local_sym);
-        }
-        let Some(orig) = orig_name else {
-            continue;
-        };
-        if let Some(resolved) = resolve_local_ts_path(src.root, from_path, spec) {
-            return Some((resolved, orig.to_owned()));
-        }
-    }
-    None
-}
-
-fn resolve_local_ts_path(root: &std::path::Path, from_path: &str, spec: &str) -> Option<String> {
-    let base = if let Some(rest) = spec.strip_prefix("$lib/") {
-        std::path::PathBuf::from("src/lib").join(rest)
-    } else if let Some(rest) = spec.strip_prefix("@/") {
-        std::path::PathBuf::from("src").join(rest)
-    } else {
-        let dir = std::path::Path::new(from_path)
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new(""));
-        dir.join(spec)
-    };
-    // Normalize `..` and `.` components without hitting the filesystem yet.
-    let mut parts: Vec<std::ffi::OsString> = Vec::new();
-    for comp in base.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                parts.pop()?;
-            }
-            std::path::Component::Normal(p) => parts.push(p.to_os_string()),
-            _ => return None,
-        }
-    }
-    let norm: std::path::PathBuf = parts.iter().collect();
-    let norm_str = norm.to_string_lossy().replace('\\', "/");
-    let stem = norm_str
-        .strip_suffix(".js")
-        .or_else(|| norm_str.strip_suffix(".mjs"))
-        .unwrap_or(&norm_str);
-    let candidates = [
-        norm_str.clone(),
-        format!("{stem}.ts"),
-        format!("{stem}.svelte.ts"),
-        format!("{stem}.js"),
-        format!("{stem}/index.ts"),
-        format!("{stem}/index.js"),
-    ];
-    candidates
-        .into_iter()
-        .find(|cand| root.join(cand).is_file())
 }
 
 /// What is missing to prove that input reaches the call on `line`, see `js_proof`.
@@ -1617,12 +739,69 @@ fn names_release(l: &str) -> bool {
         && (l.split(" v").skip(1).any(numbered) || l.split("version").skip(1).any(numbered))
 }
 
+/// True when an Angular component sets `srcdoc` on an `<iframe>` whose sibling `templateUrl`
+/// declares `sandbox=""` (or `sandbox` without `allow-scripts`), making the preview inert.
+fn is_sandboxed_angular_srcdoc(src: &mut Sources<'_>, path: &str, line: u64) -> bool {
+    let code_line = src.line(path, line);
+    if !(code_line.contains("'srcdoc'")
+        || code_line.contains("\"srcdoc\"")
+        || code_line.contains(".srcdoc"))
+    {
+        return false;
+    }
+    let lines = src.lines(path).to_vec();
+    let tpl_rel = lines.iter().find_map(|l| {
+        let (_, after) = l.split_once("templateUrl")?;
+        let (_, after_colon) = after.split_once(':')?;
+        let trimmed = after_colon.trim();
+        let q = trimmed.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+        let rest = &trimmed[1..];
+        let end = rest.find(q)?;
+        Some(rest[..end].to_owned())
+    });
+    let Some(tpl_rel) = tpl_rel else {
+        return false;
+    };
+    let Some(tpl_path) = super::svelte_html::resolve_local_ts_path(src.root, path, &tpl_rel) else {
+        return false;
+    };
+    let html = src.lines(&tpl_path).join("\n");
+    let lower = html.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    let mut saw_iframe = false;
+    while let Some(pos) = rest.find("<iframe") {
+        let after = &rest[pos..];
+        let Some(end) = after.find('>') else {
+            return false;
+        };
+        saw_iframe = true;
+        let tag = &after[..=end];
+        if !tag.contains("sandbox") || tag.contains("allow-scripts") {
+            return false;
+        }
+        rest = &after[end + 1..];
+    }
+    saw_iframe
+}
+
 /// `frontend/src/api.ts` without anything that only works on a server.
 fn runs_in_browser(src: &mut Sources<'_>, path: &str) -> bool {
     let folders = || path.split('/').rev().skip(1);
-    if !folders().any(|f| BROWSER_FOLDERS.contains(&f))
-        || folders().any(|f| REMOTE_FOLDERS.contains(&f))
-    {
+    if folders().any(|f| REMOTE_FOLDERS.contains(&f)) {
+        return false;
+    }
+    let in_browser_folder = folders().any(|f| BROWSER_FOLDERS.contains(&f));
+    let lines = src.lines(path);
+    if lines.is_empty() {
+        return false;
+    }
+    let is_angular_component = (path.ends_with(".component.ts")
+        || path.ends_with(".directive.ts")
+        || lines
+            .iter()
+            .any(|l| l.contains("@Component(") || l.contains("@Directive(")))
+        && lines.iter().any(|l| l.contains("@angular/core"));
+    if !in_browser_folder && !is_angular_component {
         return false;
     }
     let server = [
@@ -1631,6 +810,8 @@ fn runs_in_browser(src: &mut Sources<'_>, path: &str) -> bool {
         "require(",
         "use server",
         "server-only",
+        "@angular/ssr",
+        "@angular/platform-server",
         "getServerSideProps",
         "NextApiRequest",
         "NextRequest",
@@ -1647,11 +828,9 @@ fn runs_in_browser(src: &mut Sources<'_>, path: &str) -> bool {
         "req.",
         "Response(",
     ];
-    let lines = src.lines(path);
-    !lines.is_empty()
-        && !lines
-            .iter()
-            .any(|l| server.iter().any(|word| l.contains(word)))
+    !lines
+        .iter()
+        .any(|l| server.iter().any(|word| l.contains(word)))
 }
 
 /// A path that is joined on `line` goes to a call that opens a file, or leaves the function.
@@ -1840,20 +1019,196 @@ fn is_constant_object(text: &str) -> bool {
 }
 
 /// What a hash is for when the code around it, in lower case, shows that it protects nothing.
-fn harmless_hash(near: &[String]) -> Option<&'static str> {
+fn harmless_hash(hash_line: &str, near: &[String]) -> Option<&'static str> {
     let has = |word: &str| near.iter().any(|l| l.contains(word));
     if has("content-md5") || has("contentmd5") {
         return Some(TRANSFER_CHECK);
     }
     // Comments talk about many things.
-    let mut code = near
+    let code_lines: Vec<&String> = near
         .iter()
-        .filter(|l| !l.trim_start().starts_with(['/', '*']));
-    if code.any(|l| l.contains("dedup") || l.contains("idempoten")) {
+        .filter(|l| !l.trim_start().starts_with(['/', '*']))
+        .collect();
+    if code_lines
+        .iter()
+        .any(|l| l.contains("dedup") || l.contains("idempoten"))
+    {
+        return Some(REPEAT_KEY);
+    }
+    let hashes_secret = [
+        "passw",
+        "pwd",
+        "secret",
+        "token",
+        "credential",
+        "signature",
+        "hmac",
+    ]
+    .iter()
+    .any(|w| hash_line.contains(w));
+    if !hashes_secret
+        && code_lines.iter().any(|l| {
+            l.contains("cacheservice")
+                || l.contains("cache_key")
+                || l.contains("cachekey")
+                || l.contains("cache.get(")
+                || l.contains("cache.set(")
+        })
+    {
         return Some(REPEAT_KEY);
     }
     let shown = has("fingerprint") || has("thumbprint");
     (shown && (has("\"sha256\"") || has("'sha256'") || has("sha-256"))).then_some(SHOWN_FINGERPRINT)
+}
+
+/// AST check for a private/non-exported helper function wrapping `createHash('md5'|'sha1')`
+/// whose callers in the same file only hash non-secret objects for cache / change detection.
+fn harmless_hash_helper(
+    src: &mut Sources<'_>,
+    path: &str,
+    line: u64,
+    hash_line_lower: &str,
+) -> Option<&'static str> {
+    let secret_words = [
+        "passw",
+        "pwd",
+        "secret",
+        "token",
+        "credential",
+        "signature",
+        "hmac",
+        "auth",
+        "salt",
+    ];
+    if secret_words.iter().any(|w| hash_line_lower.contains(w)) {
+        return None;
+    }
+    let text = src.lines(path).join("\n");
+    let tree = crate::verifier::polyglot::parse_poly(
+        crate::verifier::polyglot::PolyLang::TypeScript,
+        &text,
+    )?;
+    let target_row = line.saturating_sub(1) as usize;
+
+    // 1. Find enclosing `method_definition` or `function_declaration` around `target_row`.
+    let mut enclosing = None;
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        let start_row = n.start_position().row;
+        let end_row = n.end_position().row;
+        if target_row < start_row || target_row > end_row {
+            continue;
+        }
+        if matches!(n.kind(), "method_definition" | "function_declaration") {
+            enclosing = Some(n);
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    let fn_node = enclosing?;
+
+    // 2. Must be non-exported (private method or non-exported module-local function).
+    let fn_text = fn_node.utf8_text(text.as_bytes()).unwrap_or("");
+    if fn_node.kind() == "method_definition" {
+        if !fn_text.trim_start().starts_with("private ") {
+            return None;
+        }
+    } else if fn_node
+        .parent()
+        .is_some_and(|p| p.kind() == "export_statement")
+    {
+        return None;
+    }
+
+    let helper_name = fn_node
+        .child_by_field_name("name")?
+        .utf8_text(text.as_bytes())
+        .ok()?
+        .trim()
+        .to_owned();
+    if helper_name.is_empty() {
+        return None;
+    }
+
+    // 3. Find all call sites of `helper_name` outside its own body; verify NONE pass secrets
+    //    and callers use it strictly for cache/change detection.
+    let fn_range = (fn_node.start_byte(), fn_node.end_byte());
+    let mut call_count = 0usize;
+    let mut saw_cache_or_diff = false;
+    let mut walk_stack = vec![tree.root_node()];
+    while let Some(n) = walk_stack.pop() {
+        if n.start_byte() >= fn_range.0 && n.end_byte() <= fn_range.1 {
+            continue;
+        }
+        if n.kind() == "call_expression" {
+            if let Some(callee) = n.child_by_field_name("function") {
+                let matches_helper = match callee.kind() {
+                    "identifier" => {
+                        callee.utf8_text(text.as_bytes()).ok().map(str::trim)
+                            == Some(helper_name.as_str())
+                    }
+                    "member_expression" => {
+                        let is_this = callee
+                            .child_by_field_name("object")
+                            .and_then(|o| o.utf8_text(text.as_bytes()).ok())
+                            .is_some_and(|o| o.trim() == "this");
+                        let prop_ok = callee
+                            .child_by_field_name("property")
+                            .and_then(|p| p.utf8_text(text.as_bytes()).ok())
+                            .is_some_and(|p| p.trim() == helper_name);
+                        is_this && prop_ok
+                    }
+                    _ => false,
+                };
+                if matches_helper {
+                    call_count += 1;
+                    let args_lower = n
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.utf8_text(text.as_bytes()).ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if secret_words.iter().any(|w| args_lower.contains(w)) {
+                        return None;
+                    }
+                    // Inspect enclosing caller method/function for cache/change-detection context
+                    let mut p = n.parent();
+                    while let Some(anc) = p {
+                        if matches!(anc.kind(), "method_definition" | "function_declaration") {
+                            let caller_lower = anc
+                                .utf8_text(text.as_bytes())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if [
+                                "cachemanager",
+                                "cacheservice",
+                                "cache.get(",
+                                "cache.set(",
+                                "dedup",
+                                "etag",
+                            ]
+                            .iter()
+                            .any(|k| caller_lower.contains(k))
+                                && !["login", "verifypassword", "checkauth", "hmac", "jwt"]
+                                    .iter()
+                                    .any(|k| caller_lower.contains(k))
+                            {
+                                saw_cache_or_diff = true;
+                            }
+                            break;
+                        }
+                        p = anc.parent();
+                    }
+                }
+            }
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            walk_stack.push(ch);
+        }
+    }
+    (call_count > 0 && saw_cache_or_diff).then_some(REPEAT_KEY)
 }
 
 /// `tests/…`, `e2e/…`, `integration-tests/…`
@@ -3126,5 +2481,41 @@ function b(req) {
 }
 ";
         assert_eq!(shown("require-request", source, &[6, 18]), [18]);
+    }
+
+    #[test]
+    fn private_cache_hash_helper_is_a_note_while_password_or_exported_helpers_stay() {
+        let safe_cache = "class GalleryCacheService {
+  async refresh(games: unknown) {
+    const h = this.createHash(games);
+    const old = await this.cacheManager.get('games');
+    if (old?.hash !== h) {
+      await this.cacheManager.set('games', { hash: h, games });
+    }
+  }
+  private createHash(data: unknown) {
+    return createHash('md5').update(JSON.stringify(data)).digest('hex');
+  }
+}
+";
+        assert_eq!(shown("weak-hash", safe_cache, &[10]), [0u64; 0]);
+
+        let pwd_helper = "class AuthCacheService {
+  async login(password: string) {
+    const h = this.createHash(password);
+    await this.cacheManager.set('u', h);
+  }
+  private createHash(data: unknown) {
+    return createHash('md5').update(JSON.stringify(data)).digest('hex');
+  }
+}
+";
+        assert_eq!(shown("weak-hash", pwd_helper, &[7]), [7]);
+
+        let exported_helper = "export function hashObj(data: unknown) {
+  return createHash('md5').update(JSON.stringify(data)).digest('hex');
+}
+";
+        assert_eq!(shown("weak-hash", exported_helper, &[2]), [2]);
     }
 }

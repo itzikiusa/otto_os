@@ -13,8 +13,8 @@ use super::{
     go_module_fingerprint, local_engine_version, lockfiles_fingerprint, read_cached_findings,
     read_cached_govulncheck, root_snapshot_fingerprint, run_cargo_audit_for_root,
     run_gitleaks_for_root, run_gosec_for_root, run_grype_for_root, run_osv_scanner_for_root,
-    write_cached_findings, write_cached_govulncheck, ExtraScannerCtx, ResolvedTool, ToolRunStats,
-    EXTRA_CACHE_VERSION, EXTRA_MULTI_CONCURRENCY,
+    write_cached_findings, write_cached_govulncheck, write_cached_govulncheck_fallback,
+    ExtraScannerCtx, ResolvedTool, ToolRunStats, EXTRA_CACHE_VERSION, EXTRA_MULTI_CONCURRENCY,
 };
 use crate::relevance::RuntimeHints;
 use crate::{EngineNote, EngineRun, Finding, ScanMode, ScanSettings};
@@ -645,65 +645,127 @@ pub(super) async fn run_govuln_batch(
     let mut reports = Vec::new();
     let mut skipped = Vec::new();
     let started = Instant::now();
-    let run = if let Some(tool) = govulncheck_tool {
-        let mut args = vec!["-json".to_owned()];
-        if settings.include_tests {
-            args.push("-test".to_owned());
-        }
-        args.push("./...".to_owned());
-        let futs: Vec<_> = discovered_go_modules
-            .iter()
-            .filter(|(_, mod_dir)| go_mod_has_requires(mod_dir))
-            .map(|(scan_root, mod_dir)| {
-                let tool_bin = tool.binary.clone();
-                let tool_ver = tool.version.version.clone();
-                let args = args.clone();
-                let scan_root = scan_root.clone();
-                let mod_dir = mod_dir.clone();
-                let root_idx = index.and_then(|idx| idx.get(&scan_root)).cloned();
-                async move {
-                    let cache_key = if let Some(idx) = root_idx {
-                        let sr = scan_root.clone();
-                        let md = mod_dir.clone();
-                        let c = cancel.clone();
-                        let fp = tokio::task::spawn_blocking(move || {
-                            go_module_fingerprint(&sr, &md, Some(&idx), &c)
-                        })
-                        .await
+    if !settings.checks.contains(&crate::Check::Vulnerability) {
+        return Ok((None, reports, skipped));
+    }
+    let active_modules: Vec<&(PathBuf, PathBuf)> = discovered_go_modules
+        .iter()
+        .filter(|(_, mod_dir)| go_mod_has_requires(mod_dir))
+        .collect();
+    if active_modules.is_empty() {
+        return Ok((None, reports, skipped));
+    }
+
+    // Load the static Go VulnDB index (`modules.json.gz`, ~71 KiB, cached 6h) once per
+    // batch for both fast-skipping clean Go 1.17+ modules and module-level fallback when
+    // `govulncheck ./...` cannot compile (e.g. `missing go.sum entry` or Go absent).
+    let vulndb_index = crate::govulndb::load_module_index(toolchains, cancel).await;
+    if govulncheck_tool.is_none() && vulndb_index.is_none() {
+        return Ok((None, reports, skipped));
+    }
+
+    let tool_version = govulncheck_tool
+        .as_ref()
+        .map(|t| t.version.clone())
+        .unwrap_or_else(|| local_engine_version("vulndb"));
+    let tool_bin_opt = govulncheck_tool.as_ref().map(|t| t.binary.clone());
+    // Use package-level source reachability (`-scan=package`, `-test=false`): compiles the exact
+    // Go import graph in ~0.5-1s (15-20x faster than whole-program VTA `-scan=symbol`), soundly
+    // marks unimported vulnerable packages `Unreachable`, and surfaces every Go VulnDB advisory.
+    let args = vec![
+        "-json".to_owned(),
+        "-scan=package".to_owned(),
+        "./...".to_owned(),
+    ];
+
+    let futs: Vec<_> = active_modules
+        .into_iter()
+        .map(|(scan_root, mod_dir)| {
+            let tool_bin = tool_bin_opt.clone();
+            let tool_ver = tool_version.version.clone();
+            let args = args.clone();
+            let scan_root = scan_root.clone();
+            let mod_dir = mod_dir.clone();
+            let root_idx = index.and_then(|idx| idx.get(&scan_root)).cloned();
+            let vulndb_index = vulndb_index.clone();
+            async move {
+                let cache_key = if let Some(idx) = root_idx {
+                    let sr = scan_root.clone();
+                    let md = mod_dir.clone();
+                    let c = cancel.clone();
+                    let fp = tokio::task::spawn_blocking(move || {
+                        go_module_fingerprint(&sr, &md, Some(&idx), &c)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    fp.and_then(|fp| {
+                        crate::store::encode(&(
+                            EXTRA_CACHE_VERSION,
+                            "govulncheck",
+                            &tool_ver,
+                            settings.include_tests,
+                            db_bucket,
+                            &fp,
+                        ))
                         .ok()
-                        .flatten();
-                        fp.and_then(|fp| {
-                            crate::store::encode(&(
-                                EXTRA_CACHE_VERSION,
-                                "govulncheck",
-                                &tool_ver,
-                                settings.include_tests,
-                                db_bucket,
-                                &fp,
-                            ))
-                            .ok()
-                        })
-                    } else {
-                        None
-                    };
-                    let cache_path = extra_cache_path(toolchains, "govulncheck", &mod_dir);
-                    if let Some(ref key) = cache_key {
-                        if let Some(cached) = read_cached_govulncheck(&cache_path, key).await {
-                            return Ok::<_, otto_core::Error>((
-                                Some((scan_root, mod_dir, cached)),
-                                Vec::new(),
-                                true,
-                                true,
-                            ));
+                    })
+                } else {
+                    None
+                };
+                let cache_path = extra_cache_path(toolchains, "govulncheck", &mod_dir);
+                if let Some(ref key) = cache_key {
+                    if let Some(cached) = read_cached_govulncheck(&cache_path, key).await {
+                        return Ok::<_, otto_core::Error>((
+                            Some((scan_root, mod_dir, cached)),
+                            Vec::new(),
+                            true,
+                            true,
+                        ));
+                    }
+                }
+
+                // Fast-skip clean Go 1.17+ modules with zero third-party candidates in
+                // the static Go VulnDB index (no `go.work` workspace override).
+                if let Some(ref idx) = vulndb_index {
+                    if !mod_dir.join("go.work").exists() && !scan_root.join("go.work").exists() {
+                        if let Ok(raw_mod) = tokio::fs::read_to_string(mod_dir.join("go.mod")).await
+                        {
+                            let parsed = crate::govulndb::parse_go_mod_deps(&raw_mod);
+                            if parsed.go_version.is_some_and(|v| v >= (1, 17))
+                                && idx.candidates_for(&parsed.requires).is_empty()
+                            {
+                                const EMPTY_SYMBOL: &[u8] =
+                                    br#"{"config":{"scan_mode":"source","scan_level":"symbol"}}"#;
+                                if let Some(key) = cache_key {
+                                    write_cached_govulncheck(&cache_path, key, EMPTY_SYMBOL).await;
+                                }
+                                return Ok((
+                                    Some((
+                                        scan_root,
+                                        mod_dir,
+                                        crate::reachability::go::parse_govulncheck_stream(
+                                            EMPTY_SYMBOL,
+                                        ),
+                                    )),
+                                    Vec::new(),
+                                    true,
+                                    false,
+                                ));
+                            }
                         }
                     }
-                    let mut local_skipped = Vec::new();
-                    let mut local_stats = ToolRunStats::default();
+                }
+
+                let mut local_skipped = Vec::new();
+                let mut local_stats = ToolRunStats::default();
+                if let Some(ref bin) = tool_bin {
                     let collected = collect_govulncheck_for_module(
-                        &tool_bin,
+                        bin,
                         &args,
                         &mod_dir,
                         hints,
+                        vulndb_index.is_some(),
                         timeout,
                         cancel,
                         &mut local_skipped,
@@ -714,46 +776,67 @@ pub(super) async fn run_govuln_batch(
                         if let Some(key) = cache_key {
                             write_cached_govulncheck(&cache_path, key, &raw_stdout).await;
                         }
-                        Ok((
+                        return Ok((
                             Some((scan_root, mod_dir, report)),
                             local_skipped,
                             local_stats.any_ok,
                             false,
-                        ))
-                    } else {
-                        Ok((None, local_skipped, local_stats.any_ok, false))
+                        ));
                     }
                 }
-            })
-            .collect();
-        let results = crate::engine::try_join_bounded(futs, EXTRA_MULTI_CONCURRENCY).await?;
-        let mut any_ok = false;
-        let mut any_uncached = false;
-        for (opt_rep, mut s, ok, cached) in results {
-            if let Some(rep) = opt_rep {
-                reports.push(rep);
+
+                // Build-level `govulncheck ./...` failed (e.g. `missing go.sum entry`) or
+                // binary is unavailable: fall back to verified Go VulnDB module-level
+                // matching and cache the result so warm scans stay instant.
+                if let Some(ref idx) = vulndb_index {
+                    let matches =
+                        crate::govulndb::match_go_mod(toolchains, &mod_dir, idx, cancel).await;
+                    let fallback_report =
+                        crate::reachability::go::GovulncheckReport::from_vulndb_fallback(&matches);
+                    if let Some(key) = cache_key {
+                        write_cached_govulncheck_fallback(&cache_path, key, &matches).await;
+                    }
+                    for note in &mut local_skipped {
+                        note.failed = false;
+                        note.reason.push_str(" (used Go VulnDB module fallback)");
+                    }
+                    return Ok((
+                        Some((scan_root, mod_dir, fallback_report)),
+                        local_skipped,
+                        true,
+                        false,
+                    ));
+                }
+
+                Ok((None, local_skipped, local_stats.any_ok, false))
             }
-            skipped.append(&mut s);
-            any_ok |= ok;
-            if ok && !cached {
-                any_uncached = true;
-            }
-        }
-        let mode = if any_uncached {
-            ScanMode::Full
-        } else {
-            ScanMode::Cached
-        };
-        any_ok.then(|| {
-            engine_run_with_mode(
-                "govulncheck",
-                tool.version,
-                started.elapsed().as_millis() as u64,
-                mode,
-            )
         })
+        .collect();
+    let results = crate::engine::try_join_bounded(futs, EXTRA_MULTI_CONCURRENCY).await?;
+    let mut any_ok = false;
+    let mut any_uncached = false;
+    for (opt_rep, mut s, ok, cached) in results {
+        if let Some(rep) = opt_rep {
+            reports.push(rep);
+        }
+        skipped.append(&mut s);
+        any_ok |= ok;
+        if ok && !cached {
+            any_uncached = true;
+        }
+    }
+    let mode = if any_uncached {
+        ScanMode::Full
     } else {
-        None
+        ScanMode::Cached
     };
+    let run = any_ok.then(|| {
+        engine_run_with_mode(
+            "govulncheck",
+            tool_version,
+            started.elapsed().as_millis() as u64,
+            mode,
+        )
+    });
     Ok((run, reports, skipped))
 }

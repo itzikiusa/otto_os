@@ -245,6 +245,42 @@ fn an_advisory_listed_twice_keeps_every_alias() {
 }
 
 #[test]
+fn package_level_scan_marks_unimported_unreachable_without_lowering_imported_severity() {
+    let pkg_cfg = r#"{"config":{"scan_mode":"source","scan_level":"package"}}"#;
+    let root = Path::new(ROOT);
+    // Module required in go.mod, vulnerable package NOT imported -> Unreachable, severity kept.
+    let mut unimported = [dependency()];
+    let r_unimp = parse(format!("{pkg_cfg}{OSV}{MODULE}").as_bytes());
+    assert!(r_unimp.complete);
+    assert_eq!(apply(&mut unimported, root, &r_unimp), 0);
+    assert_eq!(unimported[0].severity, Severity::Critical);
+    assert_eq!(
+        unimported[0].relevance,
+        Some(crate::FindingRelevance::Unreachable)
+    );
+    // Vulnerable package IS imported -> stays Applicable with full Critical severity (no NoCallFound).
+    let mut imported = [dependency()];
+    let r_imp = parse(format!("{pkg_cfg}{OSV}{MODULE}{IMPORTED}").as_bytes());
+    assert_eq!(apply(&mut imported, root, &r_imp), 0);
+    assert_eq!(imported[0].severity, Severity::Critical);
+    assert_ne!(
+        imported[0].relevance,
+        Some(crate::FindingRelevance::Unreachable)
+    );
+    assert_eq!(
+        imported[0].reachability.as_ref().unwrap().state,
+        ReachState::DependencyOnly
+    );
+    // Missed Go VulnDB advisory for an imported package is still added.
+    let mut added_rows = Vec::new();
+    assert_eq!(
+        super::go::add_govulncheck_findings(&mut added_rows, root, root, &r_imp),
+        1
+    );
+    assert_eq!(added_rows[0].package_name.as_deref(), Some("demo"));
+}
+
+#[test]
 fn a_vulnerable_package_outside_the_build_is_unreachable() {
     let run = |events: &str| {
         let mut rows = [dependency()];
@@ -383,5 +419,48 @@ fn govulncheck_enriches_nested_monorepo_module_across_all_sca_engines() {
     assert_eq!(
         nc_rows[1].reachability.as_ref().unwrap().state,
         ReachState::NoCallFound
+    );
+}
+
+#[test]
+fn vulndb_fallback_adds_missed_advisories_without_demoting() {
+    let matches = vec![crate::govulndb::GoVulnMatch {
+        id: "GO-2026-6888".into(),
+        aliases: vec!["CVE-2026-111497".into(), "GHSA-C9GR-GMG4-2VQV".into()],
+        summary: "Excessive memory allocation in brotli".into(),
+        details: "Crafted stream DoS.".into(),
+        module: "github.com/andybalholm/brotli".into(),
+        version: "v1.2.6".into(),
+        fixed: Some("1.2.7".into()),
+        references: vec!["https://pkg.go.dev/vuln/GO-2026-6888".into()],
+    }];
+    let report = super::go::GovulncheckReport::from_vulndb_fallback(&matches);
+    assert!(!report.complete);
+
+    let root = Path::new(ROOT);
+    let mut rows = vec![dependency()];
+    // Must NEVER demote any existing Trivy finding.
+    assert_eq!(apply(&mut rows, root, &report), 0);
+    assert_eq!(rows[0].severity, Severity::Critical);
+
+    // Must add missed Go VulnDB advisory with DependencyOnly reachability and deduplicate.
+    assert_eq!(
+        super::go::add_govulncheck_findings(&mut rows, root, root, &report),
+        1
+    );
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].rule, "CVE-2026-111497");
+    assert_eq!(
+        rows[1].package_name.as_deref(),
+        Some("github.com/andybalholm/brotli")
+    );
+    assert_eq!(
+        rows[1].reachability.as_ref().unwrap().state,
+        ReachState::DependencyOnly
+    );
+    // Re-running does not duplicate.
+    assert_eq!(
+        super::go::add_govulncheck_findings(&mut rows, root, root, &report),
+        0
     );
 }

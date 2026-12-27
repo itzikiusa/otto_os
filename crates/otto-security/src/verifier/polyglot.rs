@@ -137,7 +137,7 @@ fn init_parser(lang: tree_sitter::Language) -> std::cell::RefCell<Parser> {
     std::cell::RefCell::new(p)
 }
 
-pub(super) fn parse_poly(lang: PolyLang, source: &str) -> Option<Tree> {
+pub(crate) fn parse_poly(lang: PolyLang, source: &str) -> Option<Tree> {
     match lang {
         PolyLang::Go => GO_PARSER.with(|c| c.borrow_mut().parse(source, None)),
         PolyLang::JavaScript => JS_PARSER.with(|c| c.borrow_mut().parse(source, None)),
@@ -269,6 +269,11 @@ fn analyze_poly_tree(
     let mut found_fn = false;
 
     while let Some(node) = stack.pop() {
+        if lang == PolyLang::Rust
+            && super::rust_flow::is_rust_cfg_test_item(node, source.as_bytes())
+        {
+            continue;
+        }
         if is_function_node(node.kind()) {
             found_fn = true;
             let start = node.start_position().row as u64 + 1;
@@ -382,6 +387,8 @@ pub(super) struct FileContext {
     pub(super) go_aliases: HashMap<String, String>,
     /// Go variables of the package that hold a library function: `var symlink = os.Symlink`.
     pub(super) go_functions: HashMap<String, String>,
+    /// Rust `use ...::{Path as AxPath}` / `type Alias = ...` type aliases for extractor resolution.
+    pub(super) rust_type_aliases: HashMap<String, String>,
     /// Where a Go file stands in its project.
     pub(super) go: Option<super::go_calls::GoHome>,
     cs: cs_calls::CsFile,
@@ -450,6 +457,34 @@ fn go_escaper(node: Node<'_>, source: &str) -> Option<(String, u32)> {
     Some((name, mask))
 }
 
+/// Resolves a Rust parameter type's leading identifier through file-level `use ... as Alias`
+/// and `type Alias = ...` mappings (e.g. `AxPath<String>` -> `axum::extract::Path<String>`).
+pub(super) fn resolve_rust_param_type<'b>(
+    aliases: &HashMap<String, String>,
+    param_ty: &'b str,
+) -> std::borrow::Cow<'b, str> {
+    if aliases.is_empty() {
+        return std::borrow::Cow::Borrowed(param_ty);
+    }
+    let trimmed = param_ty.trim();
+    let stripped = trimmed
+        .trim_start_matches('&')
+        .trim_start()
+        .strip_prefix("mut ")
+        .map(str::trim_start)
+        .unwrap_or_else(|| trimmed.trim_start_matches('&').trim_start());
+    let (head, rest) = match stripped.find('<') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, ""),
+    };
+    let head = head.trim();
+    if let Some(target) = aliases.get(head) {
+        std::borrow::Cow::Owned(format!("{target}{rest}"))
+    } else {
+        std::borrow::Cow::Borrowed(param_ty)
+    }
+}
+
 /// The text of a SQL statement.
 fn is_sql_text(value: &AbstractValue) -> bool {
     let AbstractValue::ConstStr(text) = value else {
@@ -514,6 +549,59 @@ pub(super) fn collect_file_context(lang: PolyLang, source: &str, root: Node<'_>)
             }
         }
         match node.kind() {
+            "use_as_clause" if lang == PolyLang::Rust => {
+                let target = node
+                    .child_by_field_name("path")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let alias = node
+                    .child_by_field_name("alias")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if is_plain_ident(alias) && !target.is_empty() {
+                    let mut prefix_parts = Vec::new();
+                    let mut cur = node.parent();
+                    while let Some(p) = cur {
+                        if p.kind() == "scoped_use_list" {
+                            if let Some(pp) = p
+                                .child_by_field_name("path")
+                                .and_then(|n| n.utf8_text(bytes).ok())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                prefix_parts.push(pp);
+                            }
+                        }
+                        cur = p.parent();
+                    }
+                    prefix_parts.reverse();
+                    let full = if prefix_parts.is_empty() {
+                        target.to_owned()
+                    } else {
+                        format!("{}::{target}", prefix_parts.join("::"))
+                    };
+                    ctx.rust_type_aliases.insert(alias.to_owned(), full);
+                }
+            }
+            "type_item" if lang == PolyLang::Rust => {
+                let alias = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let target = node
+                    .child_by_field_name("type")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let target_head = target.split('<').next().unwrap_or("").trim();
+                if is_plain_ident(alias) && !target_head.is_empty() {
+                    ctx.rust_type_aliases
+                        .insert(alias.to_owned(), target_head.to_owned());
+                }
+            }
             "import_spec" if lang == PolyLang::Go => {
                 let part = |field| {
                     let node: Node<'_> = node.child_by_field_name(field)?;
@@ -1100,26 +1188,34 @@ impl<'a> PolyEvaluator<'a> {
             match cur.kind() {
                 "identifier" | "shorthand_field_identifier" => {
                     let s = self.text(cur).trim();
-                    if is_plain_ident(s) && s != "_" {
+                    // In Rust, bare identifiers starting with an uppercase letter (e.g. `None`,
+                    // `MyEnumVariant`, `MY_CONST`) are unit enum variants/constants, never local
+                    // variable bindings — binding `None` would poison every later `None` literal!
+                    let is_variant_or_const = s.chars().next().is_some_and(char::is_uppercase);
+                    if is_plain_ident(s) && s != "_" && !is_variant_or_const {
                         out.push(s.to_owned());
                     }
                 }
                 "tuple_struct_pattern" => {
                     let ty_id = cur.child_by_field_name("type").map(|n| n.id());
                     let mut c = cur.walk();
-                    for ch in cur.named_children(&mut c) {
-                        if Some(ch.id()) != ty_id {
-                            stack.push(ch);
-                        }
+                    let children: Vec<Node<'a>> = cur
+                        .named_children(&mut c)
+                        .filter(|ch| Some(ch.id()) != ty_id)
+                        .collect();
+                    for ch in children.into_iter().rev() {
+                        stack.push(ch);
                     }
                 }
                 "struct_pattern" => {
                     let ty_id = cur.child_by_field_name("type").map(|n| n.id());
                     let mut c = cur.walk();
-                    for ch in cur.named_children(&mut c) {
-                        if Some(ch.id()) != ty_id {
-                            stack.push(ch);
-                        }
+                    let children: Vec<Node<'a>> = cur
+                        .named_children(&mut c)
+                        .filter(|ch| Some(ch.id()) != ty_id)
+                        .collect();
+                    for ch in children.into_iter().rev() {
+                        stack.push(ch);
                     }
                 }
                 "field_pattern" => {
@@ -1133,7 +1229,8 @@ impl<'a> PolyEvaluator<'a> {
                 }
                 _ => {
                     let mut c = cur.walk();
-                    for ch in cur.named_children(&mut c) {
+                    let children: Vec<Node<'a>> = cur.named_children(&mut c).collect();
+                    for ch in children.into_iter().rev() {
                         stack.push(ch);
                     }
                 }
@@ -1290,7 +1387,9 @@ impl<'a> PolyEvaluator<'a> {
                                 .child_by_field_name("type")
                                 .map(|n| self.text(n))
                                 .unwrap_or(txt);
-                            super::frameworks::rust::is_rust_source_param(param_ty)
+                            let resolved =
+                                resolve_rust_param_type(&self.file_ctx.rust_type_aliases, param_ty);
+                            super::frameworks::rust::is_rust_source_param(&resolved)
                         }
                         PolyLang::CSharp => {
                             super::frameworks::csharp::is_cs_source_param(txt)
@@ -1325,10 +1424,21 @@ impl<'a> PolyEvaluator<'a> {
                         }
                     } else if self.lang == PolyLang::Rust {
                         if let Some(pn) = pat_node {
+                            let param_ty = cur
+                                .child_by_field_name("type")
+                                .map(|n| self.text(n))
+                                .unwrap_or("");
                             let mut rust_bindings = Vec::new();
                             self.collect_rust_pattern_bindings(pn, &mut rust_bindings);
-                            for b in rust_bindings {
-                                env.vars.insert(b, val.clone());
+                            for (idx, b) in rust_bindings.into_iter().enumerate() {
+                                let bval = if is_framework_source
+                                    && Self::rust_extractor_elem_is_scalar(param_ty, idx)
+                                {
+                                    AbstractValue::Clean
+                                } else {
+                                    val.clone()
+                                };
+                                env.vars.insert(b, bval);
                             }
                         }
                     }
@@ -1481,6 +1591,19 @@ impl<'a> PolyEvaluator<'a> {
                 .named_child(0)
                 .map(|c| self.eval_expr(c, env))
                 .unwrap_or(AbstractValue::Unknown),
+            "argument" if self.lang == PolyLang::CSharp => {
+                let raw = self.text(node).trim_start();
+                if raw.starts_with("out ") || raw.starts_with("ref ") {
+                    self.analysis.incomplete = true;
+                    AbstractValue::Unknown
+                } else {
+                    let last = node.named_child_count().saturating_sub(1) as u32;
+                    let named = node.child_by_field_name("name").is_some();
+                    node.named_child(if named { last } else { 0 })
+                        .map(|c| self.eval_expr(c, env))
+                        .unwrap_or(AbstractValue::Unknown)
+                }
+            }
             "number" | "int_literal" | "integer_literal" | "number_literal" => {
                 parse_java_int(self.text(node))
                     .map(AbstractValue::ConstInt)
@@ -1659,6 +1782,17 @@ impl<'a> PolyEvaluator<'a> {
                     }
                 }
                 found
+            }
+            "try_expression" if self.lang == PolyLang::Rust => {
+                let val = node
+                    .child_by_field_name("expression")
+                    .or_else(|| node.child_by_field_name("operand"))
+                    .or_else(|| node.child_by_field_name("value"))
+                    .or_else(|| node.named_child(0))
+                    .map(|c| self.eval_expr(c, env))
+                    .unwrap_or(AbstractValue::Unknown);
+                self.note_rust_try_guards(node, env);
+                val
             }
             "await_expression"
             | "try_expression"

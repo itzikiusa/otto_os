@@ -137,10 +137,17 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
         180,
     );
     let root = root.to_string_lossy().into_owned();
-    let identity = format!(
-        "{root}\0{path}\0{check:?}\0{rule}\0{}\0{line:?}",
-        issue.pkg_name
-    );
+    let identity = if check == Check::Vulnerability && !issue.installed_version.is_empty() {
+        format!(
+            "{root}\0{path}\0{check:?}\0{rule}\0{}\0{}\0{line:?}",
+            issue.pkg_name, issue.installed_version
+        )
+    } else {
+        format!(
+            "{root}\0{path}\0{check:?}\0{rule}\0{}\0{line:?}",
+            issue.pkg_name
+        )
+    };
     let fingerprint = hex::encode(Sha256::digest(identity.as_bytes()));
     let (title, description, fix) = match check {
         Check::Secret => (

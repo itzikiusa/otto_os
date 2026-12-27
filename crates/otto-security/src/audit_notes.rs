@@ -15,6 +15,7 @@ mod java;
 mod js;
 mod python;
 pub(crate) mod record;
+mod svelte_html;
 
 use serde_json::Value;
 
@@ -319,12 +320,27 @@ pub(crate) fn mark_sast(
             continue;
         }
         // Cross-file proven taint flows from Otto's verifier carry explicit FlowReported
-        // provenance and must never be demoted by single-file heuristics.
+        // provenance and must never be demoted by single-file dataflow heuristics.
+        // Still evaluate test-file status and CWE-328 checksum context (weak-hash is not taint).
         if f.engine == "otto-verifier"
             && f.reachability
                 .as_ref()
                 .is_some_and(|r| r.state == ReachState::FlowReported)
         {
+            if let Some(line) = f.line {
+                let reason = if is_test_file(&f.path)
+                    || (f.path.ends_with(".py") && python::is_test_file_in(&mut src, &f.path))
+                {
+                    Some(TEST_FILE)
+                } else if f.cwe_ids.iter().any(|c| c == "CWE-328") {
+                    checksum(&mut src, f, line)
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    demote(f, reason);
+                }
+            }
             continue;
         }
         go::name_weakness(&mut src, f);
@@ -377,24 +393,102 @@ pub(crate) fn mark_actions(root: &Path, findings: &mut [Finding]) {
 }
 
 /// Folders the Go tool never builds, and the file names the JavaScript test runners look for.
-fn is_test_file(path: &str) -> bool {
+pub(crate) fn is_test_file(path: &str) -> bool {
     let mut parts = path.rsplit('/');
     let name = parts.next().unwrap_or("");
     let script = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]
         .iter()
         .any(|end| name.ends_with(end));
-    let mut folders = parts;
+    let folders = parts;
     // `login.integration-test.ts`, `login.test-utils.ts`
     let mut marks = name.split('.').skip(1);
     let marked =
         marks.any(|mark| mark == "e2e" || mark.starts_with("test-") || mark.ends_with("-test"));
+    let is_rust = name.ends_with(".rs");
+    let mut prev_dir = "";
+    let mut in_e2e_fixtures = false;
+    let mut in_test_dir = false;
+    for dir in folders {
+        if dir == "testdata"
+            || (script && matches!(dir, "__tests__" | "__mocks__"))
+            || (is_rust && dir == "tests")
+        {
+            in_test_dir = true;
+            break;
+        }
+        if prev_dir == "fixtures" && matches!(dir, "e2e" | "test" | "tests") {
+            in_e2e_fixtures = true;
+            break;
+        }
+        prev_dir = dir;
+    }
     (script
         && (marked
             || [".test.", ".spec.", "-spec."]
                 .iter()
                 .any(|mark| name.contains(mark))))
-        || folders
-            .any(|dir| dir == "testdata" || (script && matches!(dir, "__tests__" | "__mocks__")))
+        || name.ends_with("_test.rs")
+        || name.ends_with("_tests.rs")
+        || name == "tests.rs"
+        || in_test_dir
+        || in_e2e_fixtures
+}
+
+/// True when 1-based `line` sits inside a `#[cfg(test)]` `mod` or `#[test]` / `#[tokio::test]`
+/// item in a Rust source file. Tracks brace depth so code after a closed `#[cfg(test)]` block
+/// is never affected.
+fn rust_in_cfg_test(lines: &[String], line: u64) -> bool {
+    let target = line as usize;
+    if target == 0 || target > lines.len() {
+        return false;
+    }
+    let mut pending_test_attr = false;
+    let mut in_test_brace_depth: Option<i32> = None;
+    let mut depth: i32 = 0;
+    for (idx, raw) in lines.iter().enumerate() {
+        let ln = idx + 1;
+        let trimmed = raw.trim();
+        let stripped = trimmed.split("//").next().unwrap_or("").trim();
+        if in_test_brace_depth.is_none() {
+            if stripped.starts_with("#[") {
+                let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact.starts_with("#[cfg(test)]")
+                    || compact.starts_with("#[test]")
+                    || compact.contains("::test]")
+                    || compact.contains("::test(")
+                    || compact.starts_with("#[rstest")
+                {
+                    pending_test_attr = true;
+                }
+            } else if pending_test_attr && !stripped.is_empty() {
+                if stripped.contains('{') {
+                    in_test_brace_depth = Some(depth);
+                    pending_test_attr = false;
+                } else if stripped.ends_with(';') {
+                    // External module declaration `#[cfg(test)] mod foo;`
+                    pending_test_attr = false;
+                }
+            }
+        }
+        if ln == target {
+            return in_test_brace_depth.is_some();
+        }
+        for b in stripped.bytes() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if let Some(start_d) = in_test_brace_depth {
+                        if depth <= start_d {
+                            in_test_brace_depth = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn language_note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'static str> {
@@ -409,6 +503,7 @@ fn language_note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'stat
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" => {
             js::note(src, f, line)
         }
+        "rs" if rust_in_cfg_test(src.lines(&f.path), line) => Some(TEST_FILE),
         // Scripts often have no file extension.
         _ if f.rule.starts_with("python.") => python::note(src, f, line),
         _ => None,
@@ -666,6 +761,9 @@ fn checksum(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'static st
     if f.path.ends_with(".go") {
         return go::hash_note(src, &f.path, line);
     }
+    if f.path.ends_with(".py") {
+        return python::hash_note(src, &f.path, line);
+    }
     let around = src.around(&f.path, line, 15);
     if f.path.ends_with(".rs") {
         // Explicit Rust MD5/SHA1 verifier alerts are only demoted when nearby code clearly uses
@@ -836,6 +934,9 @@ mod tests {
             "src/login.integration-test.ts",
             "src/login.test-utils.ts",
             "src/login.e2e.js",
+            "src/conn_import/tests.rs",
+            "src/skill_eval_recovery_tests.rs",
+            "src/foo_test.rs",
         ];
         assert!(tests.iter().all(|path| is_test_file(path)));
         let shipped = [
@@ -844,8 +945,33 @@ mod tests {
             "src/spec.ts",
             "src/test.spec.yml",
             "a/testing/b.go",
+            "src/attester.rs",
         ];
         assert!(!shipped.iter().any(|path| is_test_file(path)));
+
+        let rs_lines: Vec<String> = r#"
+fn prod() {
+    let _ = std::env::temp_dir();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn helper() {
+        let _ = std::env::temp_dir();
+    }
+}
+
+fn after_test_mod() {
+    let _ = std::env::temp_dir();
+}
+"#
+        .lines()
+        .map(str::to_owned)
+        .collect();
+        assert!(!rust_in_cfg_test(&rs_lines, 3));
+        assert!(rust_in_cfg_test(&rs_lines, 10));
+        assert!(!rust_in_cfg_test(&rs_lines, 15));
     }
 
     /// Lines still shown after marking.

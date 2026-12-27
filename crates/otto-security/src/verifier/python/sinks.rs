@@ -288,11 +288,22 @@ impl<'a> PyEvaluator<'a> {
                     && !shell_on
                     && kw_raw.get("#0").is_some_and(|raw| {
                         let trimmed = raw.trim();
+                        if !self.analysis.incomplete && self.safe_argv_tuple_vars.contains(trimmed)
+                        {
+                            return true;
+                        }
                         if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
                             return false;
                         }
                         let inner = trimmed[1..trimmed.len() - 1].trim();
                         let first = inner.split(',').next().unwrap_or("").trim();
+                        if !self.analysis.incomplete {
+                            if let Some(splat_var) = first.strip_prefix('*').map(str::trim) {
+                                if self.safe_argv_list_vars.contains(splat_var) {
+                                    return true;
+                                }
+                            }
+                        }
                         crate::verifier::frameworks::literal_text(first).is_some_and(|prog| {
                             !crate::verifier::frameworks::runs_its_arguments(&prog)
                         })
@@ -729,6 +740,7 @@ impl<'a> PyEvaluator<'a> {
         }
         for name in names {
             self.fixed_host_url_vars.remove(name);
+            self.safe_argv_list_vars.remove(name);
             widen_var(env, name, &AbstractValue::Unknown);
         }
         self.analysis.incomplete = true;

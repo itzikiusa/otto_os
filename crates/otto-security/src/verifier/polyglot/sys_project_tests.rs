@@ -775,3 +775,211 @@ export class AnnouncementComponent {
 "#;
     assert_eq!(hits(PolyLang::Tsx, angular_tp, "CWE-79"), vec![10]);
 }
+
+#[test]
+fn rust_netguard_confine_join_lookups_char_filter_and_cfg_test() {
+    let src = r#"
+use axum::extract::{Path, Query, State};
+use std::path::{Path as FsPath, PathBuf};
+use tokio::process::Command;
+
+pub struct Req { pub url: String, pub filename: String }
+
+async fn safe_netguard_if_let(Query(req): Query<Req>, http: reqwest::Client) {
+    let url = req.url;
+    if let Err(_) = otto_netguard::check_url(&url).await {
+        return;
+    }
+    let _ = http.get(&url).send().await;
+}
+
+async fn safe_netguard_pinned(Query(req): Query<Req>) -> Result<(), String> {
+    let client = otto_netguard::pinned_client_builder_for(&req.url, false)
+        .await
+        .map_err(|e| e.to_string())?
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = client.post(&req.url).send().await;
+    Ok(())
+}
+
+async fn unsafe_netguard_ignored(Query(req): Query<Req>, http: reqwest::Client) {
+    let url = req.url;
+    let _ = otto_netguard::check_url(&url).await;
+    let _ = http.get(&url).send().await;
+}
+
+async fn safe_confine_join(Path(id): Path<String>, base: PathBuf) -> Result<(), String> {
+    let full = otto_core::paths::confine_join(&base, &id)
+        .ok_or_else(|| "bad".to_string())?;
+    if let Some(parent) = full.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let _ = tokio::fs::write(&full, b"ok").await;
+    Ok(())
+}
+
+async fn safe_char_filter_stem(Query(req): Query<Req>, dir: PathBuf) {
+    let stem: String = FsPath::new(&req.filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(60)
+        .collect();
+    let file = dir.join(format!("prefix-{stem}.png"));
+    let _ = tokio::fs::write(&file, b"ok").await;
+}
+
+async fn unsafe_dot_stem_without_frame(Query(req): Query<Req>, dir: PathBuf) {
+    let stem: String = req.filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    let file = dir.join(&stem);
+    let _ = tokio::fs::write(&file, b"bad").await;
+}
+
+fn lookup_entry(store: &Store, id: &str) -> Option<Entry> {
+    store.map.lock().ok().and_then(|m| m.get(id).cloned())
+}
+
+fn account_spec(account: &Account) -> Spec {
+    Spec { program: account.program.clone() }
+}
+
+async fn safe_db_lookup_flows(Path(id): Path<String>, store: &Store, repo: &Repo) -> Result<(), String> {
+    let entry = lookup_entry(store, &id).ok_or_else(|| "404".to_string())?;
+    let _ = tokio::fs::remove_file(entry.dir.join("SUMMARY.md")).await;
+
+    let account = repo.get(&id).await.map_err(|e| e.to_string())?;
+    let spec = account_spec(&account);
+    let _ = Command::new(&spec.program).output().await;
+
+    let reports = repo.reset(&id).await.map_err(|e| e.to_string())?;
+    for p in reports {
+        let _ = tokio::fs::remove_file(&p).await;
+    }
+
+    let _row = repo.get_review(&id).await.map_err(|e| e.to_string())?;
+    let _ = tokio::fs::read_to_string(PathBuf::from("/tmp").join(format!("rev-{id}.txt"))).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn helper_in_cfg_test(Path(p): Path<String>) {
+        let _ = std::fs::read_to_string(&p);
+    }
+}
+"#;
+    // Only the genuinely vulnerable flows must fire:
+    // - line 29: ignored netguard Result (CWE-918)
+    // - line 61: dot-allowing stem joined directly without a literal frame (CWE-22)
+    // All safe guards (netguard if-let-Err & ?, confine_join + parent, framed char-filter,
+    // DB lookups + for-loop + helper + ?-gated repo.get_review, and #[cfg(test)]) must be silent.
+    assert_eq!(hits(PolyLang::Rust, src, "CWE-918"), vec![29]);
+    assert_eq!(hits(PolyLang::Rust, src, "CWE-22"), vec![61]);
+    assert!(hits(PolyLang::Rust, src, "CWE-78").is_empty());
+
+    // Regression: tuple Path<(Id, usize)> + safe_component.is_none(), Option.and_then(lookup)
+    // joined with confine_join, and passing Some(dir.as_path()) into a helper.
+    let rs_helpers = r#"
+use axum::extract::{Json, Path, State};
+use std::path::{Path as FsPath, PathBuf};
+
+pub struct AssistReq { pub assist_id: Option<String> }
+
+fn lookup(ctx: &Ctx, aid: &str) -> Option<Entry> {
+    ctx.map.lock().ok().and_then(|m| m.get(aid).cloned())
+}
+
+async fn safe_resume_or_confine(State(ctx): State<Ctx>, Json(req): Json<AssistReq>) -> Result<(), String> {
+    let resumed = req.assist_id.as_ref().and_then(|aid| lookup(&ctx, aid));
+    let assist_id = match &resumed {
+        Some(_) => req.assist_id.clone().ok_or_else(|| "x".to_string())?,
+        None => new_id(),
+    };
+    let dir = match resumed.as_ref() {
+        Some(r) => r.dir.clone(),
+        None => otto_core::paths::confine_join(&ctx.data_dir, &assist_id)
+            .ok_or_else(|| "bad".to_string())?,
+    };
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let _ownership = match req.assist_id {
+        Some(claim) => claim,
+        None => "fresh".to_string(),
+    };
+    discard(&ctx, None).await;
+    discard(&ctx, Some(dir.as_path())).await;
+    Ok(())
+}
+
+async fn discard(_ctx: &Ctx, dir: Option<&FsPath>) {
+    if let Some(d) = dir {
+        let _ = tokio::fs::remove_dir_all(d).await;
+    }
+}
+
+async fn safe_tuple_path(Path((review_id, index)): Path<(String, usize)>, State(ctx): State<Ctx>) -> Result<(), String> {
+    if otto_core::paths::safe_component(&review_id).is_none() {
+        return Err("404".to_string());
+    }
+    let _rev = ctx.reviews_store.get_review(&review_id).await.map_err(|e| e.to_string())?;
+    let _ = tokio::fs::read_to_string(otto_review::session::prompt_path(&review_id, index)).await;
+    Ok(())
+}
+"#;
+    assert_eq!(
+        hits(PolyLang::Rust, rs_helpers, "CWE-22"),
+        Vec::<u64>::new()
+    );
+    assert_eq!(cross_hits(&[("src/h.rs", rs_helpers)]), vec![]);
+
+    // Aliased Axum extractors (`use axum::extract::{Path as AxPath}`) taint handler params,
+    // while aliased `std::path::Path as StdPath` stays clean, and `.canonicalize().map_err(...)?`
+    // guarded by `if !inside || !c_target.starts_with(&c_base) { return Err(...); }` is safe.
+    let rs_aliased = r#"
+use axum::extract::{Path as AxPath};
+use std::path::{Path, Path as StdPath, PathBuf};
+
+pub async fn read_unsafe(AxPath(file): AxPath<String>) {
+    let p = Path::new("/var/uploads").join(&file);
+    let _ = std::fs::read_to_string(&p);
+}
+
+fn plugin_meta_for(rec: &PluginRecord) -> CachedMeta {
+    CachedMeta { canon_ui_dir: Some((PathBuf::from(&rec.source), true)) }
+}
+
+pub async fn read_canonical_guarded(AxPath(p): AxPath<AssetPath>, ctx: Ctx) -> Result<(), String> {
+    let rec = match ctx.plugins.repo().get(&p.slug).await {
+        Ok(Some(r)) => r,
+        _ => return Err("404".to_string()),
+    };
+    let rel = p.path;
+    let _ = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let (c_base, inside) = plugin_meta_for(&rec)
+            .canon_ui_dir
+            .ok_or("missing")?;
+        let c_target = c_base
+            .join(&rel)
+            .canonicalize()
+            .map_err(|_| "not_found".to_string())?;
+        if !inside || !c_target.starts_with(&c_base) {
+            return Err("forbidden".to_string());
+        }
+        let _ = std::fs::metadata(&c_target).map_err(|_| "not_found".to_string())?;
+        Ok(())
+    }).await;
+    Ok(())
+}
+
+pub fn read_std_helper(p: &StdPath) {
+    let _ = std::fs::read_to_string(p);
+}
+"#;
+    assert_eq!(hits(PolyLang::Rust, rs_aliased, "CWE-22"), vec![7]);
+}

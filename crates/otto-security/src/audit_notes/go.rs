@@ -393,7 +393,7 @@ pub(super) fn hash_note(src: &mut Sources<'_>, path: &str, line: u64) -> Option<
         .iter()
         .find_map(|hash| arguments(&call, &format!("{hash}.Sum(")));
     // What is written into the hash, and the other lines that name it.
-    let (written, others) = if let Some(args) = summed {
+    let (written, others) = if let Some(ref args) = summed {
         (args.join(", "), String::new())
     } else if let Some(hash) = hash_variable(&code[at]) {
         let writes = [
@@ -428,7 +428,7 @@ pub(super) fn hash_note(src: &mut Sources<'_>, path: &str, line: u64) -> Option<
     }
     if names_any(&from, &[SECRET_NAMES, ACCESS_NAMES])
         || names_any(&others, &[SECRET_NAMES])
-        || names_any(name, &[SECRET_NAMES, &["session"]])
+        || names_any(name, &[SECRET_NAMES, ACCESS_NAMES])
     {
         return None;
     }
@@ -446,6 +446,9 @@ pub(super) fn hash_note(src: &mut Sources<'_>, path: &str, line: u64) -> Option<
         })
         .filter(|v| !v.is_empty() && *v != "_");
     if let Some(rv) = result_var {
+        if summed.is_some() && names_any(rv, &[SECRET_NAMES, ACCESS_NAMES]) {
+            return None;
+        }
         let compares = |l: &str| {
             l.contains("==")
                 || l.contains("!=")
@@ -491,6 +494,9 @@ fn import_lines(lines: &[String]) -> impl Iterator<Item = &String> {
 /// `internal/testenv`, `testhelpers` or `servertest`: like `httptest`, a package for tests.
 fn is_test_package(path: &str) -> bool {
     const NAMES: &[&str] = &[
+        "test",
+        "tests",
+        "e2e",
         "testenv",
         "testhelper",
         "testhelpers",
@@ -570,7 +576,9 @@ fn is_in_temporary_folder(src: &mut Sources<'_>, path: &str, line: u64) -> bool 
     args.and_then(|args| args.first().copied())
         .is_some_and(|target| {
             let from = origin(&function.code[..=function.at], target);
-            from.contains("os.MkdirTemp(") || from.contains("ioutil.TempDir(")
+            from.contains("os.MkdirTemp(")
+                || from.contains("ioutil.TempDir(")
+                || (target.trim() == "os.TempDir()" && call.contains("ModeSticky"))
         })
 }
 
@@ -2239,12 +2247,24 @@ func sign(path string, key []byte) []byte {
 
     #[test]
     fn md5_used_to_validate_auth_token_is_not_demoted_as_checksum() {
-        let body = "\texpected := md5.Sum([]byte(strconv.Itoa(brandID) + \"_\" + playerID))\n\treturn hex.EncodeToString(expected[:]) == token";
-        assert!(!is_note_in(
-            "go.lang.security.audit.crypto.use_of_weak_crypto.use-of-md5",
-            "",
-            "func (m *Auth) isTokenValid(brandID int, playerID, token string) bool",
-            body,
-        ));
+        let src = r#"package a
+
+func (m *Auth) isTokenValid(brandID int, playerID, token string) bool {
+	expected := md5.Sum([]byte(strconv.Itoa(brandID) + "_" + playerID))
+	return hex.EncodeToString(expected[:]) == token
+}
+
+func (s *Svc) HandlePendingWithdrawals(brandID, playerID int) string {
+	tokenBytes := md5.Sum([]byte(strconv.Itoa(brandID) + "_" + strconv.Itoa(playerID)))
+	return hex.EncodeToString(tokenBytes[:])
+}
+
+func (s *Svc) ComputeETag(fileBytes []byte) string {
+	sum := md5.Sum(fileBytes)
+	return hex.EncodeToString(sum[:])
+}
+"#;
+        // Line 4 (`isTokenValid`) and line 9 (`tokenBytes`) stay active; line 14 (`ComputeETag`) is demoted.
+        assert_eq!(hashes(src), [4, 9]);
     }
 }

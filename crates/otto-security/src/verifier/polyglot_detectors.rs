@@ -1494,6 +1494,9 @@ pub(super) fn is_rust_dynamic_unquoted_format(tt_txt: &str, env: &Env) -> bool {
     let Some((fmt, rest)) = extract_rust_format_literal(tt_txt) else {
         return false;
     };
+    if super::rust_flow::is_posix_single_quoted_format(&fmt, tt_txt) {
+        return false;
+    }
     let (has_placeholder, named_idents) = parse_rust_format_placeholders(&fmt);
     if !has_placeholder {
         return false;

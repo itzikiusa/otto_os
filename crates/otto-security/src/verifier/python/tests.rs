@@ -865,3 +865,52 @@ fn session_cookies_in_functions_too_long_to_follow() {
     src.push_str("    response.set_cookie('session', token, httponly=True)\n");
     assert_eq!(hits(&src, "CWE-1004"), [603]);
 }
+
+#[test]
+fn local_request_shadowing_and_fixed_argv_varargs_helpers() {
+    let safe_src = r#"import os, subprocess
+
+def call(*command, env=None):
+    return subprocess.run(command, capture_output=True, text=True, env=env)
+
+def make_certificates(folder):
+    ca, key, request, cert = (os.path.join(folder, n) for n in ("ca.pem", "key.pem", "req.csr", "cert.pem"))
+    call("openssl", "req", "-new", "-keyout", key, "-out", request)
+
+def safe_varargs_with_tainted_arg():
+    arg = request.args["arg"]
+    call("openssl", "x509", "-in", arg)
+"#;
+    assert_eq!(hits(safe_src, "CWE-78"), Vec::<u64>::new());
+
+    let unsafe_src = r#"import subprocess
+
+def call(*command):
+    return subprocess.run(command, capture_output=True)
+
+def shell_varargs():
+    arg = request.args["arg"]
+    call("sh", "-c", arg)
+
+def tainted_prog_varargs():
+    prog = request.args["prog"]
+    call(prog, "--version")
+
+def docker_varargs():
+    arg = request.args["arg"]
+    call("docker", "run", arg)
+
+def shell_true_varargs():
+    arg = request.args["arg"]
+    subprocess.run(["openssl", "x509", "-in", arg], shell=True)
+"#;
+    let lines = hits(unsafe_src, "CWE-78");
+    assert!(
+        lines.contains(&4),
+        "shell/tainted/docker varargs must flag line 4: {lines:?}"
+    );
+    assert!(
+        lines.contains(&20),
+        "shell=True must flag line 20: {lines:?}"
+    );
+}

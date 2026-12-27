@@ -19,6 +19,7 @@ const UPSTREAM_HOSTS: &[&str] = &[
     "ghcr.io",
     "pkg-containers.githubusercontent.com",
     "semgrep.dev",
+    "vuln.go.dev",
 ];
 
 pub(crate) fn client() -> Result<Client> {

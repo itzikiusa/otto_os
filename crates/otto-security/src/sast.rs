@@ -212,7 +212,28 @@ pub(crate) async fn refresh_rules(
 
 /// Bumped whenever [`with_scan_policy`] changes what a scan runs or reports, so cached
 /// per-file results keyed on the rules digest are not reused across policies.
-const SCAN_POLICY: &str = "otto-sast-policy-4";
+const SCAN_POLICY: &str = "otto-sast-policy-7";
+
+/// Tight default `paths.include` globs for upstream `languages: ["generic"]` rules that omit
+/// `paths.include` and would otherwise spacegrep-scan every file of every extension in a repo.
+fn default_generic_paths_include(id: &str) -> Option<&'static [&'static str]> {
+    if id.starts_with("python.django.security.audit.xss.template-") {
+        Some(&["*.html", "*.htm", "*.djhtml"])
+    } else if id.starts_with("java.spring.security.audit.spring-actuator-non-health-enabled") {
+        Some(&["*.properties", "*.yml", "*.yaml"])
+    } else if id.starts_with("generic.ci.security.bash-reverse-shell") {
+        Some(&[
+            "*.sh",
+            "*.bash",
+            ".github/**",
+            "**/.gitlab-ci.yml",
+            "**/Jenkinsfile*",
+            "**/Makefile",
+        ])
+    } else {
+        None
+    }
+}
 
 /// Otto's own, version-pinned analysis options for every taint-mode rule. The remote
 /// pack's `options` are stripped at compile time; these are the only ones re-added:
@@ -240,6 +261,23 @@ fn with_scan_policy(mut rules: Rules) -> Result<Rules> {
             if rule["mode"].as_str() == Some("taint") {
                 if let Some(obj) = rule.as_object_mut() {
                     obj.insert("options".into(), taint_policy_options());
+                }
+            }
+            let is_generic = rule["languages"].as_array().is_some_and(|langs| {
+                langs
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|l| l.eq_ignore_ascii_case("generic"))
+            });
+            if is_generic && value_strings(&rule["paths"]["include"]).is_empty() {
+                if let Some(includes) = rule["id"].as_str().and_then(default_generic_paths_include)
+                {
+                    if let Some(obj) = rule.as_object_mut() {
+                        let paths = obj.entry("paths").or_insert_with(|| json!({}));
+                        if let Some(paths_obj) = paths.as_object_mut() {
+                            paths_obj.insert("include".into(), json!(includes));
+                        }
+                    }
                 }
             }
         }
@@ -806,30 +844,55 @@ fn record_path_languages(
     }
 }
 
+fn collect_package_json_deps(path: &Path, deps: &mut HashSet<String>) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(pkg) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        if let Some(obj) = pkg.get(section).and_then(Value::as_object) {
+            for k in obj.keys() {
+                deps.insert(k.to_ascii_lowercase());
+            }
+        }
+    }
+    pkg.get("workspaces").is_some()
+}
+
+#[allow(clippy::disallowed_methods)] // SAST workspace inventory runs inside `spawn_blocking`
 fn load_root_manifests(root: &Path, inv: &mut RootScanInventory) {
-    // JS/TS: root `package.json` (skip pruning on workspace/monorepo roots where subpackages own deps).
-    if let Ok(text) = std::fs::read_to_string(root.join("package.json")) {
-        if let Ok(pkg) = serde_json::from_str::<Value>(&text) {
-            let is_workspace = pkg.get("workspaces").is_some();
-            if !is_workspace {
-                let mut deps = HashSet::new();
-                for section in [
-                    "dependencies",
-                    "devDependencies",
-                    "peerDependencies",
-                    "optionalDependencies",
-                ] {
-                    if let Some(obj) = pkg.get(section).and_then(Value::as_object) {
-                        for k in obj.keys() {
-                            deps.insert(k.to_ascii_lowercase());
-                        }
-                    }
-                }
-                if !deps.is_empty() {
-                    inv.js_deps = Some(deps);
+    // JS/TS: root `package.json`, plus immediate workspace member `package.json` files when
+    // `workspaces` or `pnpm-workspace.yaml` is present so monorepos keep accurate framework pruning.
+    let mut deps = HashSet::new();
+    let has_workspaces = collect_package_json_deps(&root.join("package.json"), &mut deps)
+        || root.join("pnpm-workspace.yaml").is_file();
+    if has_workspaces {
+        let mut found_member = false;
+        for dir in ["packages", "apps", "libs", "services", "tools"] {
+            let Ok(rd) = std::fs::read_dir(root.join(dir)) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path().join("package.json");
+                if p.is_file() {
+                    collect_package_json_deps(&p, &mut deps);
+                    found_member = true;
                 }
             }
         }
+        // Only apply JS framework pruning on workspaces if we actually read member manifests.
+        if found_member && !deps.is_empty() {
+            inv.js_deps = Some(deps);
+        }
+    } else if !deps.is_empty() {
+        inv.js_deps = Some(deps);
     }
     // Go: root `go.mod` when it has `require` directives.
     if let Ok(text) = std::fs::read_to_string(root.join("go.mod")) {
@@ -881,14 +944,22 @@ fn generic_path_pattern_matches(pat: &str, inv: &RootScanInventory) -> bool {
     {
         return inv.present_exts.contains(ext);
     }
-    // Directory path glob like `sites-available/*` or `sites-enabled/*`
+    // Directory path glob like `sites-available/*`, `sites-enabled/*`, or `.github/**`
     if stripped.contains('/') {
+        if stripped.starts_with(".github/") {
+            return inv.has_ci_files;
+        }
         let leaf = stripped.rsplit('/').next().unwrap_or("");
         if let Some(ext) = leaf
             .strip_prefix("*.")
             .filter(|e| !e.contains(['/', '*', '?']))
         {
             return inv.present_exts.contains(ext);
+        }
+        if let Some(prefix) = leaf.strip_suffix('*') {
+            if !prefix.is_empty() && !prefix.contains('*') {
+                return inv.present_filenames.iter().any(|f| f.starts_with(prefix));
+            }
         }
         if !leaf.is_empty() && !leaf.contains('*') {
             return inv.present_filenames.contains(leaf);
@@ -908,6 +979,12 @@ fn generic_path_pattern_matches(pat: &str, inv: &RootScanInventory) -> bool {
     if let Some(suffix) = stripped.strip_prefix('*') {
         if !suffix.is_empty() && !suffix.contains('*') {
             return inv.present_filenames.iter().any(|f| f.ends_with(suffix));
+        }
+    }
+    // Prefix glob like `jenkinsfile*`
+    if let Some(prefix) = stripped.strip_suffix('*') {
+        if !prefix.is_empty() && !prefix.contains('*') {
+            return inv.present_filenames.iter().any(|f| f.starts_with(prefix));
         }
     }
     // Exact filename like `bunfig.toml`, `.npmrc`, `pyproject.toml`
@@ -963,9 +1040,32 @@ fn generic_rule_matches_inventory(rule: &Value, inv: &RootScanInventory) -> bool
         return inv.present_langs.contains("html");
     }
     if id.starts_with("generic.ci.") {
-        return inv.has_ci_files || inv.present_langs.contains("sh");
+        return inv.has_ci_files
+            || inv.present_exts.contains("sh")
+            || inv.present_exts.contains("bash")
+            || inv.present_filenames.contains("makefile");
     }
     false
+}
+
+/// Matches a package dependency name against a framework/library alias on package/token
+/// boundaries so short aliases like `"ejs"` never false-match unrelated scopes like
+/// `"@sveltejs/vite-plugin-svelte"`.
+fn dep_matches_alias(dep: &str, alias: &str) -> bool {
+    if dep == alias {
+        return true;
+    }
+    if alias.starts_with('@') {
+        return dep.starts_with(alias);
+    }
+    if dep.ends_with(&format!("/{alias}")) {
+        return true;
+    }
+    dep.starts_with(&format!("{alias}-"))
+        || dep.ends_with(&format!("-{alias}"))
+        || dep.contains(&format!("-{alias}-"))
+        || dep.contains(&format!("/{alias}-"))
+        || dep.starts_with(&format!("@{alias}/"))
 }
 
 /// Returns `false` ONLY when a rule is explicitly scoped to specific framework/library
@@ -1002,12 +1102,17 @@ fn rule_technology_matches_manifests(rule: &Value, inv: &RootScanInventory) -> b
         .filter_map(Value::as_str)
         .map(str::to_ascii_lowercase)
         .collect();
+    let id_lower = rule["id"].as_str().unwrap_or("").to_ascii_lowercase();
     let is_js = langs
         .iter()
-        .any(|l| matches!(l.as_str(), "javascript" | "typescript" | "js" | "ts"));
-    let is_go = langs.iter().any(|l| matches!(l.as_str(), "go" | "golang"));
-    let is_py = langs.iter().any(|l| matches!(l.as_str(), "python" | "py"));
-    let is_java = langs.iter().any(|l| l == "java");
+        .any(|l| matches!(l.as_str(), "javascript" | "typescript" | "js" | "ts"))
+        || id_lower.starts_with("javascript.")
+        || id_lower.starts_with("typescript.");
+    let is_go =
+        langs.iter().any(|l| matches!(l.as_str(), "go" | "golang")) || id_lower.starts_with("go.");
+    let is_py = langs.iter().any(|l| matches!(l.as_str(), "python" | "py"))
+        || id_lower.starts_with("python.");
+    let is_java = langs.iter().any(|l| l == "java") || id_lower.starts_with("java.");
 
     if is_js {
         if let Some(deps) = &inv.js_deps {
@@ -1039,10 +1144,14 @@ fn rule_technology_matches_manifests(rule: &Value, inv: &RootScanInventory) -> b
                     "prisma" => &["prisma"],
                     "typeorm" => &["typeorm"],
                     "mustache" => &["mustache"],
-                    "handlebars" => &["handlebars"],
+                    "handlebars" | "handlbars" => &["handlebars"],
                     "ejs" => &["ejs"],
-                    "pug" => &["pug", "jade"],
+                    "pug" | "jade" => &["pug", "jade"],
                     "nunjucks" => &["nunjucks"],
+                    "hogan.js" => &["hogan.js", "hogan"],
+                    "eta" => &["eta"],
+                    "squirrelly" => &["squirrelly"],
+                    "dot" => &["dot"],
                     "vm2" => &["vm2"],
                     "apollo" => &["apollo"],
                     "axios" => &["axios"],
@@ -1065,10 +1174,16 @@ fn rule_technology_matches_manifests(rule: &Value, inv: &RootScanInventory) -> b
                     "thenify" => &["thenify"],
                     "sandbox" => &["sandbox"],
                     "deno" => &["deno"],
+                    "ajv" => &["ajv"],
+                    "monaco-editor" => &["monaco-editor"],
+                    "argon2" => &["argon2"],
                     _ => continue,
                 };
                 specific = true;
-                if deps.iter().any(|d| aliases.iter().any(|a| d.contains(a))) {
+                if deps
+                    .iter()
+                    .any(|d| aliases.iter().any(|a| dep_matches_alias(d, a)))
+                {
                     matched = true;
                     break;
                 }
@@ -1168,6 +1283,14 @@ fn rule_matches_inventory(rule: &Value, inv: &RootScanInventory) -> bool {
     if !inv.any_file {
         return false;
     }
+    let id = rule["id"].as_str().unwrap_or("");
+    // Package-manager policy/config lints (e.g. renovate.json minimumReleaseAge, .npmrc) are
+    // supply-chain config hygiene, not source-code SAST vulnerabilities, and spam one hit per rule.
+    // `generic.unicode.*` spacegrep-scans every file in the repo and false-positives on normal
+    // Hebrew/Arabic/RTL localization JSON and formatting code.
+    if id.starts_with("package_managers.") || id.starts_with("generic.unicode.") {
+        return false;
+    }
     let Some(langs) = rule["languages"].as_array() else {
         return false;
     };
@@ -1208,6 +1331,9 @@ fn scan_root_inventory(
     load_root_manifests(root, &mut inv);
     let mut found: Vec<(u64, String)> = Vec::new();
     let mut visit = |relative: &str| {
+        if crate::audit_notes::is_test_file(relative) || relative.ends_with("_test.go") {
+            return;
+        }
         inv.any_file = true;
         record_path_languages(
             relative,
@@ -1288,8 +1414,9 @@ pub(crate) fn find_bundles(root: &Path, excludes: &GlobSet, selection: &Selectio
     scan_root_inventory(root, excludes, selection, None).bundles
 }
 
-/// Memory budget per Opengrep worker. Empirical peak is ~140 MiB/worker on large repos,
-/// and `smaller_runs` automatically retries with fewer workers if OOM ever occurs.
+/// Memory budget per Opengrep worker. Empirical peak is ~110 MiB/worker on large TS/Svelte
+/// repos, so 128 MiB/worker unlocks up to 8 parallel workers on 16-core hosts under the default
+/// 1024 MiB RSS cap while `smaller_runs` steps down smoothly if OOM ever occurs.
 const MIB_PER_WORKER: u32 = 128;
 const MAX_WORKERS: usize = 8;
 
@@ -1370,9 +1497,100 @@ pub(crate) async fn args_with_files(
         format!("--max-target-bytes={MAX_TARGET_BYTES}"),
         "--disable-nosem".into(),
     ];
+    // Non-code binary/media/sourcemap/lockfile artifacts that Opengrep should never traverse
+    // or spacegrep-scan during SAST (SCA scans lockfiles separately).
+    const SAST_SKIP_PATTERNS: &[&str] = &[
+        "dist",
+        "dist-sourcemaps",
+        "*.map",
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.webp",
+        "*.gif",
+        "*.ico",
+        "*.mp4",
+        "*.mov",
+        "*.webm",
+        "*.wav",
+        "*.mp3",
+        "*.woff",
+        "*.woff2",
+        "*.ttf",
+        "*.otf",
+        "*.glb",
+        "*.gltf",
+        "*.pdf",
+        "*.zip",
+        "*.svg",
+        "*.npz",
+        "*.npy",
+        "*.safetensors",
+        "*.onnx",
+        "*.pt",
+        "*.pth",
+        "*.bin",
+        "*.exr",
+        "*.hdr",
+        "*.ktx2",
+        "*.stl",
+        "*.usdz",
+        "*.parquet",
+        "*.o",
+        "*.obj",
+        "*.a",
+        "*.so",
+        "*.dylib",
+        "*.dll",
+        "*.exe",
+        "*.pdb",
+        "*.profraw",
+        "*.class",
+        "*.jar",
+        "*.war",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "Cargo.lock",
+        "poetry.lock",
+        "uv.lock",
+        "composer.lock",
+        "Gemfile.lock",
+        // Test-only script/Go/fixture files that `audit_notes::is_test_file` and
+        // `audit_notes/go.rs` unconditionally demote to `TEST_FILE` for SAST (secrets and
+        // SCA still scan test files / devDependencies independently when `include_tests`).
+        "*.test.ts",
+        "*.test.tsx",
+        "*.test.js",
+        "*.test.jsx",
+        "*.test.mjs",
+        "*.test.cjs",
+        "*.test.mts",
+        "*.test.cts",
+        "*.spec.ts",
+        "*.spec.tsx",
+        "*.spec.js",
+        "*.spec.jsx",
+        "*.spec.mjs",
+        "*.spec.cjs",
+        "*.spec.mts",
+        "*.spec.cts",
+        "*-spec.ts",
+        "*-spec.js",
+        "*.e2e.ts",
+        "*.e2e.js",
+        "*_test.go",
+        "__tests__",
+        "__mocks__",
+        "testdata",
+        "e2e/fixtures",
+        "tests/fixtures",
+        "test/fixtures",
+    ];
     for excluded in BASE_EXCLUDED_DIRS
         .iter()
-        .map(|s| s.to_string())
+        .chain(SAST_SKIP_PATTERNS.iter())
+        .map(|s| (*s).to_string())
         .chain(excludes.iter().cloned())
     {
         args.push(format!("--exclude={excluded}"));
@@ -1393,13 +1611,15 @@ const SMALL_TARGET_BYTES: u64 = 65_536;
 /// that limit, so first comes the configured worker count. A single big source file can also be
 /// too much for one rule; without files over 64 KiB the rest of the project still gets its answer.
 pub(crate) fn smaller_runs(args: &[String], workers: u8, configured: u8) -> Vec<Vec<String>> {
-    let fewer: Vec<String> = args
-        .iter()
-        .map(|arg| match arg.starts_with("--jobs=") {
-            true => format!("--jobs={configured}"),
-            false => arg.clone(),
-        })
-        .collect();
+    let with_jobs = |jobs: u8| -> Vec<String> {
+        args.iter()
+            .map(|arg| match arg.starts_with("--jobs=") {
+                true => format!("--jobs={jobs}"),
+                false => arg.clone(),
+            })
+            .collect()
+    };
+    let fewer = with_jobs(configured);
     let smaller = fewer
         .iter()
         .map(|arg| match arg.starts_with("--max-target-bytes=") {
@@ -1407,11 +1627,16 @@ pub(crate) fn smaller_runs(args: &[String], workers: u8, configured: u8) -> Vec<
             false => arg.clone(),
         })
         .collect();
-    if workers > configured {
-        vec![fewer, smaller]
-    } else {
-        vec![smaller]
+    let mut runs = Vec::new();
+    let half = workers / 2;
+    if half > configured {
+        runs.push(with_jobs(half));
     }
+    if workers > configured {
+        runs.push(fewer);
+    }
+    runs.push(smaller);
+    runs
 }
 
 pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Finding>> {
@@ -1500,6 +1725,7 @@ mod tests {
         assert_eq!(
             smaller_runs(&args, 4, 1),
             [
+                ["scan", "--jobs=2", "--max-target-bytes=262144", "/p"],
                 ["scan", "--jobs=1", "--max-target-bytes=262144", "/p"],
                 ["scan", "--jobs=1", "--max-target-bytes=65536", "/p"],
             ]
@@ -1942,14 +2168,14 @@ mod tests {
         std::fs::write(dir.path().join("app.ts"), "const x = 1;\n").unwrap();
         std::fs::write(
             dir.path().join("package.json"),
-            r#"{"name":"demo","dependencies":{"svelte":"5.0.0","react":"19.0.0"}}"#,
+            r#"{"name":"demo","dependencies":{"svelte":"5.0.0","@sveltejs/vite-plugin-svelte":"5.0.0","react":"19.0.0"}}"#,
         )
         .unwrap();
         let pack = serde_json::to_vec(&json!({"rules": [
             {"id": "ts.rule", "languages": ["typescript"], "metadata": {"category": "security"}, "message": "TS"},
             {"id": "js.rule", "languages": ["javascript"], "metadata": {"category": "security", "technology": ["javascript"]}, "message": "JS"},
             {"id": "react.rule", "languages": ["typescript"], "metadata": {"category": "security", "technology": ["react"]}, "message": "React"},
-            {"id": "express.rule", "languages": ["typescript"], "metadata": {"category": "security", "technology": ["express", "javascript"]}, "message": "Express"},
+            {"id": "express.rule", "languages": ["typescript"], "metadata": {"category": "security", "technology": ["express", "ejs", "javascript"]}, "message": "Express"},
             {"id": "generic.secrets.security.detected-github-token", "languages": ["generic"], "metadata": {"category": "security"}, "message": "Secret"},
             {"id": "generic.nginx.security.alias-path-traversal", "languages": ["generic"], "paths": {"include": ["*conf*", "*nginx*"]}, "metadata": {"category": "security"}, "message": "Nginx"},
             {"id": "py.rule", "languages": ["python"], "metadata": {"category": "security"}, "message": "Py"},
@@ -2011,7 +2237,7 @@ mod tests {
             );
         }
         assert_eq!(RULES_SCHEMA_VERSION, 5);
-        assert_eq!(SCAN_POLICY, "otto-sast-policy-4");
+        assert_eq!(SCAN_POLICY, "otto-sast-policy-7");
 
         let pack = serde_json::to_vec(&json!({"rules": [
             {"id": "ts.xss", "languages": ["typescript"], "metadata": {"category": "security", "cwe": "CWE-79"}, "message": "TS XSS"},

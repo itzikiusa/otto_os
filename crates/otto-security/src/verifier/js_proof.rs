@@ -2193,6 +2193,21 @@ impl<'a> Look<'a> {
         }
     }
 
+    /// True when `node` unconditionally exits the enclosing function (`return` or `throw`).
+    fn always_exits(node: Node<'_>) -> bool {
+        match node.kind() {
+            "return_statement" | "throw_statement" => true,
+            "statement_block" => {
+                let mut c = node.walk();
+                node.named_children(&mut c)
+                    .filter(|ch| ch.kind() != "comment")
+                    .last()
+                    .is_some_and(Self::always_exits)
+            }
+            _ => false,
+        }
+    }
+
     /// The branch of `owner` that uses the value: `true` for the first one.
     fn place(&self, owner: Node<'a>, node: Node<'a>, at: At<'_, 'a>) -> Option<bool> {
         let inside = |branch: &str| {
@@ -2204,7 +2219,20 @@ impl<'a> Look<'a> {
         if inside("consequence") {
             return Some(true);
         }
-        inside("alternative").then_some(false)
+        if inside("alternative") {
+            return Some(false);
+        }
+        // When `if (cond) { return ...; }` has no `else` and its consequence unconditionally
+        // exits, the fallthrough after it IS the `else` branch (`Some(false)`).
+        if owner.kind() == "if_statement"
+            && owner.child_by_field_name("alternative").is_none()
+            && owner
+                .child_by_field_name("consequence")
+                .is_some_and(Self::always_exits)
+        {
+            return Some(false);
+        }
+        None
     }
 
     /// Whether the value is used at `place` although `leaf` tests it. In
@@ -3009,6 +3037,25 @@ export class BannerComponent {
             gap_in("banner.tsx", "xss", source, 14),
             Some(super::NO_INPUT)
         );
+    }
+
+    #[test]
+    fn early_return_accept_guard_does_not_protect_fallthrough_sink() {
+        let source = r#"app.get('/redir', (req, res) => {
+  const next = String(req.query.next ?? '/');
+  if (next.startsWith('/') && !next.startsWith('//')) {
+    return res.redirect(next);
+  }
+  res.redirect(next);
+});
+"#;
+        // Inside the safe `if` branch: checked (no open redirect).
+        assert_eq!(
+            gap_in("server.ts", "open-redirect", source, 4),
+            Some(super::CHECKED)
+        );
+        // Fallthrough after early-return safe branch: check FAILED -> real open redirect!
+        assert_eq!(gap_in("server.ts", "open-redirect", source, 6), None);
     }
 
     #[test]

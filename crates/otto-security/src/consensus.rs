@@ -95,8 +95,8 @@ pub fn canonical_cwe(raw: &str) -> String {
         "CWE-328" | "CWE-916" => "CWE-328",
         // Weak randomness family
         "CWE-338" => "CWE-330",
-        // TLS certificate validation family
-        "CWE-295" | "CWE-296" | "CWE-297" | "CWE-299" => "CWE-295",
+        // TLS / SSH certificate & host-key validation family
+        "CWE-295" | "CWE-296" | "CWE-297" | "CWE-299" | "CWE-322" => "CWE-295",
         // JWT / cryptographic signature verification family
         "CWE-345" | "CWE-347" => "CWE-347",
         // Prototype pollution / mass assignment family
@@ -768,9 +768,11 @@ fn is_ancestor_dir(ancestor: &str, descendant: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Drops unlocated (`line: None`) Maven reactor parent `pom.xml` rollups when a concrete
-/// child `<module>/pom.xml:<line>` finding in the same root already reports the same
-/// advisory on the same `(package, installed_version)`.
+/// Drops unlocated (`line: None`) Maven reactor/inheritance `pom.xml` duplicates when a
+/// concrete ancestor or descendant `pom.xml:<line>` finding in the same root already reports
+/// the same advisory on the same `(package, installed_version)` — covering both parent
+/// reactor rollups (`pom.xml:None` + `sub/pom.xml:73`) and inherited child POMs
+/// (`pom.xml:60` + `sub/pom.xml:None`).
 fn drop_ancestor_maven_reactor_rollups(output: &mut Vec<Finding>, stats: &mut ConsensusStats) {
     let sigs: Vec<Signature> = output.iter().map(Signature::from_finding).collect();
     let norm_roots: Vec<String> = output.iter().map(|f| normalize_root(&f.root)).collect();
@@ -794,14 +796,18 @@ fn drop_ancestor_maven_reactor_rollups(output: &mut Vec<Finding>, stats: &mut Co
         {
             continue;
         }
-        let anc_dir = manifest_dir_key(&norm_paths[i]);
+        let dir_i = manifest_dir_key(&norm_paths[i]);
         let shadowed = (0..output.len()).any(|j| {
-            j != i
-                && output[j].check == Check::Vulnerability
-                && output[j].line.is_some()
-                && is_pom[j]
-                && norm_roots[j] == norm_roots[i]
-                && is_ancestor_dir(&anc_dir, &manifest_dir_key(&norm_paths[j]))
+            if j == i
+                || output[j].check != Check::Vulnerability
+                || output[j].line.is_none()
+                || !is_pom[j]
+                || norm_roots[j] != norm_roots[i]
+            {
+                return false;
+            }
+            let dir_j = manifest_dir_key(&norm_paths[j]);
+            (is_ancestor_dir(&dir_i, &dir_j) || is_ancestor_dir(&dir_j, &dir_i))
                 && sets_intersect(&sigs[i].advisories, &sigs[j].advisories)
                 && packages_compatible(&sigs[i].package, &sigs[j].package)
                 && versions_compatible(&sigs[i].installed_version, &sigs[j].installed_version)
@@ -1930,6 +1936,7 @@ mod tests {
         assert_eq!(canonical_cwe("CWE-1336"), "CWE-94");
         assert_eq!(canonical_cwe("CWE-502"), "CWE-502");
         assert_eq!(canonical_cwe("CWE-295"), "CWE-295");
+        assert_eq!(canonical_cwe("CWE-322"), "CWE-295");
         assert_eq!(canonical_cwe("CWE-829"), "CWE-829");
         assert_eq!(canonical_cwe("CWE-494"), "CWE-829");
         assert_eq!(canonical_cwe("CWE-787"), "CWE-119");
@@ -2380,5 +2387,39 @@ mod tests {
         );
         assert_eq!(maven_findings[0].line, Some(73));
         assert_eq!(stats.findings_deduplicated, 1);
+
+        // Symmetric case: parent `pom.xml:60` declares dependency, child `sub/pom.xml:None` inherits it.
+        let mut parent_decl = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "pom.xml",
+            Some(60),
+            "CVE-2026-102554",
+            &[],
+            &["CVE-2026-102554"],
+        );
+        parent_decl.package_name = Some("com.google.guava:guava".into());
+        parent_decl.installed_version = Some("33.5.0-jre".into());
+
+        let mut child_inherited = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "config-server-client-java/pom.xml",
+            None,
+            "CVE-2026-102554",
+            &[],
+            &["CVE-2026-102554"],
+        );
+        child_inherited.package_name = Some("com.google.guava:guava".into());
+        child_inherited.installed_version = Some("33.5.0-jre".into());
+
+        let mut inherited_findings = vec![child_inherited, parent_decl];
+        let stats2 = cluster_and_deduplicate(&mut inherited_findings);
+        assert_eq!(inherited_findings.len(), 1);
+        assert_eq!(inherited_findings[0].path, "pom.xml");
+        assert_eq!(inherited_findings[0].line, Some(60));
+        assert_eq!(stats2.findings_deduplicated, 1);
     }
 }

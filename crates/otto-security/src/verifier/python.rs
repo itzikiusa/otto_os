@@ -776,6 +776,11 @@ struct PyEvaluator<'a> {
     safe_xml_parsers: HashSet<String>,
     /// Tracks variables unconditionally bound to a fixed-host URL expression (never reassigned).
     fixed_host_url_vars: HashSet<String>,
+    /// Tracks list variables initialized with a safe non-shell literal executable at index 0
+    /// (e.g. `cmd = ["ffmpeg", ...]`), invalidated on reassignment or index-0 mutation.
+    safe_argv_list_vars: HashSet<String>,
+    /// Immutable `*command` varargs tuple parameters whose element 0 is a fixed non-shell program.
+    safe_argv_tuple_vars: HashSet<String>,
 }
 
 impl<'a> PyEvaluator<'a> {
@@ -814,6 +819,8 @@ impl<'a> PyEvaluator<'a> {
             returned: None,
             safe_xml_parsers: HashSet::new(),
             fixed_host_url_vars: HashSet::new(),
+            safe_argv_list_vars: HashSet::new(),
+            safe_argv_tuple_vars: HashSet::new(),
         }
     }
 
@@ -1228,13 +1235,19 @@ impl<'a> PyEvaluator<'a> {
                     if let Some(left) = node.child_by_field_name("left") {
                         if left.kind() == "identifier" {
                             let name = self.text(left).to_owned();
+                            let iter_tainted = iter_val.is_any_tainted();
                             env.vars.insert(name.clone(), iter_val);
                             env.normalized_vars.remove(&name);
                             env.lists.remove(&name);
                             env.maps.remove(&name);
-                            env.obj_concrete.remove(&name);
+                            if name == "request" && !iter_tainted {
+                                env.obj_concrete
+                                    .insert("request".to_owned(), checks::KIND_BUILT.to_owned());
+                            } else {
+                                env.obj_concrete.remove(&name);
+                            }
                         } else {
-                            self.havoc_py_pattern(left, env);
+                            self.havoc_py_pattern_with_taint(left, env, iter_val.is_any_tainted());
                         }
                     }
                 }
@@ -1317,6 +1330,10 @@ impl<'a> PyEvaluator<'a> {
     }
 
     fn havoc_py_pattern(&mut self, node: Node<'a>, env: &mut Env) {
+        self.havoc_py_pattern_with_taint(node, env, false);
+    }
+
+    fn havoc_py_pattern_with_taint(&mut self, node: Node<'a>, env: &mut Env, rhs_tainted: bool) {
         let mut stack = vec![node];
         let mut visited = 0usize;
         while let Some(cur) = stack.pop() {
@@ -1334,12 +1351,23 @@ impl<'a> PyEvaluator<'a> {
                 }
                 "identifier" => {
                     let name = self.text(cur);
-                    let next = env.get_var(name).join(&AbstractValue::Unknown);
+                    let next = if rhs_tainted {
+                        env.get_var(name).join(&AbstractValue::Tainted)
+                    } else {
+                        env.get_var(name).join(&AbstractValue::Unknown)
+                    };
                     env.vars.insert(name.to_owned(), next);
                     env.normalized_vars.remove(name);
                     env.lists.remove(name);
                     env.maps.remove(name);
-                    env.obj_concrete.remove(name);
+                    // Python's lexical scoping means a local binding to `request` shadows
+                    // Flask's global `request`; mark it built unless the RHS is tainted.
+                    if name == "request" && !rhs_tainted {
+                        env.obj_concrete
+                            .insert("request".to_owned(), checks::KIND_BUILT.to_owned());
+                    } else {
+                        env.obj_concrete.remove(name);
+                    }
                 }
                 "pattern_list" | "tuple_pattern" | "list_pattern" | "as_pattern" => {
                     let mut c = cur.walk();
@@ -2339,9 +2367,17 @@ impl<'a> PyEvaluator<'a> {
         if let Some(target) = target {
             let name = self.text(target);
             match kind {
-                Some(kind) => env.obj_concrete.insert(name.to_owned(), kind),
-                None => env.obj_concrete.remove(name),
-            };
+                Some(kind) => {
+                    env.obj_concrete.insert(name.to_owned(), kind);
+                }
+                None if name == "request" && !value.is_any_tainted() => {
+                    env.obj_concrete
+                        .insert("request".to_owned(), checks::KIND_BUILT.to_owned());
+                }
+                None => {
+                    env.obj_concrete.remove(name);
+                }
+            }
         }
         value
     }
@@ -2446,6 +2482,7 @@ impl<'a> PyEvaluator<'a> {
         }
         let mut next = pos.iter();
         let mut bound_all = true;
+        let mut safe_varargs: Option<String> = None;
         if let Some(params) = def.child_by_field_name("parameters") {
             let mut c = params.walk();
             for (i, p) in params.named_children(&mut c).enumerate() {
@@ -2464,12 +2501,19 @@ impl<'a> PyEvaluator<'a> {
                 }
                 if name.starts_with('*') {
                     bound_all = false;
+                    let trimmed = name.trim_start_matches('*');
+                    if !name.starts_with("**") {
+                        if let Some(AbstractValue::ConstStr(prog)) = next.as_slice().first() {
+                            if !crate::verifier::frameworks::runs_its_arguments(prog) {
+                                safe_varargs = Some(trimmed.to_owned());
+                            }
+                        }
+                    }
                     let all = pos
                         .iter()
                         .chain(kw.values())
                         .fold(AbstractValue::Unknown, |a, b| a.join(b));
-                    env.vars
-                        .insert(name.trim_start_matches('*').to_owned(), all);
+                    env.vars.insert(trimmed.to_owned(), all);
                     continue;
                 }
                 let value = match next.next().or_else(|| kw.get(name)) {
@@ -2491,6 +2535,11 @@ impl<'a> PyEvaluator<'a> {
         );
         let urls = std::mem::take(&mut self.fixed_host_url_vars);
         let parsers = std::mem::take(&mut self.safe_xml_parsers);
+        let safe_argvs = std::mem::take(&mut self.safe_argv_list_vars);
+        let safe_tuples = std::mem::take(&mut self.safe_argv_tuple_vars);
+        if let Some(vname) = safe_varargs {
+            self.safe_argv_tuple_vars.insert(vname);
+        }
         let returned = self.returned.take();
         let flags = (
             self.branch_depth,
@@ -2517,6 +2566,8 @@ impl<'a> PyEvaluator<'a> {
         self.import_bindings = bindings;
         self.fixed_host_url_vars = urls;
         self.safe_xml_parsers = parsers;
+        self.safe_argv_list_vars = safe_argvs;
+        self.safe_argv_tuple_vars = safe_tuples;
         let result =
             std::mem::replace(&mut self.returned, returned).unwrap_or(AbstractValue::Clean);
         let result = if end == FlowAction::Return {
@@ -2760,6 +2811,21 @@ impl<'a> PyEvaluator<'a> {
         if left.kind() == "identifier" && right.kind() == "list" {
             let name = self.text(left).to_owned();
             self.fixed_host_url_vars.remove(&name);
+            let first_safe_prog = right.named_child(0).is_some_and(|ch| {
+                let first_txt = self.text(ch).trim();
+                crate::verifier::frameworks::literal_text(first_txt)
+                    .is_some_and(|prog| !crate::verifier::frameworks::runs_its_arguments(&prog))
+                    || first_txt
+                        .strip_prefix('*')
+                        .map(str::trim)
+                        .is_some_and(|v| self.safe_argv_list_vars.contains(v))
+            });
+            if first_safe_prog {
+                self.safe_argv_list_vars.insert(name.clone());
+            } else {
+                self.safe_argv_list_vars.remove(&name);
+                self.safe_argv_tuple_vars.remove(&name);
+            }
             let mut aliased = Vec::new();
             if collect_escaped_identifiers(right, self.source, env, &mut aliased) {
                 self.analysis.incomplete = true;
@@ -2800,6 +2866,8 @@ impl<'a> PyEvaluator<'a> {
         if left.kind() == "identifier" && right.kind() == "dictionary" {
             let name = self.text(left).to_owned();
             self.fixed_host_url_vars.remove(&name);
+            self.safe_argv_list_vars.remove(&name);
+            self.safe_argv_tuple_vars.remove(&name);
             let mut aliased = Vec::new();
             if collect_escaped_identifiers(right, self.source, env, &mut aliased) {
                 self.analysis.incomplete = true;
@@ -2862,6 +2930,8 @@ impl<'a> PyEvaluator<'a> {
         {
             let name = self.text(left).to_owned();
             self.fixed_host_url_vars.remove(&name);
+            self.safe_argv_list_vars.remove(&name);
+            self.safe_argv_tuple_vars.remove(&name);
             let marker = HashMap::from([(CONFIG_MARKER.to_owned(), AbstractValue::Clean)]);
             env.maps.insert(name.clone(), MapState::Known(marker));
             env.vars.remove(&name);
@@ -2908,6 +2978,7 @@ impl<'a> PyEvaluator<'a> {
                 }
                 if base_n.kind() == "identifier" {
                     let bname = base_txt.to_owned();
+                    self.safe_argv_list_vars.remove(&bname);
                     if let Some(state) = env.lists.get_mut(&bname) {
                         let updated = match state {
                             ListState::Known(items) => {
@@ -3038,6 +3109,8 @@ impl<'a> PyEvaluator<'a> {
             } else {
                 self.fixed_host_url_vars.remove(&name);
             }
+            self.safe_argv_list_vars.remove(&name);
+            self.safe_argv_tuple_vars.remove(&name);
             env.note_url_alias(&name, self.text(right));
             env.vars.insert(name.clone(), val.clone());
             if is_normalized_rhs {
@@ -3092,8 +3165,10 @@ impl<'a> PyEvaluator<'a> {
             }
             self.analysis.incomplete = true;
         } else {
-            // Tuple unpacking (`a, b = ...`): havoc all target identifiers to Unknown.
-            self.havoc_py_pattern(left, env);
+            // Tuple unpacking (`a, b = ...`): havoc all target identifiers to Unknown
+            // (or Tainted when RHS is tainted), and treat a locally unpacked `request`
+            // from a non-tainted RHS as a local variable rather than Flask's global request.
+            self.havoc_py_pattern_with_taint(left, env, val.is_any_tainted());
             self.analysis.incomplete = true;
         }
         val
@@ -3192,6 +3267,9 @@ impl<'a> PyEvaluator<'a> {
             if obj.kind() == "identifier" {
                 let var = self.text(obj);
                 if env.lists.contains_key(var) {
+                    if !matches!(mname, "append" | "extend") {
+                        self.safe_argv_list_vars.remove(var);
+                    }
                     if let Some(res) = self.handle_py_list_call(var, mname, &pos_args, env) {
                         if mname == "append" && !escaped_vars.is_empty() {
                             self.widen_aliased_containers(&escaped_vars, env);

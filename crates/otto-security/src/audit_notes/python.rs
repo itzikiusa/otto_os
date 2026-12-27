@@ -215,6 +215,9 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
     if f.rule == "otto.verifier.python.trust-boundary-session" {
         return session_note(src, &f.path, line);
     }
+    if f.rule == "otto.verifier.python.weak-hash" {
+        return hash_note(src, &f.path, line);
+    }
     if f.engine != "opengrep" {
         return None;
     }
@@ -299,6 +302,10 @@ pub(super) fn is_worth_showing(src: &mut Sources<'_>, f: &Finding, line: u64) ->
     outside && !["hmac", "sign", "verify"].iter().any(|w| near.contains(w))
 }
 
+pub(super) fn is_test_file_in(src: &mut Sources<'_>, path: &str) -> bool {
+    is_test_file(path, src.lines(path))
+}
+
 /// A file that a test runner reads, going by its name and by what is in it.
 fn is_test_file(path: &str, lines: &[String]) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -310,6 +317,13 @@ fn is_test_file(path: &str, lines: &[String]) -> bool {
         "views" | "urls" | "models" | "forms" | "settings" | "app" | "main" | "wsgi" | "asgi"
     );
     if path.contains('/') && matches!(top, "tests" | "test" | "docs" | "doc") && !served {
+        return true;
+    }
+    if path
+        .rsplit_once('/')
+        .is_some_and(|(dir, _)| dir.split('/').any(|part| part == "e2e"))
+        && !served
+    {
         return true;
     }
     let named = stem.starts_with("test_")
@@ -575,7 +589,7 @@ fn form_note(src: &mut Sources<'_>, path: &str, line: u64) -> &'static str {
     }
 }
 
-fn hash_note(src: &mut Sources<'_>, path: &str, line: u64) -> Option<&'static str> {
+pub(super) fn hash_note(src: &mut Sources<'_>, path: &str, line: u64) -> Option<&'static str> {
     let lines = src.lines(path);
     let at = (line as usize).checked_sub(1)?;
     let mut scope = definition_text(lines, line);
@@ -2097,5 +2111,110 @@ mod tests {
         assert!(shown(named, rule, &[2]).is_empty());
         let cgi = "os.system(os.environ['QUERY_STRING'])\n";
         assert_eq!(shown(cgi, rule, &[1]), [1]);
+    }
+
+    #[test]
+    fn verifier_weak_hash_checksum_and_e2e_harness_are_notes() {
+        let digest = "def show(kind, v):\n    if kind == 'digest':\n        return hashlib.md5(v).hexdigest()\n\ndef hash_password(pw):\n    return hashlib.md5(pw.encode()).hexdigest()\n";
+        assert_eq!(
+            shown_in(
+                "clients/base.py",
+                digest,
+                "otto-verifier",
+                "otto.verifier.python.weak-hash",
+                &[3, 6]
+            ),
+            [6]
+        );
+        // Cross-file FlowReported weak-hash on a plain content digest is still a checksum note.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("clients/base.py");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, digest).unwrap();
+        let mut f = crate::Finding {
+            fingerprint: "fp-weak-hash".into(),
+            engine: "otto-verifier".into(),
+            check: crate::Check::Sast,
+            severity: crate::Severity::Medium,
+            root: dir.path().to_string_lossy().into_owned(),
+            path: "clients/base.py".into(),
+            line: Some(3),
+            end_line: Some(3),
+            rule: "otto.verifier.python.weak-hash".into(),
+            title: String::new(),
+            description: String::new(),
+            fix: String::new(),
+            cwe_ids: vec!["CWE-328".into()],
+            cve_ids: Vec::new(),
+            package_name: None,
+            installed_version: None,
+            fixed_version: None,
+            references: Vec::new(),
+            suppressions: Vec::new(),
+            relevance: None,
+            reachability: Some(crate::Reachability {
+                state: crate::ReachState::FlowReported,
+                steps: vec![
+                    crate::ReachStep {
+                        root_index: None,
+                        symbol: Some("entry".into()),
+                        path: Some("clients/run.py".into()),
+                        line: Some(10),
+                    },
+                    crate::ReachStep {
+                        root_index: None,
+                        symbol: Some("sink".into()),
+                        path: Some("clients/base.py".into()),
+                        line: Some(3),
+                    },
+                ],
+                truncated: false,
+            }),
+            mitigation_reason: None,
+            original_severity: None,
+            sarif_source: None,
+        };
+        let mut findings = vec![f.clone()];
+        f.line = Some(6);
+        f.end_line = Some(6);
+        f.fingerprint = "fp-weak-hash-pw".into();
+        findings.push(f);
+        super::super::mark_sast(
+            dir.path(),
+            &mut findings,
+            &serde_json::json!({"rules": []}),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(
+            findings[0].relevance,
+            Some(crate::FindingRelevance::LowConfidence)
+        );
+        assert_ne!(
+            findings[1].relevance,
+            Some(crate::FindingRelevance::LowConfidence)
+        );
+
+        // E2E harness files under `.../e2e/` are test harnesses (not served app code).
+        let pwd_rule = "python.lang.security.audit.hardcoded-password-default-argument";
+        let harness = "def connect(password='test'):\n    return password\n";
+        assert!(shown_in(
+            "pkg/server/e2e/mongo.py",
+            harness,
+            "opengrep",
+            pwd_rule,
+            &[1]
+        )
+        .is_empty());
+        assert_eq!(
+            shown_in(
+                "pkg/server/e2e/views.py",
+                harness,
+                "opengrep",
+                pwd_rule,
+                &[1]
+            ),
+            [1]
+        );
     }
 }

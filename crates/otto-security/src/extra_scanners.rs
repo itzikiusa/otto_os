@@ -32,7 +32,7 @@ use crate::{
 const MAX_TOOL_TIMEOUT_SECS: u64 = 180;
 const EXTRA_DIR_SEARCH_FALLBACKS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 const GOVULNCHECK_PACKAGE: &str = "golang.org/x/vuln/cmd/govulncheck@latest";
-const EXTRA_CACHE_VERSION: &str = "1";
+const EXTRA_CACHE_VERSION: &str = "4";
 const MAX_CACHED_GOVULN_BYTES: usize = 8 * 1024 * 1024;
 const EXTRA_MULTI_CONCURRENCY: usize = 4;
 
@@ -53,6 +53,8 @@ struct CachedExtraFindings {
 struct CachedGovulncheck {
     key: String,
     gzip_b64: String,
+    #[serde(default)]
+    module_fallback: bool,
 }
 
 fn extra_cache_path(toolchains: &Path, tool: &str, scope: &Path) -> PathBuf {
@@ -283,6 +285,10 @@ async fn read_cached_govulncheck(
         return None;
     }
     let raw = decode_gzip_b64(&cached.gzip_b64)?;
+    if cached.module_fallback {
+        let matches: Vec<crate::govulndb::GoVulnMatch> = serde_json::from_slice(&raw).ok()?;
+        return Some(crate::reachability::go::GovulncheckReport::from_vulndb_fallback(&matches));
+    }
     let report = parse_govulncheck_stream(&raw);
     report.complete.then_some(report)
 }
@@ -295,7 +301,35 @@ async fn write_cached_govulncheck(path: &Path, key: String, raw_stdout: &[u8]) {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
     if let Some(gzip_b64) = encode_gzip_b64(raw_stdout) {
-        let entry = CachedGovulncheck { key, gzip_b64 };
+        let entry = CachedGovulncheck {
+            key,
+            gzip_b64,
+            module_fallback: false,
+        };
+        let _ = write_json(path, &entry).await;
+    }
+}
+
+async fn write_cached_govulncheck_fallback(
+    path: &Path,
+    key: String,
+    matches: &[crate::govulndb::GoVulnMatch],
+) {
+    let Ok(raw) = serde_json::to_vec(matches) else {
+        return;
+    };
+    if raw.len() > MAX_CACHED_GOVULN_BYTES {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if let Some(gzip_b64) = encode_gzip_b64(&raw) {
+        let entry = CachedGovulncheck {
+            key,
+            gzip_b64,
+            module_fallback: true,
+        };
         let _ = write_json(path, &entry).await;
     }
 }
@@ -979,7 +1013,11 @@ pub(crate) fn parse_gosec_report(
 }
 
 fn gosec_exclude_dirs(excludes: &[String]) -> Vec<String> {
-    let mut dirs: Vec<String> = BASE_EXCLUDED_DIRS.iter().map(|s| (*s).to_owned()).collect();
+    let mut dirs: Vec<String> = BASE_EXCLUDED_DIRS
+        .iter()
+        .chain(["tests", "testdata", "testutil", "testhelpers"].iter())
+        .map(|s| (*s).to_owned())
+        .collect();
     for pattern in excludes {
         let trimmed = pattern
             .trim()
@@ -1947,15 +1985,15 @@ async fn run_gosec_for_root(
         "-quiet".to_owned(),
         "-exclude-generated".to_owned(),
         format!("-concurrency={workers_str}"),
-        // G701-G706 run full SSA taint analysis duplicating Otto's much faster Verifier +
+        // G701-G710 run full SSA taint analysis duplicating Otto's much faster Verifier +
         // go_cross + Opengrep while adding 10-20s on medium/large Go repositories.
-        "-exclude=G701,G702,G703,G704,G705,G706".to_owned(),
+        "-exclude=G701,G702,G703,G704,G705,G706,G707,G708,G709,G710".to_owned(),
         "-severity=medium".to_owned(),
         "-confidence=high".to_owned(),
+        // `audit_notes::mark_gosec` always demotes `*_test.go` findings as test code; skipping
+        // test compilation avoids loading heavy test-only dependencies (e.g. testcontainers).
+        "-tests=false".to_owned(),
     ];
-    if !ctx.settings.include_tests {
-        args.push("-tests=false".to_owned());
-    }
     for dir in gosec_exclude_dirs(&effective_excludes) {
         args.push(format!("-exclude-dir={dir}"));
     }
@@ -2491,7 +2529,11 @@ async fn run_govulncheck_for_root(
                     format!("govulncheck failed on {label}: {stderr_msg}")
                 });
                 // A C library this machine doesn't have is missing from every build.
-                if out.status_code == Some(0) || stderr.contains("pkg-config") {
+                if out.status_code == Some(0)
+                    || stderr.contains("pkg-config")
+                    || stderr.contains("missing go.sum entry")
+                    || stderr.contains("no required module provides package")
+                {
                     break;
                 }
                 if tests && (linux || stderr.contains("_test.go")) {
@@ -2781,6 +2823,7 @@ async fn collect_govulncheck_for_module(
     args: &[String],
     mod_dir: &Path,
     hints: &RuntimeHints,
+    skip_module_probe: bool,
     timeout: Duration,
     cancel: &CancellationToken,
     skipped: &mut Vec<EngineNote>,
@@ -2792,14 +2835,12 @@ async fn collect_govulncheck_for_module(
     let label = repo_label(mod_dir);
     let path_env = build_tool_path_env(mod_dir, hints);
     let workers_str = extra_scanner_workers().to_string();
-    // Fast 75ms module-level pre-check: if govulncheck reports zero advisories for
-    // `go.mod` + Go stdlib, skip the 10-20s full SSA symbol build completely.
-    if !cfg!(test) {
-        let probe_args = vec![
-            "-scan=module".to_owned(),
-            "-json".to_owned(),
-            "./...".to_owned(),
-        ];
+    // Fast 75ms module-level pre-check when the static Go VulnDB index wasn't available:
+    // if govulncheck reports zero advisories for `go.mod` + Go stdlib, skip the 10-20s
+    // full SSA symbol build completely.
+    // Note: `govulncheck -scan=module` rejects package patterns (`./...`) with exit 2.
+    if !cfg!(test) && !skip_module_probe {
+        let probe_args = vec!["-scan=module".to_owned(), "-json".to_owned()];
         if let Ok(Ok(probe)) = run_command_with_envs(
             bin,
             &probe_args,
@@ -2878,7 +2919,11 @@ async fn collect_govulncheck_for_module(
                 } else {
                     format!("govulncheck failed on {label}: {stderr_msg}")
                 });
-                if out.status_code == Some(0) || stderr.contains("pkg-config") {
+                if out.status_code == Some(0)
+                    || stderr.contains("pkg-config")
+                    || stderr.contains("missing go.sum entry")
+                    || stderr.contains("no required module provides package")
+                {
                     break;
                 }
                 if tests && (linux || stderr.contains("_test.go")) {
@@ -3864,6 +3909,15 @@ echo '{"config":{"scan_mode":"source","scan_level":"symbol"}}'"#
             .expect("govulncheck cache hit");
         assert!(rep.complete);
         assert!(read_cached_govulncheck(&gov_path, "gk2").await.is_none());
+
+        // Fallback cache roundtrips both non-empty and empty match lists (without setting `complete`).
+        let fb_path = extra_cache_path(tc, "govulncheck-fb", &repo);
+        write_cached_govulncheck_fallback(&fb_path, "fb1".into(), &[]).await;
+        let fb_empty = read_cached_govulncheck(&fb_path, "fb1")
+            .await
+            .expect("empty fallback cache hit");
+        assert!(!fb_empty.complete);
+        assert!(read_cached_govulncheck(&fb_path, "fb2").await.is_none());
     }
 
     #[test]

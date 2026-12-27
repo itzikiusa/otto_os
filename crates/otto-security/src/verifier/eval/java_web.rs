@@ -328,7 +328,8 @@ impl<'a> MethodEvaluator<'a> {
             self.file_tree.root_node(),
             self.source,
             name,
-            args.len(),
+            &args,
+            &[],
         ) else {
             return Vec::new();
         };

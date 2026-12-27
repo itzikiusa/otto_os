@@ -681,20 +681,23 @@ async fn verify_snapshot_unchanged(
             let Some(rel) = rel_os.to_str() else {
                 return Ok(false);
             };
-            count += 1;
-            let Some(prev_hash) = expected_clone.get(rel) else {
-                return Ok(false);
-            };
             if kind.is_symlink() {
-                if !prev_hash.starts_with(LINK_PREFIX) {
-                    return Ok(false);
-                }
                 let Ok(target) = entry.path().canonicalize() else {
                     return Ok(false);
                 };
                 let Some(name) = target.strip_prefix(&root).ok().and_then(|p| p.to_str()) else {
                     return Ok(false);
                 };
+                if is_unscanned_binary_asset(name) {
+                    continue;
+                }
+                count += 1;
+                let Some(prev_hash) = expected_clone.get(rel) else {
+                    return Ok(false);
+                };
+                if !prev_hash.starts_with(LINK_PREFIX) {
+                    return Ok(false);
+                }
                 let Some(target_hash) = expected_clone.get(name) else {
                     return Ok(false);
                 };
@@ -703,6 +706,13 @@ async fn verify_snapshot_unchanged(
                 }
                 continue;
             }
+            if is_unscanned_binary_asset(rel) {
+                continue;
+            }
+            count += 1;
+            let Some(prev_hash) = expected_clone.get(rel) else {
+                return Ok(false);
+            };
             if !kind.is_file() {
                 return Ok(false);
             }
@@ -795,6 +805,111 @@ fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option
     collect_with_stamps(root, excludes, cancel).map(|(s, _)| s)
 }
 
+/// Pure binary media, font, 3D-asset, archive, and compiled/sourcemap files that neither
+/// SAST nor SCA scans. Skipping them in incremental snapshots prevents multi-gigabyte
+/// `art/` / `assets/` directories from blowing past `MAX_TOTAL_BYTES` and disabling caching.
+fn is_unscanned_binary_asset(rel_path: &str) -> bool {
+    let Some((_, ext)) = rel_path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "ico"
+            | "bmp"
+            | "tiff"
+            | "tif"
+            | "avif"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "mkv"
+            | "avi"
+            | "wav"
+            | "mp3"
+            | "ogg"
+            | "flac"
+            | "m4a"
+            | "aac"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "eot"
+            | "glb"
+            | "gltf"
+            | "fbx"
+            | "obj"
+            | "blend"
+            | "psd"
+            | "ai"
+            | "sketch"
+            | "fig"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "zst"
+            | "dmg"
+            | "pkg"
+            | "pdf"
+            | "wasm"
+            | "so"
+            | "dylib"
+            | "dll"
+            | "exe"
+            | "a"
+            | "o"
+            | "pdb"
+            | "profraw"
+            | "rlib"
+            | "class"
+            | "pyc"
+            | "pyo"
+            | "map"
+            | "npz"
+            | "npy"
+            | "pt"
+            | "pth"
+            | "ckpt"
+            | "safetensors"
+            | "onnx"
+            | "bin"
+            | "dat"
+            | "parquet"
+            | "arrow"
+            | "h5"
+            | "hdf5"
+            | "pkl"
+            | "joblib"
+            | "exr"
+            | "hdr"
+            | "ktx2"
+            | "dds"
+            | "tga"
+            | "raw"
+            | "heic"
+            | "heif"
+            | "dng"
+            | "stl"
+            | "usdz"
+            | "usd"
+            | "dae"
+            | "3ds"
+            | "sqlite"
+            | "sqlite3"
+            | "db"
+            | "pack"
+    )
+}
+
 fn snapshot_from_index(
     idx: &RootFileIndex,
     cancel: &CancellationToken,
@@ -810,7 +925,7 @@ fn snapshot_from_index(
     {
         let cache = stat_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
         for f in &idx.files {
-            if f.in_pruned_build_dir {
+            if f.in_pruned_build_dir || is_unscanned_binary_asset(&f.rel_path) {
                 continue;
             }
             if let Some(mtime) = f.mtime_nanos {
@@ -844,6 +959,9 @@ fn snapshot_from_index(
         }
         let target = link.canonicalize().ok()?;
         let name = target.strip_prefix(&idx.root_canon).ok()?.to_str()?;
+        if is_unscanned_binary_asset(name) {
+            continue;
+        }
         let hash = files.get(name)?;
         files.insert(relative.clone(), format!("{LINK_PREFIX}{name}:{hash}"));
     }
@@ -913,6 +1031,9 @@ fn collect_with_stamps(
             links.push((relative.to_owned(), entry.path().to_owned()));
             continue;
         }
+        if is_unscanned_binary_asset(relative) {
+            continue;
+        }
         if !kind.is_file() {
             return None;
         }
@@ -967,6 +1088,9 @@ fn collect_with_stamps(
         // an input or assume that a link to an untracked target captures its bytes.
         let target = link.canonicalize().ok()?;
         let name = target.strip_prefix(root).ok()?.to_str()?;
+        if is_unscanned_binary_asset(name) {
+            continue;
+        }
         let hash = files.get(name)?;
         files.insert(relative, format!("{LINK_PREFIX}{name}:{hash}"));
     }

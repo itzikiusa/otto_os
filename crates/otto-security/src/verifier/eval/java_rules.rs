@@ -109,15 +109,18 @@ pub(super) fn enclosing_class_key(node: Node<'_>) -> Option<String> {
     Some(format!("@{}", class.start_byte()))
 }
 
-/// The one method `name` with `arity` parameters declared directly in `class`.
+/// The one method `name` with `args.len()` parameters declared directly in `class`,
+/// disambiguating same-arity overloads using known argument values/types.
 fn method_of_class<'a>(
     class: Node<'a>,
     source: &'a str,
     name: &str,
-    arity: usize,
+    args: &[AbstractValue],
+    arg_types: &[Option<String>],
 ) -> Option<Node<'a>> {
     let body = class.child_by_field_name("body")?;
-    let mut found = body
+    let arity = args.len();
+    let found = body
         .named_children(&mut body.walk())
         .filter(|m| {
             m.kind() == "method_declaration"
@@ -131,7 +134,7 @@ fn method_of_class<'a>(
                 })
         })
         .collect::<Vec<_>>();
-    (found.len() == 1).then(|| found.remove(0))
+    super::helpers::disambiguate_overload(found, source, args, arg_types)
 }
 
 /// The method an unqualified call reaches: its own class first, then the classes it extends in
@@ -141,17 +144,20 @@ pub(super) fn find_called_method<'a>(
     root: Node<'a>,
     source: &'a str,
     name: &str,
-    arity: usize,
+    args: &[AbstractValue],
+    arg_types: &[Option<String>],
 ) -> Option<Node<'a>> {
     let mut class = call;
     while class.kind() != "class_declaration" {
         let Some(parent) = class.parent() else {
-            return find_method_in_tree(root, source, name, arity);
+            return super::helpers::find_method_in_tree_matching(
+                root, source, name, args, arg_types,
+            );
         };
         class = parent;
     }
     for _ in 0..4 {
-        if let Some(found) = method_of_class(class, source, name, arity) {
+        if let Some(found) = method_of_class(class, source, name, args, arg_types) {
             return Some(found);
         }
         let Some(base) = class
@@ -163,7 +169,7 @@ pub(super) fn find_called_method<'a>(
         };
         class = base;
     }
-    find_method_in_tree(root, source, name, arity)
+    super::helpers::find_method_in_tree_matching(root, source, name, args, arg_types)
 }
 
 /// `name = …`, `name += …` or `name++` anywhere in the file besides its declaration.
@@ -396,7 +402,7 @@ impl<'a> MethodEvaluator<'a> {
         }
         let steps_before = self.steps;
         for name in names {
-            self.invoke_project_method(name, None, method, args, false, true);
+            self.invoke_project_method(name, None, method, args, &[], false, true);
         }
         self.steps = steps_before;
     }

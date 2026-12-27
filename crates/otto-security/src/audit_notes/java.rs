@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tree_sitter::{Node, Parser, Point};
 
-use super::{Sources, NO_DATA_FLOW, STRONG_KEY};
+use super::{Sources, NO_DATA_FLOW, PLAIN_RANDOM, STRONG_KEY};
 use crate::Finding;
 
 const LINE_BREAKS: &str =
@@ -315,6 +315,8 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
         names_a_certificate
     } else if is("use-of-weak-rsa-key") {
         makes_a_strong_key
+    } else if is("weak-random") {
+        plain_random_method
     } else if is("unvalidated-redirect") {
         redirects_for_its_caller
     } else if is("spel-injection") {
@@ -329,6 +331,59 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
         return None;
     };
     in_method(src, f, line, look)?
+}
+
+/// `java.util.Random` used for non-security values (picking a map/list element, formatting
+/// a random number in range) when the enclosing method touches no security-sensitive value
+/// or HTTP session/cookie/response.
+fn plain_random_method(method: &Method<'_>, _line: u64) -> Option<&'static str> {
+    const SECURITY_RANDOM_TERMS: &[&str] = &[
+        "salt",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "nonce",
+        "otp",
+        "session",
+        "csrf",
+        "auth",
+        "pin",
+        "cipher",
+        "crypt",
+        "cookie",
+        "rememberme",
+        "apikey",
+        "api_key",
+        "secretkey",
+        "privatekey",
+        "signingkey",
+        "sessionkey",
+        "authkey",
+        "aeskey",
+        "hmackey",
+        "encryptkey",
+        "masterkey",
+        "accesskey",
+        "keygen",
+        "generatekey",
+        "captcha",
+        "invite",
+        "reset",
+        "verify",
+        "challenge",
+        "signature",
+        "hmac",
+        "credential",
+        "bearer",
+        "jwt",
+        "httpservlet",
+        "addcookie",
+        "getsession",
+        "setheader",
+    ];
+    let text = method.text(method.node).to_ascii_lowercase();
+    (!SECURITY_RANDOM_TERMS.iter().any(|kw| text.contains(kw))).then_some(PLAIN_RANDOM)
 }
 
 /// `checkServerTrusted` does nothing, so every certificate passes.
@@ -1391,6 +1446,33 @@ class A {
     Path file = dir.resolve(req.getPathInfo()); //-
     if (!(file.normalize().startsWith(dir))) { return; }
     var in = new FileInputStream(file.normalize().toFile()); //-
+  }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn non_security_java_random_is_a_note_while_token_random_stays_active() {
+        check(
+            "java.lang.security.audit.crypto.weak-random.weak-random",
+            r#"
+class A {
+  String returnRandomStringKey(HashMap<String, String> map) {
+    List<String> keys = new ArrayList<>(map.keySet());
+    return keys.get(new Random().nextInt(keys.size())); //-
+  }
+  double generateDecimalNumber(double min, double max) {
+    double rand = new Random().nextDouble(); //-
+    return min + rand * (max - min);
+  }
+  int issueToken() {
+    int token = new Random().nextInt(); //+
+    return token;
+  }
+  void doPost(HttpServletRequest req, HttpServletResponse resp) {
+    int n = new Random().nextInt(); //+
+    resp.addCookie(new Cookie("rememberMe", String.valueOf(n)));
   }
 }
 "#,

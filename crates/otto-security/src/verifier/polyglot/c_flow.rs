@@ -647,13 +647,21 @@ impl<'a> PolyEvaluator<'a> {
     }
 
     /// Input string parameters (`const char *`, `const wchar_t *`, `std::string`, `std::string_view`,
-    /// `std::wstring`) excluding mutable output buffers (`char *buf`) and handles (`sqlite3 *`).
+    /// `std::wstring`) excluding mutable output buffers (`char *buf`), handles (`sqlite3 *`), and
+    /// the format parameter immediately preceding `...` in variadic `printf`-style wrapper functions.
     fn c_input_string_params(&self, fn_node: Node<'a>) -> Vec<String> {
         let Some(list) = self.c_param_list(fn_node) else {
             return Vec::new();
         };
+        let params: Vec<Node<'a>> = list.named_children(&mut list.walk()).collect();
+        let variadic_pos = params
+            .iter()
+            .position(|p| p.kind() == "variadic_parameter" || self.text(*p).trim() == "...");
         let mut out = Vec::new();
-        for p in list.named_children(&mut list.walk()) {
+        for (idx, p) in params.into_iter().enumerate() {
+            if variadic_pos.is_some_and(|vpos| idx + 1 == vpos) {
+                continue;
+            }
             if !p.kind().contains("parameter_declaration") {
                 continue;
             }

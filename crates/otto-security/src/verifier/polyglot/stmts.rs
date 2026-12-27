@@ -818,6 +818,20 @@ impl<'a> PolyEvaluator<'a> {
                     let act_then = cons
                         .map(|c| self.exec_stmt(c, &mut env_then))
                         .unwrap_or(FlowAction::Continue);
+                    if self.lang == PolyLang::Rust
+                        && act_then == FlowAction::Return
+                        && cond_node.is_some_and(|c| c.kind() == "let_condition")
+                    {
+                        let lc = cond_node.expect("checked");
+                        let is_err_pat = lc
+                            .child_by_field_name("pattern")
+                            .is_some_and(|p| self.text(p).trim_start().starts_with("Err("));
+                        if is_err_pat {
+                            if let Some(val_n) = lc.child_by_field_name("value") {
+                                self.note_rust_err_exit_guards(val_n, &mut env_else);
+                            }
+                        }
+                    }
                     let act_else = alt
                         .map(|a| self.exec_stmt(a, &mut env_else))
                         .unwrap_or(FlowAction::Continue);
@@ -904,6 +918,11 @@ impl<'a> PolyEvaluator<'a> {
                                 | "ok"
                                 | "ok_or"
                                 | "ok_or_else"
+                                | "map_err"
+                                | "context"
+                                | "with_context"
+                                | "inspect"
+                                | "inspect_err"
                                 | "as_path"
                                 | "to_path_buf"
                         ) {
@@ -973,10 +992,13 @@ impl<'a> PolyEvaluator<'a> {
         } else {
             env.normalized_vars.remove(&name);
         }
-        let is_path_base = !val.is_any_tainted()
+        let base_not_untrusted = !val.is_any_tainted() || is_looked_up_record(&val);
+        let is_path_base = base_not_untrusted
             && rhs_node.is_some_and(|n| match self.lang {
                 PolyLang::Rust => {
-                    self.in_loop_depth == 0 && is_nontrivial_rust_path_base_expr(self.text(n))
+                    self.in_loop_depth == self.closure_depth
+                        && (is_nontrivial_rust_path_base_expr(self.text(n))
+                            || is_rust_configured_dir_expr(self.text(n)))
                 }
                 PolyLang::CSharp => cs_flow::ends_with_separator(self.text(n)),
                 _ => false,
@@ -1067,6 +1089,17 @@ impl<'a> PolyEvaluator<'a> {
                     self.bind_var(env, raw_name.to_owned(), val, val_n);
                 } else {
                     self.havoc_pattern_identifiers(pat, env);
+                    if self.lang == PolyLang::Rust
+                        && self.in_loop_depth == self.closure_depth
+                        && (!val.is_any_tainted() || is_looked_up_record(&val))
+                        && val_n.is_some_and(|n| is_rust_configured_dir_expr(self.text(n)))
+                    {
+                        let mut bound = Vec::new();
+                        self.collect_rust_pattern_bindings(pat, &mut bound);
+                        if let Some(first) = bound.first() {
+                            self.safe_path_bases.insert(first.clone());
+                        }
+                    }
                     self.analysis.incomplete = true;
                 }
             }
@@ -1322,7 +1355,11 @@ impl<'a> PolyEvaluator<'a> {
     }
 
     /// Evaluates a Rust `block` as an expression, returning the value of its trailing expression.
-    pub(super) fn eval_rust_block_expr(&mut self, block: Node<'a>, env: &mut Env) -> AbstractValue {
+    pub(in crate::verifier) fn eval_rust_block_expr(
+        &mut self,
+        block: Node<'a>,
+        env: &mut Env,
+    ) -> AbstractValue {
         let mut c = block.walk();
         let children: Vec<Node<'a>> = block
             .named_children(&mut c)
@@ -1420,25 +1457,48 @@ impl<'a> PolyEvaluator<'a> {
                 continue;
             }
             let mut arm_env = base.clone();
+            let mut arm_bound = Vec::new();
             if let Some(pat) = arm.child_by_field_name("pattern") {
-                let mut names = Vec::new();
-                self.collect_rust_pattern_bindings(pat, &mut names);
-                for name in names {
-                    arm_env.vars.insert(name, scrutinee.clone());
+                self.collect_rust_pattern_bindings(pat, &mut arm_bound);
+                for name in &arm_bound {
+                    arm_env.vars.insert(name.clone(), scrutinee.clone());
                 }
             }
-            let val = if let Some(v) = arm.child_by_field_name("value") {
+            let (val, arm_exits) = if let Some(v) = arm.child_by_field_name("value") {
                 if v.kind() == "block" {
-                    self.eval_rust_block_expr(v, &mut arm_env)
+                    let exits = v
+                        .named_child(v.named_child_count().saturating_sub(1) as u32)
+                        .is_some_and(|last| {
+                            last.kind() == "return_expression"
+                                || (last.kind() == "expression_statement"
+                                    && last
+                                        .named_child(0)
+                                        .is_some_and(|c| c.kind() == "return_expression"))
+                        });
+                    (self.eval_rust_block_expr(v, &mut arm_env), exits)
+                } else if v.kind() == "return_expression" {
+                    let _ = self.eval_expr(v, &mut arm_env);
+                    (AbstractValue::Unknown, true)
                 } else if is_statement_node(v.kind()) {
                     let _ = self.exec_stmt(v, &mut arm_env);
-                    AbstractValue::Unknown
+                    (AbstractValue::Unknown, false)
                 } else {
-                    self.eval_expr(v, &mut arm_env)
+                    (self.eval_expr(v, &mut arm_env), false)
                 }
             } else {
-                AbstractValue::Unknown
+                (AbstractValue::Unknown, false)
             };
+            if arm_exits {
+                continue;
+            }
+            // Match arm bindings are lexically scoped to the arm and must not leak into outer env.
+            for name in arm_bound {
+                if let Some(prev) = base.vars.get(&name) {
+                    arm_env.vars.insert(name, prev.clone());
+                } else {
+                    arm_env.vars.remove(&name);
+                }
+            }
             out_val = Some(match out_val {
                 Some(prev) => prev.join(&val),
                 None => val,
@@ -1453,4 +1513,44 @@ impl<'a> PolyEvaluator<'a> {
         }
         out_val.unwrap_or(AbstractValue::Unknown)
     }
+}
+
+/// True when `val` represents a value looked up from a DB/store/repo record (carrying `LOOKED_UP`),
+/// not raw attacker-controlled input.
+pub(super) fn is_looked_up_record(val: &AbstractValue) -> bool {
+    matches!(
+        val,
+        AbstractValue::Sanitized(m)
+            if (*m & (CWE_MASK_ALL_INJECTION | super::super::eval::CWE_MASK_SSRF)
+                == super::super::eval::GUESSED)
+                && (*m & super::super::js_url::LOOKED_UP != 0)
+    )
+}
+
+/// True when a Rust expression reads a non-literal configured/canonicalized base directory
+/// field or accessor (e.g. `plugin_meta_for(&rec).canon_ui_dir.ok_or(...)?`, `cfg.data_dir`),
+/// excluding literal root constructors (`PathBuf::from("/")`) and path concatenation.
+fn is_rust_configured_dir_expr(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.contains("PathBuf::from(")
+        || t.contains("Path::new(")
+        || t.contains(".join(")
+        || t.contains(".push(")
+    {
+        return false;
+    }
+    const DIR_FIELDS: &[&str] = &[
+        ".canon_ui_dir",
+        ".ui_dir",
+        ".data_dir",
+        ".root_dir",
+        ".base_dir",
+        ".workspace_dir",
+        ".static_dir",
+        ".assets_dir",
+        ".work_dir",
+        ".plugin_dir",
+        ".canon_dir",
+    ];
+    DIR_FIELDS.iter().any(|f| t.contains(f))
 }

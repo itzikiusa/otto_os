@@ -575,11 +575,16 @@ fn supplement_from(
                 let Some(version) = parse_version(&node.version) else {
                     continue;
                 };
+                let node_ver_norm = node.version.trim().trim_start_matches(['v', 'V']);
                 for advisory in known {
                     let Some(range) = advisory.affected_range(&version) else {
                         continue;
                     };
-                    if !seen.insert((name.clone(), advisory.id.as_str())) {
+                    if !seen.insert((
+                        name.clone(),
+                        node_ver_norm.to_ascii_lowercase(),
+                        advisory.id.as_str(),
+                    )) {
                         continue;
                     }
                     let mut reported = false;
@@ -588,6 +593,11 @@ fn supplement_from(
                             && f.package_name
                                 .as_deref()
                                 .is_some_and(|p| package_key(eco, p) == name)
+                            && f.installed_version.as_deref().is_none_or(|v| {
+                                v.trim()
+                                    .trim_start_matches(['v', 'V'])
+                                    .eq_ignore_ascii_case(node_ver_norm)
+                            })
                             && parent_dir(&f.path) == parent_dir(&path)
                             && crate::consensus::normalize_root(&f.root) == root_key
                             && std::iter::once(&f.rule)
@@ -626,11 +636,19 @@ fn finding(
     let fixed = (!inclusive).then(|| high.clone());
     let mut cve_ids = vec![advisory.id.clone()];
     merge_advisory_ids(&mut cve_ids, advisory.alias.iter().map(String::as_str));
-    // The same identity Trivy's findings use: a dismissal survives when Trivy catches up.
-    let identity = format!(
-        "{root}\0{path}\0{check:?}\0{}\0{package}\0{:?}",
-        advisory.id, None::<u64>
-    );
+    // The same identity Trivy's findings use: a dismissal survives when Trivy catches up,
+    // and multiple installed versions of the same package in one lockfile stay distinct.
+    let identity = if !version.is_empty() {
+        format!(
+            "{root}\0{path}\0{check:?}\0{}\0{package}\0{version}\0{:?}",
+            advisory.id, None::<u64>
+        )
+    } else {
+        format!(
+            "{root}\0{path}\0{check:?}\0{}\0{package}\0{:?}",
+            advisory.id, None::<u64>
+        )
+    };
     Finding {
         sarif_source: None,
         fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),

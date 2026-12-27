@@ -296,8 +296,10 @@ impl<'a> PolyEvaluator<'a> {
                 };
                 let arg_val = self.eval_expr(expr, env);
                 let raw = self.text(expr).trim();
-                let rust_safe_base =
-                    self.lang == PolyLang::Rust && is_starts_with && !arg_val.is_any_tainted() && {
+                let rust_safe_base = self.lang == PolyLang::Rust
+                    && is_starts_with
+                    && (!arg_val.is_any_tainted() || stmts::is_looked_up_record(&arg_val))
+                    && {
                         let base_ident = raw.trim_start_matches('&').trim();
                         is_plain_ident(base_ident) && self.safe_path_bases.contains(base_ident)
                     };
@@ -335,6 +337,32 @@ impl<'a> PolyEvaluator<'a> {
         let func = call
             .child_by_field_name("function")
             .map_or("", |n| self.text(n).trim());
+        // Rust `if otto_core::paths::safe_component(&id).is_none() { return ...; }`
+        if self.lang == PolyLang::Rust && func.ends_with(".is_none") {
+            if let Some(inner_call) = call
+                .child_by_field_name("function")
+                .and_then(|f| f.child_by_field_name("value"))
+                .filter(|v| v.kind() == "call_expression")
+            {
+                let inner_fn = inner_call
+                    .child_by_field_name("function")
+                    .map_or("", |n| self.text(n).trim());
+                if inner_fn.contains("::") && inner_fn.ends_with("::safe_component") {
+                    if let Some(arg) = inner_call
+                        .child_by_field_name("arguments")
+                        .and_then(|al| al.named_child(0))
+                    {
+                        let raw = self
+                            .text(arg)
+                            .trim()
+                            .trim_start_matches("&mut ")
+                            .trim_start_matches('&')
+                            .trim();
+                        env.mark_passed_check(raw, CWE_MASK_PATH);
+                    }
+                }
+            }
+        }
         let args: Vec<Node<'a>> = call
             .child_by_field_name("arguments")
             .map(|al| al.named_children(&mut al.walk()).collect())

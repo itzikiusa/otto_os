@@ -19,6 +19,15 @@ const DB_REFRESH_HOURS: i64 = 6;
 const DB_REPO: &str = "aquasecurity/trivy-db";
 pub(crate) const BASE_EXCLUDED_DIRS: &[&str] = &[
     ".git",
+    ".claude",
+    ".worktrees",
+    ".codex",
+    ".cursor",
+    ".aider",
+    ".windsurf",
+    ".antigravitycli",
+    ".gemini",
+    ".blood",
     "node_modules",
     "target",
     ".venv",
@@ -33,6 +42,10 @@ pub(crate) const BASE_EXCLUDED_DIRS: &[&str] = &[
     ".tox",
     ".turbo",
     ".cache",
+    ".angular",
+    "storybook-static",
+    "_app",
+    "coverage",
     "playwright-report",
     "test-results",
 ];

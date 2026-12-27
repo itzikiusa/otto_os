@@ -50,17 +50,28 @@ const PLAIN_METHODS: &[&str] = &[
     "Add",
     "Append",
     "Debug",
+    "DebugContext",
+    "DebugF",
     "Debugf",
+    "Debugw",
     "Error",
+    "ErrorContext",
+    "ErrorF",
     "Errorf",
+    "Errorw",
     "Err",
     "Info",
+    "InfoContext",
+    "InfoF",
     "Infof",
+    "Infow",
     "JoinPath",
     "Msg",
+    "MsgF",
     "Msgf",
     "Parse",
     "Print",
+    "PrintF",
     "Printf",
     "Println",
     "Replace",
@@ -69,11 +80,16 @@ const PLAIN_METHODS: &[&str] = &[
     "Set",
     "Str",
     "Trace",
+    "TraceF",
     "Tracef",
     "Warn",
+    "WarnContext",
+    "WarnF",
     "Warnf",
+    "Warnw",
     "With",
     "WithField",
+    "WithFields",
     "Write",
     "WriteString",
 ];
@@ -125,6 +141,7 @@ fn follow(src: &mut Sources<'_>, path: &str, line: u64, rule: &str) -> Trace {
         return Trace::Unknown;
     };
     scope.is_path = rule == "path-traversal";
+    scope.is_url_target = matches!(rule, "open-redirect" | "ssrf");
     let end = scope.function.at;
     let call = scope.function.statement(end);
     let mut target = TARGETS
@@ -165,6 +182,8 @@ struct Scope<'s, 'a> {
     depth: u8,
     /// The value names a file.
     is_path: bool,
+    /// The value decides the target URL host (open redirect or SSRF).
+    is_url_target: bool,
 }
 
 impl<'s, 'a> Scope<'s, 'a> {
@@ -186,6 +205,7 @@ impl<'s, 'a> Scope<'s, 'a> {
             packages,
             depth,
             is_path: false,
+            is_url_target: false,
         })
     }
 
@@ -426,7 +446,9 @@ impl<'s, 'a> Scope<'s, 'a> {
         }
         let is_checked = (start..end).any(|at| {
             let asks = conditions(&self.raw, at).iter().any(|clause| {
-                !asks_if_empty(clause) && mentions(&code_only(clause), &about).is_some()
+                !asks_if_empty(clause)
+                    && !(self.is_url_target && asks_only_scheme(clause))
+                    && mentions(&code_only(clause), &about).is_some()
             });
             asks && !seen.is_some_and(|seen| self.is_over(at, end, path, seen))
         });
@@ -538,12 +560,14 @@ impl<'s, 'a> Scope<'s, 'a> {
             return Some(HANDED_ON);
         }
         let is_path = self.is_path;
+        let is_url_target = self.is_url_target;
         let declared = format!("type {name} ");
         for file in project::files_in(self.src.root, &folder) {
             if let Some(line) = place_of(self.src, &file, name) {
                 let inner = Scope::at(&mut *self.src, &file, line, self.depth + 1);
                 return inner.map_or(Some(HANDED_ON), |mut inner| {
                     inner.is_path = is_path;
+                    inner.is_url_target = is_url_target;
                     inner.judge_whole()
                 });
             }
@@ -853,6 +877,46 @@ fn asks_if_empty(clause: &str) -> bool {
     ends.iter().any(|end| clause.ends_with(end)) || clause.starts_with("len(")
 }
 
+/// `!strings.HasPrefix(u, "https://")` or `u.Scheme != "https"`: requiring an `http`/`https`
+/// scheme never restricts the target host, so it cannot stop open redirect or SSRF.
+fn asks_only_scheme(clause: &str) -> bool {
+    let mut clause = clause.trim();
+    while let Some(inner) = clause.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        clause = inner.trim();
+    }
+    if let Some(mut rest) = clause.strip_prefix('!') {
+        rest = rest.trim();
+        while let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            rest = inner.trim();
+        }
+        if let Some(inner) = rest
+            .strip_prefix("strings.HasPrefix(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            if let Some((_, prefix)) = inner.rsplit_once(',') {
+                let prefix = prefix.trim().to_ascii_lowercase();
+                return matches!(
+                    prefix.as_str(),
+                    "\"http://\"" | "\"https://\"" | "\"ws://\"" | "\"wss://\""
+                );
+            }
+        }
+    }
+    if let Some((lhs, rhs)) = clause.split_once("!=") {
+        let lhs = lhs.trim();
+        let rhs = rhs.trim().to_ascii_lowercase();
+        if lhs.ends_with(".Scheme")
+            && matches!(
+                rhs.as_str(),
+                "\"http\"" | "\"https\"" | "\"ws\"" | "\"wss\""
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1056,5 +1120,23 @@ mod tests {
         let body = "\tto := r.FormValue(\"to\")\n\tif to != h.own {\n\t\treturn\n\t}\n\treq, err := http.NewRequest(\"POST\", to, r.Body)";
         assert_eq!(handler(body), Some(USED_IN_CHECK));
         assert_eq!(handler(&body.replace("to != h.own", "h.own == \"\"")), None);
+    }
+
+    #[test]
+    fn logging_with_capital_f_and_scheme_prepend_do_not_hide_open_redirect() {
+        let head = "func VerifyEmail(ctx *fiber.Ctx) error";
+        let body = "\tdomain := ctx.Query(\"domain\")\n\tlib.InfoF(ctx, \"domain=%s\", domain)\n\tredirectURL := domain\n\tif !strings.HasPrefix(domain, \"https://\") && !strings.HasPrefix(domain, \"http://\") {\n\t\tredirectURL = \"https://\" + domain\n\t}\n\tlib.DebugF(ctx, \"url=%s\", redirectURL)\n\treturn ctx.Redirect(redirectURL, 303)";
+        assert_eq!(reason_of("open-redirect", head, body, ""), None);
+        // Rejecting `https://` (positive HasPrefix) or checking a host-bearing prefix MUST stay open.
+        let rejects_abs = "\tdomain := ctx.Query(\"domain\")\n\tif strings.HasPrefix(domain, \"https://\") {\n\t\treturn nil\n\t}\n\treturn ctx.Redirect(domain, 303)";
+        assert_eq!(
+            reason_of("open-redirect", head, rejects_abs, ""),
+            Some(USED_IN_CHECK)
+        );
+        let checks_host = "\tdomain := ctx.Query(\"domain\")\n\tif !strings.HasPrefix(domain, \"https://trusted.example\") {\n\t\treturn nil\n\t}\n\treturn ctx.Redirect(domain, 303)";
+        assert_eq!(
+            reason_of("open-redirect", head, checks_host, ""),
+            Some(USED_IN_CHECK)
+        );
     }
 }

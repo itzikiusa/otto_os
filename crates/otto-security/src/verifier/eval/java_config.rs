@@ -545,6 +545,15 @@ impl<'a> MethodEvaluator<'a> {
         if short {
             self.report_short_key(line);
         }
+        if class == "Random" && is_security_random_context(&self.method_name) {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: "CWE-330",
+                rule_id: "otto.verifier.java.weak-random",
+                message:
+                    "Predictable java.util.Random used in a security-sensitive generator; use SecureRandom.",
+            });
+        }
     }
 
     fn report_short_key(&mut self, line: u64) {
@@ -555,4 +564,51 @@ impl<'a> MethodEvaluator<'a> {
             "The key is too short to resist attack. Use RSA 2048, EC 256 or AES 128 bits or more.",
         );
     }
+}
+
+fn is_security_random_context(method_name: &str) -> bool {
+    let lower = method_name.to_ascii_lowercase();
+    [
+        "salt",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "nonce",
+        "otp",
+        "session",
+        "csrf",
+        "auth",
+        "pin",
+        "cipher",
+        "crypt",
+        "cookie",
+        "rememberme",
+        "apikey",
+        "api_key",
+        "secretkey",
+        "privatekey",
+        "signingkey",
+        "sessionkey",
+        "authkey",
+        "aeskey",
+        "hmackey",
+        "encryptkey",
+        "masterkey",
+        "accesskey",
+        "keygen",
+        "generatekey",
+        "captcha",
+        "invite",
+        "reset",
+        "verify",
+        "challenge",
+        "signature",
+        "hmac",
+        "credential",
+        "bearer",
+        "jwt",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }

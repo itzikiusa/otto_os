@@ -3185,7 +3185,7 @@ void ptr_offset_ssrf(CURL *curl) {
     );
 
     let summary = framework_catalog_summary();
-    assert_eq!(summary.verifier_version, "otto-verifier-22");
+    assert_eq!(summary.verifier_version, VERIFIER_VERSION);
     assert_eq!(summary.languages.len(), 10);
     assert!(summary.total_frameworks >= 1288);
     let mut c_set = std::collections::HashSet::new();
