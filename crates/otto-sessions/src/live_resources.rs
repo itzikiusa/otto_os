@@ -265,7 +265,7 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
     // the daemon changes by itself goes through `RoomsCtx::owner_cue`.
     ResourceRule {
         kind: "room",
-        routes: &["/sessions/{}/room", "/rooms/{}"],
+        routes: &["/sessions/{}/room", "/rooms", "/rooms/{}"],
         scope: Actor,
     },
     ResourceRule {
@@ -622,6 +622,8 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &[
             "/remote-work/host",
             "/remote-work/host/clients/{}",
+            "/remote-work/host/control/stop",
+            "/remote-work/host/control/allow",
             "/remote-work/computers/{}",
             "/remote-work/runs",
             "/remote-work/runs/{}",
@@ -1294,6 +1296,7 @@ mod tests {
     fn rooms_and_recaps_are_their_owners_alone() {
         for (m, t, kind) in [
             (Method::POST, "/sessions/{id}/room", "room"),
+            (Method::POST, "/rooms", "room"),
             (Method::DELETE, "/rooms/{id}", "room"),
             (Method::POST, "/rooms/{id}/recaps", "room_recap"),
             (Method::POST, "/room-recaps/{id}/summary", "room_recap"),

@@ -36,6 +36,21 @@ pub async fn create(
         lifecycle::open(&ctx, &session, actor, &req.name).await?,
     ))
 }
+/// A room of people and screens only. `POST /rooms` needs no session to own,
+/// so what it may do rests on this check alone: the caller's own full sign-in
+/// (never a share, session, MCP or impersonation token) and, from the policy
+/// table, the right to edit agents.
+pub async fn create_open(
+    State(ctx): State<ServerCtx>,
+    CurrentAuthContext(auth): CurrentAuthContext,
+    Json(req): Json<CreateRoomReq>,
+) -> ApiResult<Json<RoomCredential>> {
+    owner_auth(&auth)?;
+    let (owner, actor) = (auth.effective_user.id.as_str(), auth.real_user.id.as_str());
+    Ok(Json(
+        lifecycle::open_without_session(&ctx, owner, actor, &req.name).await?,
+    ))
+}
 pub async fn list(
     State(ctx): State<ServerCtx>,
     CurrentAuthContext(auth): CurrentAuthContext,

@@ -77,16 +77,21 @@ pub async fn create(
             "This room already has an active recap".into(),
         ));
     }
-    let handle = ctx
-        .live_handle(&r.session)
-        .filter(|h| h.spawn_seq() == r.spawn_seq && !h.has_exited())
-        .ok_or_else(|| Error::Conflict("The shared process is no longer live".into()))?;
+    let handle = match &r.session {
+        Some(session) => Some(
+            ctx.live_handle(session)
+                .filter(|h| h.spawn_seq() == r.spawn_seq && !h.has_exited())
+                .ok_or_else(|| Error::Conflict("The shared process is no longer live".into()))?,
+        ),
+        None => None,
+    };
     let now = chrono::Utc::now().to_rfc3339();
     let metadata = RecapMetadata {
         id: uuid::Uuid::new_v4().to_string(),
         owner_id: r.owner.clone(),
         room_id: r.id.clone(),
-        session_id: r.session.clone(),
+        // Empty for a room without a session.
+        session_id: r.session.clone().unwrap_or_default(),
         session_title: r.title.clone(),
         created_at: now.clone(),
         updated_at: now,
@@ -112,7 +117,7 @@ pub async fn create(
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
     let mut r = shared.lock().await;
-    if r.live().is_err() || handle.has_exited() {
+    if r.live().is_err() || handle.as_ref().is_some_and(|h| h.has_exited()) {
         drop(r);
         let target = archive.clone();
         tokio::task::spawn_blocking(move || {

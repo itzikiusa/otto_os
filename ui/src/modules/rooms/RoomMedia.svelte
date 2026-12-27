@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, untrack, type Snippet } from 'svelte';
   import type { RoomSnapshot, RoomAction, RoomEvent } from '../../lib/api/room-types';
   import { RoomMediaClient, type RoomMediaState } from './room-media';
   import RoomScreens from './RoomScreens.svelte';
   import { announce } from '../../lib/announce.svelte';
-  let {room, send, connected}: {room: RoomSnapshot; send: (action: RoomAction) => boolean; connected: boolean} = $props();
+  /** `typing`, `onsession` and `session` belong to the stage: see RoomScreens. */
+  let {room, send, connected, typing = false, onsession, session}: {room: RoomSnapshot; send: (action: RoomAction) => boolean; connected: boolean; typing?: boolean; onsession?: (showing: boolean) => void; session?: Snippet} = $props();
   let media = $state<RoomMediaClient | null>(null);
   let mediaState = $state<RoomMediaState>({audioJoined: false, muted: true, presenting: false, error: null, connection: 'idle', relayConfigured: false});
   let streams = $state<ReadonlyMap<string, MediaStream>>(new Map());
@@ -28,7 +29,7 @@
   export function getPresentationStreams() { return streams; }
   async function act(action: () => Promise<void>) {
     busy = true; localError = '';
-    try { await action(); } catch (e) { localError = e instanceof Error ? e.message : 'Media couldn’t start. Session and chat remain available.'; }
+    try { await action(); } catch (e) { localError = e instanceof Error ? e.message : 'Voice and screens couldn’t start. Chat still works.'; }
     finally { busy = false; }
   }
   async function unmute() {
@@ -53,10 +54,9 @@
     {#if room.member_id === room.host_member_id}<button class="btn small" onclick={() => send({type: 'annotations_enabled', enabled: room.annotations_enabled === false})}>{room.annotations_enabled === false ? 'Allow annotations' : 'Disable annotations'}</button>{/if}
   </div>
   {#if mediaState.connection === 'connecting'}<p>Connecting voice and screens…</p>{/if}
-  {#if !mediaState.relayConfigured}<p>A media relay is not configured. Voice and screen sharing may not connect across networks. Session and chat remain available.</p>{/if}
   {#if mediaError}<p class="alert-text">{mediaError}</p>{/if}
 </div>
-<RoomScreens {room} {streams} {connected} {send} onSubscriptions={subscriptions => media?.setSubscriptions(subscriptions)} />
+<RoomScreens {room} {streams} {connected} {typing} {send} {onsession} {session} onSubscriptions={subscriptions => media?.setSubscriptions(subscriptions)} />
 <style>
   .media-controls { padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
   .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

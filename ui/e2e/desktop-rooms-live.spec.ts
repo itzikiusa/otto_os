@@ -276,7 +276,9 @@ test('real daemon media connects separate pages and survives concurrent screen r
     let negotiatedLines: number[] | undefined;
     for (let cycle = 0; cycle < 5; cycle++) {
       await Promise.all(pages.map(target => target.getByRole('button', {name: 'Share screen…', exact: true}).click()));
-      await Promise.all(pages.map(target => expect(target.getByRole('region', {name: 'Shared screens'}).locator('video')).toHaveCount(2)));
+      await Promise.all(pages.map(target => expect(target.getByRole('tab', {name: /screen$/})).toHaveCount(2)));
+      await Promise.all(pages.map(target => target.getByRole('tab', {name: /^Media (host|guest)’s screen$/}).click()));
+      await Promise.all(pages.map(target => expect(target.getByRole('tabpanel').locator('video')).toHaveCount(1)));
       await connected();
       const before = await observations();
       await expect.poll(async () => (await observations()).every((value, index) => active(value)[0].frames > active(before[index])[0].frames && active(value)[0].videoBytes > active(before[index])[0].videoBytes), {timeout: 10000, message: `Both remote screen streams advance on cycle ${cycle + 1}`}).toBeTruthy();
@@ -286,7 +288,7 @@ test('real daemon media connects separate pages and survives concurrent screen r
       expect(lines).toEqual(negotiatedLines);
       expect(lines.every(count => count > 0 && count <= 4)).toBeTruthy();
       await Promise.all(pages.map(target => target.getByRole('button', {name: 'Stop sharing screen', exact: true}).click()));
-      await Promise.all(pages.map(target => expect(target.getByRole('region', {name: 'Shared screens'})).toHaveCount(0)));
+      await Promise.all(pages.map(target => expect(target.getByRole('tab', {name: /screen$/})).toHaveCount(0)));
       await expect.poll(async () => (await observations()).every(value => active(value)[0].sendingVideo === 0)).toBeTruthy();
     }
     const beforeAudio = await observations();
@@ -410,7 +412,8 @@ test.describe('room parity, live', () => {
         return blob.size;
       });
       expect(png).toBeGreaterThan(0);
-      await expect.poll(() => terminalText(host), {timeout: 15_000}).toMatch(/snips\/[^\s]+\.png/);
+      // A long data folder wraps the path onto the next row.
+      await expect.poll(async () => (await terminalText(host)).replace(/\s*\n/g, ''), {timeout: 15_000}).toMatch(/snips\/[^\s]+\.png/);
       await shot(host, 'host-sees-pasted-image-path');
 
       // 6. Chat view: the conversation (or its empty state) and the composer.
@@ -434,6 +437,16 @@ test.describe('room parity, live', () => {
       await expect(guest.getByText(/^\d+\/\d+$/).first()).toBeVisible({timeout: 10_000});
       await shot(guest, 'guest-find');
       await shot(host, 'host-final');
+
+      // 8. Ended from elsewhere (the owner's other window): the host's own tab
+      // says so too, and does not send them to look for the room.
+      const ended = await ctx.delete(`${base}/api/v1/rooms/${roomId}`);
+      expect(ended.ok(), await ended.text()).toBeTruthy();
+      await expect(guest.getByRole('heading', {name: 'Room closed'})).toBeVisible();
+      await expect(host.getByRole('heading', {name: 'Room closed'})).toBeVisible();
+      await expect(host.getByRole('button', {name: 'Back to Rooms', exact: true})).toBeVisible();
+      await expect(host.getByText('Open in another window')).toHaveCount(0);
+      await shot(host, 'host-room-closed');
       expect(errors).toEqual([]);
     } finally {
       await guestContext.close();

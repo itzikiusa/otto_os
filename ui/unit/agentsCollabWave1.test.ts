@@ -85,6 +85,7 @@ test('RoomPage.onKeydown ignores terminal shortcuts in chat view or open modal, 
     view: 'chat',
     inviteOpen: false,
     pageActive: () => true,
+    screenOpen: false,
     ui: { overlayOpen: false, termZoomIn() {}, termZoomOut() {}, termZoomReset() {} },
     termRef: { openFind() { finds++; } },
     waitingForRecap: true,
@@ -98,6 +99,11 @@ test('RoomPage.onKeydown ignores terminal shortcuts in chat view or open modal, 
   assert.equal(prevented, false);
 
   state.view = 'terminal';
+  state.screenOpen = true;
+  state.onKeydown({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: 'f', preventDefault() { prevented = true; } });
+  assert.equal(finds, 0, 'a shared screen covers the terminal');
+
+  state.screenOpen = false;
   state.inviteOpen = true;
   state.onKeydown({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: 'f', preventDefault() { prevented = true; } });
   assert.equal(finds, 0);

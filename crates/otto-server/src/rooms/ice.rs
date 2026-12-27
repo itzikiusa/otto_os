@@ -16,6 +16,16 @@ pub async fn get_settings(
     require_root(&auth.effective_user)?;
     Ok(Json(ice::settings(&ctx).await?))
 }
+/// `GET /room-settings/check`: where invitations can point and short-lived
+/// connection servers for the settings page to try from the owner's window.
+pub async fn check(
+    State(ctx): State<ServerCtx>,
+    CurrentAuthContext(auth): CurrentAuthContext,
+) -> ApiResult<Json<ice::ConnectionCheck>> {
+    owner_auth(&auth)?;
+    require_root(&auth.effective_user)?;
+    Ok(Json(ice::check(&ctx).await?))
+}
 pub async fn put_settings(
     State(ctx): State<ServerCtx>,
     CurrentAuthContext(auth): CurrentAuthContext,

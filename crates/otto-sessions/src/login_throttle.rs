@@ -170,7 +170,7 @@ pub fn ip_key(peer: Option<IpAddr>, username: &str) -> String {
     match peer {
         Some(ip) => format!(
             "{}|{}",
-            otto_sessions::share_throttle::ip_key(ip),
+            crate::share_throttle::ip_key(ip),
             username.trim().to_lowercase()
         ),
         None => username_key(username),
@@ -180,7 +180,7 @@ pub fn ip_key(peer: Option<IpAddr>, username: &str) -> String {
 /// Per-client key independent of the username (S8-303): one remote client
 /// spraying many usernames still locks after [`CLIENT_FAILURE_THRESHOLD`].
 pub fn client_key(ip: IpAddr) -> String {
-    format!("ip:{}", otto_sessions::share_throttle::ip_key(ip))
+    format!("ip:{}", crate::share_throttle::ip_key(ip))
 }
 
 fn threshold_for(key: &str) -> u32 {

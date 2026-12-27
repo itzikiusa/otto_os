@@ -2,8 +2,10 @@
 //! reached, how loaded this Mac is, and how the person hears of a request.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use otto_core::auth::BoxFuture;
 use otto_core::domain::{NoticeAction, NoticeKind, NoticeSeverity};
@@ -11,7 +13,8 @@ use otto_core::event::Event;
 use otto_remote_work::types::Load;
 use otto_remote_work::{Listener, RemoteWork, RemoteWorkCtx};
 use otto_sessions::SessionManager;
-use otto_state::{DbPool, NewAuditEntry, NewNotice};
+use otto_state::{AuditRepo, DbPool, NewAuditEntry, NewNotice, SettingsRepo};
+use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::state::{NotificationService, ServerCtx};
@@ -25,25 +28,62 @@ pub struct Host {
     pub base_url: String,
 }
 
-/// The name people know this Mac by (System Settings > General > Sharing).
-#[allow(clippy::disallowed_methods)] // one ~ms local read, memoized
-fn computer_name() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
-        std::process::Command::new("/usr/sbin/scutil")
-            .args(["--get", "ComputerName"])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "Mac".into())
-    })
-}
-
 fn port_of(base: &str) -> Option<u16> {
     reqwest::Url::parse(base).ok()?.port_or_known_default()
+}
+
+/// The setting the daemon reads at its start (ottod: `serve_network_listener`).
+const LISTENER: &str = "network_listener";
+
+/// This Mac's addresses in its local networks now. The certificate's are those of
+/// the daemon's start; one that is gone since cannot be bound any more.
+fn local_ips() -> Vec<String> {
+    let port = crate::transport::network_listener_port();
+    let (_, _, at_start) = crate::transport::network_identity(port);
+    let at_start = at_start.iter().filter_map(|a| {
+        let url = reqwest::Url::parse(a).ok()?;
+        url.host_str()?.parse::<IpAddr>().ok()
+    });
+    let now = crate::routes::share::primary_lan_ip();
+    otto_remote_work::ident::present(now.into_iter().chain(at_start))
+}
+
+/// Every name and address of this Mac, the farthest-reaching first. Each status
+/// answer carries them, so they are looked up beside it, not while it waits.
+async fn own_hosts() -> Vec<String> {
+    type Known = Option<(Instant, Vec<String>)>;
+    static KNOWN: Mutex<Known> = Mutex::new(None);
+    const KEEP: Duration = Duration::from_secs(30);
+    fn known() -> std::sync::MutexGuard<'static, Known> {
+        KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    async fn look() -> Vec<String> {
+        // Empty when Tailscale is off or does not answer; the other Mac then
+        // keeps the way through it that it knew.
+        let mut hosts = otto_phone::tailnet::tailnet().await.own;
+        let here = tokio::task::spawn_blocking(|| {
+            let names = crate::host_guard::own_mdns_names().iter();
+            // Every Mac with Otto may be `otto.local`.
+            let mut here: Vec<String> = names.filter(|n| *n != "otto.local").cloned().collect();
+            here.extend(local_ips());
+            here
+        });
+        hosts.extend(here.await.unwrap_or_default());
+        *known() = Some((Instant::now(), hosts.clone()));
+        hosts
+    }
+    let now = known().clone();
+    match now {
+        Some((at, hosts)) => {
+            if at.elapsed() >= KEEP {
+                // One looks, for all who ask meanwhile.
+                *known() = Some((Instant::now(), hosts.clone()));
+                tokio::spawn(look());
+            }
+            hosts
+        }
+        None => look().await,
+    }
 }
 
 impl otto_remote_work::Host for Host {
@@ -80,7 +120,20 @@ impl otto_remote_work::Host for Host {
     }
 
     fn computer_name(&self) -> String {
-        computer_name().to_string()
+        otto_remote_work::bonjour::computer_name().to_string()
+    }
+
+    fn own_addresses(&self) -> BoxFuture<'_, Vec<String>> {
+        Box::pin(async {
+            let Some(port) = crate::transport::network_listener_port() else {
+                return Vec::new();
+            };
+            let hosts = own_hosts().await.into_iter();
+            hosts
+                .map(|h| format!("https://{h}:{port}"))
+                .take(otto_remote_work::ident::MAX_ADDRESSES)
+                .collect()
+        })
     }
 
     fn home(&self) -> PathBuf {
@@ -112,8 +165,62 @@ impl otto_remote_work::Host for Host {
             .send(Event::resource_cue("remote_work", None, None));
     }
 
-    fn asked<'a>(&'a self, client: &str) -> BoxFuture<'a, ()> {
-        let title = format!("{client} asks to run work on this Mac");
+    fn network_on(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let on = SettingsRepo::new(self.pool.clone()).get(LISTENER).await;
+            on.ok()
+                .flatten()
+                .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+                .unwrap_or(false)
+        })
+    }
+
+    fn turn_network_on(&self, user: &str) -> BoxFuture<'_, otto_core::Result<()>> {
+        let user = user.to_string();
+        Box::pin(async move {
+            let settings = SettingsRepo::new(self.pool.clone());
+            let next = otto_remote_work::listener_on(settings.get(LISTENER).await?);
+            settings.put(LISTENER, &next).await?;
+            // The same entry as when the person turns it on in Settings.
+            otto_remote_work::Host::audit(
+                self,
+                NewAuditEntry {
+                    user_id: Some(user),
+                    action: "network_listener.toggle".into(),
+                    target: Some("on".into()),
+                    detail: Some(next),
+                    ip: None,
+                },
+            )
+            .await;
+            Ok(())
+        })
+    }
+
+    fn tailnet_macs(&self) -> BoxFuture<'_, Vec<(String, IpAddr)>> {
+        Box::pin(async { otto_phone::tailnet::tailnet().await.macs })
+    }
+
+    fn tailnet_direct(&self, ip: IpAddr) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async move { otto_phone::tailnet::tailnet().await.ways.get(&ip).copied() })
+    }
+
+    fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Err(e) = AuditRepo::new(self.pool.clone()).insert(entry).await {
+                tracing::warn!("remote work audit: {e}");
+            }
+        })
+    }
+
+    fn asked<'a>(&'a self, client: &str, control: bool) -> BoxFuture<'a, ()> {
+        // What it may do is for the person to choose in the answer.
+        let title = format!("{client} asks to use this Mac");
+        let route = if control {
+            "rooms"
+        } else {
+            "settings/remote-computers"
+        };
         Box::pin(async move {
             let root: Option<String> =
                 sqlx::query_scalar("SELECT id FROM users WHERE is_root = 1 LIMIT 1")
@@ -132,7 +239,7 @@ impl otto_remote_work::Host for Host {
                         .into(),
                     source_key: Some("remote-work:asked".into()),
                     action: Some(NoticeAction::OpenRoute {
-                        route: "settings/remote-computers".into(),
+                        route: route.into(),
                         workspace_id: None,
                     }),
                     user_id: Some(root),
@@ -151,5 +258,15 @@ impl RemoteWorkCtx for ServerCtx {
     }
     fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()> {
         Box::pin(ServerCtx::audit(self, entry))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_addresses_of_the_network_are_told() {
+        assert!(local_ips().iter().all(|ip| ip != "127.0.0.1"));
     }
 }

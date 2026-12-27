@@ -7,6 +7,12 @@ import { formatBytes } from '../metric-format.ts';
 import { plural } from '../plural.ts';
 import { safeJsonParseArray } from '../safeJson.ts';
 
+/** macOS before 14, or no video encoder in the hardware. */
+export const CANT_SHARE = 'This Mac can’t show its screens to another one. That needs macOS 14 or later, and a Mac with a built-in video encoder.';
+
+/** While macOS asks the person here. */
+export const CONFIRM_HERE = 'Confirm on this Mac with Touch ID or your password.';
+
 export interface Word {
   label: string;
   tone: BadgeTone;
@@ -107,8 +113,15 @@ export function computerWord(c: Pick<RemoteComputer, 'state'>): Word {
   }
 }
 
+/** Those a command can be sent to: one that this Mac may only control says 0
+ *  jobs. One that doesn't answer says nothing, and stays. */
+export function runComputers<T extends { status: Pick<RemoteWorkerStatus, 'max_jobs'> | null }>(list: readonly T[]): T[] {
+  return list.filter((c) => c.status?.max_jobs !== 0);
+}
+
 /** "8 cores, load 2.1 · 1 of 2 running · 120 GB free". */
 export function loadLine(s: RemoteWorkerStatus): string {
+  if (!s.max_jobs) return 'Runs no commands for this Mac. Allow it there, in Settings → Remote computers.';
   const parts = [`${plural(s.load.cores, 'core')}${s.load.load1 == null ? '' : `, load ${s.load.load1.toFixed(1)}`}`];
   parts.push(s.running ? `${s.running} of ${s.max_jobs} running` : 'nothing running');
   if (s.queued) parts.push(`${s.queued} waiting`);

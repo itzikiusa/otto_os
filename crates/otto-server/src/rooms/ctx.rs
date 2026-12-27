@@ -6,6 +6,17 @@ use otto_core::{event::Event, secrets::SecretStore, Id, Result};
 use otto_rooms::{Authority, BoxFut, OwnerCue, RoomAudit, RoomRegistry, RoomsCtx};
 use std::{path::Path, sync::Arc};
 
+/// This Mac's Tailscale address while Tailscale is connected. A UDP `connect`
+/// to Tailscale's own service address only selects a route: no packet is sent.
+/// With Tailscale off the route goes elsewhere, and the address it picks is
+/// not one of Tailscale's.
+fn tailnet_ip() -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("100.100.100.100:9").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    otto_core::peer::is_tailnet_ip(ip).then_some(ip)
+}
+
 impl RoomsCtx for ServerCtx {
     fn clone_arc(&self) -> Arc<dyn RoomsCtx> {
         Arc::new(self.clone())
@@ -23,6 +34,12 @@ impl RoomsCtx for ServerCtx {
         crate::routes::share::lan_listener_origin(
             crate::transport::network_listener_port(),
             crate::routes::share::primary_lan_ip(),
+        )
+    }
+    fn tailnet_origin(&self) -> Option<String> {
+        crate::routes::share::lan_listener_origin(
+            crate::transport::network_listener_port(),
+            tailnet_ip(),
         )
     }
     fn lan_certificate_sha256(&self) -> Option<String> {

@@ -5151,25 +5151,31 @@ dependencies = [
  "axum-server",
  "base64 0.23.1",
  "chrono",
+ "core-foundation",
  "futures-util",
  "hex",
+ "hmac",
  "libc",
  "otto-core",
  "otto-git-cmd",
  "otto-rbac",
  "otto-sandbox",
+ "otto-screen-link",
  "otto-state",
  "rand 0.10.5",
  "rcgen",
  "reqwest",
  "rustix",
  "rustls",
+ "security-framework",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
  "x509-parser",
@@ -5229,6 +5235,16 @@ name = "otto-sandbox"
 version = "0.7.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "otto-screen-link"
+version = "0.7.0"
+dependencies = [
+ "base64 0.23.1",
+ "ring",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5334,6 +5350,7 @@ dependencies = [
  "otto-review",
  "otto-rooms",
  "otto-sandbox",
+ "otto-screen-link",
  "otto-security",
  "otto-sessions",
  "otto-signin",
@@ -5641,7 +5658,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.8.6-rc.21"
+version = "0.8.6-rc.22"
 dependencies = [
  "axum",
  "axum-server",

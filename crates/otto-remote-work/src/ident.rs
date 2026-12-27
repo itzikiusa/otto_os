@@ -13,13 +13,16 @@
 //! they have to match, so the two codes agree by luck only (one in a million),
 //! and the code covers the key each side sees.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use otto_core::peer::is_tailnet_ip;
 use otto_core::{Error, Result};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rand::Rng;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{self, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -151,14 +154,90 @@ pub fn clean_address(raw: &str) -> Result<String> {
 /// The network listener's usual port.
 pub const DEFAULT_PORT: u16 = 7701;
 
+/// Addresses kept of one computer, beside the one a person gave.
+pub const MAX_ADDRESSES: usize = 8;
+
+/// Whether `ip` is on this network, or in this person's tailnet. Not this Mac.
+fn is_near(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    is_tailnet_ip(ip)
+        || match ip {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+        }
+}
+
+/// A name only this network or Tailscale answers for.
+fn is_near_name(host: &str) -> bool {
+    [".local", ".ts.net"]
+        .iter()
+        .any(|end| host.strip_suffix(end).is_some_and(|h| !h.is_empty()))
+}
+
+/// The host of a clean address, without the brackets of an IPv6 one.
+fn host_of(address: &str) -> Option<String> {
+    let url = reqwest::Url::parse(address).ok()?;
+    let host = url.host_str()?;
+    Some(host.trim_matches(['[', ']']).to_ascii_lowercase())
+}
+
+/// Whether another Mac may name this address as one of its own. It must not be
+/// able to make this one call whatever it likes.
+pub fn may_be_told(address: &str) -> bool {
+    host_of(address).is_some_and(|h| match h.parse::<IpAddr>() {
+        Ok(ip) => is_near(ip),
+        Err(_) => is_near_name(&h),
+    })
+}
+
+/// The usable ones of the addresses a computer says it has.
+pub fn told_addresses(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in raw.iter().take(100).filter(|a| a.len() <= 300) {
+        let Ok(a) = clean_address(a) else { continue };
+        if may_be_told(&a) && !out.contains(&a) && out.len() < MAX_ADDRESSES {
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// What a computer's addresses are after it told them again. The one that works
+/// stays, and so does what a person typed. The way through Tailscale stays when
+/// it names none now: Tailscale may only be off there for a moment.
+pub fn merge_addresses(
+    given: &str,
+    last: Option<&str>,
+    had: &[String],
+    told: &[String],
+) -> Vec<String> {
+    let in_tailnet = |a: &String| {
+        host_of(a)
+            .is_some_and(|h| h.ends_with(".ts.net") || h.parse::<IpAddr>().is_ok_and(is_tailnet_ip))
+    };
+    let told = told_addresses(told);
+    let off = !told.iter().any(in_tailnet);
+    let stays = had
+        .iter()
+        .filter(|a| !may_be_told(a) || (off && in_tailnet(a)));
+    let last = had.iter().filter(|a| Some(a.as_str()) == last);
+    let mut out: Vec<String> = Vec::new();
+    for a in last.chain(&told).chain(stays) {
+        if a != given && !out.contains(a) && out.len() < MAX_ADDRESSES {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
 /// What the client saw in its last handshake.
 pub type Seen = Arc<Mutex<Option<Pins>>>;
 
 /// Whom a client accepts.
 #[derive(Debug, Clone)]
 pub enum Trust {
-    /// Exactly the paired computer.
-    Pinned(Pins),
+    /// Exactly the paired computer: the one with this key.
+    Pinned(String),
     /// A computer not known yet (pairing). With a fingerprint, only that
     /// certificate. All handshakes of one client must show the same key.
     Learn(Option<String>),
@@ -175,7 +254,7 @@ impl Verifier {
     fn accepts(&self, pins: &Pins) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let ok = match &self.trust {
-            Trust::Pinned(p) => same(&p.key, &pins.key) || same(&p.cert, &pins.cert),
+            Trust::Pinned(key) => same(key, &pins.key),
             Trust::Learn(expected) => {
                 expected.as_ref().is_none_or(|e| same(e, &pins.cert))
                     && seen.as_ref().is_none_or(|s| same(&s.key, &pins.key))
@@ -248,6 +327,60 @@ impl ServerCertVerifier for Verifier {
 /// An HTTPS client for one computer: no proxy, no redirect, and no silent
 /// second attempt (a repeated request must be a decision).
 pub fn client(trust: Trust) -> Result<(reqwest::Client, Seen)> {
+    build(trust, None)
+}
+
+/// The same for a computer with several addresses. A name it told is only
+/// followed to where such a name can lead; `given` is the person's own choice.
+pub fn client_near(trust: Trust, given: &str) -> Result<reqwest::Client> {
+    let given = host_of(given).unwrap_or_default();
+    build(trust, Some(Near { given })).map(|(http, _)| http)
+}
+
+struct Near {
+    given: String,
+}
+
+impl Near {
+    fn allows(&self, host: &str, ip: IpAddr) -> bool {
+        host == self.given || !is_near_name(host) || is_near(ip)
+    }
+}
+
+impl Resolve for Near {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        let near = Self {
+            given: self.given.clone(),
+        };
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| near.allows(&host, a.ip()))
+                .collect();
+            if found.is_empty() {
+                return Err("the name leads to no computer on this network".into());
+            }
+            Ok(Box::new(found.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Whose certificate answers at `at`. Only a handshake: nothing is sent.
+pub async fn look(at: SocketAddr, wait: Duration) -> Option<Pins> {
+    let (tls, seen) = tls(Trust::Learn(None)).ok()?;
+    let hands = async {
+        let stream = tokio::net::TcpStream::connect(at).await.ok()?;
+        let name = ServerName::from(at.ip());
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(tls));
+        tls.connect(name, stream).await.ok()
+    };
+    tokio::time::timeout(wait, hands).await.ok()??;
+    let pins = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    pins
+}
+
+fn tls(trust: Trust) -> Result<(rustls::ClientConfig, Seen)> {
     let provider = Arc::new(crypto::aws_lc_rs::default_provider());
     let seen: Seen = Arc::default();
     let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -260,7 +393,16 @@ pub fn client(trust: Trust) -> Result<(reqwest::Client, Seen)> {
             provider,
         }))
         .with_no_client_auth();
-    let http = reqwest::Client::builder()
+    Ok((tls, seen))
+}
+
+fn build(trust: Trust, names: Option<Near>) -> Result<(reqwest::Client, Seen)> {
+    let (tls, seen) = tls(trust)?;
+    let mut http = reqwest::Client::builder();
+    if let Some(names) = names {
+        http = http.dns_resolver(Arc::new(names));
+    }
+    let http = http
         .tls_backend_preconfigured(tls)
         .https_only(true)
         .no_proxy()
@@ -270,6 +412,18 @@ pub fn client(trust: Trust) -> Result<(reqwest::Client, Seen)> {
         .build()
         .map_err(|e| Error::Internal(format!("http client: {e}")))?;
     Ok((http, seen))
+}
+
+/// Those of `ips` this Mac has.
+pub fn present(ips: impl Iterator<Item = IpAddr>) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for ip in ips.filter(IpAddr::is_ipv4) {
+        let text = ip.to_string();
+        if !all.contains(&text) && std::net::UdpSocket::bind((ip, 0)).is_ok() {
+            all.push(text);
+        }
+    }
+    all
 }
 
 #[cfg(test)]
@@ -305,9 +459,9 @@ mod tests {
         let (one, two) = (Pins::of_der(&one).unwrap(), Pins::of_der(&two).unwrap());
         assert_ne!(one.cert, two.cert);
         assert_eq!(one.key, two.key);
-        assert!(accepts(Trust::Pinned(one.clone()), None, &two));
+        assert!(accepts(Trust::Pinned(one.key.clone()), None, &two));
         let stranger = Pins::of_der(&cert().0).unwrap();
-        assert!(!accepts(Trust::Pinned(one.clone()), None, &stranger));
+        assert!(!accepts(Trust::Pinned(one.key.clone()), None, &stranger));
         // Pairing: the fingerprint a person already checked must match, and the
         // key may not change between two requests of one pairing.
         assert!(accepts(Trust::Learn(Some(one.cert.clone())), None, &one));
@@ -375,5 +529,96 @@ mod tests {
         assert_eq!(clean_fingerprint(&shown).unwrap(), hex);
         assert!(clean_fingerprint("AB:CD").is_err());
         assert!(clean_fingerprint(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn only_addresses_of_this_network_or_the_tailnet_are_taken() {
+        let told = |all: &[&str]| {
+            let all: Vec<String> = all.iter().map(|a| a.to_string()).collect();
+            told_addresses(&all)
+        };
+        for good in [
+            "https://192.168.1.4:7701",
+            "https://10.0.0.4:7701",
+            "https://172.16.0.4:7701",
+            "https://169.254.3.4:7701",
+            "https://100.64.0.2:7701",
+            "https://[fd7a:115c:a1e0::2]:7701",
+            "https://[fe80::1]:7701",
+            "https://studio.local:7701",
+            "https://studio.tail1.ts.net:7701",
+        ] {
+            assert_eq!(told(&[good]), [good]);
+        }
+        for bad in [
+            "https://8.8.8.8:7701",
+            "https://100.128.0.1:7701",
+            "https://172.32.0.1:7701",
+            "https://127.0.0.1:7701",
+            "https://localhost:7701",
+            "https://0.0.0.0:7701",
+            "https://[::1]:7701",
+            "https://[::ffff:8.8.8.8]:7701",
+            "https://[2001:db8::1]:7701",
+            "https://example.com:7701",
+            "https://studio.local.example.com:7701",
+            "https://ts.net:7701",
+            "https://evil-ts.net:7701",
+            "https://2130706433:7701",
+            "https://user@studio.local:7701",
+            "https://studio.local:7701/path",
+            "http://studio.local:7701",
+            "",
+        ] {
+            assert!(told(&[bad]).is_empty(), "{bad}");
+        }
+        let many: Vec<String> = (0..50).map(|n| format!("https://10.0.0.{n}:1")).collect();
+        assert_eq!(told_addresses(&many).len(), MAX_ADDRESSES);
+        assert_eq!(told(&["https://a.local:1", "https://A.local:1"]).len(), 1);
+    }
+
+    #[test]
+    fn a_told_name_leads_to_no_other_place() {
+        let near = Near {
+            given: "given.ts.net".into(),
+        };
+        let allows = |host: &str, ip: &str| near.allows(host, ip.parse().unwrap());
+        assert!(allows("studio.local", "192.168.1.4"));
+        assert!(allows("studio.tail1.ts.net", "100.64.0.2"));
+        for ip in [
+            "8.8.8.8",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "2001:db8::1",
+        ] {
+            assert!(!allows("studio.tail1.ts.net", ip), "{ip}");
+            assert!(allows("given.ts.net", ip), "the person's own choice");
+        }
+    }
+
+    #[test]
+    fn the_address_that_works_outlives_a_new_list() {
+        let list = |all: &[&str]| -> Vec<String> { all.iter().map(|a| a.to_string()).collect() };
+        let had = list(&["https://10.0.0.4:1", "https://10.0.0.5:1"]);
+        let many: Vec<String> = (0..9).map(|n| format!("https://192.168.0.{n}:1")).collect();
+        let next = merge_addresses(
+            "https://192.168.0.0:1",
+            Some("https://10.0.0.5:1"),
+            &had,
+            &many,
+        );
+        assert_eq!(next[0], "https://10.0.0.5:1");
+        assert_eq!(next.len(), MAX_ADDRESSES);
+        assert!(!next.contains(&had[0]), "it has that one no more");
+        assert!(!next.contains(&many[0]), "the given one is not named twice");
+    }
+
+    #[test]
+    fn only_addresses_this_mac_has_now_are_told() {
+        // 192.0.2.0/24 is for documentation: no Mac has one.
+        let ips = ["192.0.2.7", "127.0.0.1", "::1", "127.0.0.1"];
+        let ips = ips.iter().map(|ip| ip.parse().unwrap());
+        assert_eq!(present(ips), ["127.0.0.1"]);
     }
 }

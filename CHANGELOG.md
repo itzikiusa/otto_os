@@ -7,6 +7,15 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.22
+
+- **Control your other Mac from Rooms.** Turn on **Let my other Macs control this one** there, click **Add a Mac…** here and compare six digits. After that, one click opens it, with mouse, keyboard and copied text, on the same network or over Tailscale from anywhere else. Both Macs need macOS 14 or later and this version of Otto. The pictures go straight from one Mac to the other, encrypted, and are made for 60 frames per second.
+- **Any screen of the other Mac.** Every display is a tab from the start, and **+** opens one app alone. A display that is plugged in or removed shows at once. ⌃⌥← and ⌃⌥→ switch, and **Send…** has the shortcuts macOS keeps for itself, such as Lock Screen and Spotlight.
+- **You decide who gets in.** It is off by default. Turning it on and allowing a Mac need Touch ID or the password there. You can limit it to certain apps. The menu bar shows who controls the Mac, with **Stop**: after that nobody gets in until someone at that Mac allows it. Your own mouse and keyboard always win, and a Mac that was unlocked from afar locks again afterwards.
+- **Rooms start in one step.** **Start a room** needs no session any more. It opens the room with a view-only invitation ready to paste and says who can open it. **Check connection** tells you what works before anybody joins.
+- **Sharper, smoother shared screens.** On a direct connection a shared screen now goes up to 1440p at 60 frames per second, instead of 1080p at 15. Screens are tabs, or two **Side by side**. Relayed connections keep the old limits.
+- **The clipboard history names the right page.** macOS 27.3 moved the permission it needs to **System & App Protection Override**, and Otto now says so.
+
 #### 0.8.6-rc.21
 
 - **Deeper code security scans across all ten languages.** Otto now traces untrusted input across files and framework boundaries in JavaScript, TypeScript, Angular, SvelteKit, Python, Go, Java, C#, Rust, C, C++, and Zig, catching cross-file controller-to-service-to-database flows while keeping parameterized queries, allowlisted hosts, canonicalized paths, and cross-file Svelte HTML sanitizers quiet.

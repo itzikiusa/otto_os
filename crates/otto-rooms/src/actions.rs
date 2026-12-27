@@ -1,6 +1,6 @@
 //! Membership, driver and chat transitions. PTY authority effects are applied
 //! by the socket owner before publishing the resulting state.
-use crate::registry::{forbidden, invalid, Room, RATE_LIMITED};
+use crate::registry::{forbidden, invalid, no_session, Room, RATE_LIMITED};
 use otto_core::{api::*, Result};
 use std::time::Instant;
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +57,13 @@ impl Room {
                     self.driver = self.host.clone();
                     return Ok(Effect::Driver(None));
                 }
+            }
+            RoomAction::RequestControl
+            | RoomAction::GrantControl { .. }
+            | RoomAction::ReleaseControl
+                if self.session.is_none() =>
+            {
+                return Err(no_session());
             }
             RoomAction::RequestControl => {
                 if self.member(actor)?.view.role != RoomRole::Editor {

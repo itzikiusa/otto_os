@@ -26,7 +26,8 @@ Only the main frame of an allowed bundled document receives
 `window.__OTTO_DESKTOP__`. External browser tabs, paired computers, room guests
 and preview frames receive no desktop bridge. Native code derives the calling
 view and window itself. A clipboard panel can call only clipboard commands.
-Browser access, pane relays and hosted-room context retain their own owner
+The `screen_*` commands answer app windows, pop-outs and hosted-room windows
+only. Browser access, pane relays and hosted-room context retain their own owner
 checks. The standalone web UI keeps its web behavior.
 
 ## Commands
@@ -218,6 +219,64 @@ clipboard_paste(id, paste)
 clipboard_pin(id, pinned)
 clipboard_delete(id)
 ```
+
+`clipboard_open_settings("accessibility")` opens the place where macOS keeps the
+permission to press keys: Accessibility, or System & App Protection Override
+from macOS 27.3 on.
+
+### Another Mac's screen
+
+```text
+screen_open(session, x, y, width, height)
+screen_bounds(session, x, y, width, height)
+screen_visible(session, visible)
+screen_focus(session)
+screen_show(session, target)
+screen_options(session, view_only, all_shortcuts, actual, max_side, clipboard)
+screen_send(session, shortcut)
+screen_snapshot(session)
+screen_fullscreen(session)
+screen_close(session)
+screen_ask_shortcuts()
+```
+
+A native view shows a screen or an app of another Mac and takes this Mac's mouse
+and keyboard for it. `session` comes from the daemon's REST answer. The daemon
+gives the app the key and the address for it over `desktop.sock`; the page never
+sees them. `screen_open` waits up to 3 seconds for them. They work once, within
+60 seconds. Opening an open session again only places and shows its view. A view
+belongs to the page that opened it: no other page can use its session, and it
+closes with a reload or the window. Side panes, small panels, browser tabs and
+pages of other computers cannot use these commands.
+
+The place is in points from the top left of the page. The view lies above all of
+the page, so a page hides it while a menu or a dialog is open and shows
+`screen_snapshot` instead: a JPEG `data:` address, or an empty text before the
+first picture. No other command or event carries a picture, a key or copied text.
+
+`target` is `screen:<id>` or `app:<bundle id>` from the last `state`. In
+`screen_options` every key is needed. `max_side` is the longest side of the picture
+in pixels, 0 for 2560. Until the first call: control on, `all_shortcuts` off, the
+picture fits the view, and the clipboard is not shared. `shortcut` is `lock`,
+`spotlight`, `switch_app`, `mission_control` or `force_quit`. `screen_send` is
+refused in view only and while the other Mac is not connected.
+
+`all_shortcuts` needs macOS's permission for mouse and keyboard on this Mac, the
+viewing one; `grab` says whether it is there. `screen_ask_shortcuts` opens the
+page in System Settings where a person gives it.
+
+`otto://screen` reports with the payload `[session, event]`:
+
+| `event.kind` | Fields |
+|---|---|
+| `state` | The other Mac, whole, when something in it changed: `screens` (`id`, `name`, `x`, `y`, `width`, `height`, `main`), `apps` (`id`, `name`), `showing`, `width`, `height`, `locked`, `can_control`, `can_capture`, `paused` (the person there uses it now), `note` (a sentence, or null), `encoder` |
+| `link` | `phase`: `connecting`, `connected`, `reconnecting` or `ended`, `why`: a sentence or null, and `code`: `replaced`, `network` or null. `ended` always has a `why`. `replaced` comes with `ended` when this same Mac opened the other one again, in another window for example: a page must not reopen that session by itself, or two windows end each other forever. `network` means that macOS on this Mac keeps Otto off the local network. With `connecting` or `reconnecting` Otto goes on trying, and the same phase without `code` follows once a person allowed it; after 60 seconds it is `ended`. The last picture stays, dimmed, until `screen_close` |
+| `stats` | Once a second while connected: `fps`, `delay_ms`, `slow_ms` (the slowest 5%), `link_ms`, `mbps`, `loss` (0 to 1) |
+| `chord` | `chord`: a shortcut that stays with this Mac: `previous`, `next`, `1` to `9`, `leave` or `fullscreen` |
+| `grab` | `on`: whether macOS lets Otto take the shortcuts it keeps for itself, such as ⌘Tab. Only while `all_shortcuts` is on: when it is turned on, and when the answer changes |
+
+While another Mac controls this one, the menu bar item turns red with an open
+ring, and a click on it shows **Controlled by <name>** and **Stop**.
 
 ### Pop-outs, remote computers and rooms
 

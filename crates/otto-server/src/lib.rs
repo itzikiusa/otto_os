@@ -47,7 +47,7 @@ pub mod improve_channels;
 pub mod k8s_monitor_scheduler;
 mod live_cues;
 pub mod live_events;
-pub mod login_throttle;
+pub use otto_sessions::login_throttle;
 pub mod lsp;
 pub mod mcp_auto_approve;
 pub mod mcp_capabilities;

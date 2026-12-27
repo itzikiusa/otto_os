@@ -1,4 +1,5 @@
-// Running commands on another Mac — mirrors docs/contracts/api.md "Remote work"
+// Running commands on another Mac, and controlling it — mirrors
+// docs/contracts/api.md "Remote work"
 // (crates/otto-remote-work/src/types.rs).
 
 /** A file left at home, and why. */
@@ -38,6 +39,7 @@ export interface RemoteWorkerStatus {
   load: RemoteLoad;
   running: number;
   queued: number;
+  /** 0: this Mac may not run commands there. */
   max_jobs: number;
   /** Processors one command should use (0 = half of them). */
   cpu_limit: number;
@@ -47,11 +49,43 @@ export interface RemoteWorkerStatus {
  *  `refused`: it answered and does not accept this Mac. */
 export type RemoteComputerState = 'online' | 'offline' | 'identity_changed' | 'refused';
 
-/** A computer this Mac may send work to. */
+/** Whether another Mac can be controlled now. `locked`: yes, and it wants its
+ *  password first. `stopped`: the person there pressed Stop. `no_app`: Otto does
+ *  not run there; it is opened when someone asks. `no_capture`: macOS there does
+ *  not let Otto show the screen. */
+export type RemoteControlState =
+  | 'ready' | 'locked' | 'in_use' | 'stopped' | 'no_app' | 'no_capture' | 'off';
+
+/** What this Mac may do with the screen of another one. When it is not
+ *  `allowed`, `state` says only whether this is turned on there. */
+export interface RemoteComputerControl {
+  allowed: boolean;
+  state: RemoteControlState;
+  used_by: string | null;
+  /** macOS there allows the screen, not the mouse and keyboard. */
+  view_only: boolean;
+  screens: number;
+}
+
+/** `relayed`: over a relay of Tailscale, with more delay. */
+export type RemotePath = 'local' | 'direct' | 'relayed';
+
+/** `POST /remote-work/computers/{id}/screen`. The key goes to the app, never here. */
+export interface ScreenSession {
+  session: string;
+  computer_id: string;
+  name: string;
+  view_only: boolean;
+}
+
+/** A computer this Mac may send work to, or control. */
 export interface RemoteComputer {
   id: string;
   name: string;
+  /** The one the person gave. */
   address: string;
+  /** All it is known by, that one first: `https://host:port`. */
+  addresses: string[];
   fingerprint: string;
   created_at: string;
   last_seen_at: string | null;
@@ -60,12 +94,20 @@ export interface RemoteComputer {
   status: RemoteWorkerStatus | null;
   /** The one "least busy" would pick now. */
   least_busy: boolean;
+  /** Null while it does not answer, and when its Otto is older. */
+  control: RemoteComputerControl | null;
+  /** Null when nobody can tell. */
+  path: RemotePath | null;
 }
 
-/** A Mac on this network that offers to run work (Bonjour). */
+/** A Mac on this network that runs work or may be controlled (Bonjour), or one in
+ *  Tailscale whose Otto answers. One entry for each Mac. */
 export interface RemoteNearby {
   name: string;
+  /** The best one now. */
   address: string;
+  /** All it was found at, that one first. */
+  addresses: string[];
   fingerprint: string | null;
   paired: boolean;
 }
@@ -99,13 +141,64 @@ export interface RemotePendingClient {
   expires_at: string;
 }
 
-/** A computer allowed to run work here. */
+/** A computer with a right here: to run commands, to control this Mac, or both. */
 export interface RemoteAllowedClient {
   id: string;
   name: string;
   created_at: string;
   last_seen_at: string;
   last_ip: string | null;
+  can_work: boolean;
+  can_control: boolean;
+}
+
+/** `GET /remote-work/host/apps`: an app on this Mac. */
+export interface RemoteHostApp {
+  /** Its bundle id. */
+  id: string;
+  name: string;
+}
+
+/** What macOS lets Otto do on this Mac. */
+export interface RemoteControlPermissions {
+  /** Screen Recording. */
+  capture: boolean;
+  /** Mouse and keyboard. */
+  control: boolean;
+  /** Where macOS keeps the second one: `accessibility` or `override`. */
+  control_place: string;
+  stays_awake: boolean;
+  /** Local Network. Null: macOS did not say yet. Tailscale works without it. */
+  network: boolean | null;
+  locked: boolean;
+  screens: number;
+  /** False on a Mac that cannot be controlled: before macOS 14, or without a
+   *  built-in video encoder. */
+  supported: boolean;
+}
+
+/** This Mac as one that others control. */
+export interface RemoteControlView {
+  enabled: boolean;
+  /** Bundle ids of the only apps on view; null = every screen and app. */
+  apps: string[] | null;
+  /** Lock this Mac again after a session that unlocked it. */
+  relock: boolean;
+  /** Something else than Otto wrote these settings: `enabled` is false until a
+   *  person here turns control on again, and allows the other Macs again. */
+  changed_outside: boolean;
+  /** The Keychain does not answer: nobody gets in, and `enabled` stays. */
+  no_keychain: boolean;
+  app_running: boolean;
+  /** Null while the app does not run. */
+  permissions: RemoteControlPermissions | null;
+  /** Other Macs can reach this one now. */
+  reachable: boolean;
+  /** They can from the next start of Otto on. */
+  restart_needed: boolean;
+  /** The person here pressed Stop. */
+  stopped: boolean;
+  session: { client_id: string; client_name: string; since: string } | null;
 }
 
 /** A job another computer runs here. */
@@ -152,6 +245,7 @@ export interface RemoteHost {
   pending: RemotePendingClient[];
   clients: RemoteAllowedClient[];
   jobs: RemoteHostJob[];
+  control: RemoteControlView;
 }
 
 /** `PUT /remote-work/host`; a missing field stays as it is. */
@@ -159,6 +253,23 @@ export interface RemoteHostPatch {
   enabled?: boolean;
   max_jobs?: number;
   cpu_limit?: number;
+  /** On, and more apps than before: macOS asks the person at this Mac. */
+  control_enabled?: boolean;
+  /** Null = every screen and app. */
+  control_apps?: string[] | null;
+  control_relock?: boolean;
+}
+
+/** `POST /remote-work/host/pairings/{id}/approve`: at least one of the two. */
+export interface RemoteRights {
+  control: boolean;
+  commands: boolean;
+}
+
+/** `PATCH /remote-work/host/clients/{id}`; a missing right stays as it is. */
+export interface RemoteClientPatch {
+  can_work?: boolean;
+  can_control?: boolean;
 }
 
 /** A file a run brought back. */

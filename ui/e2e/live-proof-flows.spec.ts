@@ -133,7 +133,7 @@ test('Rooms: connection settings and recap engines saved elsewhere, with and wit
   const a = await openWindow(browser, 'rooms', ws);
   const open = async (): Promise<void> => { await a.page.getByRole('button', { name: 'Connection settings' }).first().click({ timeout: 30_000 }); };
   await open();
-  const origin = a.page.getByLabel('Public HTTPS origin');
+  const origin = a.page.getByLabel('Address for invitations');
   const stun = a.page.getByLabel('STUN servers, one per line');
   await expect(origin).toHaveValue(ice.public_origin, { timeout: 30_000 });
   await prove({

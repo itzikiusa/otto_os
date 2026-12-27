@@ -11,7 +11,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { isDesktopApp } from '../../lib/desktop';
-  import { clip, type ClipStatus } from '../../lib/clipboardHistory';
+  import { clip, pressKeysPlace, type ClipStatus } from '../../lib/clipboardHistory';
   import { sectionLabel } from './sections';
   import SectionIntro from './SectionIntro.svelte';
   import ShortcutRow from './ShortcutRow.svelte';
@@ -143,7 +143,7 @@
           <span class="row-desc">
             {status.accessibility
               ? 'Allowed. Return pastes into the app you were in.'
-              : 'Needs the Accessibility permission to press ⌘V for you. Until then Return copies the entry.'}
+              : `To press ⌘V for you, Otto needs ${pressKeysPlace(status)}. Until then Return copies the entry.`}
           </span>
         </div>
         {#if !status.accessibility}

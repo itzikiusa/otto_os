@@ -6,15 +6,12 @@
   import Modal from '../components/Modal.svelte';
   import Icon from '../components/Icon.svelte';
   import LoadState from '../components/LoadState.svelte';
-  import { daemonOrigin } from '../api/client';
-  import { phoneApi } from '../api/phone';
   import { remoteWorkApi } from '../api/remoteWork';
   import type { RemoteAsking, RemoteNearby } from '../api/types';
   import { announce } from '../announce.svelte';
   import { loadErrorText } from '../loadError';
   import { secondsLeft } from '../phonePair';
   import { pollWhileVisible } from '../poll';
-  import { tailnetDirect } from '../remoteComputer';
   import { now } from '../stores/now.svelte';
   import { groupedFingerprint } from './model';
 
@@ -37,16 +34,11 @@
   let nearby = $state.raw<RemoteNearby[]>([]);
   let looking = $state(true);
   let lookError = $state('');
-  let tailnet = $state.raw<{ origin: string; name: string }[]>([]);
   let closed = false;
 
   async function look(): Promise<void> {
     looking = true;
     lookError = '';
-    // Tailscale is one more way in; without it there is just nothing to list.
-    void phoneApi.status()
-      .then((s) => { if (!closed) tailnet = s.logged_in ? tailnetDirect(s, daemonOrigin()) : []; })
-      .catch(() => {});
     try {
       const found = await remoteWorkApi.nearby();
       if (!closed) nearby = found;
@@ -152,8 +144,8 @@
     {#if !asking}
       <p class="dim">On the other Mac, open Otto’s Settings → Remote computers and turn on “Let this Mac run work”. Then choose it here.</p>
       <section aria-labelledby="ac-near">
-        <h3 id="ac-near">On this network</h3>
-        <LoadState what="Macs on this network" variant="compact" loading={looking} error={lookError} empty={!nearby.length} onretry={() => void look()} rows={2}>
+        <h3 id="ac-near">On this network or in Tailscale</h3>
+        <LoadState what="the Macs found" variant="compact" loading={looking} error={lookError} empty={!nearby.length} onretry={() => void look()} rows={2}>
           {#snippet emptyView()}
             <p class="dim">No Mac offers to run work here. <button class="btn small" onclick={() => void look()}><Icon name="refresh" size={12} /> Look again</button></p>
           {/snippet}
@@ -168,19 +160,6 @@
           </ul>
         </LoadState>
       </section>
-      {#if tailnet.length}
-        <section aria-labelledby="ac-tail">
-          <h3 id="ac-tail">In your tailnet</h3>
-          <ul>
-            {#each tailnet as t (t.origin)}
-              <li>
-                <span class="who"><strong>{t.name}</strong><bdi class="dim" dir="ltr">{t.origin}</bdi></span>
-                <button class="btn" disabled={starting} onclick={() => void ask(t.origin, null, t.name)} aria-label="Ask {t.name}">Ask…</button>
-              </li>
-            {/each}
-          </ul>
-        </section>
-      {/if}
       <form onsubmit={(e) => { e.preventDefault(); void ask(address, fingerprint); }}>
         <h3>By address</h3>
         <div class="field">

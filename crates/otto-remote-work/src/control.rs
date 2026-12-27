@@ -13,20 +13,22 @@ use std::time::Duration;
 
 use base64::Engine;
 use otto_core::auth::BoxFuture;
-use otto_core::secrets::{get_async, SecretStore};
+use otto_core::secrets::SecretStore;
 use otto_core::supervise::spawn_boxed;
 use otto_core::{new_id, Error, Id, Result};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::confine;
-use crate::pair::pins_of;
+use crate::ident::merge_addresses;
+use crate::keys;
 use crate::remote::{Answer, Fail, Remote};
+use crate::screen::path_to;
 use crate::send;
 use crate::store::{now, ComputerRow, RunRow, Store};
 use crate::types::{
-    Computer, ComputerState, FolderKind, HostFolder, Outline, OutputPiece, ResultFile, Run,
-    RunState, SendPreview, StartRun, SubmitJob, WorkerStatus,
+    Computer, ComputerState, FolderKind, HostFolder, NetPath, Outline, OutputPiece, ResultFile,
+    Run, RunState, SendPreview, StartRun, StatusAnswer, SubmitJob, WorkerStatus,
 };
 use crate::worker::{check_command, read_piece, sub_folders, MAX_OUTPUT};
 use crate::{said, Host};
@@ -191,25 +193,39 @@ impl Control {
     // ---- computers ----------------------------------------------------------
 
     pub async fn remote(&self, c: &ComputerRow) -> Result<Remote> {
-        let token = get_async(&self.secrets, &c.token_ref)
-            .await?
-            .ok_or_else(|| {
-                Error::Conflict(format!(
-                    "the key for {} is not in the Keychain: remove it and pair it again",
-                    c.name
-                ))
-            })?;
-        Remote::new(&c.address, pins_of(c), token)
+        keys::remote(&self.secrets, &self.store, c).await
     }
 
-    async fn ask_status(&self, c: &ComputerRow) -> Answer<WorkerStatus> {
+    async fn ask_status(&self, c: &ComputerRow) -> Answer<(StatusAnswer, Option<NetPath>)> {
         let remote = self
             .remote(c)
             .await
             .map_err(|e| Fail::Said(401, said(&e)))?;
-        let status = remote.status().await?;
+        let (status, from) = remote.status().await?;
         self.store.computer_seen(&c.id).await;
-        Ok(status)
+        if let Some(told) = &status.addresses {
+            self.keep_addresses(&c.id, told).await;
+        }
+        let path = match from {
+            Some(at) => path_to(self.host.as_ref(), at.ip()).await,
+            None => None,
+        };
+        Ok((status, path))
+    }
+
+    /// It moves, and this Mac does too: know all its addresses before that.
+    async fn keep_addresses(&self, id: &str, told: &[String]) {
+        // Read again: the answer took a while, and used one of them.
+        let Ok(Some(c)) = self.store.computer(id).await else {
+            return;
+        };
+        let had = c.others();
+        let next = merge_addresses(&c.address, c.last_address.as_deref(), &had, told);
+        if next != had {
+            if let Err(e) = self.store.set_addresses(id, &next).await {
+                tracing::warn!(error = %e, "remote work: could not keep the addresses");
+            }
+        }
     }
 
     /// The paired computers, each asked now.
@@ -227,7 +243,12 @@ impl Control {
                     Err(f) if f.refused() => ComputerState::Refused,
                     Err(_) => ComputerState::Offline,
                 };
+                let (status, path) = answer.ok().unzip();
+                let (work, control) = status.map(|s| (s.work, s.control)).unzip();
+                let mut addresses = c.others();
+                addresses.insert(0, c.address.clone());
                 Computer {
+                    addresses,
                     id: c.id,
                     name: c.name,
                     address: c.address,
@@ -236,15 +257,20 @@ impl Control {
                     last_seen_at: c.last_seen_at,
                     state,
                     detail,
-                    status: answer.ok(),
+                    status: work,
                     least_busy: false,
+                    control: control.flatten(),
+                    path: path.flatten(),
                 }
             })
             .collect();
         let best = out
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| c.status.as_ref().map(|s| (i, fullness(s))))
+            .filter_map(|(i, c)| c.status.as_ref().map(|s| (i, s)))
+            // This Mac may control it, not run commands there.
+            .filter(|(_, s)| s.max_jobs > 0)
+            .map(|(i, s)| (i, fullness(s)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i);
         if let Some(i) = best {
@@ -265,7 +291,15 @@ impl Control {
             .into_iter()
             .find(|c| c.least_busy)
             .map(|c| c.id)
-            .ok_or_else(|| Error::Upstream(why.join("; ")))?;
+            .ok_or_else(|| {
+                Error::Upstream(if why.is_empty() {
+                    "none of your other Macs lets this one run commands: allow it there, in \
+                     Settings > Remote computers"
+                        .into()
+                } else {
+                    why.join("; ")
+                })
+            })?;
         self.store
             .computer(&id)
             .await?

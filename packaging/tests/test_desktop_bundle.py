@@ -81,6 +81,7 @@ printf 'rune %s' "$4" > "target/$4/otto-desktop"
         self.assertEqual(info["CFBundlePackageType"], "APPL")
         self.assertTrue(info["NSMicrophoneUsageDescription"])
         self.assertTrue(info["NSSpeechRecognitionUsageDescription"])
+        self.assertTrue(info["NSLocalNetworkUsageDescription"])
         self.assertIn("otto", info["CFBundleURLTypes"][0]["CFBundleURLSchemes"])
         self.assertEqual((resources / info["CFBundleIconFile"]).read_bytes(), (self.desktop / "icons/icon.icns").read_bytes())
 

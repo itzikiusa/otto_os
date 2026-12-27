@@ -31,7 +31,9 @@
   import { applyRoomEvent, hostRequests } from './room-state';
   import { RoomClient, joinRoom, pasteRoomImage, type RoomConnection } from './room-client';
   import { recallRoom, rememberRoom, forgetRoom, roomInvite } from './room-access';
-  import type { RoomSnapshot, RoomAction, RoomEvent, RoomInvite } from '../../lib/api/room-types';
+  import { aimInvite, rememberReach } from './room-reach';
+  import RoomInviteReach from './RoomInviteReach.svelte';
+  import type { RoomSnapshot, RoomAction, RoomEvent, RoomInvite, RoomReach } from '../../lib/api/room-types';
   let { roomId, guest = false }: {roomId: string; guest?: boolean} = $props();
   const pageActive = usePageActive();
   let mediaPanel: RoomMedia | undefined = $state();
@@ -41,6 +43,8 @@
   /** The shared session shown as its terminal or as the agent's Chat view
    *  (the session's own view switch). The terminal stays mounted under Chat. */
   let view = $state<'terminal' | 'chat'>('terminal');
+  /** A shared screen covers the session: its shortcuts must not reach the terminal. */
+  let screenOpen = $state(false);
   /** The terminal controls a session's More menu has (font, copy on select,
    *  find, redraw) — per viewer, so every member gets them. */
   function terminalItems(): MenuItem[] {
@@ -62,7 +66,7 @@
   // Room windows run without the app shell, so its ⌘F / ⌘± / ⌘0 map is absent.
   function onKeydown(e: KeyboardEvent) {
     if (!pageActive() || !e.metaKey || e.ctrlKey || e.altKey || !room?.session_id || !connected) return;
-    if (view !== 'terminal' || inviteOpen || ui.overlayOpen) return;
+    if (view !== 'terminal' || screenOpen || inviteOpen || ui.overlayOpen) return;
     const k = e.key;
     if (k === 'f' && !e.shiftKey) termRef?.openFind();
     else if (k === '=' || k === '+') ui.termZoomIn();
@@ -105,13 +109,15 @@
   // the visible lines are inserted with their text, so they are not live regions.
   $effect(() => { if (error) announce(error, { assertive: true }); });
   $effect(() => { if (inviteError) announce(inviteError, { assertive: true }); });
-  const connectionLine = $derived(ended || needsName ? '' : connection === 'connecting' ? (room ? 'Reconnecting… Terminal access is paused.' : 'Connecting to the room…') : !connected ? 'Connection interrupted. Terminal access is paused.' : '');
+  /** What a lost connection stops, in a room that has a terminal. */
+  const pausedLine = $derived(room?.session_id ? ' Terminal access is paused.' : '');
+  const connectionLine = $derived(ended || needsName ? '' : connection === 'connecting' ? (room ? `Reconnecting…${pausedLine}` : 'Connecting to the room…') : !connected ? `Connection interrupted.${pausedLine}` : '');
   // Connection loss interrupts (assertive); connecting / reconnecting is polite.
   $effect(() => { if (connectionLine) announce(connectionLine, { assertive: connection !== 'connecting' }); });
   // Who controls the terminal: the visible row holds buttons, so it is not a live
   // region; the line is spoken here when it changes (first admission included).
   const roleLabel = $derived(self?.role === 'host' ? 'Host' : self?.role === 'editor' ? 'May be granted control' : 'View only');
-  const controlLine = $derived(room?.admission === 'admitted' ? `${roleLabel} · ${driver?.name ?? 'Host'} controls the terminal` : '');
+  const controlLine = $derived(room?.admission === 'admitted' && room.session_id ? `${roleLabel} · ${driver?.name ?? 'Host'} controls the terminal` : '');
   $effect(() => { if (controlLine) announce(controlLine); });
   /** Reconnect from the interrupted banner; it stays mounted (and focused) while connecting. */
   function reconnect() { if (connection !== 'connecting') client?.connect(); }
@@ -144,7 +150,7 @@
       // In the shell, Rooms stays kept-alive across other sidebar modules so
       // switching to Agents/Browser keeps the room mounted and connected.
       if (!guest && to !== '' && to !== 'rooms' && !to.startsWith('rooms/')) return true;
-      return confirmer.ask('You will disconnect from this room. The underlying session keeps running.', {title: 'Leave this room view?', confirmLabel: 'Leave view'});
+      return confirmer.ask(room && !room.session_id ? 'You will disconnect from this room.' : 'You will disconnect from this room. The underlying session keeps running.', {title: 'Leave this room view?', confirmLabel: 'Leave view'});
     });
     return () => { destroyed = true; unguard(); client?.dispose(); };
   });
@@ -226,7 +232,7 @@
     // repeats the action they clicked ("Cancel request") instead.
     const ok = room?.admission === 'pending' && !host
       ? await confirmer.ask('The host won’t see your request any more.', {title: 'Cancel your request to join?', confirmLabel: 'Cancel request'})
-      : await confirmer.ask(host ? 'Everyone will lose access to this room. Your session and agent will keep running.' : 'Your terminal, chat and media access will close.', {title: `${label}?`, confirmLabel: label, danger: host});
+      : await confirmer.ask(host ? `Everyone will lose access to this room.${room?.session_id ? ' Your session and agent will keep running.' : ''}` : `You will leave the ${room?.session_id ? 'terminal, ' : ''}chat, voice and shared screens.`, {title: `${label}?`, confirmLabel: label, danger: host});
     if (!ok) return;
     if (host) {
       finishing = true;
@@ -259,11 +265,18 @@
       if (!current()) return;
       const link = await api.post<RoomInvite>(`/rooms/${encodeURIComponent(roomId)}/invites`, {role: roleForInvite});
       if (!current()) return;
-      invitation = link;
+      invitation = aimInvite(link);
       invitationRole = roleForInvite;
     }
     catch (e) { if (current()) inviteError = e instanceof Error ? e.message : 'Couldn’t create an invitation. Try again.'; }
     finally { inviting = false; }
+  }
+  /** The same invitation at another address; a link copied before follows it. */
+  function pickReach(reach: RoomReach) {
+    if (!invitation) return;
+    rememberReach(reach);
+    invitation = aimInvite(invitation, reach);
+    if (copied) { copied = false; void copyInvite(); }
   }
   let roomPageEl = $state<HTMLDivElement | null>(null);
   let inviteDoneEl = $state<HTMLButtonElement | null>(null);
@@ -288,10 +301,16 @@
   }
 </script>
 <svelte:window onkeydown={onKeydown} />
+<!-- The session itself: its terminal, or the agent's Chat view drawn over it. -->
+{#snippet sessionView()}
+  {#if room?.session_id && client && connected}<div class="view-switch" role="group" aria-label="Session view"><button class="btn small" aria-pressed={view === 'terminal'} onclick={() => view = 'terminal'}>Terminal</button><button class="btn small" aria-pressed={view === 'chat'} onclick={() => view = 'chat'}>Chat</button></div>{/if}
+  <div class="session-area">{#if view === 'chat' && room?.session_id && client && connected}<div class="chat-pane"><LazyMount lazy={RoomConversationLazy} what="the conversation" variant="panel" props={{ origin: client.origin, credential: client.credential, sessionId: room.session_id, grantEpoch: canType && room.grant_epoch !== undefined ? room.grant_epoch : null, composer }} /></div>{/if}
+  <div class="terminal-pane" aria-hidden={view === 'chat' ? 'true' : undefined} inert={view === 'chat'}>{#if room?.session_id && client && connected}<Terminal bind:this={termRef} sessionId={room.session_id} socketFactory={() => client!.terminal()} transformFrame={terminalFrame} onImagePaste={pasteImage} readOnly={!canType} readOnlyReason={self?.role === 'viewer' ? 'View only. The host decides who can control the terminal.' : `${driver?.name ?? 'The host'} currently controls the terminal.`} showToolbar={false} scrollback={PRIMARY_SCROLLBACK} preferDom />{/if}</div></div>
+{/snippet}
 <div class="room-page" bind:this={roomPageEl}>
   <!-- Always mounted so a screen reader hears each new knock or request once. -->
   <div class="sr-only" aria-live="polite">{host ? announcement : ''}</div>
-  <PageHeader title={room?.session_title ?? 'Session room'} subtitle={room ? `${room.provider ? `${providerName(room.provider)} · ` : ''}${room.members?.filter(m => m.admission === 'admitted').length ?? 1}/4 people` : ''}>
+  <PageHeader title={room?.session_title ?? 'Room'} subtitle={room ? `${room.provider ? `${providerName(room.provider)} · ` : ''}${room.members?.filter(m => m.admission === 'admitted').length ?? 1}/4 people` : ''}>
     {#snippet actions()}{#if room?.admission === 'admitted'}
       <button class="icon-btn" class:on={peopleOpen} data-keep aria-pressed={peopleOpen} aria-keyshortcuts="Alt+Meta+B" title="{peopleOpen ? 'Hide' : 'Show'} people & chat (⌥⌘B)" aria-label={host && requests.total ? `People & chat, ${requests.total} ${requests.total === 1 ? 'request' : 'requests'}` : 'People & chat'} onclick={() => (peopleOpen = !peopleOpen)}><Icon name="people" size={14} />{#if host && requests.total}<span class="count" aria-hidden="true">{requests.total}</span>{/if}</button>
       {#if host}
@@ -304,32 +323,30 @@
     {/if}{/snippet}
   </PageHeader>
   <PageBody fill padded={false}>
-    {#if needsName}<div class="join-form"><h2>Join this session</h2><p>Connecting to <strong>{origin}</strong></p><p>The host will see your display name and decide whether to admit you. Admitted participants can see your messages and shared media.</p>
+    {#if needsName}<div class="join-form"><h2>Join this room</h2><p>Connecting to <strong>{origin}</strong></p><p>The host will see your display name and decide whether to admit you. Admitted participants can see your messages and shared media.</p>
       <form onsubmit={(event) => { event.preventDefault(); void join(); }}><label>Your display name <input dir="auto" bind:value={name} maxlength="80" autocomplete="nickname" /></label>
         {#if error}<p class="alert-text">{error}</p>{/if}<button type="submit" class="btn primary" disabled={joining || !name.trim()}>{joining ? 'Requesting entry…' : 'Request entry'}</button>
       </form></div>
-    {:else if ended}<EmptyState variant="page" icon="people" title={guest ? 'Room closed' : 'Open in another window'} body={ended} actionLabel={guest ? undefined : 'Back to Rooms'} onaction={guest ? undefined : () => router.go('rooms')} />
+    {:else if ended}<EmptyState variant="page" icon="people" title={guest || client ? 'Room closed' : 'Open in another window'} body={ended} actionLabel={guest ? undefined : 'Back to Rooms'} onaction={guest ? undefined : () => router.go('rooms')} />
     {:else if !room}{#if error}<p class="error">{error}</p>{/if}
-      {#if connection === 'connecting'}<div><EmptyState variant="page" icon="people" title="Connecting to the room…" body="Joining the host’s session. This usually takes a few seconds." /></div>
-      {:else}<EmptyState variant="page" icon="people" tone="error" title="Connection interrupted" body="Terminal access is paused until your room connection is restored." actionLabel="Retry" onaction={() => client?.connect()} />{/if}
-    {:else if room.admission === 'pending'}{#if error}<div class="error">{error}<button class="btn small" onclick={dismissError}>Dismiss</button></div>{/if}<EmptyState variant="page" icon="people" title="Waiting for the host" body="Your request has been sent. Terminal content, people and messages remain private until you are admitted." actionLabel="Cancel request" onaction={leave} />
+      {#if connection === 'connecting'}<div><EmptyState variant="page" icon="people" title="Connecting to the room…" body="This usually takes a few seconds." /></div>
+      {:else}<EmptyState variant="page" icon="people" tone="error" title="Connection interrupted" body="You are back in the room as soon as the connection works again." actionLabel="Retry" onaction={() => client?.connect()} />{/if}
+    {:else if room.admission === 'pending'}{#if error}<div class="error">{error}<button class="btn small" onclick={dismissError}>Dismiss</button></div>{/if}<EmptyState variant="page" icon="people" title="Waiting for the host" body="Your request has been sent. What is in the room stays private until the host lets you in." actionLabel="Cancel request" onaction={leave} />
     {:else}
       <!-- One banner for the whole outage (announced by connectionLine): Reconnect
            stays mounted while the attempt runs, so its focus is never dropped. -->
-      {#if !connected}<div class={connection === 'connecting' ? 'room-status' : 'error'}>{connection === 'connecting' ? 'Reconnecting… Terminal access is paused.' : 'Connection interrupted. Terminal access is paused.'}<button class="btn small" aria-disabled={connection === 'connecting'} onclick={reconnect}>{connection === 'connecting' ? 'Reconnecting…' : 'Reconnect'}</button></div>{/if}
-      <div class="room-status"><span>{controlLine}</span>
+      {#if !connected}<div class={connection === 'connecting' ? 'room-status' : 'error'}>{connectionLine}<button class="btn small" aria-disabled={connection === 'connecting'} onclick={reconnect}>{connection === 'connecting' ? 'Reconnecting…' : 'Reconnect'}</button></div>{/if}
+      {#if controlLine || (host && requests.total)}<div class="room-status"><span>{controlLine}</span>
         {#if host && requests.total}<span class="requests"><strong>{requests.summary}</strong><button class="btn small" onclick={reviewRequests}>Review</button></span>{/if}
-        {#if host && !canType}<button class="btn small" onclick={() => send({type: 'grant_control', member_id: room!.member_id})}>Take back control</button>{/if}
+        {#if host && !canType && controlLine}<button class="btn small" onclick={() => send({type: 'grant_control', member_id: room!.member_id})}>Take back control</button>{/if}
         <!-- One always-mounted Release ↔ Request button: the echo of either action
              swaps its label and action instead of unmounting the focused control. -->
-        {#if !host && (canType || self?.role === 'editor')}<button class="btn small" aria-disabled={!canType && self?.control_requested} onclick={controlButton}>{canType ? 'Release control' : self?.control_requested ? 'Control requested' : 'Request control'}</button>{/if}
-      </div>
+        {#if !host && controlLine && (canType || self?.role === 'editor')}<button class="btn small" aria-disabled={!canType && self?.control_requested} onclick={controlButton}>{canType ? 'Release control' : self?.control_requested ? 'Control requested' : 'Request control'}</button>{/if}
+      </div>{/if}
       {#if waitingForRecap}<div class="room-status"><span>Finishing recap before ending the room…</span>{#if recapForceReady}<button class="btn small danger" onclick={forceEndWithoutRecap}>End room now</button>{/if}</div>{/if}
       {#if error}<div class="error">{error}<button class="btn small" onclick={dismissError}>Dismiss</button></div>{/if}
       <RoomRecap bind:this={recapPanel} {room} {connected} {send} audioSources={() => mediaPanel?.getRecapAudioSources() ?? new Map()} screenStreams={() => mediaPanel?.getPresentationStreams() ?? new Map()} />
-<div class="room-workspace"><main><RoomMedia bind:this={mediaPanel} {room} {send} {connected} />{#if room.session_id && client && connected}<div class="view-switch" role="group" aria-label="Session view"><button class="btn small" aria-pressed={view === 'terminal'} onclick={() => view = 'terminal'}>Terminal</button><button class="btn small" aria-pressed={view === 'chat'} onclick={() => view = 'chat'}>Chat</button></div>{/if}
-          <div class="session-area">{#if view === 'chat' && room.session_id && client && connected}<div class="chat-pane"><LazyMount lazy={RoomConversationLazy} what="the conversation" variant="panel" props={{ origin: client.origin, credential: client.credential, sessionId: room.session_id, grantEpoch: canType && room.grant_epoch !== undefined ? room.grant_epoch : null, composer }} /></div>{/if}
-          <div class="terminal-pane" aria-hidden={view === 'chat' ? 'true' : undefined} inert={view === 'chat'}>{#if room.session_id && client && connected}<Terminal bind:this={termRef} sessionId={room.session_id} socketFactory={() => client!.terminal()} transformFrame={terminalFrame} onImagePaste={pasteImage} readOnly={!canType} readOnlyReason={self?.role === 'viewer' ? 'View only. The host decides who can control the terminal.' : `${driver?.name ?? 'The host'} currently controls the terminal.`} showToolbar={false} scrollback={PRIMARY_SCROLLBACK} preferDom />{/if}</div></div></main>
+<div class="room-workspace"><main><RoomMedia bind:this={mediaPanel} {room} {send} {connected} typing={canType} onsession={(showing) => (screenOpen = !showing)} session={room.session_id ? sessionView : undefined} /></main>
         <DetailPane module="rooms" pane="people" title="People & chat" open={peopleOpen} onclose={() => (peopleOpen = false)} ontoggle={() => (peopleOpen = !peopleOpen)} testid="room-people">
           <div class="people"><RoomParticipants {room} {send} disabled={!connected} /></div>
           <RoomChat
@@ -348,9 +365,10 @@
   </PageBody>
 </div>
 {#if inviteOpen}<Modal title="Invite someone" onclose={() => inviteOpen = false}>
-  <p>A single-use invitation expires after ten minutes. You still approve admission and terminal control.</p>
-  <label>Maximum access <select class="input" bind:value={inviteRole} onchange={resetInvite}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>
-  {#if invitation}<label>Invitation link ({invitationRole === 'editor' ? 'May be granted control' : 'View only'}) <input class="input mono" dir="ltr" readonly value={invitation.url} aria-label="Invitation link" /></label><p>Expires {formatTime(invitation.expires_at)}.</p>{/if}
+  <p>One person can use an invitation, within ten minutes. You still decide who enters{room?.session_id ? ' and who controls the terminal' : ''}.</p>
+  {#if room?.session_id}<label>Maximum access <select class="input" bind:value={inviteRole} onchange={resetInvite}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>{/if}
+  {#if invitation}<label>Invitation link {room?.session_id ? invitationRole === 'editor' ? '(May be granted control)' : '(View only)' : ''} <input class="input mono" dir="ltr" readonly value={invitation.url} aria-label="Invitation link" /></label><RoomInviteReach {invitation} onpick={pickReach} />
+    {#if invitation.reach === 'this_mac'}<p>To let other computers in, open Rooms in Otto and choose Connection settings.</p>{/if}<p>Expires {formatTime(invitation.expires_at)}.</p>{/if}
   {#if inviteError}<p class="alert-text">{inviteError}<button class="btn small" type="button" onclick={dismissInviteError}>Dismiss</button></p>{/if}
   {#snippet footer()}<button class="btn" bind:this={inviteDoneEl} onclick={() => inviteOpen = false}>Done</button>{#if invitation}<button class="btn primary" onclick={copyInvite}>{copied ? 'Copied' : 'Copy invitation'}</button>{:else}<button class="btn primary" disabled={inviting} onclick={makeInvite}>{inviting ? 'Creating…' : 'Create invitation'}</button>{/if}{/snippet}
 </Modal>{/if}

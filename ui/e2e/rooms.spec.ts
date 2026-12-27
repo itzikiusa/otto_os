@@ -37,7 +37,7 @@ test('guest admission, driver handoff and chat stay isolated from owner APIs', a
     ws.onMessage(raw => { const action = JSON.parse(String(raw)); if (action.type === 'input') terminalInput.push(action); });
   });
   await page.goto('/#/room/demo/invite_1234567890');
-  await expect(page.getByRole('heading', {name: 'Join this session'})).toBeVisible();
+  await expect(page.getByRole('heading', {name: 'Join this room'})).toBeVisible();
   await expect(page).toHaveURL(/#\/room\/demo$/);
   expect(requests).toEqual([]);
   expect(shellRequests, 'A remote guest must not bootstrap the owner shell').toEqual([]);
@@ -100,7 +100,7 @@ test('guest admission, driver handoff and chat stay isolated from owner APIs', a
   await expect(page.getByText('The host ended the room.')).toBeVisible();
 });
 
-test('screen pins are personal and annotation permission controls fit long names', async ({page, context}, testInfo) => {
+test('screen tabs are personal and annotation permission controls fit long names', async ({page, context}, testInfo) => {
   const fixture: RoomSnapshot = {...admitted, member_id: 'host', members: admitted.members!.map(m => ({...m, name: m.id === 'host' ? 'Maya — infrastructure and developer experience' : 'Alexandria — platform engineering and operations'})), presentations: [
     {id: 'screen-one', member_id: 'host', title: 'Architecture walkthrough', generation: 1, width: 640, height: 360, clear_epoch: 1},
     {id: 'screen-two', member_id: 'guest', title: 'Live investigation', generation: 1, width: 640, height: 360, clear_epoch: 1},
@@ -118,8 +118,11 @@ test('screen pins are personal and annotation permission controls fit long names
       const {mountScreens} = await import(modulePath);
       (window as unknown as {roomFixture: unknown}).roomFixture = mountScreens(snapshot);
     }, fixture);
-    await expect(tab.getByRole('heading', {name: 'Shared screens'})).toBeVisible();
+    // Someone else's screen opens by itself; your own waits in its tab.
+    await expect(tab.getByRole('tab', {name: /^Alexandria.*screen$/})).toHaveAttribute('aria-selected', 'true');
+    await expect(tab.getByRole('tabpanel').locator('video')).toHaveCount(1);
   }
+  await page.getByRole('tab', {name: 'Your screen'}).click();
   await expect(page.getByRole('button', {name: /Allow Alexandria/})).toBeVisible();
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
   const allow = await page.getByRole('button', {name: /Allow Alexandria/}).boundingBox();
@@ -130,19 +133,63 @@ test('screen pins are personal and annotation permission controls fit long names
   await page.getByRole('button', {name: 'Draw', exact: true}).first().click();
   const canvas = page.getByRole('img', {name: 'Annotations on Architecture walkthrough'});
   const bounds = await canvas.boundingBox();
-  await page.mouse.move(bounds!.x + bounds!.width * .3, bounds!.y + bounds!.height * .3);
+  await page.mouse.move(bounds!.x + bounds!.width * .3, bounds!.y + bounds!.height * .45);
   await page.mouse.down();
-  await page.mouse.move(bounds!.x + bounds!.width * .6, bounds!.y + bounds!.height * .5, {steps: 3});
+  await page.mouse.move(bounds!.x + bounds!.width * .6, bounds!.y + bounds!.height * .55, {steps: 3});
   await page.mouse.up();
   await expect.poll(() => page.evaluate(() => (window as unknown as {roomFixture: {actions: {type: string; source_id?: string; grant_epoch?: number; clear_epoch?: number}[]}}).roomFixture.actions.some(a => a.type === 'annotation' && a.source_id === 'screen-one' && a.grant_epoch === 1 && a.clear_epoch === 1))).toBeTruthy();
   await page.screenshot({path: `/tmp/otto-room-screens-${testInfo.project.name}.png`, fullPage: true});
-  await page.getByRole('button', {name: /^Pin Maya/}).click();
-  await expect(page.getByRole('button', {name: 'Show grid'})).toBeVisible();
-  await expect(other.getByRole('button', {name: 'Show grid'})).toHaveCount(0);
+  await expect(other.getByRole('tab', {name: /^Alexandria.*screen$/})).toHaveAttribute('aria-selected', 'true');
+  const demand = () => page.evaluate(() => (window as unknown as {roomFixture: {subscriptions: {sourceId: string; tier: string}[][]}}).roomFixture.subscriptions.at(-1)!.filter(s => s.tier === 'full').map(s => s.sourceId));
+  // Only the open screen comes in full.
+  expect(await demand()).toEqual(['screen-one']);
   await page.evaluate(snapshot => (window as unknown as {roomFixture: {update(value: RoomSnapshot): void}}).roomFixture.update(snapshot), {...fixture, presentations: fixture.presentations!.slice(1)});
-  await expect(page.getByRole('button', {name: 'Show grid'})).toHaveCount(0);
-  await expect(page.getByRole('button', {name: /^Pin Alexandria/})).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('tab', {name: 'Your screen'})).toHaveCount(0);
+  await expect(page.getByRole('tab', {name: /^Alexandria.*screen$/})).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(demand).toEqual(['screen-two']);
   await other.close();
+});
+
+test('two screens side by side share the picture quality, and the choice is remembered', async ({page}) => {
+  const screen = (id: string, member_id: string, title: string) => ({id, member_id, title, generation: 1, width: 640, height: 360, clear_epoch: 1});
+  const fixture: RoomSnapshot = {...admitted, member_id: 'host', members: [...admitted.members!, {...admitted.members![1], id: 'sam', name: 'Sam'}],
+    presentations: [screen('screen-alex', 'guest', 'Dashboard'), screen('screen-sam', 'sam', 'Logs')]};
+  const open = async () => {
+    await page.goto('/#/room/synthetic-layout');
+    await page.evaluate(async snapshot => {
+      const modulePath = '/e2e/fixtures/room-screens.svelte.ts';
+      const {mountScreens} = await import(modulePath);
+      (window as unknown as {roomFixture: unknown}).roomFixture = mountScreens(snapshot);
+    }, fixture);
+  };
+  type Screens = {subscriptions: {sourceId: string; tier: string}[][]; update(value: RoomSnapshot): void};
+  const tiers = () => page.evaluate(() => (window as unknown as {roomFixture: Screens}).roomFixture.subscriptions.at(-1)!.map(s => s.tier));
+  const toggle = page.getByRole('button', {name: 'Side by side', exact: true}), videos = page.locator('video');
+  await open();
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  await expect(videos).toHaveCount(1);
+  await expect.poll(async () => (await tiers())[1]).toBe('full');
+  expect(['preview', 'hidden']).toContain((await tiers())[0]);
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  await expect(videos).toHaveCount(2);
+  await expect(page.getByRole('region', {name: 'Alex’s screen'})).toBeVisible();
+  await expect(page.getByRole('tabpanel', {name: 'Sam’s screen'})).toBeVisible();
+  await expect.poll(tiers).toEqual(['grid', 'grid']);
+  // Two equal parts that do not cover each other, inside the window.
+  const [a, b] = [(await videos.nth(0).boundingBox())!, (await videos.nth(1).boundingBox())!];
+  expect(a.x + a.width <= b.x + 1 || a.y + a.height <= b.y + 1).toBe(true);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+
+  await page.reload();
+  await open();
+  await expect(videos).toHaveCount(2);
+  // With one screen left there is nothing to put next to it.
+  await page.evaluate(snapshot => (window as unknown as {roomFixture: Screens}).roomFixture.update(snapshot), {...fixture, presentations: fixture.presentations!.slice(0, 1)});
+  await expect(videos).toHaveCount(1);
+  await expect(toggle).toHaveCount(0);
+  await expect.poll(tiers).toEqual(['full']);
 });
 
 test('four real browser media clients negotiate synthetic audio and screen forwarding', async ({page}, testInfo) => {

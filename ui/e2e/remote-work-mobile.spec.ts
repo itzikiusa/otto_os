@@ -16,7 +16,7 @@ test('a phone follows and cancels a run, and has no way to start or approve anyt
   });
   w.host = { ...w.host, enabled: true, can_manage: false, addresses: ['https://macbook.local:7701'],
     pending: [{ id: 'q1', name: 'Laptop', peer_ip: '192.168.1.7', code: '042917', expires_at: new Date(Date.now() + 200_000).toISOString() }],
-    clients: [{ id: 'k1', name: 'Mini', created_at: new Date().toISOString(), last_seen_at: new Date().toISOString(), last_ip: null }] };
+    clients: [{ id: 'k1', name: 'Mini', created_at: new Date().toISOString(), last_seen_at: new Date().toISOString(), last_ip: null, can_work: true, can_control: false }] };
   await page.goto('/#/settings/remote-computers');
   await expect(page.getByTestId('remote-computers-list').getByRole('listitem')).toBeVisible({ timeout: 20_000 });
   for (const name of [/Add computer/, /Run a command/, /approve/i, /^Refuse$/, /^Remove/]) await expect(page.getByRole('button', { name })).toHaveCount(0);

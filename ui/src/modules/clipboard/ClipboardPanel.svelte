@@ -19,7 +19,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { announceShown } from '../../lib/announce.svelte';
   import { onDesktopEvent, useGlassWindow, type DesktopEvent } from '../../lib/desktop';
-  import { clip, type ClipEntry, type ClipKind, type ClipStatus } from '../../lib/clipboardHistory';
+  import { clip, pressKeysPlace, type ClipEntry, type ClipKind, type ClipStatus } from '../../lib/clipboardHistory';
   import { createClipBlobStore } from './clipBlobs';
   import {
     KIND_LABEL, RENDER_CAP, dayLabel, formatSize, groupByDay, moveSelection, pasteLabel, title,
@@ -585,7 +585,8 @@
 
   <footer class="bar">
     {#if note === 'accessibility'}
-      <span class="note" use:announceShown={{ text: 'Copied. To paste for you, Otto needs Accessibility.' }}>Copied. To paste for you, Otto needs Accessibility.</span>
+      {@const said = `Copied. To paste for you, Otto needs ${pressKeysPlace(status)}.`}
+      <span class="note" use:announceShown={{ text: said }}>{said}</span>
       <button class="btn small" onclick={() => void clip.openSettings('accessibility')}>Open System Settings</button>
     {:else if note}
       <span class="note error" use:announceShown={{ text: note, assertive: true }}>{note}</span>

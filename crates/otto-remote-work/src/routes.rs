@@ -5,15 +5,19 @@
 //! |---|---|
 //! | root, any credential of theirs | read: computers, runs, output, this Mac's state |
 //! | an agent session's credential | read, and cancel a run an agent started. It starts one only through the governed `otto.remote_run`, which replays an approved call as the person |
-//! | a paired phone | read, cancel and stop |
-//! | a person signed in, not on a phone | everything but the next line |
-//! | a person at this Mac | let this Mac run work, and answer a computer that asks |
+//! | a paired phone | read, cancel and stop, also a session on this Mac |
+//! | a person signed in, not on a phone | everything but the next lines |
+//! | a person at this Mac | let this Mac run work, answer a computer that asks, and control another Mac |
+//! | that person, and a yes to macOS itself | let others control this Mac, or see more of it |
+//!
+//! The last line is refused while this Mac is controlled: whoever controls it is
+//! "at this Mac" for every other check.
 
 use std::path::Path as FsPath;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -25,16 +29,19 @@ use otto_core::domain::User;
 use otto_core::peer::PeerKind;
 use otto_core::restart::ImpactItem;
 use otto_core::{Error, Id};
+use otto_screen_link::desktop::Ask;
 use otto_state::NewAuditEntry;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use crate::ident::clean_address;
-use crate::store::HostRow;
+use crate::screen::ControlChange;
+use crate::seal::{changed, no_keychain, Trust};
+use crate::store::{HostRow, Rights};
 use crate::types::{
-    Asking, Computer, FolderKind, HostFolder, HostView, Nearby, OutputPiece, ResultFile, Run,
-    SendPreview, StartRun,
+    Asking, Computer, FolderKind, HostApp, HostFolder, HostView, Nearby, OutputPiece, ResultFile,
+    Run, ScreenSession, SendPreview, StartRun,
 };
 use crate::worker::clean_name;
 use crate::RemoteWorkCtx;
@@ -78,11 +85,18 @@ type Who = Extension<AuthContext>;
 pub fn protected_router(ctx: Arc<dyn RemoteWorkCtx>) -> Router {
     Router::new()
         .route("/remote-work/host", get(host).put(set_host))
+        .route("/remote-work/host/apps", get(host_apps))
         .route("/remote-work/host/disk", get(disk))
         .route("/remote-work/host/clean", post(clean))
         .route("/remote-work/host/pairings/{id}/approve", post(approve))
         .route("/remote-work/host/pairings/{id}/deny", post(deny))
-        .route("/remote-work/host/clients/{id}", delete(remove_client))
+        .route(
+            "/remote-work/host/clients/{id}",
+            patch(change_client).delete(remove_client),
+        )
+        .route("/remote-work/host/control/stop", post(stop_control))
+        .route("/remote-work/host/control/allow", post(allow_control))
+        .route("/remote-work/host/control/ask", post(ask_macos))
         .route("/remote-work/host/jobs/{id}/stop", post(stop_job))
         .route("/remote-work/computers", get(computers).post(ask))
         .route("/remote-work/computers/pairings/{id}", get(asking))
@@ -93,6 +107,11 @@ pub fn protected_router(ctx: Arc<dyn RemoteWorkCtx>) -> Router {
         .route(
             "/remote-work/computers/{id}",
             patch(change_computer).delete(remove_computer),
+        )
+        .route("/remote-work/computers/{id}/screen", post(open_screen))
+        .route(
+            "/remote-work/computers/{id}/screen/{session}",
+            delete(close_screen),
         )
         .route("/remote-work/nearby", get(nearby))
         .route("/remote-work/preview", post(preview))
@@ -180,6 +199,18 @@ fn at_this_mac(auth: &AuthContext) -> Result<&User, Error> {
     Ok(user)
 }
 
+/// The same for screens: what others may do with this one, and a room with
+/// another Mac, which this Mac's own app shows.
+fn at_this_screen(auth: &AuthContext) -> Result<&User, Error> {
+    let user = not_on_a_phone(auth)?;
+    if !on_mac() {
+        return Err(Error::Forbidden(
+            "controlling a Mac is allowed, and done, in Otto on this Mac".into(),
+        ));
+    }
+    Ok(user)
+}
+
 fn on_mac() -> bool {
     request_peer().is_none_or(|p| p.kind == PeerKind::Local)
 }
@@ -213,6 +244,20 @@ struct HostReq {
     enabled: Option<bool>,
     max_jobs: Option<u32>,
     cpu_limit: Option<u32>,
+    control_enabled: Option<bool>,
+    /// null = every screen and app; not there = as it is.
+    #[serde(default, deserialize_with = "given")]
+    control_apps: Option<Option<Vec<String>>>,
+    control_relock: Option<bool>,
+}
+
+/// A field that is there, also when it is null.
+fn given<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 async fn set_host(
@@ -221,27 +266,65 @@ async fn set_host(
     Json(req): Json<HostReq>,
 ) -> ApiResult<Json<HostView>> {
     let rw = ctx.remote_work();
-    let was = rw.store.host().await;
-    let next = HostRow {
+    let work = req.enabled.is_some() || req.max_jobs.is_some() || req.cpu_limit.is_some();
+    let next = |was: HostRow| HostRow {
         enabled: req.enabled.unwrap_or(was.enabled),
         max_jobs: req.max_jobs.unwrap_or(was.max_jobs).clamp(1, 8),
         cpu_limit: req.cpu_limit.unwrap_or(was.cpu_limit).min(256),
     };
+    let was = rw.store.host().await;
+    let starts = next(was).enabled && !was.enabled;
+    let change = ControlChange {
+        enabled: req.control_enabled,
+        apps: req.control_apps,
+        relock: req.control_relock,
+    }
+    .cleaned()?;
     // Off is always allowed for the owner; on needs someone at this Mac.
-    let user = if next.enabled && !was.enabled {
+    let user = if starts {
         at_this_mac(&auth)?
+    } else if change.question(&rw.seal.look().await.row).is_some() {
+        at_this_screen(&auth)?
     } else {
         not_on_a_phone(&auth)?
     };
-    rw.set_host(next).await?;
-    ctx.audit(entry(
-        Some(&user.id),
-        "remote_work.host",
-        None,
-        json!({"enabled": next.enabled, "max_jobs": next.max_jobs, "cpu_limit": next.cpu_limit}),
-    ))
-    .await;
+    if starts {
+        rw.screens.not_controlled()?;
+    }
+    if !change.is_empty() {
+        let now = rw.set_control(change, &user.id).await?;
+        ctx.audit(entry(
+            Some(&user.id),
+            "remote_work.control",
+            None,
+            json!({"enabled": now.enabled, "apps": now.apps, "relock": now.relock}),
+        ))
+        .await;
+    }
+    if work {
+        // Read again: macOS may have asked the person for a while.
+        let next = next(rw.store.host().await);
+        if starts {
+            rw.screens.not_controlled()?;
+        }
+        rw.set_host(next).await?;
+        ctx.audit(entry(
+            Some(&user.id),
+            "remote_work.host",
+            None,
+            json!({
+                "enabled": next.enabled, "max_jobs": next.max_jobs, "cpu_limit": next.cpu_limit,
+            }),
+        ))
+        .await;
+    }
     Ok(Json(rw.host_view(on_mac()).await?))
+}
+
+async fn host_apps(State(ctx): Ctx, Extension(auth): Who) -> ApiResult<Json<Vec<HostApp>>> {
+    owner(&auth)?;
+    let home = ctx.remote_work().host.home();
+    Ok(Json(crate::apps::installed(home).await?))
 }
 
 async fn disk(State(ctx): Ctx, Extension(auth): Who) -> ApiResult<Json<Vec<HostFolder>>> {
@@ -289,35 +372,74 @@ async fn clean(
     Ok(Json(rw.disk().await?))
 }
 
-async fn decide(ctx: &dyn RemoteWorkCtx, auth: &AuthContext, id: &str, yes: bool) -> ApiResult<()> {
-    let user = at_this_mac(auth)?;
-    let rw = ctx.remote_work();
-    if yes && !rw.store.host().await.enabled {
-        return Err(Error::Conflict("turn on \"Let this Mac run work\" first".into()).into());
-    }
-    if !rw.store.decide_pairing(id, yes).await? {
-        return Err(
-            Error::NotFound("this request has ended: ask again from the other Mac".into()).into(),
-        );
-    }
-    let action = if yes {
-        "remote_work.pair.approve"
-    } else {
-        "remote_work.pair.deny"
-    };
-    ctx.audit(entry(Some(&user.id), action, Some(id), json!({})))
-        .await;
-    rw.host.changed();
-    Ok(())
+fn request_ended() -> Error {
+    Error::NotFound("this request has ended: ask again from the other Mac".into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveReq {
+    #[serde(default)]
+    control: bool,
+    #[serde(default)]
+    commands: bool,
 }
 
 async fn approve(
     State(ctx): Ctx,
     Extension(auth): Who,
     Path(id): Path<Id>,
+    body: Bytes,
 ) -> ApiResult<Json<HostView>> {
-    decide(ctx.as_ref(), &auth, &id, true).await?;
-    Ok(Json(ctx.remote_work().host_view(true).await?))
+    let user = at_this_mac(&auth)?;
+    let rw = ctx.remote_work();
+    // Without a body it is what it was before there was a choice.
+    let rights = if body.is_empty() {
+        if !rw.store.host().await.enabled {
+            return Err(Error::Conflict("turn on \"Let this Mac run work\" first".into()).into());
+        }
+        Rights {
+            work: true,
+            control: false,
+        }
+    } else {
+        let req: ApproveReq = serde_json::from_slice(&body).map_err(Error::from)?;
+        Rights {
+            work: req.commands,
+            control: req.control,
+        }
+    };
+    if !rights.work && !rights.control {
+        return Err(Error::Invalid("allow at least one of the two, or refuse".into()).into());
+    }
+    let waits = rw.asked.waiting().into_iter().find(|r| r.id == id);
+    let waits = waits.ok_or_else(request_ended)?;
+    if rights.control {
+        let trust = rw.seal.look().await.trust;
+        if trust == Trust::Changed {
+            return Err(changed().into());
+        }
+        if trust == Trust::NoKeychain {
+            return Err(no_keychain().into());
+        }
+        rw.screens
+            .yes_here(&format!("let {} control this Mac", waits.client_name))
+            .await?;
+    } else {
+        rw.screens.not_controlled()?;
+    }
+    if !rw.asked.answer(&id, Some(rights)) {
+        return Err(request_ended().into());
+    }
+    ctx.audit(entry(
+        Some(&user.id),
+        "remote_work.pair.approve",
+        Some(&id),
+        json!({"name": waits.client_name, "rights": rights.as_str()}),
+    ))
+    .await;
+    rw.host.changed();
+    Ok(Json(rw.host_view(true).await?))
 }
 
 async fn deny(
@@ -325,8 +447,102 @@ async fn deny(
     Extension(auth): Who,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<HostView>> {
-    decide(ctx.as_ref(), &auth, &id, false).await?;
-    Ok(Json(ctx.remote_work().host_view(true).await?))
+    let user = at_this_mac(&auth)?;
+    let rw = ctx.remote_work();
+    if !rw.asked.answer(&id, None) {
+        return Err(request_ended().into());
+    }
+    let action = "remote_work.pair.deny";
+    ctx.audit(entry(Some(&user.id), action, Some(&id), json!({})))
+        .await;
+    rw.host.changed();
+    Ok(Json(rw.host_view(true).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientReq {
+    can_work: Option<bool>,
+    can_control: Option<bool>,
+}
+
+async fn change_client(
+    State(ctx): Ctx,
+    Extension(auth): Who,
+    Path(id): Path<Id>,
+    Json(req): Json<ClientReq>,
+) -> ApiResult<Json<HostView>> {
+    // Taking a right is for the owner anywhere, giving one for someone here.
+    let user = if req.can_work == Some(true) || req.can_control == Some(true) {
+        at_this_mac(&auth)?
+    } else {
+        not_on_a_phone(&auth)?
+    };
+    let rw = ctx.remote_work();
+    let (client, now) = rw
+        .set_client_rights(&id, req.can_work, req.can_control)
+        .await?;
+    ctx.audit(entry(
+        Some(&user.id),
+        "remote_work.client.rights",
+        Some(&id),
+        json!({"name": client.name, "rights": now.as_str()}),
+    ))
+    .await;
+    Ok(Json(rw.host_view(on_mac()).await?))
+}
+
+// ---- this Mac, controlled by others ------------------------------------------------
+
+/// Ends the session, and lets nobody in until someone here allows it. The one
+/// thing that must always work, so every person may, from anywhere.
+async fn stop_control(State(ctx): Ctx, Extension(auth): Who) -> ApiResult<Json<HostView>> {
+    let user = person(&auth)?;
+    let rw = ctx.remote_work();
+    let done = rw.screens.stop().await;
+    let e = entry(
+        Some(&user.id),
+        "remote_work.control.stop",
+        None,
+        json!({"in": "otto"}),
+    );
+    ctx.audit(e).await;
+    rw.host.changed();
+    done?;
+    let here = not_on_a_phone(&auth).is_ok() && on_mac();
+    Ok(Json(rw.host_view(here).await?))
+}
+
+async fn allow_control(State(ctx): Ctx, Extension(auth): Who) -> ApiResult<Json<HostView>> {
+    let user = at_this_screen(&auth)?;
+    let rw = ctx.remote_work();
+    rw.screens.allow().await?;
+    ctx.audit(entry(
+        Some(&user.id),
+        "remote_work.control.allow",
+        None,
+        json!({}),
+    ))
+    .await;
+    rw.host.changed();
+    Ok(Json(rw.host_view(true).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MacosReq {
+    what: Ask,
+}
+
+/// Opens System Settings at the right place on this Mac. macOS decides.
+async fn ask_macos(
+    State(ctx): Ctx,
+    Extension(auth): Who,
+    Json(req): Json<MacosReq>,
+) -> ApiResult<Json<Value>> {
+    at_this_screen(&auth)?;
+    ctx.remote_work().screens.ask(req.what).await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn remove_client(
@@ -498,6 +714,40 @@ async fn remove_computer(
         detail,
     ))
     .await;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenReq {
+    /// End the session of the computer that controls it now.
+    #[serde(default)]
+    take_over: bool,
+}
+
+/// The answer names the session only. Its key goes to this Mac's app.
+async fn open_screen(
+    State(ctx): Ctx,
+    Extension(auth): Who,
+    Path(id): Path<Id>,
+    Json(req): Json<ScreenReq>,
+) -> ApiResult<Json<ScreenSession>> {
+    let user = at_this_screen(&auth)?;
+    Ok(Json(
+        ctx.remote_work()
+            .screens
+            .open_there(&id, req.take_over, &user.id)
+            .await?,
+    ))
+}
+
+async fn close_screen(
+    State(ctx): Ctx,
+    Extension(auth): Who,
+    Path((id, session)): Path<(Id, Id)>,
+) -> ApiResult<Json<Value>> {
+    at_this_screen(&auth)?;
+    ctx.remote_work().screens.close_there(&id, &session);
     Ok(Json(json!({"ok": true})))
 }
 

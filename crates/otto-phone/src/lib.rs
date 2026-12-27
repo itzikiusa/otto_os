@@ -3,6 +3,7 @@
 //!
 //! * [`tailscale`] — detect Tailscale and turn `tailscale serve` on/off for
 //!   Otto (never Funnel), behind the [`tailscale::TailscaleCli`] trait.
+//! * [`tailnet`] — the other computers of the tailnet, and the way to them.
 //! * [`routes`] — the `/phone/*` REST surface, backed by [`PhoneCtx`]; the
 //!   storage is `otto_rbac::devices` (pairings + device tokens).
 //! * [`policy`] — the feature-guard hooks: `/phone/*` exemption and the
@@ -13,6 +14,7 @@
 
 pub mod policy;
 pub mod routes;
+pub mod tailnet;
 pub mod tailscale;
 pub mod throttle;
 pub mod tunnel;

@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   addOutput, computerWord, folderText, groupedFingerprint, loadLine, parseLastCommands, plainOutput,
-  rememberCommand, resultNames, runEnded, runSeconds, runWord, SANDBOX_GUIDE, sandboxMayBeWhy, sentLine,
+  rememberCommand, resultNames, runComputers, runEnded, runSeconds, runWord, SANDBOX_GUIDE, sandboxMayBeWhy, sentLine,
 } from '../src/lib/remoteWork/model.ts';
+import { looseProblems, settledMac, withoutProblem, type MacProblem } from '../src/lib/remoteWork/problems.ts';
 import { configCommand } from '../src/lib/remoteWork/runCommand.ts';
 
 const run = { state: 'running', exit_code: null, cancelling: false, reconnecting_since: null } as const;
@@ -78,6 +79,14 @@ test('the numbers of a computer and of a run', () => {
   assert.equal(computerWord({ state: 'identity_changed' }).tone, 'bad');
 });
 
+test('a Mac that may only be controlled is offered for no command, one that does not answer still is', () => {
+  const mac = (id: string, max_jobs: number | null) => ({ id, status: max_jobs === null ? null : { max_jobs } });
+  assert.deepEqual(runComputers([mac('control', 0), mac('works', 2), mac('asleep', null)]).map((c) => c.id), ['works', 'asleep']);
+  assert.deepEqual(runComputers([mac('control', 0)]), []);
+  const load = { cores: 12, load1: null, memory_pressure: null, ram_bytes: null, disk_free_bytes: null };
+  assert.match(loadLine({ name: 'Studio', os: 'macos', arch: 'aarch64', running: 0, queued: 0, max_jobs: 0, cpu_limit: 0, load }), /^Runs no commands for this Mac\. Allow it there/);
+});
+
 test('result files by line or comma, once each', () => {
   assert.deepEqual(resultNames(' dist/app.zip, target/release/otto\n\ndist/app.zip '), ['dist/app.zip', 'target/release/otto']);
 });
@@ -101,4 +110,16 @@ test('the last command is kept once per folder, and a broken store is an empty o
   assert.deepEqual(parseLastCommands('{'), []);
   assert.deepEqual(parseLastCommands('[{"folder":1}]'), []);
   assert.equal(groupedFingerprint('ab:12:cd:34:ef'), 'AB12 CD34 EF');
+});
+
+test('advice about a Mac stays until it is of no use, also when its row is gone', () => {
+  const about = (name: string, asking: boolean): MacProblem => ({ name, title: `Couldn’t allow ${name}`, text: 'why', asking });
+  const all = { q1: about('Laptop', true), k1: about('Laptop', false), k2: about('Mini', false) };
+  const loose = (rows: string[], macs: string[]): string[] => looseProblems(all, rows, macs).map(([id]) => id);
+  assert.deepEqual(loose(['q1', 'k1', 'k2'], ['k1', 'k2']), [], 'each is said in its row');
+  assert.deepEqual(loose([], ['k1', 'k2']), ['q1', 'k1', 'k2'], 'the list is hidden, the request ended');
+  assert.deepEqual(loose([], ['k2']), ['q1', 'k2'], 'k1 was removed, or has the right now');
+  assert.deepEqual(Object.keys(withoutProblem(all, 'k1')), ['q1', 'k2']);
+  assert.deepEqual(Object.keys(settledMac(all, 'Laptop')), ['k2'], 'an approved Mac may have asked under another id');
+  assert.equal(Object.keys(all).length, 3);
 });

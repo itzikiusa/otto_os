@@ -116,6 +116,28 @@ async fn agents_and_phones_do_not_decide_about_computers_or_runs() {
         (M::POST, "/remote-work/host/clean", Some(json!({}))),
         (M::DELETE, "/remote-work/host/clients/c1", None),
         (
+            M::PUT,
+            "/remote-work/host",
+            Some(json!({"control_enabled": true})),
+        ),
+        (
+            M::PATCH,
+            "/remote-work/host/clients/c1",
+            Some(json!({"can_control": true})),
+        ),
+        (M::POST, "/remote-work/host/control/allow", None),
+        (
+            M::POST,
+            "/remote-work/host/control/ask",
+            Some(json!({"what": "capture"})),
+        ),
+        (
+            M::POST,
+            "/remote-work/computers/c1/screen",
+            Some(json!({"take_over": true})),
+        ),
+        (M::DELETE, "/remote-work/computers/c1/screen/s1", None),
+        (
             M::POST,
             "/remote-work/computers",
             Some(json!({"address": "192.168.1.9"})),
@@ -151,6 +173,54 @@ async fn agents_and_phones_do_not_decide_about_computers_or_runs() {
         .send(Via::Mac, M::GET, "/remote-work/host", Some(&d.human), None)
         .await;
     assert_eq!((s, &v["enabled"]), (200, &json!(false)), "{v}");
+}
+
+/// Stop is for every person, also on their phone. Letting others control this
+/// Mac takes more than a sign-in: Otto's app must ask macOS, and is not here.
+#[tokio::test]
+async fn a_sign_in_can_stop_the_control_of_this_mac_and_not_allow_it() {
+    let d = boot().await;
+    let (phone, _) = d.paired_phone().await;
+    let (stop, host) = ("/remote-work/host/control/stop", "/remote-work/host");
+    let (s, v) = d.send(Via::Mac, M::POST, stop, Some(&d.agent), None).await;
+    assert_eq!(s, 403, "{v}");
+    let (s, v) = d
+        .send(Via::Tailnet, M::POST, stop, Some(&phone), None)
+        .await;
+    assert_eq!((s, &v["control"]["stopped"]), (200, &json!(true)), "{v}");
+
+    let on = json!({"control_enabled": true});
+    for (m, path, body) in [
+        (M::PUT, host, Some(on)),
+        (M::POST, "/remote-work/host/control/allow", None),
+    ] {
+        let (s, v) = d.send(Via::Mac, m, path, Some(&d.human), body).await;
+        assert_eq!(s, 502, "{path}: {v}");
+    }
+    let (_, v) = d.send(Via::Mac, M::GET, host, Some(&d.human), None).await;
+    assert_eq!(v["control"]["enabled"], json!(false), "{v}");
+    assert_eq!(v["control"]["stopped"], json!(true), "{v}");
+}
+
+/// Two rights: a computer that may run commands gets no screen.
+#[tokio::test]
+async fn a_token_for_commands_does_not_open_the_screen() {
+    let d = boot().await;
+    let token = computer(&d).await;
+    sqlx::query("UPDATE remote_work_host SET control_enabled = 1")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let path = "/remote-work/worker/screen";
+    let ask = json!({"protocol": 1, "take_over": true});
+    let (s, v) = d
+        .send(Via::Mac, M::POST, path, Some(&token), Some(ask))
+        .await;
+    assert_eq!(s, 403, "{v}");
+    if cfg!(target_os = "macos") {
+        let text = v.to_string();
+        assert!(text.contains("does not let this Mac control it"), "{text}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

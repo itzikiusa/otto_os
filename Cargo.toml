@@ -63,6 +63,7 @@ members = [
     "crates/otto-storage",
     "crates/otto-factory",
     "crates/otto-signin",
+    "crates/otto-screen-link",
 ]
 # Custom plugins are out-of-process sidecars installed at RUNTIME under
 # ~/otto-plugins (not workspace members, not compiled into the app). See
@@ -138,6 +139,7 @@ otto-messaging = { path = "crates/otto-messaging" }
 otto-storage = { path = "crates/otto-storage" }
 otto-factory = { path = "crates/otto-factory" }
 otto-signin = { path = "crates/otto-signin" }
+otto-screen-link = { path = "crates/otto-screen-link" }
 
 # Tree-sitter repo map (otto-context). A coherent grammar set pinned to one
 # tree-sitter ABI; `ignore` walks the repo honoring .gitignore.
