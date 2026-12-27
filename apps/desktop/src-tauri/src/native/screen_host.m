@@ -126,6 +126,8 @@ static BOOL window_seen(NSDictionary *window) {
     NSNumber *alpha = window[(__bridge id)kCGWindowAlpha];
     return !alpha || alpha.doubleValue > 0;
 }
+// Grows when an app starts to drag something that can be dropped.
+static NSInteger drag_count(void) { return [NSPasteboard pasteboardWithName:NSPasteboardNameDrag].changeCount; }
 static double area(CGRect r) { return CGRectIsNull(r) ? 0 : r.size.width * r.size.height; }
 
 // Works for a hidden app, a window in the Dock and another Space. Waits for
@@ -353,11 +355,11 @@ static NSArray<OttoDisplay *> *displays_now(NSDictionary<NSNumber *, NSString *>
 }
 @end
 
+// Only a yes is kept: the video chip can be busy for a moment.
 static BOOL can_encode(void) {
-    static BOOL can;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ can = [[OttoEncoder alloc] initWithWidth:1280 height:720 bitrate:4000000] != nil; });
-    return can;
+    static atomic_bool can;
+    if (!atomic_load(&can) && [[OttoEncoder alloc] initWithWidth:1280 height:720 bitrate:4000000]) atomic_store(&can, true);
+    return atomic_load(&can);
 }
 
 static void append_set(NSMutableData *out, const void *bytes, size_t length) {
@@ -365,10 +367,19 @@ static void append_set(NSMutableData *out, const void *bytes, size_t length) {
     [out appendBytes:size length:2];
     [out appendBytes:bytes length:length];
 }
-// Gives the picture in the form screen.h describes. The last "parameter set" of
-// a key picture is none: it starts with 0xFF, which no real one can, and names
-// what the pictures from here on show, so the viewer never mixes two screens.
-static BOOL unpack(CMSampleBufferRef sample, NSString *target, void (^use)(const uint8_t *data, size_t length, uint8_t flags)) {
+// The last "parameter set" of a key picture is none: it starts with 0xFF, which no real one can, and says
+// what the pictures from here on show, so the viewer never mixes two screens:
+//   0xFF, u8 1 when input goes to the same target, u32 big-endian step, target
+// The step grows with each Show and each new capture. So the viewer knows
+// whether a picture is from before or after what it asked for.
+static NSData *make_tag(NSString *target, BOOL aimed, uint32_t step) {
+    uint8_t head[6] = {0xFF, aimed ? 1 : 0, (uint8_t)(step >> 24), (uint8_t)(step >> 16), (uint8_t)(step >> 8), (uint8_t)step};
+    NSMutableData *tag = [NSMutableData dataWithBytes:head length:sizeof head];
+    [tag appendData:[target dataUsingEncoding:NSUTF8StringEncoding] ?: NSData.data];
+    return tag;
+}
+// Gives the picture in the form screen.h describes.
+static BOOL unpack(CMSampleBufferRef sample, NSData *tag, void (^use)(const uint8_t *data, size_t length, uint8_t flags)) {
     CMBlockBufferRef body = CMSampleBufferGetDataBuffer(sample);
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
     if (!body || !format) return NO;
@@ -398,9 +409,7 @@ static BOOL unpack(CMSampleBufferRef sample, NSString *target, void (^use)(const
             }
             append_set(out, set, size);
         }
-        NSMutableData *name = [NSMutableData dataWithBytes:"\xFF" length:1];
-        [name appendData:[target dataUsingEncoding:NSUTF8StringEncoding] ?: NSData.data];
-        append_set(out, name.bytes, MIN(name.length, (NSUInteger)1024));
+        append_set(out, tag.bytes, MIN(tag.length, (NSUInteger)1024));
     }
     NSUInteger at = out.length;
     [out increaseLengthBy:length];
@@ -509,7 +518,8 @@ API_AVAILABLE(macos(14.0))
 - (void)input:(uint32_t)number kind:(uint32_t)kind x:(float)x y:(float)y a:(int32_t)a b:(int32_t)b c:(int32_t)c d:(int32_t)d flags:(uint64_t)flags;
 - (void)letGoSoon;
 - (void)clipboard:(BOOL)on text:(NSString *)text;
-- (void)close:(BOOL)relock;
+- (void)close:(int32_t)relock;
+- (void)takeOverLock;
 - (void)displaysChanged;
 - (void)picture:(CVPixelBufferRef)picture at:(uint64_t)ns from:(OttoTake *)take;
 - (void)take:(OttoTake *)take stopped:(NSError *)error;
@@ -565,6 +575,64 @@ API_AVAILABLE(macos(14.0))
 
 #pragma mark - The session
 
+static void press_lock(void) {
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    if (source) CGEventSourceSetUserData(source, Ours);
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef event = CGEventCreateKeyboardEvent(source, 12, down != 0); // Q, on most layouts
+        if (!event) continue;
+        CGEventSetFlags(event, kCGEventFlagMaskControl | kCGEventFlagMaskCommand);
+        CGEventPost(kCGHIDEventTap, event);
+        CFRelease(event);
+    }
+    if (source) CFRelease(source);
+}
+// macOS has no public call for it; the key press is for a version without this one.
+static void lock_now(void) {
+    static int (*lock)(void);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
+        lock = login ? dlsym(login, "SACLockScreenImmediate") : NULL;
+    });
+    if (!lock || lock() != 0) press_lock();
+}
+// For otto_host_quit: when a lock was asked for that nobody has seen yet, and
+// until when an unlock from afar may still come. 0: none.
+static _Atomic uint64_t lockAsked, unlockUntil;
+static void lock_mac(void) {
+    if (screen_locked()) return;
+    atomic_store(&lockAsked, now_ns());
+    lock_now();
+    later(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), 1200 * Millisecond, ^{
+        if (screen_locked()) atomic_store(&lockAsked, 0);
+        else press_lock();
+    });
+}
+
+// The lock a session leaves to the next one of the same computer: 0 for none,
+// else its number. Whoever takes it out is the only one to act on it.
+static _Atomic uint64_t owedLock;
+static BOOL take_lock(uint64_t number) { return atomic_compare_exchange_strong(&owedLock, &number, 0); }
+static void watch_lock(uint64_t number, uint64_t until) {
+    if (atomic_load(&owedLock) != number) return;
+    if (screen_locked()) {
+        take_lock(number); // someone locked it: whoever unlocks it now is here
+        return;
+    }
+    if (now_ns() >= until) {
+        if (take_lock(number)) lock_mac(); // the next session never came
+        return;
+    }
+    later(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), 250 * Millisecond, ^{ watch_lock(number, until); });
+}
+static void owe_lock(void) {
+    static _Atomic uint64_t numbers;
+    uint64_t number = atomic_fetch_add(&numbers, 1) + 1;
+    atomic_store(&owedLock, number);
+    watch_lock(number, now_ns() + 10 * Second);
+}
+
 static os_unfair_lock gate = OS_UNFAIR_LOCK_INIT;
 static OttoHost *current API_AVAILABLE(macos(14.0));
 
@@ -579,6 +647,24 @@ API_AVAILABLE(macos(14.0))
 static OttoHost *host_of(uint64_t session) {
     OttoHost *host = host_now();
     return host.session == session ? host : nil;
+}
+// A session closed right after the password was typed: macOS takes a moment to
+// unlock. next: the same computer's next session gets the lock, else lock now.
+API_AVAILABLE(macos(14.0))
+static void watch_unlock(BOOL next, uint64_t until) {
+    if (screen_locked()) {
+        BOOL more = now_ns() < until;
+        atomic_store(&unlockUntil, more ? until : 0);
+        if (more) later(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), 100 * Millisecond, ^{ watch_unlock(next, until); });
+        return;
+    }
+    // First the lock, then this: otto_host_quit always finds one of the two.
+    if (next) owe_lock();
+    else lock_mac();
+    atomic_store(&unlockUntil, 0);
+    if (!next) return;
+    OttoHost *host = host_now(); // it may have opened already
+    if (host && atomic_exchange(&owedLock, 0)) [host takeOverLock];
 }
 // Connected and awake: it did not stop the capture by itself.
 static BOOL display_works(CGDirectDisplayID display) {
@@ -601,6 +687,8 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     double _limit;               // the encoder's own, in pixels
     OttoTake *_live, *_next;
     NSUInteger _takes;
+    uint32_t _step;              // see make_tag
+    id _activity;
     uint64_t _openBy, _retryAt, _shrinkAt;
     NSArray<OttoDisplay *> *_displays;
     NSDictionary<NSNumber *, NSString *> *_names;
@@ -618,7 +706,8 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     CVPixelBufferRef _last;
     uint64_t _lastAt, _encodedAt, _keyAt;
     NSUInteger _newest;
-    NSString *_tag;
+    NSString *_tag, *_tagAim;    // what the pictures show, and what input goes to
+    uint32_t _tagStep;
     int32_t _bits;
     int _inFlight, _refine;
     NSUInteger _run;             // which encoder: a lost one may never answer
@@ -633,11 +722,12 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     NSSet<NSNumber *> *_aimPids;
     pid_t _aimApp;
     bool _keys[256], _buttons[32];
-    CGPoint _at, _okAt;
-    uint64_t _okUntil, _forwardAt;
+    CGPoint _at, _okAt, _owned;  // _owned: the last point of a drag inside the app
+    uint64_t _okUntil, _forwardAt, _ownedAt;
+    NSInteger _drags;
 
     // read and written by several queues
-    atomic_bool _behind, _mayControl, _isLocked, _unlockedFromAfar, _cursorBusy;
+    atomic_bool _behind, _mayControl, _isLocked, _unlockedFromAfar, _tookOver, _cursorBusy;
     atomic_uint _applied, _lockedKeys;
     _Atomic uint64_t _pausedUntil, _personAt, _inputAt;
     atomic_int _front;
@@ -689,34 +779,48 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
         [self power:YES];
         self->_locked = screen_locked();
         atomic_store(&self->_isLocked, self->_locked);
+        if (self->_locked) [self forgetLock];
         [self beat];
     });
     run_on(dispatch_get_main_queue(), ^{ [self watch]; });
 }
 
-- (void)close:(BOOL)relock {
+- (void)takeOverLock {
+    atomic_store(&_tookOver, true);
+    atomic_store(&_unlockedFromAfar, true);
+}
+- (void)forgetLock {
+    atomic_store(&_tookOver, false);
+    atomic_store(&_unlockedFromAfar, false);
+}
+- (BOOL)typedPassword { return atomic_load(&_lockedKeys) > 0 && now_ns() - atomic_load(&_personAt) > 5 * Second; }
+// Also in the moment before the control queue has seen it.
+- (BOOL)owesLock {
+    if (screen_locked()) return NO;
+    return atomic_load(&_unlockedFromAfar) || (atomic_load(&_isLocked) && self.typedPassword);
+}
+
+// relock: see screen.h.
+- (void)close:(int32_t)relock {
     if (atomic_exchange(&_closed, true)) return;
+    // A lock taken over is not lost with a session that has none of its own.
+    if (relock == 0 && atomic_load(&_tookOver)) relock = 2;
+    BOOL owes = relock != 0 && self.owesLock;
+    if (relock != 0 && !owes && atomic_load(&_isLocked) && self.typedPassword) watch_unlock(relock == 2, now_ns() + 3 * Second);
+    // Before this returns, as the next session opens right after.
+    if (owes && relock == 2) owe_lock();
     // The app may be quitting: what is held is let go of before this returns.
     dispatch_block_t last = dispatch_block_create(0, ^{ guarded(^{
         [self letGo];
-        if (!relock || !atomic_load(&self->_unlockedFromAfar) || screen_locked()) return;
-        const CGEventFlags lock = kCGEventFlagMaskControl | kCGEventFlagMaskCommand;
-        [self key:12 down:YES again:NO flags:lock everywhere:YES];
-        [self key:12 down:NO again:NO flags:lock everywhere:YES];
-        // Another keyboard layout, or no permission any more: lock it directly.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * Millisecond)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            if (screen_locked()) return;
-            void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
-            int (*now)(void) = login ? dlsym(login, "SACLockScreenImmediate") : NULL;
-            if (now) now();
-        });
+        if (owes && relock != 2) lock_mac();
     }); });
     dispatch_async(_input, last);
     // A person's Stop wins over a viewer that closes and opens again, so it is
     // reported before this returns.
     CGDirectDisplayID asked = atomic_load(&_stopAsked);
     if (atomic_load(&_stopStands) || (asked && display_works(asked))) otto_host_stopped(_session);
-    dispatch_block_wait(last, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * Millisecond)));
+    long late = dispatch_block_wait(last, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * Millisecond)));
+    if (late && owes && relock != 2) lock_mac();
     run_on(_control, ^{
         [self drop];
         [self->_person stop];
@@ -739,12 +843,18 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
 // Wakes the display and keeps this Mac awake while someone uses it from afar.
 - (void)power:(BOOL)hold {
     if (hold) {
+        // Otherwise macOS slows the timers of an app nobody looks at. Sleep has
+        // its own assertions here, which stays_awake can tell apart.
+        if (!_activity) _activity = [NSProcessInfo.processInfo beginActivityWithOptions:
+            NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical reason:PowerName];
         CFStringRef name = (__bridge CFStringRef)PowerName;
         IOPMAssertionDeclareUserActivity(name, kIOPMUserActiveLocal, &_woken);
         if (!_display) IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn, name, &_display);
         if (!_system) IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn, name, &_system);
         return;
     }
+    if (_activity) [NSProcessInfo.processInfo endActivity:_activity];
+    _activity = nil;
     IOPMAssertionID *all[] = {&_display, &_system, &_woken};
     for (int i = 0; i < 3; i++) {
         if (*all[i]) IOPMAssertionRelease(*all[i]);
@@ -906,8 +1016,8 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
         atomic_store(&_isLocked, locked);
         if (locked) {
             atomic_store(&_lockedKeys, 0);
-            atomic_store(&_unlockedFromAfar, false);
-        } else if (atomic_load(&_lockedKeys) > 0 && now_ns() - atomic_load(&_personAt) > 5 * Second) {
+            [self forgetLock];
+        } else if (self.typedPassword) {
             atomic_store(&_unlockedFromAfar, true);
         }
     }
@@ -971,8 +1081,12 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ guarded(^{ bring_forward(pid, YES); }); });
             }
         }
+        self->_step++;
         [self look];
-        if (!self->_next) [self wantKey]; // already shown: one whole picture of it
+        if (!self->_next) {
+            [self aim:self->_live]; // brings the new step to the pictures
+            [self wantKey]; // already shown: one whole picture of it
+        }
     });
 }
 
@@ -1099,12 +1213,19 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     [_live stop];
     _next = _live = nil;
     [self aim:nil];
+    // Nothing may be shown now, also not the last picture once more.
+    run_on(_pictures, ^{
+        if (self->_last) CVPixelBufferRelease(self->_last);
+        self->_last = NULL;
+        self->_unsent = NO;
+    });
 }
 
 // The new capture starts beside the old one, which stops at its first picture.
 - (void)begin:(OttoTake *)take {
     [_next stop];
     take.number = ++_takes;
+    _step++;
     take.host = self;
     take.born = now_ns();
     _next = take;
@@ -1251,7 +1372,7 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
             @"width": @(d.frame.size.width), @"height": @(d.frame.size.height), @"main": @(d.primary)}];
     }
     NSString *text = json(@{
-        @"screens": screens, @"apps": _apps, @"showing": _live.target ?: @"", @"width": @(_live.width), @"height": @(_live.height),
+        @"screens": screens, @"apps": _displays.count ? _apps : @[], @"showing": _live.target ?: @"", @"width": @(_live.width), @"height": @(_live.height),
         @"locked": @(_locked), @"can_control": @((BOOL)atomic_load(&_mayControl)), @"can_capture": @(_capture), @"paused": @(_paused),
         @"note": (id)_trouble ?: (id)_note ?: (id)NSNull.null, @"encoder": _encoderName ?: @"",
     });
@@ -1303,8 +1424,9 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     BOOL key = _needKey || (_askedKey && now - _keyAt > 150 * Millisecond);
     uint64_t shown = _lastAt, session = _session;
     uint32_t input = atomic_load(&_applied);
-    NSString *tag = _tag;
-    uint8_t refined = again ? OTTO_PIC_REFINED : 0;
+    NSData *tag = make_tag(_tag, [_tag isEqual:_tagAim], _tagStep);
+    // One that was sent before says nothing about the delay.
+    uint8_t refined = again || !_unsent ? OTTO_PIC_REFINED : 0;
     dispatch_queue_t queue = _pictures;
     NSUInteger run = _run;
     OSStatus status = [_encoder encode:_last at:now key:key done:^(OSStatus result, __unused VTEncodeInfoFlags info, CMSampleBufferRef sample) {
@@ -1405,6 +1527,11 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     CGRect rect = take.rect;
     NSSet<NSNumber *> *pids = take.pids;
     pid_t app = take.app;
+    uint32_t step = _step;
+    run_on(_pictures, ^{
+        self->_tagAim = target;
+        self->_tagStep = step;
+    });
     run_on(_input, ^{
         if (self->_aimTarget && ![self->_aimTarget isEqual:target]) [self letGo];
         self->_aimed = target != nil;
@@ -1463,17 +1590,35 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
         case OTTO_IN_MOVE: {
             int32_t held = -1;
             for (int32_t i = 0; i < 32 && held < 0; i++) if (_buttons[i]) held = i;
+            if (held >= 0 && _allowed && now_ns() - _ownedAt > 30 * Millisecond) {
+                _ownedAt = now_ns();
+                if ([self owns:p]) _owned = p;
+                else if (self.dragging) {
+                    [self letButtonsGo];
+                    return;
+                }
+            }
             [self mouse:held < 0 ? kCGEventMouseMoved : held == 0 ? kCGEventLeftMouseDragged : held == 1 ? kCGEventRightMouseDragged : kCGEventOtherMouseDragged
                 at:p button:MAX(held, 0) clicks:0 flags:keys];
             break;
         }
         case OTTO_IN_DOWN:
             if (a < 0 || a > 31 || ![self reach:p]) return;
+            if (!self.holding) _drags = drag_count();
+            _owned = p;
             _buttons[a] = true;
             [self mouse:a == 0 ? kCGEventLeftMouseDown : a == 1 ? kCGEventRightMouseDown : kCGEventOtherMouseDown at:p button:a clicks:MIN(MAX(b, 1), 10) flags:keys];
             break;
         case OTTO_IN_UP:
             if (a < 0 || a > 31 || !_buttons[a]) return;
+            if (_allowed && ![self owns:p]) {
+                if (self.dragging) {
+                    [self letButtonsGo];
+                    return;
+                }
+                // Selecting or resizing. The app may just be starting a drag.
+                p = _owned;
+            }
             _buttons[a] = false;
             [self mouse:a == 0 ? kCGEventLeftMouseUp : a == 1 ? kCGEventRightMouseUp : kCGEventOtherMouseUp at:p button:a clicks:MIN(MAX(b, 1), 10) flags:keys];
             break;
@@ -1493,31 +1638,57 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
         case OTTO_IN_KEY:
             if (a < 0 || a > 255) return;
             if (b) {
+                // Lock Screen, whatever letter this Mac's layout has on that key.
+                if (a == 12 && !_allowed && (keys & (kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand)) ==
+                        (kCGEventFlagMaskControl | kCGEventFlagMaskCommand)) {
+                    if (!c) lock_mac();
+                    return;
+                }
                 if (![self reachKeys]) return;
                 if (atomic_load(&_isLocked)) atomic_fetch_add(&_lockedKeys, 1);
                 _keys[a] = true;
             } else if (!_keys[a]) return;
             else _keys[a] = false;
-            [self key:a down:b != 0 again:c != 0 flags:keys everywhere:NO];
+            [self key:a down:b != 0 again:c != 0 flags:keys];
             break;
         case OTTO_IN_FLAGS:
             // Caps Lock is a state, not a key that is held: each key brings it.
             if (a < 0 || a > 255 || a == 57 || _keys[a] == (b != 0)) return;
             _keys[a] = b != 0;
-            [self key:a down:b != 0 again:NO flags:keys everywhere:NO];
+            [self key:a down:b != 0 again:NO flags:keys];
             break;
     }
 }
-- (void)letGo {
+- (BOOL)holding {
+    for (int32_t i = 0; i < 32; i++) if (_buttons[i]) return YES;
+    return NO;
+}
+// Something is being dragged that could be dropped into another app. Selecting
+// text or resizing a window is not: that stays with the app it began in.
+- (BOOL)dragging { return drag_count() != _drags; }
+// With a list of allowed apps nothing is dropped outside the shown one: Escape
+// cancels the drag, and the button is let go of inside.
+- (void)letButtonsGo {
+    if (!self.holding) return;
+    CGPoint p = _allowed ? _owned : _at;
+    if (_allowed && self.dragging) {
+        for (int down = 1; down >= 0; down--) {
+            CGEventRef escape = CGEventCreateKeyboardEvent(_source, 53, down != 0);
+            if (escape) [self post:escape flags:0 toApp:NO];
+        }
+    }
     for (int32_t i = 0; i < 32; i++) {
         if (!_buttons[i]) continue;
         _buttons[i] = false;
-        [self mouse:i == 0 ? kCGEventLeftMouseUp : i == 1 ? kCGEventRightMouseUp : kCGEventOtherMouseUp at:_at button:i clicks:1 flags:0];
+        [self mouse:i == 0 ? kCGEventLeftMouseUp : i == 1 ? kCGEventRightMouseUp : kCGEventOtherMouseUp at:p button:i clicks:1 flags:0];
     }
+}
+- (void)letGo {
+    [self letButtonsGo];
     for (int32_t i = 0; i < 256; i++) {
         if (!_keys[i]) continue;
         _keys[i] = false;
-        [self key:i down:NO again:NO flags:0 everywhere:NO];
+        [self key:i down:NO again:NO flags:0];
     }
 }
 // With a list of allowed apps a key goes to the app itself, past Spotlight, the
@@ -1537,11 +1708,11 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     _at = p;
     [self post:event flags:flags toApp:NO];
 }
-- (void)key:(int32_t)code down:(BOOL)down again:(BOOL)again flags:(CGEventFlags)flags everywhere:(BOOL)everywhere {
+- (void)key:(int32_t)code down:(BOOL)down again:(BOOL)again flags:(CGEventFlags)flags {
     CGEventRef event = CGEventCreateKeyboardEvent(_source, (CGKeyCode)code, down);
     if (!event) return;
     if (again) CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, 1);
-    [self post:event flags:flags toApp:_allowed && !everywhere];
+    [self post:event flags:flags toApp:_allowed != nil];
 }
 
 // While an app is shown, a click or a key must not reach another one.
@@ -1579,9 +1750,12 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     return YES;
 }
 - (BOOL)owns:(CGPoint)p {
+    BOOL holding = self.holding;
     for (NSDictionary *window in windows_now(NO)) {
         CGRect frame = window_frame(window);
         if (CGRectIsNull(frame) || !CGRectContainsPoint(frame, p) || !window_seen(window)) continue;
+        // The picture of what is dragged is under the pointer everywhere.
+        if (holding && [window[(__bridge id)kCGWindowLayer] intValue] == CGWindowLevelForKey(kCGDraggingWindowLevelKey)) continue;
         pid_t pid = window_owner(window);
         if ([_aimPids containsObject:@(pid)]) return YES;
         // The Dock has a clear window over its whole display. What is really
@@ -1627,7 +1801,9 @@ void otto_host_open(uint64_t session, const char *apps) {
         OttoHost *before = current;
         current = host;
         os_unfair_lock_unlock(&gate);
-        [before close:NO];
+        [before close:0];
+        // After it is current: see watch_unlock.
+        if (atomic_exchange(&owedLock, 0) && !screen_locked()) [host takeOverLock];
         [host open];
     }); }
 }
@@ -1658,14 +1834,42 @@ void otto_host_release(uint64_t session) {
 void otto_host_clipboard(uint64_t session, bool on, const char *text) {
     if (@available(macOS 14.0, *)) @autoreleasepool { [host_of(session) clipboard:on text:text ? @(text) : nil]; }
 }
-void otto_host_close(uint64_t session, bool relock) {
+void otto_host_close(uint64_t session, int32_t relock) {
     if (@available(macOS 14.0, *)) @autoreleasepool {
         os_unfair_lock_lock(&gate);
         OttoHost *host = current.session == session ? current : nil;
         if (host) current = nil;
         os_unfair_lock_unlock(&gate);
-        guarded(^{ [host close:relock]; });
+        guarded(^{
+            if (host) [host close:relock];
+            else if (relock == 1 && atomic_exchange(&owedLock, 0)) lock_mac(); // Otto quits
+        });
     }
+}
+
+void otto_host_quit(void) {
+    @autoreleasepool { guarded(^{
+        uint64_t start = now_ns(), until = atomic_load(&unlockUntil);
+        BOOL unlocking = until > start;
+        uint64_t asked = atomic_load(&lockAsked);
+        BOOL owed = atomic_exchange(&owedLock, 0) != 0;
+        if (!owed && !unlocking && (!asked || start > asked + 3 * Second)) return;
+        uint64_t sent = 0;
+        BOOL pressed = NO;
+        while (now_ns() - start < 500 * Millisecond) {
+            if (screen_locked()) {
+                // The typed password may still open it.
+                if (!unlocking || sent) return;
+            } else if (!sent) {
+                lock_now();
+                sent = now_ns();
+            } else if (!pressed && now_ns() - sent > 200 * Millisecond) {
+                press_lock();
+                pressed = YES;
+            }
+            usleep(20000);
+        }
+    }); }
 }
 
 char *otto_host_permissions(void) {

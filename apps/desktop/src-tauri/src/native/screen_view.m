@@ -5,6 +5,7 @@
 // thread, which never waits for either of them.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -18,6 +19,8 @@ static const uint64_t Millisecond = 1000000ull;
 // After this long the other Mac has answered a switch, whatever it shows.
 static const uint64_t SwitchTime = 1500 * Millisecond;
 static const NSUInteger KeptPictures = 12;
+static const double KeptPixels = 100e6; // about 150 MB, six 5K screens
+static const int32_t LargestSide = 8192; // screen_host.m never sends more
 
 // Implemented in screen_host.m.
 @interface OttoClip : NSObject
@@ -94,6 +97,8 @@ static id<MTLRenderPipelineState> pipeline(void) {
 @property(readonly) uint64_t decoded;
 @property(readonly, copy) NSString *target;
 @property BOOL again; // shown before: not reported a second time
+@property uint32_t step; // and aimed: see make_tag in screen_host.m
+@property BOOL aimed;
 - (instancetype)initWithPixels:(CVPixelBufferRef)pixels number:(uint32_t)number target:(NSString *)target;
 - (CGSize)size;
 @end
@@ -195,9 +200,10 @@ static CGEventRef grab_event(__unused CGEventTapProxy proxy, CGEventType type, C
     });
     return NULL;
 }
-// Main thread. Without the permission nothing happens: other keys still work.
-static void set_grab(BOOL wanted) {
-    if (wanted && !grab && AXIsProcessTrusted()) {
+// Main thread. NO without the permission: other keys still work.
+static BOOL can_grab(void) {
+    if (!AXIsProcessTrusted()) return NO;
+    if (!grab) {
         CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged);
         grab = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, grab_event, NULL);
         CFRunLoopSourceRef source = grab ? CFMachPortCreateRunLoopSource(NULL, grab, 0) : NULL;
@@ -215,10 +221,23 @@ static void set_grab(BOOL wanted) {
             CFRelease(grab);
             grab = NULL;
         }
+        if (grab) CGEventTapEnable(grab, false); // until it is wanted
     }
-    BOOL now = wanted && grab;
-    if (atomic_exchange(&grabbing, now) == now && !(now && !CGEventTapIsEnabled(grab))) return;
-    if (grab) CGEventTapEnable(grab, now);
+    return grab != NULL;
+}
+static void set_grab(BOOL wanted) {
+    for (int i = 0; i < 2; i++) {
+        BOOL now = wanted && can_grab();
+        atomic_store(&grabbing, now);
+        if (!grab || (!now && !CGEventTapIsEnabled(grab))) return;
+        if (!now || !CGEventTapIsEnabled(grab)) CGEventTapEnable(grab, now);
+        if (!now || CGEventTapIsEnabled(grab)) return;
+        // The permission was taken away and given again: this one stays dead.
+        // Its thread ends with it and may still look at it, so it is not freed.
+        atomic_store(&grabbing, false);
+        CFMachPortInvalidate(grab);
+        grab = NULL;
+    }
 }
 
 #pragma mark - The view
@@ -264,6 +283,8 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
     VTDecompressionSessionRef _decoder;
     CMVideoFormatDescriptionRef _format;
     NSString *_target;               // what the arriving pictures show
+    uint32_t _targetStep;
+    BOOL _targetAimed;
     BOOL _needsKey;
     uint64_t _askedAt;
 
@@ -277,18 +298,23 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
     NSString *_wanted, *_arriving;
     NSMutableSet<NSString *> *_leaving;
     uint64_t _switchEnds;
+    uint32_t _step, _stepBefore;     // the last one that arrived; the one a switch began at
+    BOOL _aimed;
     CGPoint _pan;                    // where the pointer is, 0..1
     BOOL _actual;
 
     // main
     CAMetalLayer *_metal;
-    BOOL _viewOnly, _allShortcuts;
+    BOOL _viewOnly, _allShortcuts, _grabTold, _grabWorks;
     bool _keys[256], _modifiers[256], _buttons[32];
     float _x, _y;
     NSCursor *_cursor;
     OttoShade *_shade;
     OttoClip *_clip;
     NSMutableArray *_watching;
+    id _activity;
+    IOPMAssertionID _awake;
+    uint64_t _awakeUntil;            // UINT64_MAX while connected
 }
 
 - (instancetype)initWithNumber:(uint64_t)number {
@@ -303,6 +329,9 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
     _pan = CGPointMake(0.5, 0.5);
     _needsKey = YES;
     CVMetalTextureCacheCreate(NULL, NULL, gpu(), NULL, &_textures);
+    // Pictures come and go on time also while another window is in front.
+    _activity = [NSProcessInfo.processInfo beginActivityWithOptions:
+        NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical reason:@"Otto shows another Mac"];
     _metal = [self surface];
     self.wantsLayer = YES;
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
@@ -380,6 +409,7 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
             guarded(^{
                 if (leaves) [weak letGo];
                 [weak updateGrab];
+                [weak updateAwake];
             });
         }];
         [self->_watching addObject:token];
@@ -388,8 +418,10 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
     watch(NSWindowDidResignKeyNotification, self.window, YES);
     watch(NSApplicationDidBecomeActiveNotification, nil, NO);
     watch(NSApplicationDidResignActiveNotification, nil, YES);
+    watch(NSWindowDidChangeOcclusionStateNotification, self.window, NO);
     [self resize];
     [self updateGrab];
+    [self updateAwake];
 }
 - (void)forget {
     for (id token in _watching) [NSNotificationCenter.defaultCenter removeObserver:token];
@@ -400,22 +432,27 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
     atomic_store(&_hidden, true);
     [self letGo];
     [self updateGrab];
+    [self updateAwake];
 }
 - (void)viewDidUnhide {
     [super viewDidUnhide];
     atomic_store(&_hidden, false);
     [self redraw];
     [self updateGrab];
+    [self updateAwake];
 }
 - (void)close {
     [self letGo];
     atomic_store(&_closed, true);
     [_clip turn:NO existing:NO];
     _clip = nil;
+    if (_activity) [NSProcessInfo.processInfo endActivity:_activity];
+    _activity = nil;
     if (self.window.firstResponder == self) [self.window makeFirstResponder:nil];
     [self removeFromSuperview];
     [self forget];
     [self updateGrab];
+    [self updateAwake];
     os_unfair_lock_lock(&_lock);
     _newest = nil;
     _shown = nil;
@@ -459,6 +496,8 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
         const uint8_t *sets[32];
         size_t sizes[32], count = 0;
         NSString *target = nil;
+        uint32_t step = 0;
+        BOOL aimed = NO;
         if (length < 1) { [self broken]; return NO; }
         uint8_t total = bytes[at++];
         for (uint8_t i = 0; i < total; i++) {
@@ -466,9 +505,14 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
             size_t size = (size_t)bytes[at] << 8 | bytes[at + 1];
             at += 2;
             if (at + size > length || count == 32) { [self broken]; return NO; }
-            // What this and the next pictures show: see unpack in screen_host.m.
-            if (size && bytes[at] == 0xFF) target = [[NSString alloc] initWithBytes:bytes + at + 1 length:size - 1 encoding:NSUTF8StringEncoding];
-            else {
+            // What this and the next pictures show: see make_tag in screen_host.m.
+            if (size && bytes[at] == 0xFF) {
+                if (size < 6) { [self broken]; return NO; }
+                const uint8_t *tag = bytes + at;
+                aimed = tag[1] != 0;
+                step = (uint32_t)tag[2] << 24 | (uint32_t)tag[3] << 16 | (uint32_t)tag[4] << 8 | tag[5];
+                target = [[NSString alloc] initWithBytes:tag + 6 length:size - 6 encoding:NSUTF8StringEncoding];
+            } else {
                 sets[count] = bytes + at;
                 sizes[count++] = size;
             }
@@ -484,6 +528,8 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
         if (!format) { [self broken]; return NO; }
         if (![self prepare:format]) { [self broken]; return NO; }
         _target = target ?: @"";
+        _targetStep = step;
+        _targetAimed = aimed;
         _needsKey = NO;
     }
     if (_needsKey || !_decoder || at >= length) { [self broken]; return NO; }
@@ -496,6 +542,8 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
     if (status == noErr) status = CMSampleBufferCreateReady(NULL, block, _format, 1, 0, NULL, 1, &size, &sample);
     if (status == noErr) {
         NSString *target = _target;
+        uint32_t step = _targetStep;
+        BOOL aimed = _targetAimed;
         uint64_t number = _number;
         dispatch_queue_t decoding = _decoding;
         __weak OttoScreenView *weak = self;
@@ -504,7 +552,10 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
             ^(OSStatus result, __unused VTDecodeInfoFlags info, CVImageBufferRef image, __unused CMTime time, __unused CMTime duration) {
                 @autoreleasepool { guarded(^{
                     if (result == noErr && image) {
-                        [weak decoded:[[OttoPicture alloc] initWithPixels:image number:picture target:target]];
+                        OttoPicture *made = [[OttoPicture alloc] initWithPixels:image number:picture target:target];
+                        made.step = step;
+                        made.aimed = aimed;
+                        [weak decoded:made];
                         return;
                     }
                     otto_view_shown(number, picture, 0, 0);
@@ -526,6 +577,7 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
 // Takes the format over. NO when this Mac cannot decode it.
 - (BOOL)prepare:(CMVideoFormatDescriptionRef)format {
     CMVideoDimensions new = CMVideoFormatDescriptionGetDimensions(format), old = {0, 0};
+    if (new.width < 1 || new.height < 1 || new.width > LargestSide || new.height > LargestSide) { CFRelease(format); return NO; }
     if (_format) old = CMVideoFormatDescriptionGetDimensions(_format);
     BOOL same = _decoder && new.width == old.width && new.height == old.height && VTDecompressionSessionCanAcceptFormatDescription(_decoder, format);
     if (!same) {
@@ -557,16 +609,21 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
         // One each, for an instant switch back.
         for (NSUInteger i = 0; i < _kept.count; i++) if ([_kept[i].target isEqual:target]) { [_kept removeObjectAtIndex:i]; break; }
         [_kept addObject:picture];
-        if (_kept.count > KeptPictures) [_kept removeObjectAtIndex:0];
+        double pixels = 0;
+        for (OttoPicture *one in _kept) pixels += one.size.width * one.size.height;
+        while (_kept.count > KeptPictures || (_kept.count > 1 && pixels > KeptPixels)) {
+            pixels -= _kept[0].size.width * _kept[0].size.height;
+            [_kept removeObjectAtIndex:0];
+        }
     }
     _arriving = target;
+    _step = picture.step;
+    _aimed = picture.aimed;
     if (_wanted) {
         // Pictures of the screen that was left are still on their way.
-        if (![target isEqual:_wanted] && [_leaving containsObject:target] && now_ns() < _switchEnds) show = NO;
-        else {
-            _wanted = nil;
-            [_leaving removeAllObjects];
-        }
+        BOOL left = ![target isEqual:_wanted] && [_leaving containsObject:target];
+        if (now_ns() >= _switchEnds || (!left && self.answered)) [self endSwitch];
+        else if (left) show = NO;
     }
     if (show) {
         missed = _newest;
@@ -577,38 +634,72 @@ static void grabbed(CGEventRef event) { [focused() key:event]; }
     if (missed && !missed.again) otto_view_shown(_number, missed.number, missed.decoded, 0);
     if (show) run_on(_drawing, ^{ [self draw:NO]; });
 }
+// Under the lock: the other Mac has done what was asked last, and input goes to
+// what arrives. Going away from a screen and back at once, its pictures never
+// stop arriving, but input goes elsewhere for a moment.
+- (BOOL)answered { return _aimed && (int32_t)(_step - _stepBefore) > 0; }
+- (void)endSwitch {
+    _wanted = nil;
+    [_leaving removeAllObjects];
+}
+// Under the lock: puts the last picture of a target up. Gives the one that will
+// not be seen because of it.
+- (OttoPicture *)putUp:(NSString *)target {
+    for (OttoPicture *picture in _kept) {
+        if (![picture.target isEqual:target]) continue;
+        OttoPicture *missed = _newest.again || _newest == picture ? nil : _newest;
+        if (_newest != picture) picture.again = YES;
+        _newest = picture;
+        return missed;
+    }
+    return nil;
+}
 - (void)showTarget:(NSString *)target {
-    BOOL show = NO, leaves = NO;
+    if (!target.length) return;
+    [self switchLate];
     OttoPicture *missed = nil;
+    BOOL leaves = NO;
     os_unfair_lock_lock(&_lock);
-    if (target.length && !(_wanted ? [_wanted isEqual:target] : [_arriving isEqual:target])) {
+    if (!(_wanted ? [_wanted isEqual:target] : [_arriving isEqual:target])) {
         leaves = YES;
+        if (!_wanted) _stepBefore = _step;
         if (_arriving) [_leaving addObject:_arriving];
         if (_wanted) [_leaving addObject:_wanted];
         [_leaving removeObject:target];
         _wanted = [target copy];
         _switchEnds = now_ns() + SwitchTime;
-        for (OttoPicture *picture in _kept) if ([picture.target isEqual:target]) {
-            if (!_newest.again) missed = _newest;
-            picture.again = YES;
-            _newest = picture;
-            show = YES;
-        }
-        // The other Mac stayed with, or fell back to, what it already sends.
-        if ([_arriving isEqual:target]) {
-            _wanted = nil;
-            [_leaving removeAllObjects];
-        }
+        missed = [self putUp:target];
+        // The other Mac shows this instead of what was asked for.
+        if ([_arriving isEqual:target] && self.answered) [self endSwitch];
     }
     os_unfair_lock_unlock(&_lock);
     if (missed) otto_view_shown(_number, missed.number, missed.decoded, 0);
-    if (leaves) [self letGo];
-    if (show) run_on(_drawing, ^{ [self draw:NO]; });
+    if (!leaves) return;
+    [self letGo];
+    run_on(_drawing, ^{ [self draw:NO]; });
+    __weak OttoScreenView *weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SwitchTime + Millisecond)), dispatch_get_main_queue(), ^{
+        guarded(^{ [weak switchLate]; });
+    });
+}
+// No answer in time. What arrives goes up again before input goes there.
+- (void)switchLate {
+    OttoPicture *missed = nil;
+    BOOL late = NO;
+    os_unfair_lock_lock(&_lock);
+    if (_wanted && now_ns() >= _switchEnds) {
+        late = YES;
+        [self endSwitch];
+        if (_arriving && ![(_newest ?: _shown).target isEqual:_arriving]) missed = [self putUp:_arriving];
+    }
+    os_unfair_lock_unlock(&_lock);
+    if (missed) otto_view_shown(_number, missed.number, missed.decoded, 0);
+    if (late) run_on(_drawing, ^{ [self draw:NO]; });
 }
 // The picture on the glass is not yet what the other Mac takes input for.
 - (BOOL)switching {
     os_unfair_lock_lock(&_lock);
-    BOOL still = _wanted && now_ns() < _switchEnds;
+    BOOL still = _wanted != nil;
     os_unfair_lock_unlock(&_lock);
     return still;
 }
@@ -703,15 +794,39 @@ static CGRect box(CGSize picture, CGSize area, double pixel, BOOL actual, CGPoin
     if (viewOnly && !_viewOnly) [self letGo];
     _viewOnly = viewOnly;
     _allShortcuts = allShortcuts;
+    _grabTold = NO;
     os_unfair_lock_lock(&_lock);
     BOOL changed = _actual != actual;
     _actual = actual;
     os_unfair_lock_unlock(&_lock);
     if (changed) [self redraw];
     [self updateGrab];
-    [self.window invalidateCursorRectsForView:self];
+    [self renewShape];
+}
+// Someone may only be watching, so this Mac neither dims nor sleeps while the
+// picture can be seen. A lost connection gets a minute to come back.
+- (void)updateAwake {
+    BOOL wanted = !atomic_load(&_closed) && self.window && !self.hiddenOrHasHiddenAncestor &&
+        (self.window.occlusionState & NSWindowOcclusionStateVisible) && now_ns() < _awakeUntil;
+    if (wanted == (_awake != 0)) return;
+    if (wanted) {
+        if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+                CFSTR("Otto shows another Mac"), &_awake) != kIOReturnSuccess) _awake = 0;
+    } else {
+        IOPMAssertionRelease(_awake);
+        _awake = 0;
+    }
 }
 - (void)status:(NSString *)text {
+    if (!text.length) _awakeUntil = UINT64_MAX;
+    else if (_awakeUntil == UINT64_MAX) {
+        _awakeUntil = now_ns() + 60 * Second;
+        __weak OttoScreenView *weak = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * Second + Millisecond)), dispatch_get_main_queue(), ^{
+            guarded(^{ [weak updateAwake]; });
+        });
+    }
+    [self updateAwake];
     if (!text.length) {
         [_shade removeFromSuperview];
         _shade = nil;
@@ -738,7 +853,7 @@ static CGRect box(CGSize picture, CGSize area, double pixel, BOOL actual, CGPoin
         }
     }
     [self updateGrab];
-    [self.window invalidateCursorRectsForView:self];
+    [self renewShape];
 }
 - (void)pointer:(NSDictionary *)shape {
     NSString *text = shape[@"png"];
@@ -754,9 +869,24 @@ static CGRect box(CGSize picture, CGSize area, double pixel, BOOL actual, CGPoin
     rep.size = image.size;
     [image addRepresentation:rep];
     _cursor = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(MIN(MAX(x.doubleValue, 0), w), MIN(MAX(y.doubleValue, 0), h))];
-    [self.window invalidateCursorRectsForView:self];
+    [self renewShape];
 }
-- (void)resetCursorRects { [self addCursorRect:self.visibleRect cursor:(self.blocked ? nil : _cursor) ?: NSCursor.arrowCursor]; }
+// The page below still gets the mouse moves and sets its own pointer. WebKit
+// leaves it alone over an active cursor rect; in case it does not, each move
+// sets it again.
+- (NSCursor *)shape { return (self.blocked ? nil : _cursor) ?: NSCursor.arrowCursor; }
+- (void)resetCursorRects { [self addCursorRect:self.visibleRect cursor:self.shape]; }
+- (void)cursorUpdate:(__unused NSEvent *)event { [self setShape]; }
+- (void)setShape {
+    NSCursor *shape = self.shape;
+    if (NSCursor.currentCursor != shape) [shape set];
+}
+// The shape changed: at once, also while a button is held.
+- (void)renewShape {
+    [self.window invalidateCursorRectsForView:self];
+    if (!NSApp.active || !self.window.keyWindow || self.hiddenOrHasHiddenAncestor) return;
+    if (NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil], self.visibleRect)) [self setShape];
+}
 - (void)clipboard:(BOOL)on text:(NSString *)text {
     if (!_clip) {
         uint64_t number = _number;
@@ -831,7 +961,7 @@ static CGRect box(CGSize picture, CGSize area, double pixel, BOOL actual, CGPoin
     [super updateTrackingAreas];
     for (NSTrackingArea *old in self.trackingAreas) [self removeTrackingArea:old];
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
-        options:NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
+        options:NSTrackingMouseMoved | NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
 }
 static uint64_t flags_of(NSEvent *event) {
     CGEventRef raw = event.CGEvent;
@@ -861,6 +991,7 @@ static uint64_t flags_of(NSEvent *event) {
     otto_view_input(_number, kind, _x, _y, a, b, c, d, flags);
 }
 - (void)move:(NSEvent *)event held:(BOOL)held {
+    [self setShape];
     if (![self find:event held:held] || self.blocked || self.switching) return;
     [self send:OTTO_IN_MOVE a:0 b:0 c:0 d:0 flags:flags_of(event)];
 }
@@ -984,6 +1115,12 @@ static void listen_to_keys(void) {
 - (void)updateGrab {
     OttoScreenView *view = focused();
     set_grab(view && view->_allShortcuts && !view.blocked);
+    if (!_allShortcuts || atomic_load(&_closed)) return;
+    BOOL works = can_grab();
+    if (_grabTold && works == _grabWorks) return;
+    _grabTold = YES;
+    _grabWorks = works;
+    otto_view_grab(_number, works);
 }
 @end
 

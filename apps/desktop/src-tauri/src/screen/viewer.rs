@@ -3,10 +3,10 @@
 //! only places the view and says what to show.
 
 use super::probe::{self, Seen};
-use super::udp::{self, Inbox, LARGEST, MS, SECOND};
-use super::{borrowed, c_text, daemon, lock, taken};
+use super::udp::{self, Inbox, Sent, LARGEST, MS, SECOND};
+use super::{borrowed, c_text, daemon, lock, network, taken, AGAIN};
 use crate::native::{app, Document};
-use otto_screen_link::desktop::FromApp;
+use otto_screen_link::desktop::{FromApp, REPLACED};
 use otto_screen_link::msg::{HostMsg, HostState, ViewerMsg, MAX_CLIPBOARD};
 use otto_screen_link::{key_from_text, Input, Key, ViewerEvent, ViewerLink};
 use otto_screen_link::{IN_FLAGS, IN_KEY, IN_UP};
@@ -31,6 +31,8 @@ const NEW_SOCKET: u64 = 2 * SECOND;
 /// The other Mac shows what was asked for by then, or it says why not.
 const SWITCH: u64 = 3 * SECOND;
 const LINGER: u64 = 250 * MS;
+/// The `code` while macOS keeps this app off the local network.
+const NETWORK: &str = "network";
 /// How soon a view follows the page that is gone.
 const LOOK: Duration = Duration::from_millis(250);
 
@@ -92,12 +94,15 @@ pub fn grant(session: String, key: &str, address: String, port: u16, name: &str)
     ARRIVED.notify_waiters();
 }
 
-pub fn revoke(session: &str) {
+pub fn revoke(session: &str, code: Option<String>) {
     lock(&GRANTS).0.remove(session);
     if let Some(viewer) = by_name(session) {
-        viewer
-            .inbox
-            .push(Work::End("This connection was closed.".into()));
+        let code = known_code(code.as_deref());
+        let why = match code {
+            Some(_) => AGAIN,
+            None => "This connection was closed.",
+        };
+        viewer.inbox.push(Work::End(why.into(), code));
     }
 }
 
@@ -134,7 +139,7 @@ enum Work {
     },
     Clipboard(String),
     /// The connection is over, for this reason. The last picture stays.
-    End(String),
+    End(String, Option<&'static str>),
 }
 
 struct Viewer {
@@ -204,8 +209,8 @@ impl Viewer {
         });
     }
 
-    fn phase(self: &Arc<Self>, phase: &str, why: Option<&str>) {
-        self.emit(json!({ "kind": "link", "phase": phase, "why": why }));
+    fn phase(self: &Arc<Self>, phase: &str) {
+        self.emit(link_event(phase, None, None));
     }
 
     /// The line over the dimmed picture; none shows it normally.
@@ -220,7 +225,7 @@ impl Viewer {
     }
 
     /// Once: say that it is over, and why.
-    fn end(self: &Arc<Self>, why: &str) {
+    fn end(self: &Arc<Self>, why: &str, code: Option<&'static str>) {
         if self.over.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -228,7 +233,7 @@ impl Viewer {
         // A page that closed the view itself knows.
         if by_id(self.id).is_some() {
             self.status(Some(why));
-            self.phase("ended", Some(why));
+            self.emit(link_event("ended", Some(why), code));
         }
         daemon::tell(FromApp::Ended {
             session: self.session.clone(),
@@ -242,7 +247,8 @@ impl Viewer {
         if lock(&VIEWS).remove(&self.id).is_some() {
             // SAFETY: main thread, plain value.
             unsafe { otto_view_close(self.id) };
-            self.inbox.push(Work::End("The window was closed.".into()));
+            self.inbox
+                .push(Work::End("The window was closed.".into(), None));
         }
     }
 
@@ -331,7 +337,12 @@ pub async fn screen_open(caller: Document, session: String, place: Place) -> Res
         .and_then(|mut all| all.next())
         .ok_or_else(|| format!("{} could not be found on the network.", grant.name))?;
     let failed = |_| "Otto could not open a connection. Try again.".to_string();
-    let socket = udp::connect(to).map_err(failed)?;
+    let socket = match udp::connect(to) {
+        Ok(socket) => Some(socket),
+        // macOS may be asking the person right now.
+        Err(e) if network::refused(to, &e) => None,
+        Err(e) => return Err(failed(e)),
+    };
     let viewer = Arc::new(Viewer {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
         session,
@@ -362,13 +373,13 @@ pub async fn screen_open(caller: Document, session: String, place: Place) -> Res
         Ok(())
     })?;
     viewer.status(Some(&format!("Connecting to {}…", viewer.name)));
-    viewer.phase("connecting", None);
+    viewer.phase("connecting");
     RUNNING.fetch_add(1, Ordering::SeqCst);
     let (own, key) = (viewer.clone(), grant.key);
     let started = udp::thread("screen viewer", move || {
         let run = || Line::new(own.clone(), key, to, socket).run();
         if crate::panic_guard::guard("screen viewer", run).is_none() {
-            own.end("Otto had a problem with this screen. Open it again.");
+            own.end("Otto had a problem with this screen. Open it again.", None);
         }
         RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
@@ -550,27 +561,118 @@ fn passes(kind: u8, b: i32, may_press: bool) -> bool {
 
 // ---- the link ----------------------------------------------------------------
 
+/// A `code` from outside, when it is one a page may hear.
+fn known_code(code: Option<&str>) -> Option<&'static str> {
+    code.filter(|c| *c == REPLACED).map(|_| REPLACED)
+}
+
+fn link_event(phase: &str, why: Option<&str>, code: Option<&'static str>) -> Value {
+    json!({ "kind": "link", "phase": phase, "why": why, "code": code })
+}
+
+/// How the connection stands, and how long this side waits for it.
+struct Way {
+    started: u64,
+    connected: bool,
+    silent: Option<u64>,
+    /// Since when macOS keeps us off the local network.
+    refused: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+enum GiveUp {
+    NoAnswer,
+    Refused,
+    Gone,
+}
+
+impl Way {
+    fn new(now: u64) -> Self {
+        Self {
+            started: now,
+            connected: false,
+            silent: None,
+            refused: None,
+        }
+    }
+
+    /// Whether that is news.
+    fn refuse(&mut self, now: u64) -> bool {
+        let news = self.refused.is_none();
+        self.refused.get_or_insert(now);
+        news
+    }
+
+    /// As `refuse`. The time a person took to allow it is not the other Mac's.
+    fn allow(&mut self, now: u64) -> bool {
+        let Some(since) = self.refused.take() else {
+            return false;
+        };
+        self.started += now.saturating_sub(since);
+        true
+    }
+
+    /// When to stop waiting, and what for. None: all is well.
+    fn end(&self) -> Option<(u64, GiveUp)> {
+        match (self.silent, self.refused) {
+            (silent, Some(since)) => Some((silent.unwrap_or(since) + PATIENCE, GiveUp::Refused)),
+            (Some(since), None) => Some((since + PATIENCE, GiveUp::Gone)),
+            (None, None) if !self.connected => {
+                Some((self.started + TIME_TO_CONNECT, GiveUp::NoAnswer))
+            }
+            (None, None) => None,
+        }
+    }
+
+    fn phase(&self) -> &'static str {
+        match (self.connected, self.silent) {
+            (false, _) => "connecting",
+            (true, None) => "connected",
+            (true, Some(_)) => "reconnecting",
+        }
+    }
+}
+
+fn refused_text(name: &str) -> String {
+    let place = network::PLACE;
+    format!("macOS does not let Otto reach {name}. Allow Otto on this Mac in {place}.")
+}
+
+/// `local`: that Mac needs the permission to answer, and only it can tell.
+fn no_answer_text(name: &str, local: bool) -> String {
+    if local {
+        let place = network::PLACE;
+        return format!(
+            "{name} did not answer. Check that it is awake, that its firewall lets Otto in, and \
+             that Otto is allowed on {name} in {place}."
+        );
+    }
+    format!(
+        "{name} did not answer. Check that both Macs are on the same network or on Tailscale, \
+         and that the firewall on {name} lets Otto in."
+    )
+}
+
 /// Everything the link thread has; nobody else touches it.
 struct Line {
     viewer: Arc<Viewer>,
     link: ViewerLink,
     to: SocketAddr,
-    socket: UdpSocket,
+    /// None while macOS does not even give one.
+    socket: Option<UdpSocket>,
     target: String,
     max_side: u32,
     clipboard: bool,
-    started: u64,
-    connected: bool,
+    way: Way,
     /// "Connecting to …" stays until there is something else to see.
     waiting: bool,
-    silent: Option<u64>,
     socket_from: u64,
     stats_at: u64,
     leave: Option<u64>,
 }
 
 impl Line {
-    fn new(viewer: Arc<Viewer>, key: Key, to: SocketAddr, socket: UdpSocket) -> Self {
+    fn new(viewer: Arc<Viewer>, key: Key, to: SocketAddr, socket: Option<UdpSocket>) -> Self {
         let now = udp::now();
         Self {
             viewer,
@@ -580,10 +682,8 @@ impl Line {
             target: String::new(),
             max_side: 0,
             clipboard: false,
-            started: now,
-            connected: false,
+            way: Way::new(now),
             waiting: true,
-            silent: None,
             socket_from: now,
             stats_at: now + SECOND,
             leave: None,
@@ -591,8 +691,16 @@ impl Line {
     }
 
     fn run(mut self) {
-        let _ = self.viewer.inbox.waiter.watch(&self.socket);
         let (now, clipboard) = (udp::now(), self.clipboard);
+        match &self.socket {
+            Some(socket) => {
+                let _ = self.viewer.inbox.waiter.watch(socket);
+            }
+            None => {
+                self.way.refuse(now);
+                self.tell();
+            }
+        }
         self.link.message(now, &ViewerMsg::Options { clipboard });
         self.show(now);
         let mut buffer = [0; LARGEST];
@@ -600,7 +708,8 @@ impl Line {
         loop {
             // Bounded, so that a flood cannot keep the answers from going out.
             for _ in 0..256 {
-                match self.socket.recv(&mut buffer) {
+                let Some(socket) = &self.socket else { break };
+                match socket.recv(&mut buffer) {
                     Ok(length) => {
                         self.link
                             .receive(udp::now(), &buffer[..length], &mut events);
@@ -618,13 +727,18 @@ impl Line {
                 self.work(work);
             }
             // What an event answers goes out with the next poll, so look again.
+            let mut sent = Sent::Nothing;
             let next = loop {
-                let socket = &self.socket;
+                let (socket, to) = (&self.socket, self.to);
                 let next = self.link.poll(
                     udp::now(),
                     &mut |packet| {
-                        // A lost packet like any other.
-                        let _ = udp::send(socket, None, packet);
+                        // One that fails is a lost packet like any other.
+                        let Some(socket) = socket else { return };
+                        sent = match udp::send(socket, None, packet) {
+                            Ok(()) => Sent::Fine,
+                            Err(e) => Sent::Failed(to, e),
+                        };
                     },
                     &mut events,
                 );
@@ -639,6 +753,7 @@ impl Line {
             if self.leave.is_some_and(|at| now >= at) {
                 return;
             }
+            self.went(now, sent);
             let own = self.tend(now);
             self.viewer.inbox.waiter.wait(next.min(own));
         }
@@ -675,8 +790,43 @@ impl Line {
                     self.link.message(now, &ViewerMsg::Clipboard { text });
                 }
             }
-            Work::End(why) => self.end(&why, true),
+            Work::End(why, code) => self.end(&why, code, true),
         }
+    }
+
+    /// What became of the packets that just went out.
+    fn went(&mut self, now: u64, sent: Sent) {
+        let news = match sent {
+            Sent::Nothing => false,
+            Sent::Fine => self.way.allow(now),
+            Sent::Failed(to, e) => network::refused(to, &e) && self.way.refuse(now),
+        };
+        if news && self.leave.is_none() {
+            self.tell();
+        }
+    }
+
+    /// Say why there is no connection, over the picture and to the page.
+    fn tell(&self) {
+        let phase = self.way.phase();
+        // Until the other Mac falls silent the picture is still good.
+        if phase == "connected" {
+            return;
+        }
+        let name = &self.viewer.name;
+        if self.way.refused.is_some() {
+            let why = refused_text(name);
+            self.viewer.status(Some(&why));
+            self.viewer
+                .emit(link_event(phase, Some(&why), Some(NETWORK)));
+            return;
+        }
+        if phase == "connecting" {
+            self.viewer.status(Some(&format!("Connecting to {name}…")));
+        } else {
+            self.viewer.status(Some("Reconnecting…"));
+        }
+        self.viewer.phase(phase);
     }
 
     /// The link keeps the newest of each message until the other Mac has it, also
@@ -692,7 +842,7 @@ impl Line {
 
     fn expect(&self, now: u64) {
         if let Some(asked) = lock(&self.viewer.asked).as_mut() {
-            asked.until = if self.connected {
+            asked.until = if self.way.connected {
                 now + SWITCH
             } else {
                 u64::MAX
@@ -707,23 +857,23 @@ impl Line {
         }
         match event {
             ViewerEvent::Connected => {
-                self.connected = true;
-                self.silent = None;
+                self.way.connected = true;
+                self.way.silent = None;
+                self.way.refused = None;
+                network::worked(self.to);
                 self.expect(udp::now());
                 self.viewer.live.store(true, Ordering::SeqCst);
                 if !self.waiting {
                     self.viewer.status(None);
                 }
-                self.viewer.phase("connected", None);
+                self.viewer.phase("connected");
             }
             ViewerEvent::Silent => {
-                if self.connected && self.silent.is_none() {
-                    let now = udp::now();
-                    self.silent = Some(now);
+                if self.way.connected && self.way.silent.is_none() {
+                    self.way.silent = Some(udp::now());
                     self.socket_from = 0;
                     viewer.live.store(false, Ordering::SeqCst);
-                    viewer.status(Some("Reconnecting…"));
-                    viewer.phase("reconnecting", None);
+                    self.tell();
                 }
             }
             ViewerEvent::Picture { id, data, flags } => {
@@ -758,7 +908,9 @@ impl Line {
                     on_main(move || unsafe { otto_view_clipboard(id, true, text.as_ptr()) });
                 }
             }
-            ViewerEvent::Message(HostMsg::Bye { why }) => self.end(&why, false),
+            ViewerEvent::Message(HostMsg::Bye { why, code }) => {
+                self.end(&why, known_code(code.as_deref()), false);
+            }
             ViewerEvent::Message(HostMsg::Unknown) => {}
         }
     }
@@ -768,33 +920,31 @@ impl Line {
         if let Some(at) = self.leave {
             return at;
         }
-        if !self.connected {
-            let end = self.started + TIME_TO_CONNECT;
-            if now < end {
-                return end;
-            }
-            let name = &self.viewer.name;
-            let why = format!(
-                "{name} did not answer. Check that both Macs are on the same network or on \
-                 Tailscale, and that the firewall on {name} lets Otto in."
-            );
-            self.end(&why, true);
-            return now;
-        }
-        if let Some(since) = self.silent {
-            if now >= since + PATIENCE {
-                let why = format!("{} did not come back.", self.viewer.name);
-                self.end(&why, true);
+        if let Some((end, what)) = self.way.end() {
+            if now >= end {
+                let name = &self.viewer.name;
+                let (why, code) = match what {
+                    GiveUp::NoAnswer => (no_answer_text(name, network::local(self.to)), None),
+                    GiveUp::Refused => {
+                        let why = format!("{} Then open {name} again.", refused_text(name));
+                        (why, Some(NETWORK))
+                    }
+                    GiveUp::Gone => (format!("{name} did not come back."), None),
+                };
+                self.end(&why, code, true);
                 return now;
+            }
+            if what == GiveUp::NoAnswer {
+                return end;
             }
             if now >= self.socket_from + NEW_SOCKET {
                 self.socket_from = now;
                 if let Ok(socket) = udp::connect(self.to) {
                     let _ = self.viewer.inbox.waiter.watch(&socket);
-                    self.socket = socket;
+                    self.socket = Some(socket);
                 }
             }
-            return (since + PATIENCE).min(self.socket_from + NEW_SOCKET);
+            return end.min(self.socket_from + NEW_SOCKET);
         }
         if now >= self.stats_at {
             self.stats_at = now + SECOND;
@@ -814,14 +964,14 @@ impl Line {
     }
 
     /// `tell`: the other Mac does not know it yet.
-    fn end(&mut self, why: &str, tell: bool) {
+    fn end(&mut self, why: &str, code: Option<&'static str>, tell: bool) {
         if self.leave.is_none() {
             let now = udp::now();
             if tell {
                 self.link.message(now, &ViewerMsg::Bye);
             }
             self.leave = Some(now + LINGER);
-            self.viewer.end(why);
+            self.viewer.end(why, code);
         }
     }
 }
@@ -905,6 +1055,15 @@ extern "C" fn otto_view_chord(id: u64, chord: *const c_char) {
 }
 
 #[no_mangle]
+extern "C" fn otto_view_grab(id: u64, on: bool) {
+    crate::panic_guard::guard("screen grab", || {
+        if let Some(viewer) = by_id(id) {
+            viewer.emit(json!({ "kind": "grab", "on": on }));
+        }
+    });
+}
+
+#[no_mangle]
 extern "C" fn otto_view_copied(id: u64, text: *const c_char) {
     crate::panic_guard::guard("screen clipboard", || {
         let Some(viewer) = by_id(id).filter(|v| v.clipboard.load(Ordering::SeqCst)) else {
@@ -922,6 +1081,69 @@ extern "C" fn otto_view_copied(id: u64, text: *const c_char) {
 mod tests {
     use super::*;
     use otto_screen_link::{IN_DOWN, IN_MOVE};
+
+    #[test]
+    fn the_page_hears_why_and_which_kind_of_end() {
+        let heard = |bye: &str| {
+            let Ok(HostMsg::Bye { why, code }) = serde_json::from_str(bye) else {
+                panic!("not a goodbye: {bye}");
+            };
+            link_event("ended", Some(&why), known_code(code.as_deref()))
+        };
+        assert_eq!(
+            heard(r#"{"kind":"bye","why":"Again.","code":"replaced"}"#),
+            json!({"kind": "link", "phase": "ended", "why": "Again.", "code": "replaced"})
+        );
+        for bye in [
+            r#"{"kind":"bye","why":"Closed."}"#,
+            r#"{"kind":"bye","why":"Closed.","code":"<b>"}"#,
+            // That one is about this Mac, so no other may say it.
+            r#"{"kind":"bye","why":"Closed.","code":"network"}"#,
+        ] {
+            assert_eq!(
+                heard(bye),
+                json!({"kind": "link", "phase": "ended", "why": "Closed.", "code": null})
+            );
+        }
+    }
+
+    #[test]
+    fn the_time_a_person_needs_to_allow_it_is_not_counted() {
+        let mut way = Way::new(100);
+        assert_eq!(way.end(), Some((100 + TIME_TO_CONNECT, GiveUp::NoAnswer)));
+        assert!(way.refuse(100 + SECOND));
+        assert!(!way.refuse(100 + 5 * SECOND), "known already");
+        let end = 100 + SECOND + PATIENCE;
+        assert_eq!(way.end(), Some((end, GiveUp::Refused)));
+        assert!(way.allow(100 + 31 * SECOND));
+        assert!(!way.allow(100 + 32 * SECOND));
+        // One second was used before, nine are left.
+        let end = 100 + 30 * SECOND + TIME_TO_CONNECT;
+        assert_eq!(way.end(), Some((end, GiveUp::NoAnswer)));
+    }
+
+    #[test]
+    fn a_lost_connection_is_waited_for_as_long_as_the_other_mac_does() {
+        let mut way = Way::new(0);
+        way.connected = true;
+        assert_eq!((way.end(), way.phase()), (None, "connected"));
+        way.silent = Some(5 * SECOND);
+        let end = 5 * SECOND + PATIENCE;
+        assert_eq!(way.end(), Some((end, GiveUp::Gone)));
+        assert_eq!(way.phase(), "reconnecting");
+        // The permission was taken away meanwhile: another reason, no more time.
+        way.refuse(20 * SECOND);
+        assert_eq!(way.end(), Some((end, GiveUp::Refused)));
+    }
+
+    #[test]
+    fn a_failure_names_the_mac_that_must_allow_it() {
+        let place = network::PLACE;
+        assert!(refused_text("Studio").contains(&format!("on this Mac in {place}")));
+        assert!(no_answer_text("Studio", true).contains(&format!("on Studio in {place}")));
+        // Tailscale needs no permission.
+        assert!(!no_answer_text("Studio", false).contains(place));
+    }
 
     fn grant_until(until: u64) -> Grant {
         Grant {
@@ -965,7 +1187,7 @@ mod tests {
         // A key that is not one opens nothing.
         grant("bad".into(), "AAAA", "::1".into(), 1, "Studio");
         assert!(lock(&GRANTS).take("bad", udp::now()).is_none());
-        revoke("other");
+        revoke("other", None);
         assert!(lock(&GRANTS).take("other", udp::now()).is_none());
     }
 

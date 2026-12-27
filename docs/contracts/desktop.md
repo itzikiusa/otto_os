@@ -237,6 +237,7 @@ screen_send(session, shortcut)
 screen_snapshot(session)
 screen_fullscreen(session)
 screen_close(session)
+screen_ask_shortcuts()
 ```
 
 A native view shows a screen or an app of another Mac and takes this Mac's mouse
@@ -260,14 +261,19 @@ picture fits the view, and the clipboard is not shared. `shortcut` is `lock`,
 `spotlight`, `switch_app`, `mission_control` or `force_quit`. `screen_send` is
 refused in view only and while the other Mac is not connected.
 
+`all_shortcuts` needs macOS's permission for mouse and keyboard on this Mac, the
+viewing one; `grab` says whether it is there. `screen_ask_shortcuts` opens the
+page in System Settings where a person gives it.
+
 `otto://screen` reports with the payload `[session, event]`:
 
 | `event.kind` | Fields |
 |---|---|
 | `state` | The other Mac, whole, when something in it changed: `screens` (`id`, `name`, `x`, `y`, `width`, `height`, `main`), `apps` (`id`, `name`), `showing`, `width`, `height`, `locked`, `can_control`, `can_capture`, `paused` (the person there uses it now), `note` (a sentence, or null), `encoder` |
-| `link` | `phase`: `connecting`, `connected`, `reconnecting` or `ended`, and `why`: a sentence for `ended`, else null. The last picture stays, dimmed, until `screen_close` |
+| `link` | `phase`: `connecting`, `connected`, `reconnecting` or `ended`, `why`: a sentence or null, and `code`: `replaced`, `network` or null. `ended` always has a `why`. `replaced` comes with `ended` when this same Mac opened the other one again, in another window for example: a page must not reopen that session by itself, or two windows end each other forever. `network` means that macOS on this Mac keeps Otto off the local network. With `connecting` or `reconnecting` Otto goes on trying, and the same phase without `code` follows once a person allowed it; after 60 seconds it is `ended`. The last picture stays, dimmed, until `screen_close` |
 | `stats` | Once a second while connected: `fps`, `delay_ms`, `slow_ms` (the slowest 5%), `link_ms`, `mbps`, `loss` (0 to 1) |
 | `chord` | `chord`: a shortcut that stays with this Mac: `previous`, `next`, `1` to `9`, `leave` or `fullscreen` |
+| `grab` | `on`: whether macOS lets Otto take the shortcuts it keeps for itself, such as ⌘Tab. Only while `all_shortcuts` is on: when it is turned on, and when the answer changes |
 
 While another Mac controls this one, the menu bar item turns red with an open
 ring, and a click on it shows **Controlled by <name>** and **Stop**.

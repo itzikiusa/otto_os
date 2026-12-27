@@ -38,14 +38,15 @@ impl Seen {
     }
 }
 
-/// See unpack in native/screen_host.m.
+/// See unpack in native/screen_host.m: the entry of ours says whether input goes
+/// to the same target (1 byte) and after which request (4), then names it.
 fn target_of(data: &[u8]) -> Option<String> {
     let (&count, mut rest) = data.split_first()?;
     for _ in 0..count {
         let size = usize::from(u16::from_be_bytes([*rest.first()?, *rest.get(1)?]));
         let set = rest.get(2..2 + size)?;
-        if let Some((0xFF, name)) = set.split_first() {
-            return String::from_utf8(name.to_vec()).ok();
+        if let Some((0xFF, entry)) = set.split_first() {
+            return String::from_utf8(entry.get(5..)?.to_vec()).ok();
         }
         rest = &rest[2 + size..];
     }
@@ -80,7 +81,14 @@ pub fn permissions() -> serde_json::Value {
 pub fn allow(session: &str) -> Result<(String, u16)> {
     assert!(MODE.get().is_some());
     let key = key_to_text(&new_key().ok_or("no key")?);
-    let port = host::start(session.into(), &key, "Screen probe", None, false)?;
+    let port = host::start(
+        session.into(),
+        &key,
+        "Screen probe",
+        String::new(),
+        None,
+        false,
+    )?;
     Ok((key, port))
 }
 
@@ -150,10 +158,12 @@ mod tests {
 
     #[test]
     fn a_key_picture_names_its_target() {
-        let picture = b"\x03\x00\x02\x40\x01\x00\x09\xFFscreen:1\x00\x01\x44rest";
+        let picture =
+            b"\x03\x00\x02\x40\x01\x00\x0E\xFF\x01\x00\x00\x01\x02screen:1\x00\x01\x44rest";
         assert_eq!(target_of(picture).as_deref(), Some("screen:1"));
         assert_eq!(target_of(b"\x01\x00\x02\x40\x01rest"), None);
         assert_eq!(target_of(b"\x02\x00\x09\xFFscr"), None);
+        assert_eq!(target_of(b"\x01\x00\x03\xFF\x01\x00rest"), None);
         assert_eq!(target_of(b""), None);
     }
 }

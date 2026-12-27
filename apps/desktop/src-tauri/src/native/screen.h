@@ -29,7 +29,15 @@ void otto_host_input(uint64_t session, uint32_t input, uint32_t kind, float x, f
                      int32_t a, int32_t b, int32_t c, int32_t d, uint64_t flags);
 void otto_host_release(uint64_t session);  // lets go of every held key and button
 void otto_host_clipboard(uint64_t session, bool on, const char *text);  // text may be NULL
-void otto_host_close(uint64_t session, bool relock);
+// relock 0: do not lock, but a lock this session took over is owed on, as with 2.
+// 1: lock this Mac again if it was unlocked from afar.
+// 2: the same computer opens another session, which takes that lock over; if none
+// comes within 10 s, the Mac is locked then. 1 for a session that is not open
+// (such as 0, when Otto quits) locks at once if a lock is still owed.
+void otto_host_close(uint64_t session, int32_t relock);
+// The last call before Otto quits, after the closes. Locks this Mac if a session
+// left a lock that has not happened yet, and waits for it, 500 ms at most.
+void otto_host_quit(void);
 char *otto_host_permissions(void);  // desktop.rs Permissions as JSON; free() it
 void otto_host_ask(int32_t what);   // 0 screen recording, 1 mouse and keyboard
 // Touch ID or this Mac's password. Answers once through otto_host_confirmed.
@@ -71,4 +79,7 @@ extern void otto_view_broken(uint64_t view);  // cannot decode: a key picture is
 // previous, next, 1 to 9, leave, fullscreen: chords kept for this Mac.
 extern void otto_view_chord(uint64_t view, const char *chord);
 extern void otto_view_copied(uint64_t view, const char *text);
+// Only while all_shortcuts is on: whether macOS lets Otto take its own shortcuts
+// too. Main thread, from otto_view_options, and again when that changes.
+extern void otto_view_grab(uint64_t view, bool on);
 void otto_view_clipboard(uint64_t view, bool on, const char *text);

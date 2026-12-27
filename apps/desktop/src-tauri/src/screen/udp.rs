@@ -106,6 +106,14 @@ pub fn send(socket: &UdpSocket, to: Option<SocketAddr>, packet: &[u8]) -> io::Re
     Ok(())
 }
 
+/// How the newest packet of a round fared.
+#[derive(Debug)]
+pub enum Sent {
+    Nothing,
+    Fine,
+    Failed(SocketAddr, io::Error),
+}
+
 /// Packets the link handed out, kept until its lock is free again.
 #[derive(Default)]
 pub struct Outgoing {
@@ -118,14 +126,20 @@ impl Outgoing {
         self.bytes.extend_from_slice(packet);
         self.packets.push((to, self.bytes.len()));
     }
-    /// A send that fails is a lost packet: the link asks for it again.
-    pub fn send(&mut self, socket: &UdpSocket) {
+    /// A send that fails is a lost packet: the link asks for it again. The last
+    /// error tells the person why nothing arrives.
+    pub fn send(&mut self, socket: &UdpSocket) -> Sent {
+        let mut sent = Sent::Nothing;
         let mut start = 0;
         for (to, end) in self.packets.drain(..) {
-            let _ = send(socket, Some(to), &self.bytes[start..end]);
+            sent = match send(socket, Some(to), &self.bytes[start..end]) {
+                Ok(()) => Sent::Fine,
+                Err(e) => Sent::Failed(to, e),
+            };
             start = end;
         }
         self.bytes.clear();
+        sent
     }
 }
 
@@ -253,7 +267,8 @@ mod tests {
             let mut out = Outgoing::default();
             out.push(from, b"one");
             out.push(from, b"three");
-            out.send(&host);
+            assert!(matches!(out.send(&host), Sent::Fine));
+            assert!(matches!(out.send(&host), Sent::Nothing));
             let waiter = Waiter::new().unwrap();
             waiter.watch(&viewer).unwrap();
             for answer in [&b"one"[..], b"three"] {
@@ -262,6 +277,22 @@ mod tests {
                 assert_eq!(&buffer[..length], answer);
             }
         }
+    }
+
+    #[test]
+    fn a_failed_send_says_where_to_and_why() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Bound to loopback, it cannot reach anything else.
+        let to = SocketAddr::from(([192, 0, 2, 1], 9));
+        let mut out = Outgoing::default();
+        out.push(to, b"hello");
+        let Sent::Failed(there, error) = out.send(&socket) else {
+            panic!("that cannot have worked");
+        };
+        assert_eq!(there, to);
+        assert!(error.raw_os_error().is_some());
+        // The next round starts clean.
+        assert!(matches!(out.send(&socket), Sent::Nothing));
     }
 
     #[test]

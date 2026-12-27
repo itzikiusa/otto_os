@@ -3,9 +3,9 @@
 //! thread has everything that goes out. Neither holds the link while it talks to
 //! the network or to AppKit.
 
-use super::udp::{self, Inbox, Outgoing, LARGEST, MS};
-use super::{borrowed, c_text, daemon, lock};
-use otto_screen_link::desktop::FromApp;
+use super::udp::{self, Inbox, Outgoing, Sent, LARGEST, MS};
+use super::{borrowed, c_text, daemon, lock, network};
+use otto_screen_link::desktop::{FromApp, REPLACED};
 use otto_screen_link::msg::{HostMsg, HostState, ViewerMsg, MAX_CLIPBOARD};
 use otto_screen_link::{key_from_text, Frame, HostEvent, HostLink, Key};
 use std::ffi::{c_char, CString};
@@ -13,12 +13,15 @@ use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How long the last message may take to arrive over there.
 const LINGER: u64 = 300 * MS;
 /// The longest side of the picture when the viewer leaves it to us.
 const USUAL_SIDE: u32 = 2560;
+
+/// A computer that comes back within this is not announced again.
+const KNOWN: Duration = Duration::from_secs(5 * 60);
 
 const STOPPED: &str = "Someone at that Mac pressed Stop.";
 
@@ -42,7 +45,7 @@ extern "C" {
     );
     fn otto_host_release(session: u64);
     fn otto_host_clipboard(session: u64, on: bool, text: *const c_char);
-    fn otto_host_close(session: u64, relock: bool);
+    fn otto_host_close(session: u64, relock: i32);
 }
 
 /// What goes out.
@@ -59,7 +62,31 @@ enum Work {
     Clipboard(String),
     /// macOS's own Stop Sharing.
     Stopped,
-    Bye(String),
+    Bye {
+        why: String,
+        code: Option<String>,
+    },
+}
+
+/// What to do with a Mac that was unlocked from afar, once a session ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(i32)]
+enum Lock {
+    No = 0,
+    Now = 1,
+    /// The same computer opens the next session, and the end of that one locks.
+    /// If none opens, screen_host.m locks a little later.
+    Owed = 2,
+}
+
+impl Lock {
+    fn after(relock: bool, code: Option<&str>) -> Self {
+        match (relock, code) {
+            (false, _) => Self::No,
+            (true, Some(REPLACED)) => Self::Owed,
+            (true, _) => Self::Now,
+        }
+    }
 }
 
 struct Session {
@@ -67,6 +94,8 @@ struct Session {
     /// The daemon's name for it.
     name: String,
     client: String,
+    /// Which computer that is; empty when the daemon did not say.
+    client_id: String,
     apps: Option<Vec<String>>,
     relock: bool,
     link: Mutex<HostLink>,
@@ -74,6 +103,8 @@ struct Session {
     inbox: Inbox<Work>,
     /// Someone was here.
     connected: AtomicBool,
+    /// macOS did not let the last answer out to the local network.
+    unheard: AtomicBool,
     /// Off until the viewer says otherwise.
     clipboard: AtomicBool,
     /// Names of what was on view, for the audit.
@@ -108,12 +139,35 @@ static CURRENT: Mutex<Current> = Mutex::new(Current(None));
 /// Held while a session lets go of this Mac. It may still turn out then that the
 /// person here pressed Stop, and the daemon must hear that before the next starts.
 static CLOSING: Mutex<()> = Mutex::new(());
+/// Whose session was replaced last, until the next one starts.
+static REPLACING: Mutex<Option<String>> = Mutex::new(None);
+/// Who was announced to the person here, and when.
+static ANNOUNCED: Mutex<Announced> = Mutex::new(Announced(Vec::new()));
 static NEXT: AtomicU64 = AtomicU64::new(1);
 /// Sending threads, also of a session that is saying goodbye.
 static SENDING: AtomicUsize = AtomicUsize::new(0);
 
 fn current() -> Option<Arc<Session>> {
     lock(&CURRENT).0.clone()
+}
+
+struct Announced(Vec<(String, SystemTime)>);
+
+impl Announced {
+    /// Whether to say it. Wall time: a night asleep counts, and a clock that was
+    /// set back says it once too often rather than not at all.
+    fn news(&mut self, client: &str, now: SystemTime) -> bool {
+        self.0
+            .retain(|(_, at)| now.duration_since(*at).is_ok_and(|past| past < KNOWN));
+        if client.is_empty() {
+            return true;
+        }
+        let known = self.0.iter().any(|(id, _)| id == client);
+        if !known {
+            self.0.push((client.into(), now));
+        }
+        !known
+    }
 }
 
 /// Who controls this Mac now.
@@ -126,12 +180,25 @@ pub fn start(
     name: String,
     key: &str,
     client: &str,
+    client_id: String,
     apps: Option<Vec<String>>,
     relock: bool,
 ) -> Result<u16, String> {
-    stop_all("Another computer took over.");
+    // The daemon ended it before, as a rule.
+    if let Some(before) = current() {
+        if !client_id.is_empty() && before.client_id == client_id {
+            before.end(super::AGAIN, Some(REPLACED));
+        } else {
+            before.finish("Another computer took over.");
+        }
+    }
     // Another thread may be ending it.
     drop(lock(&CLOSING));
+    // Nobody else gets a Mac that was left unlocked for one computer.
+    let left = lock(&REPLACING).take();
+    if left.is_some_and(|id| id != client_id) {
+        settle();
+    }
     let allowed = super::permissions();
     if !allowed.supported {
         return Err("That Mac needs macOS 14 or later to show its screen.".into());
@@ -144,9 +211,12 @@ pub fn start(
         );
     }
     let key = key_from_text(key).ok_or("The two Ottos could not agree. Try again.")?;
+    // The answers need it, unless they go over Tailscale.
+    network::ask_once();
     let broken = |_| "Otto on that Mac could not open a connection. Try again.".to_string();
     let (socket, port) = udp::listen().map_err(broken)?;
-    let session = Arc::new(Session::new(name, key, client, apps, relock, socket).map_err(broken)?);
+    let session =
+        Arc::new(Session::new(name, key, client, client_id, apps, relock, socket).map_err(broken)?);
     let (receiving, sending) = (session.clone(), session.clone());
     udp::thread("screen host receive", move || {
         contained(&receiving, "screen host receive", receive);
@@ -189,10 +259,10 @@ fn contained(session: &Arc<Session>, what: &str, body: fn(&Arc<Session>)) {
 }
 
 /// The daemon ends a session.
-pub fn stop(name: &str, why: &str) {
+pub fn stop(name: &str, why: &str, code: Option<String>) {
     let session = lock(&CURRENT).by_name(name);
     if let Some(session) = session {
-        session.finish(why);
+        session.end(why, code.as_deref());
     }
 }
 
@@ -211,6 +281,13 @@ pub fn stop_by_person() {
 
 pub fn shutdown() {
     stop_all("Otto was closed on that Mac.");
+    settle();
+}
+
+/// Lock now if a replaced session left that to the next one.
+fn settle() {
+    // SAFETY: plain values, any thread. No session has the number 0.
+    unsafe { otto_host_close(0, Lock::Now as i32) };
 }
 
 pub fn all_quiet() -> bool {
@@ -222,6 +299,7 @@ impl Session {
         name: String,
         key: Key,
         client: &str,
+        client_id: String,
         apps: Option<Vec<String>>,
         relock: bool,
         socket: UdpSocket,
@@ -230,12 +308,14 @@ impl Session {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             name,
             client: super::plain_name(client),
+            client_id,
             apps,
             relock,
             link: Mutex::new(HostLink::new(key, udp::now())),
             socket,
             inbox: Inbox::new()?,
             connected: AtomicBool::new(false),
+            unheard: AtomicBool::new(false),
             clipboard: AtomicBool::new(false),
             shown: Mutex::new(Vec::new()),
             refused: AtomicBool::new(false),
@@ -257,14 +337,20 @@ impl Session {
 
     fn refuse(&self) {
         if !self.refused.swap(true, Ordering::SeqCst) {
+            // Whoever is let in again after this is news.
+            lock(&ANNOUNCED).0.clear();
             daemon::tell(FromApp::Stopped {
                 session: self.name.clone(),
             });
         }
     }
 
-    /// Once: let go of this Mac, say goodbye, tell the daemon.
     fn finish(&self, why: &str) {
+        self.end(why, None);
+    }
+
+    /// Once: let go of this Mac, say goodbye, tell the daemon.
+    fn end(&self, why: &str, code: Option<&str>) {
         let closing = {
             let mut until = lock(&self.until);
             if until.is_some() {
@@ -273,12 +359,19 @@ impl Session {
             *until = Some(udp::now() + LINGER);
             lock(&CLOSING)
         };
+        let after = Lock::after(self.relock, code);
         // SAFETY: plain values, any thread. It lets go of held keys and buttons,
         // and may call otto_host_stopped, which has to find this session.
-        unsafe { otto_host_close(self.id, self.relock) };
+        unsafe { otto_host_close(self.id, after as i32) };
+        if after == Lock::Owed {
+            *lock(&REPLACING) = Some(self.client_id.clone());
+        }
         lock(&CURRENT).forget(self.id);
         drop(closing);
-        self.inbox.push(Work::Bye(why.into()));
+        self.inbox.push(Work::Bye {
+            why: why.into(),
+            code: code.map(Into::into),
+        });
         daemon::tell(FromApp::Ended {
             session: self.name.clone(),
             why: why.into(),
@@ -297,7 +390,9 @@ impl Session {
         // call. Any thread may call them.
         match event {
             HostEvent::Connected => {
-                if !self.connected.swap(true, Ordering::SeqCst) {
+                if !self.connected.swap(true, Ordering::SeqCst)
+                    && lock(&ANNOUNCED).news(&self.client_id, SystemTime::now())
+                {
                     crate::native::bridge::notify(
                         &format!("{} controls this Mac", self.client),
                         "To end it, click Otto in the menu bar and choose Stop.",
@@ -305,11 +400,10 @@ impl Session {
                 }
             }
             HostEvent::Silent => unsafe { otto_host_release(self.id) },
-            HostEvent::Lost => self.finish(if self.connected.load(Ordering::SeqCst) {
-                "The connection was lost."
-            } else {
-                "The other Mac did not connect."
-            }),
+            HostEvent::Lost => self.finish(&lost(
+                self.connected.load(Ordering::SeqCst),
+                self.unheard.load(Ordering::SeqCst),
+            )),
             HostEvent::Input(i) => unsafe {
                 let kind = u32::from(i.kind);
                 otto_host_input(self.id, i.id, kind, i.x, i.y, i.a, i.b, i.c, i.d, i.flags);
@@ -349,6 +443,18 @@ impl Session {
         let text = text.map_or(std::ptr::null(), |t| t.as_ptr());
         // SAFETY: NULL or text that lives through the call.
         unsafe { otto_host_clipboard(self.id, on, text) };
+    }
+}
+
+fn lost(connected: bool, unheard: bool) -> String {
+    match (connected, unheard) {
+        (_, true) => format!(
+            "macOS did not let Otto answer on the local network. Allow Otto on the controlled \
+             Mac in {}.",
+            network::PLACE
+        ),
+        (true, false) => "The connection was lost.".into(),
+        (false, false) => "The other Mac did not connect.".into(),
     }
 }
 
@@ -416,12 +522,21 @@ fn send(session: &Arc<Session>) {
                     Work::Cursor(cursor) => link.message(now, &cursor),
                     Work::Clipboard(text) => link.message(now, &HostMsg::Clipboard { text }),
                     Work::Stopped => stopped = true,
-                    Work::Bye(why) => link.message(now, &HostMsg::Bye { why }),
+                    Work::Bye { why, code } => link.message(now, &HostMsg::Bye { why, code }),
                 }
             }
             link.poll(now, &mut |to, packet| out.push(to, packet), &mut events)
         };
-        out.send(&session.socket);
+        match out.send(&session.socket) {
+            Sent::Nothing => {}
+            Sent::Fine => session.unheard.store(false, Ordering::SeqCst),
+            // This port was given out, so the socket stays. macOS decides anew for
+            // each packet, and lets them out as soon as a person allows it.
+            Sent::Failed(to, e) => {
+                let no = network::refused(to, &e);
+                session.unheard.store(no, Ordering::SeqCst);
+            }
+        }
         for event in events.drain(..) {
             session.handle(event);
         }
@@ -542,7 +657,18 @@ mod tests {
 
     fn session(name: &str) -> Arc<Session> {
         let (socket, _) = udp::listen().unwrap();
-        Arc::new(Session::new(name.into(), [7; 32], "Studio", None, true, socket).unwrap())
+        Arc::new(
+            Session::new(
+                name.into(),
+                [7; 32],
+                "Studio",
+                "c1".into(),
+                None,
+                true,
+                socket,
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -569,6 +695,15 @@ mod tests {
     }
 
     #[test]
+    fn a_session_nobody_could_answer_says_what_to_allow() {
+        for connected in [false, true] {
+            assert!(lost(connected, true).contains(network::PLACE));
+            assert!(!lost(connected, false).contains(network::PLACE));
+        }
+        assert_ne!(lost(true, false), lost(false, false));
+    }
+
+    #[test]
     fn a_stop_counts_while_the_session_is_closing() {
         let running = session("a");
         lock(&CURRENT).0 = Some(running.clone());
@@ -586,6 +721,30 @@ mod tests {
         otto_host_copied(running.id, c"late".as_ptr());
         assert!(super::session(running.id).is_none());
         lock(&CURRENT).forget(running.id);
+    }
+
+    #[test]
+    fn a_replaced_session_leaves_the_lock_to_the_next() {
+        assert_eq!(Lock::after(true, Some(REPLACED)) as i32, 2);
+        assert_eq!(Lock::after(true, None) as i32, 1);
+        assert_eq!(Lock::after(true, Some("other")) as i32, 1);
+        // Whoever turned locking off gets none, now or later.
+        assert_eq!(Lock::after(false, Some(REPLACED)) as i32, 0);
+        assert_eq!(Lock::after(false, None) as i32, 0);
+    }
+
+    #[test]
+    fn a_computer_is_announced_once_in_five_minutes() {
+        let mut said = Announced(Vec::new());
+        let start = SystemTime::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(said.news("a", start));
+        assert!(!said.news("a", at(299)));
+        assert!(said.news("b", at(299)), "another computer is news");
+        assert!(said.news("a", at(300)), "counted from what was shown");
+        assert!(!said.news("b", at(301)));
+        assert!(said.news("a", start), "the clock was set back");
+        assert!(said.news("", at(301)) && said.news("", at(301)));
     }
 
     #[test]

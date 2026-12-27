@@ -8,6 +8,7 @@
 
 mod daemon;
 mod host;
+mod network;
 mod peer;
 pub mod probe;
 mod udp;
@@ -24,9 +25,13 @@ use otto_screen_link::msg::HostState;
 use std::ffi::{c_char, CStr, CString};
 use std::sync::{Mutex, MutexGuard};
 
+/// Why a session ends when the same Mac opens another one; also what the daemon says.
+const AGAIN: &str = "Opened in another window.";
+
 extern "C" {
     fn otto_host_permissions() -> *mut c_char;
     fn otto_host_ask(what: i32);
+    fn otto_host_quit();
 }
 
 /// Every map and state here is written in one step, so a panic elsewhere
@@ -108,7 +113,10 @@ pub fn allowed(label: &str) -> bool {
 fn permissions() -> Permissions {
     // SAFETY: a malloc'd JSON string, ours to free.
     let json = unsafe { taken(otto_host_permissions()) }.unwrap_or_default();
-    serde_json::from_str(&json).unwrap_or_default()
+    Permissions {
+        network: network::allowed(),
+        ..serde_json::from_str(&json).unwrap_or_default()
+    }
 }
 
 /// Which page of System Settings that is; the same answer as in `Permissions`.
@@ -134,6 +142,11 @@ pub fn ask_control() {
     unsafe { otto_host_ask(1) }
 }
 
+/// "Send all shortcuts" needs the same permission on this Mac, the viewing one.
+pub fn screen_ask_shortcuts() {
+    ask_control();
+}
+
 fn ask(what: Ask) {
     match what {
         // SAFETY: as in ask_control.
@@ -145,6 +158,7 @@ fn ask(what: Ask) {
             }
             crate::tray::show_controlled(&crate::native::app());
         }
+        Ask::Network => network::ask(),
     }
 }
 
@@ -167,6 +181,9 @@ pub fn shutdown() {
     while udp::now() < end && !(host::all_quiet() && viewer::all_quiet()) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    // Last: nothing can lock this Mac any more once the process is gone.
+    // SAFETY: no arguments; it returns at once when no session left a lock.
+    unsafe { otto_host_quit() };
 }
 
 /// "Always While on Power": a Mac that sleeps cannot be reached. The display may

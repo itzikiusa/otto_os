@@ -200,12 +200,13 @@ async fn obey(order: ToApp) {
             session,
             key,
             client,
+            client_id,
             apps,
             relock,
         } => {
             let name = session.clone();
             let started = tokio::task::spawn_blocking(move || {
-                host::start(session, &key, &client, apps, relock)
+                host::start(session, &key, &client, client_id, apps, relock)
             })
             .await
             .unwrap_or_else(|_| Err("Otto on that Mac could not start.".into()));
@@ -217,7 +218,7 @@ async fn obey(order: ToApp) {
                 Err(why) => FromApp::Refused { session: name, why },
             });
         }
-        ToApp::Stop { session, why } => host::stop(&session, &why),
+        ToApp::Stop { session, why, code } => host::stop(&session, &why, code),
         ToApp::Confirm { id, reason } => confirm(id, &reason),
         ToApp::Ask { what } => {
             let _ = tokio::task::spawn_blocking(move || super::ask(what)).await;
@@ -229,7 +230,7 @@ async fn obey(order: ToApp) {
             port,
             name,
         } => viewer::grant(session, &key, address, port, &name),
-        ToApp::Revoke { session } => viewer::revoke(&session),
+        ToApp::Revoke { session, code } => viewer::revoke(&session, code),
         ToApp::Unknown => {}
     }
 }

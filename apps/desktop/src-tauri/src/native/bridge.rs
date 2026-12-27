@@ -566,6 +566,10 @@ async fn dispatch(
                     json(screen_fullscreen(page, &arg::<String>(&args, "session")?)?)
                 }
                 "screen_close" => json(screen_close(page, &arg::<String>(&args, "session")?)?),
+                "screen_ask_shortcuts" => {
+                    screen_ask_shortcuts();
+                    Ok(Value::Null)
+                }
                 _ => Err("Unknown desktop command".into()),
             }
         }),
@@ -856,6 +860,7 @@ mod tests {
             "screen_send",
             "screen_snapshot",
             "screen_close",
+            "screen_ask_shortcuts",
         ] {
             for label in ["main", "w2", "popout-1", "host-room-3"] {
                 assert!(permits(label, command), "{label} {command}");
