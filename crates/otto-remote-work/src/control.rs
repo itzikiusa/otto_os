@@ -22,11 +22,12 @@ use tokio::sync::watch;
 use crate::confine;
 use crate::pair::pins_of;
 use crate::remote::{Answer, Fail, Remote};
+use crate::screen::path_to;
 use crate::send;
 use crate::store::{now, ComputerRow, RunRow, Store};
 use crate::types::{
-    Computer, ComputerState, FolderKind, HostFolder, Outline, OutputPiece, ResultFile, Run,
-    RunState, SendPreview, StartRun, SubmitJob, WorkerStatus,
+    Computer, ComputerState, FolderKind, HostFolder, NetPath, Outline, OutputPiece, ResultFile,
+    Run, RunState, SendPreview, StartRun, StatusAnswer, SubmitJob, WorkerStatus,
 };
 use crate::worker::{check_command, read_piece, sub_folders, MAX_OUTPUT};
 use crate::{said, Host};
@@ -202,14 +203,18 @@ impl Control {
         Remote::new(&c.address, pins_of(c), token)
     }
 
-    async fn ask_status(&self, c: &ComputerRow) -> Answer<WorkerStatus> {
+    async fn ask_status(&self, c: &ComputerRow) -> Answer<(StatusAnswer, Option<NetPath>)> {
         let remote = self
             .remote(c)
             .await
             .map_err(|e| Fail::Said(401, said(&e)))?;
-        let status = remote.status().await?;
+        let (status, from) = remote.status().await?;
         self.store.computer_seen(&c.id).await;
-        Ok(status)
+        let path = match from {
+            Some(at) => path_to(self.host.as_ref(), at.ip()).await,
+            None => None,
+        };
+        Ok((status, path))
     }
 
     /// The paired computers, each asked now.
@@ -227,6 +232,8 @@ impl Control {
                     Err(f) if f.refused() => ComputerState::Refused,
                     Err(_) => ComputerState::Offline,
                 };
+                let (status, path) = answer.ok().unzip();
+                let (work, control) = status.map(|s| (s.work, s.control)).unzip();
                 Computer {
                     id: c.id,
                     name: c.name,
@@ -236,15 +243,20 @@ impl Control {
                     last_seen_at: c.last_seen_at,
                     state,
                     detail,
-                    status: answer.ok(),
+                    status: work,
                     least_busy: false,
+                    control: control.flatten(),
+                    path: path.flatten(),
                 }
             })
             .collect();
         let best = out
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| c.status.as_ref().map(|s| (i, fullness(s))))
+            .filter_map(|(i, c)| c.status.as_ref().map(|s| (i, s)))
+            // This Mac may control it, not run commands there.
+            .filter(|(_, s)| s.max_jobs > 0)
+            .map(|(i, s)| (i, fullness(s)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i);
         if let Some(i) = best {
@@ -265,7 +277,15 @@ impl Control {
             .into_iter()
             .find(|c| c.least_busy)
             .map(|c| c.id)
-            .ok_or_else(|| Error::Upstream(why.join("; ")))?;
+            .ok_or_else(|| {
+                Error::Upstream(if why.is_empty() {
+                    "none of your other Macs lets this one run commands: allow it there, in \
+                     Settings > Remote computers"
+                        .into()
+                } else {
+                    why.join("; ")
+                })
+            })?;
         self.store
             .computer(&id)
             .await?

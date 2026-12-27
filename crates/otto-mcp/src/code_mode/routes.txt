@@ -93,9 +93,11 @@ DELETE /product/transcripts/{trid}	ws editor · — · 204
 DELETE /product/tts/clips/{id}	product edit + ws editor · — · 204 (deletes row + disk file)
 DELETE /product/tts/providers/{id}	product admin [Admin] · — · 204 (409 on built-in macos-say)
 DELETE /remote-work/computers/{id}	person · — · {ok: true}, and tells the other Mac when it answers. 409 while a run is open there. Audited remote_work.computer.remove
-DELETE /remote-work/host/clients/{id}	person · — · HostView. Its token is dead at once, its commands end and its folders are deleted. Audited remote_work.client.remove
+DELETE /remote-work/computers/{id}/screen/{session}	person, on this Mac · — · {ok: true}, also when it has ended already; the other Mac is told
+DELETE /remote-work/host/clients/{id}	person · — · HostView. Its token is dead at once, its session and commands end and its folders are deleted. Audited remote_work.client.remove
 DELETE /remote-work/runs/{id}	person · — · {ok: true} — an ended run with its output and result files; 409 while it is open
 DELETE /remote-work/worker/me	worker token · — · {ok: true} — the other Mac removed this one: its token, commands and folders go. Audited remote_work.client.left
+DELETE /remote-work/worker/screen/{session}	worker token · — · {ok: true}; ends that computer's own session only
 DELETE /repo-rules/{id}	ws editor (Context) · — · 204
 DELETE /repos/{id}	ws editor · — · 204 (unregisters; never deletes files)
 DELETE /repos/{id}/prs/{number}/approve	ws editor · — · 204 — withdraws the caller's approval: Bitbucket DELETE …/approve; GitLab POST …/unapprove; GitHub dismisses the caller's own current APPROVED review (PUT …/reviews/{id}/dismissals, found by stable identity) — **409** when there is none, or when GitHub refuses the dismissal ("not supported on GitHub for this account")
@@ -577,19 +579,20 @@ GET /projects/{id}/sessions	ws viewer, Agents View · — · Session[], newest a
 GET /providers/models	any authenticated · — · {providers: {<slug>: {models:[{id,label,source}], fetched_at, stale, last_error?}}}
 GET /refs/directory	authenticated (exempt: every lookup is a self-call of the kind's own list route AS the caller, re-authorized there); share-link and MCP-restricted tokens → 403 · ?kind=&workspace_id=&prefer_workspace_id= (kind required) · AgentRefDirectory {kind, items, current_workspace_id, workspace_count} — the **agent-facing** directory behind the cross-workspa…
 GET /refs/resolve	as /refs/directory · ?kind=&ref=&arg=&workspace_id=&prefer_workspace_id= · AgentRefResolveResp {kind, id, label, workspace_id, workspace_name, matched_by, item} — resolve one friendly reference over the same set: exact id first, then the kind's human fields in order, case-insensitive and exact (name; a story's Jira source_key then title; an issue a…
-GET /remote-work/computers	read · — · Computer[] {id, name, address, fingerprint, created_at, last_seen_at, state: online\|offline\|identity_changed\|refused, detail, status: {name, os, arch, load: {cores, load1, memory_pressure, ram_bytes, disk_free_bytes}, running, queued, max_jobs, cpu_limit} \| null, least_busy}. Each is asked now. identity_changed: another certificate a…
+GET /remote-work/computers	read · — · Computer[] {id, name, address, fingerprint, created_at, last_seen_at, state: online\|offline\|identity_changed\|refused, detail, status: {name, os, arch, load: {cores, load1, memory_pressure, ram_bytes, disk_free_bytes}, running, queued, max_jobs, cpu_limit} \| null, least_busy, control: ComputerControl \| null, path: local\|direct\|rela…
 GET /remote-work/computers/pairings/{id}	read · — · Asking; 404 once it is forgotten (also by a restart)
-GET /remote-work/host	read · — · HostView {supported, enabled, can_manage, max_jobs, cpu_limit, cores, name, addresses: string[], fingerprint, pending: PendingClient[] {id, name, peer_ip, code, expires_at}, clients: AllowedClient[] {id, name, created_at, last_seen_at, last_ip}, jobs: HostJob[] {id, client_name, repo_name, command, state, created_at, started_at}} — this …
+GET /remote-work/host	read · — · HostView {supported, enabled, can_manage, max_jobs, cpu_limit, cores, name, addresses: string[], fingerprint, pending: PendingClient[] {id, name, peer_ip, code, expires_at}, clients: AllowedClient[] {id, name, created_at, last_seen_at, last_ip, can_work, can_control}, jobs: HostJob[] {id, client_name, repo_name, command, state, created_a…
+GET /remote-work/host/apps	read · — · HostApp[] {id, name}, by name: the apps on this Mac with their bundle ids, to choose control_apps from
 GET /remote-work/host/disk	read · — · HostFolder[] {kind: repository\|runs\|snapshot, client_id, client_name, repo_key, repo_name, bytes, in_use}, the largest first: everything remote work keeps on this Mac. repository = the files and caches of another computer's repository; runs = output and result files of the commands one computer ran here (repo_key is empty; an empty cli…
-GET /remote-work/nearby	read · — · Nearby[] {name, address, fingerprint, paired} — Macs on this network that offer to run work (Bonjour _otto-work._tcp); takes about 2.5 s
+GET /remote-work/nearby	read · — · Nearby[] {name, address, fingerprint, paired} — Macs on this network that run work or may be controlled (Bonjour _otto-work._tcp); takes about 2.5 s
 GET /remote-work/runs	read · ?limit= (1–200, default 50) · Run[], newest first
 GET /remote-work/runs/{id}	read · — · Run {id, by_agent, computer_id, computer_name, folder, repo_name, command, results, state, exit_code, error, sent_files, sent_bytes, transfer_bytes, output_bytes, files: {path, bytes, sha256}[], created_at, started_at, finished_at, reconnecting_since, cancelling}
 GET /remote-work/runs/{id}/output	read · ?offset=&wait= (s, max 25)&known= (state) · OutputPiece {offset, next, total, data, run}, ≤ 256 KB. With wait it answers when there is more output, when the state is no longer known, or when the wait is over
 GET /remote-work/runs/{id}/results/{n}	read · — · the n-th of files as a download (application/octet-stream, nosniff)
-GET /remote-work/worker/jobs/{id}	worker token · ?offset=&wait=&known= · {job, next, data} — data is base64
-GET /remote-work/worker/jobs/{id}/results/{n}	worker token · — · the file
-GET /remote-work/worker/repos/{repo}	worker token · — · {head} — the snapshot this Mac has, or null
-GET /remote-work/worker/status	worker token · — · WorkerStatus (Computer.status above)
+GET /remote-work/worker/jobs/{id}	worker token, commands · ?offset=&wait=&known= · {job, next, data} — data is base64
+GET /remote-work/worker/jobs/{id}/results/{n}	worker token, commands · — · the file
+GET /remote-work/worker/repos/{repo}	worker token, commands · — · {head} — the snapshot this Mac has, or null
+GET /remote-work/worker/status	worker token · — · WorkerStatus (Computer.status above) with control: ComputerControl. max_jobs is 0 for a computer that may not run commands
 GET /repos/{id}/bisect	— · GitBisectState {active,current_sha,current_subject,finished,first_bad?,remaining?,log,output}. State is read from the repository's Git directory and survives application restarts; remaining is the reachable candidate count.
 GET /repos/{id}/blame	ws viewer · — · BlameResp {path, rev, lines: BlameLine[]} — git blame --porcelain <rev> -- <path> grouped into RUNS: one BlameLine {sha, short_sha, author, at, orig_line, line_start, count, summary, text: string[], previous?: {sha, path}} per consecutive run of lines from the same commit. text = the run's source lines (each capped at 1000 chars); p…
 GET /repos/{id}/branches	ws viewer · — · BranchInfo[]
@@ -643,6 +646,7 @@ GET /room-recaps/{id}/export	— · streamed application/x-ndjson, complete even
 GET /room-recaps/{id}/images/{image}
 GET /room-recaps/{id}/revision	— · RecapRevision; metadata and stat-only body revisions
 GET /room-settings
+GET /room-settings/check	— · root only, see [below](#reachability-relay-setup-and-audio-moderation)
 GET /room-transcript/{id}
 GET /room-transcript/{id}/images/{img}
 GET /rooms	— · admitted host RoomSnapshot[], owned rooms only
@@ -938,6 +942,7 @@ PATCH /product/stories/{sid}/draft	ws editor · UpdateDraftReq {title, body_md} 
 PATCH /product/testcases/{tid}	ws editor · UpdateTestcaseReq · ProductTestcase
 PATCH /product/tts/providers/{id}	product admin [Admin] · UpdateTtsProviderReq · 200 TtsProvider; 400 "The address changed: enter the key again…" when the endpoint origin (parsed as the request parses it; an endpoint with no single origin counts as changed) or auth_header changes without a new api_key
 PATCH /remote-work/computers/{id}	person · {name?, address?} · {ok: true} — the pinned certificate must still answer at a new address. Audited remote_work.computer.change
+PATCH /remote-work/host/clients/{id}	person; can_work: true on this Mac, can_control: true yes to macOS · {can_work?, can_control?} · HostView. A right that is taken ends what it allowed, at once. 400 when none would be left (remove the computer instead), 409 for a new right while this Mac is controlled. Audited remote_work.client.rights
 PATCH /repos/{id}	ws editor (+ account owner, S4) · UpdateRepoReq · Repo — (re)bind the repo's hosting account (see the extended row below)
 PATCH /repos/{id}/prs/{number}	ws editor · UpdatePrReq · 204
 PATCH /repos/{id}/prs/{number}/comments/{cid}	ws editor · EditPrCommentReq {body} (non-empty) — {cid} is PrComment.id · PrComment (the edited comment, can_edit: true). Bitbucket PUT …/comments/{cid}; GitLab PUT …/merge_requests/{iid}/notes/{note} (a thread head's id is its discussion id — its first non-system note is resolved first; the response keeps the discussion id); GitHub PATCH on /pulls…
@@ -1385,19 +1390,24 @@ POST /product/versions/{vid}/publish	ws editor + account owner/root (the story's
 POST /providers/models/refresh	editor · {provider?} (absent = all) · same payload, post-refresh
 POST /remote-work/computers	person · {address, fingerprint?, name?} · Asking {id, name, address, fingerprint, code, expires_at, status: waiting\|allowed\|approved\|denied\|expired\|failed, confirmed, error, computer_id} — asks that Mac to accept this one. Both show the same 6-digit code. allowed = that Mac said yes and the person here has not confirmed the code; approved = bo…
 POST /remote-work/computers/pairings/{id}/confirm	person · {matches} · Asking — the person here compared the codes, before or after the other side answered. Without matches: true the computer is never stored and nothing can be sent to it, whatever it answers. false ends the pairing (denied) and gives its token back. 404 when it has ended. Audited remote_work.computer.confirm
+POST /remote-work/computers/{id}/screen	person, on this Mac · {take_over?} · ScreenSession {session, computer_id, name, view_only} — view and control that Mac. The key of the session goes to this Mac's desktop app and is in no answer, log or audit row. 409 In use by <name> when another Mac controls it and take_over is not set; any other reason is 502 with one sentence. Another session of…
 POST /remote-work/host/clean	person · one of the list, {kind: "repository", client_id, repo_key}, {kind: "runs", client_id} or {kind: "snapshot", repo_key}, or {} for every folder not in use · HostFolder[], what is left. 409 while a command, a transfer or a run uses the named folder; of runs only ended ones go. Audited remote_work.clean
+POST /remote-work/host/control/allow	yes to macOS · — · HostView. After a Stop. Audited remote_work.control.allow
+POST /remote-work/host/control/ask	person, on this Mac · {what: capture\|control\|stay_awake} · {ok: true} — the app opens System Settings where macOS keeps that permission, or keeps this Mac awake. The answer shows in permissions
+POST /remote-work/host/control/stop	person, or a paired phone · — · HostView. Ends the session, and nobody controls this Mac until control/allow. Audited remote_work.control.stop
 POST /remote-work/host/jobs/{id}/stop	person, or a paired phone · — · {ok: true} — ends one command of another Mac, with everything it started. Audited remote_work.job.stop
-POST /remote-work/host/pairings/{id}/approve	person, on this Mac · — · HostView. 409 while this Mac does not run work, 404 when the request has ended. Audited remote_work.pair.approve
+POST /remote-work/host/pairings/{id}/approve	person, on this Mac; with control yes to macOS · none, or {control?, commands?} · HostView. What that Mac may do here. No body = commands only, and 409 while this Mac does not run work; both false: 400. 404 when the request has ended, 409 while this Mac is controlled. Audited remote_work.pair.approve
 POST /remote-work/host/pairings/{id}/deny	person, on this Mac · — · HostView. Audited remote_work.pair.deny
 POST /remote-work/preview	person · {folder} · SendPreview {root, repo_name, subdir, file_count, total_bytes, files (first 500), skipped: {path, reason}[] (first 200), skipped_count} — what a run would send; nothing is sent. 400 when the folder is not in a git repository, or when the repository's settings (core.worktree) point to another folder
 POST /remote-work/runs	person · {folder, command, computer? (id or name; none = least busy), results?: string[], by_agent?, repository?} · 201 Run, at once and in preparing. With repository (the root a person saw) the run fails and sends nothing when folder belongs to another one by then. Results: ≤ 32 names from the repository's top folder, * within one path part; no **…
 POST /remote-work/runs/{id}/cancel	person, a paired phone, or an agent for an agent's run · {give_up?} · Run with cancelling. give_up stops waiting for a computer that does not answer: the run becomes lost and may still go on there (never for an agent). Audited remote_work.run.cancel
-POST /remote-work/worker/jobs	worker token · {id, repo, repo_name, subdir, commit, command (≤ 32 KB), results} · JobView {id, state, exit_code, error, output_bytes, started_at, finished_at, files}. The same id again answers with the job there is and starts nothing. ≤ 50 waiting per computer. Audited remote_work.job
-POST /remote-work/worker/jobs/{id}/cancel	worker token · — · JobView
+POST /remote-work/worker/jobs	worker token, commands · {id, repo, repo_name, subdir, commit, command (≤ 32 KB), results} · JobView {id, state, exit_code, error, output_bytes, started_at, finished_at, files}. The same id again answers with the job there is and starts nothing. ≤ 50 waiting per computer. Audited remote_work.job
+POST /remote-work/worker/jobs/{id}/cancel	worker token, commands · — · JobView
 POST /remote-work/worker/pair/poll	public, direct · {pairing_id, poll_secret} · {status: waiting\|approved\|denied\|expired, token?} — the token once, with approved. Requests end 5 minutes after the person was asked. Audited remote_work.pair.done
 POST /remote-work/worker/pair/reveal	public, direct · {pairing_id, nonce} · {poll_secret, expires_at} — only now is the person here asked. Each side makes the code from both nonces and the certificate key: this Mac from its own key, the other from the key it saw, so someone in between gets two different codes. Audited remote_work.pair.asked
-POST /remote-work/worker/pair/start	public, direct · {name, commitment} · {pairing_id, name, nonce} — commitment = SHA-256 of the asking side's nonce, so neither side can choose the code. Ends after 30 seconds without the next step. ≤ 6 a minute per address, and none while 5 requests in total or 2 of this address wait for the person (409); 403 while this Mac does not run work
-POST /remote-work/worker/repos/{repo}/pack	worker token · ?commit=; a git pack (≤ 8 GB) · {head}. One at a time per computer, the next one waits. The files must also be ≤ 8 GB and 2,000,000 written out (400). Ends when the computer is removed, the work is turned off or the disk is nearly full; what arrived is then deleted
+POST /remote-work/worker/pair/start	public, direct · {name, commitment} · {pairing_id, name, nonce} — commitment = SHA-256 of the asking side's nonce, so neither side can choose the code. Ends after 30 seconds without the next step. ≤ 6 a minute per address, and none while 5 requests in total or 2 of this address wait for the person (409); 403 while this Mac neither runs work nor may…
+POST /remote-work/worker/repos/{repo}/pack	worker token, commands · ?commit=; a git pack (≤ 8 GB) · {head}. One at a time per computer, the next one waits. The files must also be ≤ 8 GB and 2,000,000 written out (400). Ends when the computer is removed, the work is turned off or the disk is nearly full; what arrived is then deleted
+POST /remote-work/worker/screen	worker token, control · {protocol, take_over?} · {session, key, port, name, view_only} — this Mac's app listens on port (UDP) for the one computer that has key (32 bytes, base64, for this session only). Opens the app when it does not run. 403 while control is off or stopped, 409 In use by <name>, 400 when one Otto must be updated, 502 when the app …
 POST /repo-rules/{id}/toggle	ws editor (Context) · {enabled} · RepoRule (enable/disable; re-materializes the workspace's rules block)
 POST /repos/{id}/api-collections/pull	ws editor · — · pull API-client collections committed in the repo
 POST /repos/{id}/api-collections/push	ws editor · {files:[{name,content}], message, branch?} (files and message required) · {commit, files} — commit API-client collections into the repo
@@ -1469,7 +1479,8 @@ POST /room-recaps/{id}/audio	RecapAudioReq · {queued:true}
 POST /room-recaps/{id}/gap	RecapGapReq · {queued:true}
 POST /room-recaps/{id}/screen	RecapScreenReq · {queued:true}
 POST /room-recaps/{id}/summary	— · {queued:true}
-POST /rooms/{id}/invites	{role:"viewer"\|"editor"} · {invite,url,expires_at}
+POST /rooms	{name} · {room_id,member_id,token}, a room without a session
+POST /rooms/{id}/invites	{role:"viewer"\|"editor"} · {invite,url,reach,expires_at}
 POST /rooms/{id}/recaps	{allow_unavailable_speech:false} · RecapMetadata
 POST /runtime-sessions/{id}/children	ws editor + owner-or-admin, **person only** · AskChildReq {prompt, targets: [{provider, provider_slug?, model?, effort?}] (1–4), title?, access_mode?, images?, to_me_only?} (provider accepts enabled built-in or custom provider slugs; body ≤ 32 MiB) · **201** AskChildResp {children: RuntimeSession[]} — "Delegate to…": one new subagent per target, cr…
 POST /runtime-sessions/{id}/close	owner-or-admin, person · — · RuntimeSession (status: closed). Pending requests → cancelled (cancel_reason: "closed"). Ends a running turn interrupted, closes the child's stdin (SIGTERM / SIGKILL to its group after 3 s each). Idempotent; later prompts **409** (reopen first)
@@ -1626,7 +1637,7 @@ POST /workspaces/{id}/broadcast	ws editor; an agent session's credential reaches
 POST /workspaces/{id}/connection-sections	ws editor · UpsertSectionReq {name, parent_id?, scope?} · ConnectionSection
 POST /workspaces/{id}/connection-sections/reorder	ws editor · {ids:[id,…]} · 204
 POST /workspaces/{id}/connections	ws editor · UpsertConnectionReq · Connection
-POST /workspaces/{id}/connections/import/create	ws editor · ImportCreateReq · ImportCreateResult {created: Connection[], updated: Connection[], skipped: string[], failed: {name,error}[]} — best-effort batch create through the normal create path; a created row's secret comes only from its saved_password (otherwise null; the user adds it later via edit)
+POST /workspaces/{id}/connections/import/create	ws editor · ImportCreateReq · ImportCreateResult {created: Connection[], updated: Connection[], skipped: string[], failed: {name,error}[], created_clusters?: BrokerCluster[], updated_clusters?: BrokerCluster[]} — best-effort batch create/update through the normal create path (including Kafka clusters for kind: "kafka"); a created row's secret comes…
 POST /workspaces/{id}/connections/import/scan	ws editor · {source?: ImportSource, content?: string} · ImportScanResult — with source: locates + reads + parses that tool's default config; with content (a picked file, ≤ 8 MiB, format detected): parses it. Either way into ParsedConnection[] (ready-to-create Otto params; unsupported engines listed with supported:false)
 POST /workspaces/{id}/context/materialize	ws editor · — · materialize the active set into the CLIs
 POST /workspaces/{id}/context/preview	ws viewer · ContextPreviewReq · ContextPreviewResp — dry-run of what a spawn would materialize
@@ -1808,7 +1819,7 @@ PUT /personal-agents/{id}/slack-as-me	the agent **owner** only, from a person's 
 PUT /phone/tunnel	owner, root, on the Mac · {hostname, token?} · PhoneTunnel. Saves it and turns nothing on; without token the saved one is kept. 400 for trycloudflare.com, *.ts.net, a local name or an IP address; 409 for the address of the share links. Audited phone.tunnel.setup
 PUT /product/attachments/{aid}/content	ws editor · { data_b64, base_updated_at? } · ProductAttachment — save an edited artifact from the UI (3D inspector, Excalidraw board, code view). Same guards as the upload (allow-list, sniff, 25 MB raw, confined path; scene3d schema-validated → 400); the row's mime/filename never change; size_bytes+updated_at bump; broadcasts mockup_updated (text f…
 PUT /projects/{id}	ws editor, Agents Edit · complete ProjectInput plus context_version · Project, incremented version; stale version returns 409
-PUT /remote-work/host	person; enabled: true on this Mac · {enabled?, max_jobs? (1–8), cpu_limit? (0–256, 0 = half the cores)} · HostView. Off by default. Turning it off ends the commands that run here. Audited remote_work.host
+PUT /remote-work/host	person; enabled: true and control_relock: false on this Mac; control_enabled: true and a wider control_apps yes to macOS · {enabled?, max_jobs? (1–8), cpu_limit? (0–256, 0 = half the cores), control_enabled?, control_apps? (1–200 bundle ids; null = every screen and app), control_relock?} · HostView. Both are off by default. enabled: false ends the …
 PUT /repos/{id}/cleanup-base	ws editor · SetCleanupBaseReq {base_branch?} · CleanupBaseResp — set/clear (empty/null clears) the per-repo cleanup base override. Indicator-only: never deletes or moves any branch.
 PUT /repos/{id}/commit-config	ws editor · {user_name, user_email} · the fresh commit-config — writes user.name / user.email to this repository's own config (--local); a value that is empty, starts with -, spans lines or holds </> is 400. The UI asks for it when a commit fails with git's "Author identity unknown", then retries the commit.
 PUT /repos/{id}/prs/{number}/comments/{cid}/reactions/{key}

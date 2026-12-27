@@ -1,4 +1,4 @@
-//! The rows of migration 0332. Every read of a job or a run by its owner names
+//! The rows of migrations 0332 and 0333. Every read of a job or a run by its owner names
 //! the owner: an id alone never opens another computer's work.
 
 use chrono::{Duration, SecondsFormat, Utc};
@@ -45,6 +45,43 @@ pub struct HostRow {
     pub cpu_limit: u32,
 }
 
+/// Whether, and what of this Mac, other computers may control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlRow {
+    pub enabled: bool,
+    /// None = every screen and app.
+    pub apps: Option<Vec<String>>,
+    pub relock: bool,
+    /// The person here pressed Stop. Written by [`Store::set_stopped`] only.
+    pub stopped: bool,
+}
+
+/// What a computer may do here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rights {
+    pub work: bool,
+    pub control: bool,
+}
+
+impl Rights {
+    pub fn as_str(self) -> &'static str {
+        match (self.work, self.control) {
+            (true, true) => "both",
+            (true, false) => "work",
+            (false, true) => "control",
+            (false, false) => "none",
+        }
+    }
+
+    /// Nothing, for a word this Otto does not know.
+    fn parse(s: &str) -> Self {
+        Self {
+            work: matches!(s, "work" | "both"),
+            control: matches!(s, "control" | "both"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PairingRow {
     pub id: Id,
@@ -76,14 +113,35 @@ pub struct ClientRow {
     pub created_at: String,
     pub last_seen_at: String,
     pub last_ip: Option<String>,
+    pub can_work: bool,
+    pub can_control: bool,
 }
 from_row!(ClientRow {
     id,
     name,
     created_at,
     last_seen_at,
-    last_ip
+    last_ip,
+    can_work,
+    can_control
 });
+
+/// Both tables of allowed computers as one: a computer is in the one, the other,
+/// or in both with the same id and token.
+macro_rules! clients_sql {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, name, created_at, MAX(seen) AS last_seen_at, last_ip, \
+             MAX(work) AS can_work, MAX(control) AS can_control FROM ( \
+             SELECT id, name, token_hash, created_at, last_seen_at AS seen, last_ip, \
+             1 AS work, 0 AS control FROM remote_work_clients \
+             UNION ALL \
+             SELECT id, name, token_hash, created_at, last_seen_at, last_ip, 0, 1 \
+             FROM remote_control_clients) ",
+            $rest
+        )
+    };
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct JobRow {
@@ -236,6 +294,58 @@ impl Store {
         Ok(())
     }
 
+    /// Off when never set, and off when the row cannot be read.
+    pub async fn control(&self) -> ControlRow {
+        let row: Option<(bool, Option<String>, bool, bool)> = sqlx::query_as(
+            "SELECT control_enabled, control_apps, control_relock, control_stopped \
+             FROM remote_work_host WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap_or_default();
+        let (enabled, apps, relock, stopped) = row.unwrap_or((false, None, true, false));
+        ControlRow {
+            enabled,
+            // A list that cannot be read shows nothing. It must not show everything.
+            apps: apps.map(|a| serde_json::from_str(&a).unwrap_or_default()),
+            relock,
+            stopped,
+        }
+    }
+
+    /// Everything but `stopped`.
+    pub async fn set_control(&self, c: &ControlRow) -> Result<()> {
+        let apps = c.apps.as_ref().map(serde_json::to_string).transpose()?;
+        sqlx::query(
+            "INSERT INTO remote_work_host \
+             (id, control_enabled, control_apps, control_relock, updated_at) \
+             VALUES (1, ?1, ?2, ?3, ?4) \
+             ON CONFLICT(id) DO UPDATE SET control_enabled = ?1, control_apps = ?2, \
+             control_relock = ?3, updated_at = ?4",
+        )
+        .bind(c.enabled)
+        .bind(apps)
+        .bind(c.relock)
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    pub async fn set_stopped(&self, stopped: bool) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO remote_work_host (id, control_stopped, updated_at) VALUES (1, ?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET control_stopped = ?1, updated_at = ?2",
+        )
+        .bind(stopped)
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
     // ---- pairings (asked side) --------------------------------------------
 
     pub async fn add_pairing(&self, p: &PairingRow) -> Result<()> {
@@ -308,34 +418,64 @@ impl Store {
         Ok(r.rows_affected() == 1)
     }
 
-    /// Turn an approved pairing into an allowed computer, exactly once.
+    /// Yes, with these rights; only while the pairing waits for an answer.
+    pub async fn approve_pairing(&self, id: &str, rights: Rights) -> Result<bool> {
+        let r = sqlx::query(
+            "UPDATE remote_work_pairings SET status = 'approved', rights = ? \
+             WHERE id = ? AND status = 'waiting' AND expires_at > ?",
+        )
+        .bind(rights.as_str())
+        .bind(id)
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// Turn an approved pairing into an allowed computer, exactly once, with the
+    /// rights the person gave it.
     pub async fn consume_pairing(&self, p: &PairingRow, token_hash: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await.map_err(db)?;
-        let r = sqlx::query(
+        let rights: Option<(String,)> = sqlx::query_as(
             "UPDATE remote_work_pairings SET status = 'consumed', poll_secret_hash = NULL \
-             WHERE id = ? AND status = 'approved' AND expires_at > ?",
+             WHERE id = ? AND status = 'approved' AND expires_at > ? RETURNING rights",
         )
         .bind(&p.id)
         .bind(now())
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
-        if r.rows_affected() != 1 {
+        let rights = rights.map(|r| Rights::parse(&r.0));
+        let Some(rights) = rights.filter(|r| r.work || r.control) else {
             return Ok(false);
+        };
+        let (id, at) = (otto_core::new_id(), now());
+        let tables = [
+            (
+                rights.work,
+                "INSERT INTO remote_work_clients \
+                 (id, name, token_hash, created_at, last_seen_at, last_ip) \
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            ),
+            (
+                rights.control,
+                "INSERT INTO remote_control_clients \
+                 (id, name, token_hash, created_at, last_seen_at, last_ip) \
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            ),
+        ];
+        for (_, insert) in tables.into_iter().filter(|(given, _)| *given) {
+            sqlx::query(insert)
+                .bind(&id)
+                .bind(&p.client_name)
+                .bind(token_hash)
+                .bind(&at)
+                .bind(&p.peer_ip)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
         }
-        sqlx::query(
-            "INSERT INTO remote_work_clients \
-             (id, name, token_hash, created_at, last_seen_at, last_ip) \
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
-        )
-        .bind(otto_core::new_id())
-        .bind(&p.client_name)
-        .bind(token_hash)
-        .bind(now())
-        .bind(&p.peer_ip)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(true)
     }
@@ -353,7 +493,8 @@ impl Store {
         .map_err(db)
     }
 
-    /// Turning the worker off answers "no" to everyone who waits.
+    /// When this Mac neither runs work nor may be controlled, everyone who waits
+    /// gets a "no".
     pub async fn deny_open_pairings(&self) -> Result<()> {
         sqlx::query(
             "UPDATE remote_work_pairings SET status = 'denied' \
@@ -367,13 +508,12 @@ impl Store {
 
     // ---- allowed computers -------------------------------------------------
 
-    /// The computer of a token. Not read from any other table, and this table
-    /// is read by nothing else.
+    /// The computer of a token, with its rights. Not read from any other table,
+    /// and these two are read by nothing else.
     pub async fn client_by_token(&self, token_hash: &str, ip: &str) -> Result<Option<ClientRow>> {
-        let row: Option<ClientRow> = sqlx::query_as(
-            "SELECT id, name, created_at, last_seen_at, last_ip FROM remote_work_clients \
-             WHERE token_hash = ? AND last_seen_at > ?",
-        )
+        let row: Option<ClientRow> = sqlx::query_as(clients_sql!(
+            "WHERE token_hash = ? GROUP BY id HAVING MAX(seen) > ?"
+        ))
         .bind(token_hash)
         .bind(after(Duration::days(-CLIENT_IDLE_DAYS)))
         .fetch_optional(&self.pool)
@@ -381,38 +521,111 @@ impl Store {
         .map_err(db)?;
         if let Some(c) = &row {
             if c.last_seen_at < after(Duration::minutes(-1)) || c.last_ip.as_deref() != Some(ip) {
-                sqlx::query(
+                for seen in [
                     "UPDATE remote_work_clients SET last_seen_at = ?, last_ip = ? WHERE id = ?",
-                )
-                .bind(now())
-                .bind(ip)
-                .bind(&c.id)
-                .execute(&self.pool)
-                .await
-                .map_err(db)?;
+                    "UPDATE remote_control_clients SET last_seen_at = ?, last_ip = ? WHERE id = ?",
+                ] {
+                    sqlx::query(seen)
+                        .bind(now())
+                        .bind(ip)
+                        .bind(&c.id)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(db)?;
+                }
             }
         }
         Ok(row)
     }
 
     pub async fn clients(&self) -> Result<Vec<ClientRow>> {
-        sqlx::query_as(
-            "SELECT id, name, created_at, last_seen_at, last_ip FROM remote_work_clients \
-             ORDER BY created_at",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db)
+        sqlx::query_as(clients_sql!("GROUP BY id ORDER BY created_at"))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)
     }
 
+    /// Take every right of a computer.
     pub async fn remove_client(&self, id: &str) -> Result<Option<String>> {
-        let row: Option<(String,)> =
-            sqlx::query_as("DELETE FROM remote_work_clients WHERE id = ? RETURNING name")
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut name = None;
+        for gone in [
+            "DELETE FROM remote_control_clients WHERE id = ? RETURNING name",
+            "DELETE FROM remote_work_clients WHERE id = ? RETURNING name",
+        ] {
+            let row: Option<(String,)> = sqlx::query_as(gone)
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(db)?;
-        Ok(row.map(|r| r.0))
+            name = name.or(row.map(|r| r.0));
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(name)
+    }
+
+    /// Give a computer these rights instead of those it has. `false`: it is not
+    /// in the list (any more). It keeps its token.
+    pub async fn set_client_rights(&self, id: &str, rights: Rights) -> Result<bool> {
+        type Whole = (String, String, String, String, Option<String>);
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut row: Option<Whole> = None;
+        // The control row first: a trigger deletes it with the other one.
+        for gone in [
+            "DELETE FROM remote_control_clients WHERE id = ? \
+             RETURNING name, token_hash, created_at, last_seen_at, last_ip",
+            "DELETE FROM remote_work_clients WHERE id = ? \
+             RETURNING name, token_hash, created_at, last_seen_at, last_ip",
+        ] {
+            let was: Option<Whole> = sqlx::query_as(gone)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+            row = was.or(row);
+        }
+        let Some((name, token_hash, created_at, last_seen_at, last_ip)) = row else {
+            return Ok(false);
+        };
+        let tables = [
+            (
+                rights.work,
+                "INSERT INTO remote_work_clients \
+                 (id, name, token_hash, created_at, last_seen_at, last_ip) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            ),
+            (
+                rights.control,
+                "INSERT INTO remote_control_clients \
+                 (id, name, token_hash, created_at, last_seen_at, last_ip) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            ),
+        ];
+        for (_, insert) in tables.into_iter().filter(|(given, _)| *given) {
+            sqlx::query(insert)
+                .bind(id)
+                .bind(&name)
+                .bind(&token_hash)
+                .bind(&created_at)
+                .bind(&last_seen_at)
+                .bind(&last_ip)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
+    /// Whether this computer has the right to control this Mac. Whether it can
+    /// now is [`Self::control`]'s to say.
+    pub async fn may_control(&self, client: &str) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM remote_control_clients WHERE id = ?")
+            .bind(client)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(n > 0)
     }
 
     // ---- jobs (worker side) ------------------------------------------------

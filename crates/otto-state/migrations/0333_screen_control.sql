@@ -1,0 +1,33 @@
+-- Rooms: control another Mac (docs/features/remote-work.md). Safe with the
+-- previous build: every new column has a default, and off is the default.
+
+ALTER TABLE remote_work_host ADD COLUMN control_enabled INTEGER NOT NULL DEFAULT 0;
+-- The only apps another Mac may see, as a JSON list of bundle ids; NULL = all.
+ALTER TABLE remote_work_host ADD COLUMN control_apps TEXT;
+ALTER TABLE remote_work_host ADD COLUMN control_relock INTEGER NOT NULL DEFAULT 1;
+-- A person here pressed Stop: nobody controls this Mac until one allows it.
+ALTER TABLE remote_work_host ADD COLUMN control_stopped INTEGER NOT NULL DEFAULT 0;
+
+-- What the person allowed: 'work', 'control' or 'both'.
+ALTER TABLE remote_work_pairings ADD COLUMN rights TEXT NOT NULL DEFAULT 'work';
+
+-- Computers allowed to control this Mac. One that may do only this has a row
+-- only here: the previous build, which would let every computer of
+-- remote_work_clients run commands, then refuses it. A computer with both
+-- rights has the same id and token hash in both tables.
+CREATE TABLE remote_control_clients (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    token_hash    TEXT NOT NULL UNIQUE,
+    created_at    TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL,
+    last_ip       TEXT
+);
+
+-- "Remove" pressed in the previous build deletes the row it knows. The right to
+-- control must not survive that. The code that only takes the right to run
+-- commands writes the other row again, in the same transaction.
+CREATE TRIGGER remote_work_clients_removed AFTER DELETE ON remote_work_clients
+BEGIN
+    DELETE FROM remote_control_clients WHERE id = OLD.id;
+END;

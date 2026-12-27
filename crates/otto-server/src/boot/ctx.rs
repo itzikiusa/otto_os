@@ -120,6 +120,7 @@ impl ServerCtx {
                 ide: ide.clone(),
                 base_url: base_url.clone(),
             }),
+            crate::desktop_link::DesktopLink::new(data_dir.clone()),
         );
         let phone_tunnel = otto_phone::tunnel::Tunnel::new(
             pool.clone(),

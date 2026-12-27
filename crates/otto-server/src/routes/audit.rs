@@ -130,7 +130,12 @@ pub async fn posture(
         active_phone_devices,
         phone_tunnel_host: ctx.phone_tunnel.door().host(),
         remote_work_clients: if work.enabled {
-            work.clients.len() as i64
+            work.clients.iter().filter(|c| c.can_work).count() as i64
+        } else {
+            0
+        },
+        remote_control_clients: if work.control.enabled {
+            work.clients.iter().filter(|c| c.can_control).count() as i64
         } else {
             0
         },

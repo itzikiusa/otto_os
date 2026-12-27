@@ -5,8 +5,9 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use otto_core::auth::{
 use otto_core::domain::User;
 use otto_core::peer::{PeerKind, RequestPeer};
 use otto_core::secrets::SecretStore;
+use otto_screen_link::desktop::{Ask, Permissions};
 use otto_state::{DbPool, NewAuditEntry};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -25,10 +27,13 @@ use tokio::sync::watch;
 use crate::ident::{self, Pins, Trust};
 use crate::pair::pins_of;
 use crate::remote::{Fail, Remote};
+use crate::screen::{AppEvent, AppEvents, DesktopApp, GrantScreen, StartScreen};
 use crate::send::tests::repo;
-use crate::store::HostRow;
-use crate::store::PairingRow;
-use crate::types::{ComputerState, FolderKind, Run, RunState, StartRun, SubmitJob};
+use crate::store::{ControlRow, HostRow, PairingRow, Rights};
+use crate::types::{
+    ComputerState, ControlState, FolderKind, NetPath, Run, RunState, ScreenAsk, ScreenOpened,
+    StartRun, StatusAnswer, SubmitJob,
+};
 use crate::{proc, Host, Listener, Load, RemoteWork, RemoteWorkCtx};
 
 #[derive(Default)]
@@ -52,12 +57,18 @@ struct FakeHost {
     name: &'static str,
     home: PathBuf,
     listener: Option<Listener>,
+    /// No listener, so nothing is announced on the real network.
+    quiet: AtomicBool,
+    network: AtomicBool,
     asked: Mutex<Vec<String>>,
+    audit: Mutex<Vec<NewAuditEntry>>,
 }
 
 impl Host for FakeHost {
     fn listener(&self) -> Option<Listener> {
-        self.listener.clone()
+        self.listener
+            .clone()
+            .filter(|_| !self.quiet.load(Ordering::SeqCst))
     }
     fn own_ports(&self) -> Vec<u16> {
         self.listener.iter().map(|l| l.port).collect()
@@ -86,9 +97,130 @@ impl Host for FakeHost {
         })
     }
     fn changed(&self) {}
-    fn asked(&self, client: &str) -> BoxFuture<'_, ()> {
+    fn asked(&self, client: &str, _control: bool) -> BoxFuture<'_, ()> {
         self.asked.lock().unwrap().push(client.into());
         Box::pin(async {})
+    }
+    fn network_on(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { self.network.load(Ordering::SeqCst) })
+    }
+    fn turn_network_on(&self, _user: &str) -> BoxFuture<'_, otto_core::Result<()>> {
+        self.network.store(true, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+    fn tailnet_direct(&self, _ip: IpAddr) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async { Some(false) })
+    }
+    fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()> {
+        self.audit.lock().unwrap().push(entry);
+        Box::pin(async {})
+    }
+}
+
+/// Otto's desktop app, as the daemon sees it.
+#[derive(Default)]
+struct FakeApp {
+    here: Mutex<Option<Permissions>>,
+    /// It comes when it is opened.
+    comes: AtomicBool,
+    /// What the person answers macOS.
+    yes: AtomicBool,
+    /// They take their time.
+    thinking: AtomicBool,
+    /// Everything it was told, in order; no keys.
+    did: Mutex<Vec<String>>,
+    started: Mutex<Vec<StartScreen>>,
+    granted: Mutex<Vec<GrantScreen>>,
+    to: Mutex<Option<AppEvents>>,
+}
+
+fn all_allowed() -> Permissions {
+    Permissions {
+        capture: true,
+        control: true,
+        screens: 2,
+        supported: true,
+        ..Permissions::default()
+    }
+}
+
+impl FakeApp {
+    fn note(&self, what: String) {
+        self.did.lock().unwrap().push(what);
+    }
+    fn did(&self, what: &str) -> usize {
+        let did = self.did.lock().unwrap();
+        did.iter().filter(|d| d.starts_with(what)).count()
+    }
+    fn allow(&self, p: Permissions) {
+        *self.here.lock().unwrap() = Some(p);
+    }
+    fn last(&self) -> (String, String) {
+        let started = self.started.lock().unwrap();
+        let s = started.last().expect("a session was started");
+        (s.session.clone(), s.key.clone())
+    }
+    /// The app says something by itself.
+    async fn say(&self, event: AppEvent) {
+        for _ in 0..200 {
+            let to = self.to.lock().unwrap().clone();
+            if let Some(to) = to {
+                return to(event);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("nobody listens to the app");
+    }
+}
+
+impl DesktopApp for FakeApp {
+    fn serve(self: Arc<Self>, to: AppEvents) -> BoxFuture<'static, ()> {
+        *self.to.lock().unwrap() = Some(to);
+        Box::pin(std::future::pending())
+    }
+    fn state(&self) -> Option<Permissions> {
+        self.here.lock().unwrap().clone()
+    }
+    fn start(&self, s: StartScreen) -> BoxFuture<'_, otto_core::Result<u16>> {
+        self.note(format!("start {}", s.client));
+        self.started.lock().unwrap().push(s);
+        Box::pin(async { Ok(4711) })
+    }
+    fn stop(&self, session: &str, why: &str) {
+        self.note(format!("stop {session} {why}"));
+    }
+    fn confirm(&self, reason: &str) -> BoxFuture<'_, otto_core::Result<()>> {
+        self.note(format!("confirm {reason}"));
+        Box::pin(async {
+            while self.thinking.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if self.yes.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(otto_core::Error::Forbidden("macOS got no yes".into()))
+            }
+        })
+    }
+    fn ask(&self, what: Ask) -> otto_core::Result<()> {
+        self.note(format!("ask {what:?}"));
+        Ok(())
+    }
+    fn grant(&self, g: GrantScreen) -> otto_core::Result<()> {
+        self.note(format!("grant {}", g.name));
+        self.granted.lock().unwrap().push(g);
+        Ok(())
+    }
+    fn revoke(&self, session: &str) {
+        self.note(format!("revoke {session}"));
+    }
+    fn wake(&self) -> BoxFuture<'_, bool> {
+        self.note("wake".into());
+        let comes = self.comes.load(Ordering::SeqCst);
+        if comes {
+            self.allow(all_allowed());
+        }
+        Box::pin(async move { comes })
     }
 }
 
@@ -114,6 +246,7 @@ struct Otto {
     pool: DbPool,
     secrets: Arc<MemSecrets>,
     host: Arc<FakeHost>,
+    app: Arc<FakeApp>,
     data: PathBuf,
     address: String,
     _dir: TempDir,
@@ -141,16 +274,28 @@ async fn otto(name: &'static str) -> Otto {
             fingerprint: ident::sha256_hex(cert.cert.der()),
             addresses: vec![address.clone()],
         }),
+        quiet: AtomicBool::new(false),
+        network: AtomicBool::new(false),
         asked: Mutex::default(),
+        audit: Mutex::default(),
     });
+    let app = Arc::new(FakeApp::default());
     let pool = otto_state::db::test_pool().await;
     let secrets: Arc<MemSecrets> = Arc::default();
-    let rw = RemoteWork::new(pool.clone(), data.clone(), secrets.clone(), host.clone());
+    let rw = RemoteWork::new(
+        pool.clone(),
+        data.clone(),
+        secrets.clone(),
+        host.clone(),
+        app.clone(),
+    );
+    // Not `run`: that would announce this test on the real network.
+    tokio::spawn(rw.screens.clone().run());
     let ctx = Arc::new(Ctx {
         rw: rw.clone(),
         audit: Mutex::default(),
     });
-    let app = Router::new().nest("/api/v1", crate::public_router(ctx.clone()));
+    let routes = Router::new().nest("/api/v1", crate::public_router(ctx.clone()));
     let tls = axum_server::tls_rustls::RustlsConfig::from_der(
         vec![cert.cert.der().to_vec()],
         cert.signing_key.serialize_der(),
@@ -160,7 +305,7 @@ async fn otto(name: &'static str) -> Otto {
     tokio::spawn(async move {
         axum_server::from_tcp_rustls(socket, tls)
             .unwrap()
-            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .serve(routes.into_make_service_with_connect_info::<SocketAddr>())
             .await
             .unwrap();
     });
@@ -170,6 +315,7 @@ async fn otto(name: &'static str) -> Otto {
         pool,
         secrets,
         host,
+        app,
         data,
         address,
         _dir: dir,
@@ -190,12 +336,30 @@ async fn turn_on(o: &Otto) {
 /// Pair `a` with `b` (reached at `address`): both codes are compared, and the
 /// person at `b` says yes.
 async fn pair(a: &Otto, b: &Otto, address: &str) -> String {
+    pair_for(a, b, address, COMMANDS).await
+}
+
+const COMMANDS: Rights = Rights {
+    work: true,
+    control: false,
+};
+const CONTROL: Rights = Rights {
+    work: false,
+    control: true,
+};
+
+async fn pair_for(a: &Otto, b: &Otto, address: &str, rights: Rights) -> String {
     let asking = a.rw.ask(address, None, None, "u1").await.unwrap();
     let view = b.rw.host_view(true).await.unwrap();
     let pending = view.pending.last().expect("a request to answer").clone();
     assert_eq!(pending.code, asking.code, "both screens show the same code");
     assert_eq!(pending.name, a.host.name);
-    assert!(b.rw.store.decide_pairing(&pending.id, true).await.unwrap());
+    assert!(b
+        .rw
+        .store
+        .approve_pairing(&pending.id, rights)
+        .await
+        .unwrap());
     a.rw.asker.answer(&asking.id, true).unwrap();
     for _ in 0..100 {
         if let Some(id) = a.rw.asking(&asking.id).unwrap().computer_id {
@@ -356,7 +520,14 @@ async fn pairing_needs_the_person_there_and_keeps_the_token_in_the_keychain() {
     assert!(!format!("{:?}", a.rw.asking(&asking.id)).contains(&token));
     #[cfg(target_os = "macos")]
     assert_eq!(
-        remote(&a, &computer).await.status().await.unwrap().name,
+        remote(&a, &computer)
+            .await
+            .status()
+            .await
+            .unwrap()
+            .0
+            .work
+            .name,
         "Studio"
     );
 }
@@ -1254,6 +1425,7 @@ async fn a_restart_of_the_worker_finds_its_commands_again() {
         b.data.clone(),
         b.secrets.clone(),
         b.host.clone(),
+        b.app.clone(),
     );
     next.worker.resume().await.unwrap();
     // A command of which nothing is left: not known, and not run again.
@@ -1266,6 +1438,7 @@ async fn a_restart_of_the_worker_finds_its_commands_again() {
         b.data.clone(),
         b.secrets.clone(),
         b.host.clone(),
+        b.app.clone(),
     );
     third.worker.resume().await.unwrap();
     assert_eq!(finish(&a, &run.id).await.exit_code, Some(5));
@@ -1766,6 +1939,64 @@ async fn every_right_is_given_to_the_right_person_only() {
             r#"{"matches":true}"#,
             &[Person, Lan],
         ),
+        (
+            "PUT",
+            "/remote-work/host",
+            r#"{"control_enabled":true}"#,
+            &[Person],
+        ),
+        (
+            "PUT",
+            "/remote-work/host",
+            r#"{"control_enabled":false}"#,
+            &[Person, Lan],
+        ),
+        (
+            "PUT",
+            "/remote-work/host",
+            r#"{"control_relock":false}"#,
+            &[Person],
+        ),
+        (
+            "PATCH",
+            "/remote-work/host/clients/x",
+            r#"{"can_control":true}"#,
+            &[Person],
+        ),
+        (
+            "PATCH",
+            "/remote-work/host/clients/x",
+            r#"{"can_work":true}"#,
+            &[Person],
+        ),
+        (
+            "PATCH",
+            "/remote-work/host/clients/x",
+            r#"{"can_control":false}"#,
+            &[Person, Lan],
+        ),
+        (
+            "POST",
+            "/remote-work/host/control/stop",
+            "",
+            &[Person, Phone, Lan],
+        ),
+        (
+            "GET",
+            "/remote-work/host/apps",
+            "",
+            &[Person, Agent, Phone, Lan],
+        ),
+        // Its yes is the app's, which is not here: past the door, and no further.
+        ("POST", "/remote-work/host/control/allow", "", &[Person]),
+        (
+            "POST",
+            "/remote-work/host/control/ask",
+            r#"{"what":"capture"}"#,
+            &[Person],
+        ),
+        ("POST", "/remote-work/computers/x/screen", "{}", &[Person]),
+        ("DELETE", "/remote-work/computers/x/screen/y", "", &[Person]),
         ("PATCH", "/remote-work/computers/x", "{}", &[Person, Lan]),
         ("DELETE", "/remote-work/computers/x", "", &[Person, Lan]),
         (
@@ -1796,6 +2027,7 @@ async fn every_right_is_given_to_the_right_person_only() {
                 })
                 .await
                 .unwrap();
+            o.rw.store.set_control(&NO_CONTROL).await.unwrap();
             let (status, text) = call(&o, who, method, path, body).await;
             let through = allowed.contains(&who);
             assert_eq!(
@@ -1806,6 +2038,716 @@ async fn every_right_is_given_to_the_right_person_only() {
             );
         }
     }
+}
+
+// ---- controlling another Mac ---------------------------------------------------------
+
+const NO_CONTROL: ControlRow = ControlRow {
+    enabled: false,
+    apps: None,
+    relock: true,
+    stopped: false,
+};
+
+/// Its owner let others control it, and macOS lets Otto do so. Not through
+/// `set_control`, which would announce it on the real network.
+async fn let_control(o: &Otto) {
+    let on = ControlRow {
+        enabled: true,
+        ..NO_CONTROL
+    };
+    o.rw.store.set_control(&on).await.unwrap();
+    o.app.allow(all_allowed());
+}
+
+/// Two Macs: the first may control the second, and shows it in its own app.
+async fn two() -> (Otto, Otto, String) {
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    let_control(&b).await;
+    a.app.allow(all_allowed());
+    let computer = pair_for(&a, &b, &b.address, CONTROL).await;
+    (a, b, computer)
+}
+
+const ASK: ScreenAsk = ScreenAsk {
+    protocol: otto_screen_link::PROTOCOL,
+    take_over: false,
+};
+
+/// Wait for something that happens in the background.
+async fn soon(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("never: {what}");
+}
+
+fn audited(o: &Otto, action: &str) -> Vec<serde_json::Value> {
+    let all = o.host.audit.lock().unwrap();
+    all.iter()
+        .filter(|e| e.action == action)
+        .map(|e| e.detail.clone().unwrap_or_default())
+        .collect()
+}
+
+async fn count(o: &Otto, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(&o.pool).await.unwrap()
+}
+
+const WORKERS: &str = "SELECT COUNT(*) FROM remote_work_clients";
+const CONTROLLERS: &str = "SELECT COUNT(*) FROM remote_control_clients";
+
+#[tokio::test]
+async fn each_right_opens_its_own_routes_only() {
+    let (a, b, c) = (
+        otto("Laptop").await,
+        otto("Studio").await,
+        otto("Mini").await,
+    );
+    turn_on(&b).await;
+    let_control(&b).await;
+    let computer = pair(&a, &b, &b.address).await;
+    let commands = remote(&a, &computer).await;
+    let said = commands.open_screen(&ASK).await;
+    assert!(matches!(said, Err(Fail::Said(403, _))), "{said:?}");
+    a.app.allow(all_allowed());
+    assert!(a
+        .rw
+        .screens
+        .open_there(&computer, false, "u1")
+        .await
+        .is_err());
+    assert_eq!((b.app.did("start"), a.app.did("grant")), (0, 0));
+
+    let computer = pair_for(&c, &b, &b.address, CONTROL).await;
+    let control = remote(&c, &computer).await;
+    let said = control.submit(&job("01J8ZC3M9QK7RT5V2XBNWE4HDA")).await;
+    assert!(
+        matches!(&said, Err(Fail::Said(403, m)) if m.contains("not run commands")),
+        "{said:?}"
+    );
+    let said = control.head(&"a".repeat(64)).await;
+    assert!(matches!(said, Err(Fail::Said(403, _))), "{said:?}");
+    let (status, _) = control.status().await.unwrap();
+    assert_eq!(
+        (status.work.name.as_str(), status.work.max_jobs),
+        ("Studio", 0)
+    );
+    let can = status.control.unwrap();
+    assert_eq!(
+        (can.allowed, can.state, can.screens),
+        (true, ControlState::Ready, 2)
+    );
+    // "Least busy" does not pick a Mac that runs nothing for this one.
+    let listed = c.rw.control.computers().await.unwrap().remove(0);
+    assert!(!listed.least_busy);
+    assert_eq!(listed.path, Some(NetPath::Local));
+
+    // An older Otto on the same data knows the first table only.
+    assert_eq!(
+        (count(&b, WORKERS).await, count(&b, CONTROLLERS).await),
+        (1, 1)
+    );
+    let (name,): (String,) = sqlx::query_as("SELECT name FROM remote_work_clients")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "Laptop", "the one that may only control is not in it");
+}
+
+#[tokio::test]
+async fn a_session_has_one_key_that_only_the_two_apps_see() {
+    let (a, b, computer) = two().await;
+    let path = format!("/remote-work/computers/{computer}/screen");
+    let (status, answer) = call(&a, As::Person, "POST", &path, "{}").await;
+    assert_eq!(status, 200, "{answer}");
+    let open: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(open["name"], "Studio");
+    assert_eq!(open["view_only"], false);
+    let id = open["session"].as_str().unwrap().to_string();
+
+    let (there, key) = b.app.last();
+    assert!(otto_screen_link::key_from_text(&key).is_some());
+    {
+        let granted = a.app.granted.lock().unwrap();
+        let g = &granted[0];
+        assert_eq!((g.key.as_str(), g.port), (key.as_str(), 4711));
+        assert_eq!(
+            (g.address.as_str(), g.session.as_str()),
+            ("127.0.0.1", id.as_str())
+        );
+    }
+    assert!(!answer.contains(&key));
+    let view = b.rw.host_view(true).await.unwrap().control;
+    assert_eq!(view.session.unwrap().client_name, "Laptop");
+
+    let (status, _) = call(&a, As::Person, "DELETE", &format!("{path}/{id}"), "").await;
+    assert_eq!(status, 200);
+    assert_eq!(a.app.did(&format!("revoke {id}")), 1);
+    let stopped = format!("stop {there}");
+    soon("the other Mac learns it", || b.app.did(&stopped) == 1).await;
+    assert!(b
+        .rw
+        .host_view(true)
+        .await
+        .unwrap()
+        .control
+        .session
+        .is_none());
+    b.app
+        .say(AppEvent::Ended {
+            session: there,
+            why: "x".into(),
+            shown: vec!["Built-in Display".into()],
+        })
+        .await;
+    soon("the end is noted", || {
+        !audited(&b, "remote_work.screen.end").is_empty()
+    })
+    .await;
+    let end = audited(&b, "remote_work.screen.end").remove(0);
+    assert_eq!(end["shown"][0], "Built-in Display");
+    assert_eq!(end["client"], "Laptop");
+    assert_eq!(audited(&b, "remote_work.screen.start").len(), 1);
+    assert_eq!(audited(&a, "remote_work.screen.view").len(), 1);
+    soon("noted here too", || {
+        audited(&a, "remote_work.screen.view_end").len() == 1
+    })
+    .await;
+    for o in [&a, &b] {
+        let rows = |all: &Mutex<Vec<NewAuditEntry>>| {
+            let all = all.lock().unwrap();
+            all.iter()
+                .map(|e| format!("{:?}{:?}", e.target, e.detail))
+                .collect::<String>()
+        };
+        assert!(!(rows(&o.host.audit) + &rows(&o.ctx.audit)).contains(&key));
+    }
+    let opened = ScreenOpened {
+        session: "s1".into(),
+        key: key.clone(),
+        port: 1,
+        name: "Studio".into(),
+        view_only: false,
+    };
+    assert!(!format!("{opened:?}").contains(&key));
+}
+
+#[tokio::test]
+async fn one_controls_at_a_time_and_another_can_take_over() {
+    let (a, b, computer) = two().await;
+    let c = otto("Mini").await;
+    c.app.allow(all_allowed());
+    let other = pair_for(&c, &b, &b.address, CONTROL).await;
+    a.rw.screens
+        .open_there(&computer, false, "u1")
+        .await
+        .unwrap();
+    let (first, _) = b.app.last();
+
+    let err =
+        c.rw.screens
+            .open_there(&other, false, "u1")
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&err, otto_core::Error::Conflict(m) if m == "In use by Laptop"),
+        "{err:?}"
+    );
+    let seen =
+        c.rw.control
+            .computers()
+            .await
+            .unwrap()
+            .remove(0)
+            .control
+            .unwrap();
+    assert_eq!(
+        (seen.state, seen.used_by.as_deref()),
+        (ControlState::InUse, Some("Laptop"))
+    );
+    let own =
+        a.rw.control
+            .computers()
+            .await
+            .unwrap()
+            .remove(0)
+            .control
+            .unwrap();
+    assert_eq!((own.state, own.used_by), (ControlState::Ready, None));
+    assert_eq!(b.app.did("stop"), 0);
+
+    c.rw.screens.open_there(&other, true, "u1").await.unwrap();
+    assert_eq!(b.app.did(&format!("stop {first} Mini took over.")), 1);
+    let (second, _) = b.app.last();
+    assert_ne!(first, second);
+    // The one that lost it cannot end what is not its own any more.
+    let row = b.rw.store.clients().await.unwrap();
+    let laptop = row.iter().find(|r| r.name == "Laptop").unwrap();
+    b.rw.screens.close_here(&laptop.id, &second);
+    assert_eq!(b.app.did(&format!("stop {second}")), 0);
+    // Its own session is replaced without a question: the room was reopened.
+    c.rw.screens.open_there(&other, false, "u1").await.unwrap();
+    assert_eq!(b.app.did(&format!("stop {second}")), 1);
+}
+
+#[tokio::test]
+async fn after_a_stop_nobody_gets_in_until_a_person_there_allows_it() {
+    let (a, b, computer) = two().await;
+    let open = || a.rw.screens.open_there(&computer, true, "u1");
+    open().await.unwrap();
+    // One this daemon does not know: it was restarted meanwhile.
+    b.app
+        .say(AppEvent::Stopped {
+            session: "unknown".into(),
+        })
+        .await;
+    assert!(b
+        .rw
+        .host_view(true)
+        .await
+        .unwrap()
+        .control
+        .session
+        .is_none());
+    let err = open().await.unwrap_err();
+    assert!(err.to_string().contains("pressed Stop"), "{err}");
+    assert_eq!(b.app.did("start"), 1);
+    let seen =
+        a.rw.control
+            .computers()
+            .await
+            .unwrap()
+            .remove(0)
+            .control
+            .unwrap();
+    assert_eq!(seen.state, ControlState::Stopped);
+    // It outlives a restart.
+    for _ in 0..200 {
+        if b.rw.store.control().await.stopped {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(b.rw.store.control().await.stopped);
+
+    // A program with the person's sign-in is not the person.
+    let allow = "/remote-work/host/control/allow";
+    assert_eq!(call(&b, As::Person, "POST", allow, "").await.0, 403);
+    assert!(open().await.is_err());
+    b.app.yes.store(true, Ordering::SeqCst);
+    let (status, text) = call(&b, As::Person, "POST", allow, "").await;
+    assert_eq!(status, 200, "{text}");
+    open().await.unwrap();
+
+    // The same with the button in Otto.
+    let stop = "/remote-work/host/control/stop";
+    assert_eq!(call(&b, As::Phone, "POST", stop, "").await.0, 200);
+    let (last, _) = b.app.last();
+    assert_eq!(b.app.did(&format!("stop {last}")), 1);
+    assert!(open().await.is_err());
+}
+
+#[tokio::test]
+async fn a_session_ends_with_the_right_to_it() {
+    for how in ["off", "right", "remove", "apps", "left"] {
+        let (a, b, computer) = two().await;
+        // Turning it off or on goes through `announce`.
+        a.rw.screens
+            .open_there(&computer, false, "u1")
+            .await
+            .unwrap();
+        b.host.quiet.store(true, Ordering::SeqCst);
+        let client = b.rw.store.clients().await.unwrap().remove(0).id;
+        let to = format!("/remote-work/host/clients/{client}");
+        let host = "/remote-work/host";
+        let (status, text) = match how {
+            "off" => call(&b, As::Person, "PUT", host, r#"{"control_enabled":false}"#).await,
+            "apps" => call(&b, As::Person, "PUT", host, r#"{"control_apps":["com.a"]}"#).await,
+            "remove" => call(&b, As::Person, "DELETE", &to, "").await,
+            "right" => {
+                let both = Rights {
+                    work: true,
+                    control: true,
+                };
+                assert!(b.rw.store.set_client_rights(&client, both).await.unwrap());
+                call(&b, As::Person, "PATCH", &to, r#"{"can_control":false}"#).await
+            }
+            _ => {
+                let path = format!("/remote-work/computers/{computer}");
+                call(&a, As::Person, "DELETE", &path, "").await
+            }
+        };
+        assert_eq!(status, 200, "{how}: {text}");
+        assert_eq!(b.app.did("confirm"), 0, "less needs no yes: {how}");
+        let (id, _) = b.app.last();
+        let stop = format!("stop {id}");
+        soon(how, || b.app.did(&stop) == 1).await;
+        if how == "left" {
+            assert_eq!(a.app.did("revoke"), 1);
+        } else if how != "apps" {
+            assert!(a
+                .rw
+                .screens
+                .open_there(&computer, false, "u1")
+                .await
+                .is_err());
+        }
+        assert_eq!(b.app.did("start"), 1, "{how}");
+    }
+}
+
+#[tokio::test]
+async fn more_control_needs_a_yes_to_macos_itself() {
+    let b = otto("Studio").await;
+    b.host.quiet.store(true, Ordering::SeqCst);
+    let host = "/remote-work/host";
+    let on = r#"{"control_enabled":true}"#;
+    // Otto's app is not there, and does not come.
+    assert_eq!(call(&b, As::Person, "PUT", host, on).await.0, 502);
+    b.app.allow(all_allowed());
+    let (status, text) = call(&b, As::Person, "PUT", host, on).await;
+    assert_eq!(status, 403, "{text}");
+    assert!(!b.rw.store.control().await.enabled);
+    assert!(!b.host.network.load(Ordering::SeqCst));
+
+    b.app.yes.store(true, Ordering::SeqCst);
+    let (status, text) = call(&b, As::Person, "PUT", host, on).await;
+    assert_eq!(status, 200, "{text}");
+    let view: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let control = &view["control"];
+    assert_eq!(control["enabled"], true);
+    assert_eq!(control["reachable"], false);
+    assert_eq!(control["restart_needed"], true);
+    assert_eq!(view["enabled"], false, "commands are another switch");
+
+    let asked = || b.app.did("confirm");
+    let put = |body: &'static str| {
+        let b = &b;
+        async move { call(b, As::Person, "PUT", host, body).await.0 }
+    };
+    assert_eq!(asked(), 2);
+    assert_eq!(put(r#"{"control_apps":["com.a","com.b"]}"#).await, 200);
+    assert_eq!(put(r#"{"control_apps":["com.b"]}"#).await, 200);
+    assert_eq!(put(r#"{"control_relock":false}"#).await, 200);
+    assert_eq!(put(r#"{"control_apps":[]}"#).await, 400);
+    assert_eq!(asked(), 2, "less, or the same, asks nobody");
+    let row = b.rw.store.control().await;
+    assert_eq!(
+        (row.apps, row.relock),
+        (Some(vec!["com.b".to_string()]), false)
+    );
+    b.app.yes.store(false, Ordering::SeqCst);
+    assert_eq!(put(r#"{"control_apps":["com.a"]}"#).await, 403);
+    assert_eq!(put(r#"{"control_apps":null}"#).await, 403);
+    assert_eq!(asked(), 4);
+    assert_eq!(
+        b.rw.store.control().await.apps,
+        Some(vec!["com.b".to_string()])
+    );
+
+    // An old Mac: the person is not even asked.
+    let old = otto("Attic").await;
+    old.host.quiet.store(true, Ordering::SeqCst);
+    old.app.yes.store(true, Ordering::SeqCst);
+    old.app.allow(Permissions::default());
+    let (status, text) = call(&old, As::Person, "PUT", host, on).await;
+    assert!(
+        status == 409 && text.contains("built-in video encoder"),
+        "{status} {text}"
+    );
+    assert_eq!(old.app.did("confirm"), 0);
+}
+
+/// Whoever controls a Mac sits at it, for every other check.
+#[tokio::test]
+async fn nothing_more_is_allowed_while_the_mac_is_controlled() {
+    let (a, b, computer) = two().await;
+    let c = otto("Mini").await;
+    b.host.quiet.store(true, Ordering::SeqCst);
+    b.app.yes.store(true, Ordering::SeqCst);
+    let some = ControlRow {
+        enabled: true,
+        apps: Some(vec!["com.a".into()]),
+        ..NO_CONTROL
+    };
+    b.rw.store.set_control(&some).await.unwrap();
+    let client = b.rw.store.clients().await.unwrap().remove(0).id;
+    a.rw.screens
+        .open_there(&computer, false, "u1")
+        .await
+        .unwrap();
+    b.host.quiet.store(false, Ordering::SeqCst);
+    c.rw.ask(&b.address, None, None, "u1").await.unwrap();
+    b.host.quiet.store(true, Ordering::SeqCst);
+    let pairing = b.rw.store.open_pairings().await.unwrap().remove(0).id;
+    let approve = format!("/remote-work/host/pairings/{pairing}/approve");
+    let client = format!("/remote-work/host/clients/{client}");
+    for (method, path, body) in [
+        ("PUT", "/remote-work/host", r#"{"control_apps":null}"#),
+        ("PUT", "/remote-work/host", r#"{"control_relock":false}"#),
+        ("PUT", "/remote-work/host", r#"{"enabled":true}"#),
+        ("POST", approve.as_str(), r#"{"control":true}"#),
+        ("POST", approve.as_str(), r#"{"commands":true}"#),
+        ("PATCH", client.as_str(), r#"{"can_work":true}"#),
+        ("POST", "/remote-work/host/control/allow", ""),
+    ] {
+        let (status, text) = call(&b, As::Person, method, path, body).await;
+        assert_eq!(status, 409, "{path} {body}: {text}");
+        assert!(text.contains("Laptop controls this Mac"), "{text}");
+    }
+    assert_eq!(b.app.did("confirm"), 0);
+    assert_eq!(b.rw.store.control().await, some);
+    assert!(!b.rw.store.host().await.enabled);
+    assert!(b
+        .rw
+        .host_view(true)
+        .await
+        .unwrap()
+        .control
+        .session
+        .is_some());
+
+    // And the other way round: nobody comes in while a person is asked.
+    b.rw.screens.end_all("x");
+    b.app.thinking.store(true, Ordering::SeqCst);
+    let ask = call(
+        &b,
+        As::Person,
+        "PUT",
+        "/remote-work/host",
+        r#"{"control_apps":null}"#,
+    );
+    let meanwhile = async {
+        soon("the question", || b.app.did("confirm") == 1).await;
+        let refused = a.rw.screens.open_there(&computer, true, "u1").await;
+        b.app.thinking.store(false, Ordering::SeqCst);
+        refused
+    };
+    let ((status, _), refused) = tokio::join!(ask, meanwhile);
+    assert_eq!(status, 200);
+    assert!(refused
+        .unwrap_err()
+        .to_string()
+        .contains("answering a question"));
+}
+
+#[tokio::test]
+async fn the_person_chooses_the_rights_of_a_new_computer() {
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    let_control(&b).await;
+    let asking = a.rw.ask(&b.address, None, None, "u1").await.unwrap();
+    a.rw.asker.answer(&asking.id, true).unwrap();
+    let id = b.rw.store.open_pairings().await.unwrap().remove(0).id;
+    let path = format!("/remote-work/host/pairings/{id}/approve");
+    let approve = |body: &'static str| {
+        let (b, path) = (&b, path.clone());
+        async move { call(b, As::Person, "POST", &path, body).await.0 }
+    };
+    assert_eq!(approve("{}").await, 400, "neither of the two");
+    assert_eq!(approve(r#"{"everything":true}"#).await, 400);
+    assert_eq!(approve("").await, 409, "commands only, and they are off");
+    let both = r#"{"control":true,"commands":true}"#;
+    assert_eq!(approve(both).await, 403, "macOS got no yes");
+    assert!(b.rw.store.clients().await.unwrap().is_empty());
+    b.app.yes.store(true, Ordering::SeqCst);
+    assert_eq!(approve(both).await, 200);
+    for _ in 0..200 {
+        if !b.rw.store.clients().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let client = b.rw.store.clients().await.unwrap().remove(0);
+    assert!(client.can_work && client.can_control);
+    let same = "SELECT COUNT(*) FROM remote_work_clients w JOIN remote_control_clients c \
+                ON c.id = w.id AND c.token_hash = w.token_hash";
+    assert_eq!(count(&b, same).await, 1);
+
+    // Rights are taken one by one, and never all of them this way.
+    let to = format!("/remote-work/host/clients/{}", client.id);
+    let change = |body: &'static str| {
+        let (b, to) = (&b, to.clone());
+        async move { call(b, As::Person, "PATCH", &to, body).await.0 }
+    };
+    assert_eq!(change(r#"{"can_work":false}"#).await, 200);
+    assert_eq!(
+        (count(&b, WORKERS).await, count(&b, CONTROLLERS).await),
+        (0, 1)
+    );
+    assert_eq!(change(r#"{"can_control":false}"#).await, 400);
+    assert_eq!(change(r#"{"can_work":true}"#).await, 200);
+    assert_eq!(change(r#"{"can_control":false}"#).await, 200);
+    assert_eq!(
+        (count(&b, WORKERS).await, count(&b, CONTROLLERS).await),
+        (1, 0)
+    );
+    b.app.yes.store(false, Ordering::SeqCst);
+    assert_eq!(change(r#"{"can_control":true}"#).await, 403);
+    b.app.yes.store(true, Ordering::SeqCst);
+    assert_eq!(change(r#"{"can_control":true}"#).await, 200);
+    assert_eq!(
+        b.rw.store.clients().await.unwrap()[0].created_at,
+        client.created_at
+    );
+    // "Remove" in an older Otto knows one table, and takes both rights.
+    sqlx::query("DELETE FROM remote_work_clients WHERE id = ?")
+        .bind(&client.id)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(count(&b, CONTROLLERS).await, 0);
+}
+
+#[tokio::test]
+async fn otto_is_opened_there_and_says_what_is_missing() {
+    let (a, b, computer) = two().await;
+    let open = || a.rw.screens.open_there(&computer, false, "u1");
+    *b.app.here.lock().unwrap() = None;
+    let seen =
+        a.rw.control
+            .computers()
+            .await
+            .unwrap()
+            .remove(0)
+            .control
+            .unwrap();
+    assert_eq!(seen.state, ControlState::NoApp);
+    let err = open().await.unwrap_err().to_string();
+    assert!(err.contains("could not be opened on Studio"), "{err}");
+    b.app.comes.store(true, Ordering::SeqCst);
+    open().await.unwrap();
+    assert_eq!(b.app.did("wake"), 2);
+
+    let without = |change: fn(&mut Permissions)| {
+        let mut p = all_allowed();
+        change(&mut p);
+        b.app.allow(p);
+    };
+    without(|p| p.capture = false);
+    let err = open().await.unwrap_err().to_string();
+    assert!(
+        err.contains("Studio does not let Otto show its screen"),
+        "{err}"
+    );
+    without(|p| p.control = false);
+    assert!(open().await.unwrap().view_only);
+    without(|p| p.locked = true);
+    let seen =
+        a.rw.control
+            .computers()
+            .await
+            .unwrap()
+            .remove(0)
+            .control
+            .unwrap();
+    assert_eq!(seen.state, ControlState::Locked);
+    assert!(
+        !open().await.unwrap().view_only,
+        "a locked Mac can be opened"
+    );
+
+    // Nothing here to show it with: the other Mac is not even asked.
+    let before = b.app.did("start");
+    *a.app.here.lock().unwrap() = None;
+    let err = open().await.unwrap_err().to_string();
+    assert!(err.contains("Open the Otto app on this Mac"), "{err}");
+    assert_eq!(b.app.did("start"), before);
+}
+
+#[tokio::test]
+async fn the_older_otto_is_the_one_to_update() {
+    let (a, b, computer) = two().await;
+    let r = remote(&a, &computer).await;
+    for (protocol, old) in [
+        (otto_screen_link::PROTOCOL + 1, "Update Otto on Studio"),
+        (otto_screen_link::PROTOCOL - 1, "Update Otto on Laptop"),
+    ] {
+        let ask = ScreenAsk { protocol, ..ASK };
+        let said = r.open_screen(&ask).await;
+        assert!(
+            matches!(&said, Err(Fail::Said(400, m)) if m.contains(old)),
+            "{said:?}"
+        );
+    }
+    assert_eq!(b.app.did("start"), 0);
+
+    // What an Otto without any of this answers, and what a later one may say.
+    let old = r#"{"name":"Studio","os":"macos","arch":"aarch64","load":{"cores":8},
+        "running":0,"queued":0,"max_jobs":2,"cpu_limit":4}"#;
+    let old: StatusAnswer = serde_json::from_str(old).unwrap();
+    assert_eq!((old.work.max_jobs, old.control), (2, None));
+    let new = r#"{"name":"","os":"","arch":"","load":{"cores":8},"running":0,"queued":0,
+        "max_jobs":0,"cpu_limit":0,"control":{"allowed":true,"state":"dreaming","more":1}}"#;
+    let new: StatusAnswer = serde_json::from_str(new).unwrap();
+    assert_eq!(new.control.unwrap().state, ControlState::Off);
+}
+
+/// The previous build answers a route it does not have like any request without
+/// a sign-in: 401.
+#[tokio::test]
+async fn an_older_otto_there_is_named_as_the_reason() {
+    use axum::http::StatusCode;
+    let a = otto("Laptop").await;
+    a.app.allow(all_allowed());
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let address = format!("https://{}", socket.local_addr().unwrap());
+    let status = || async {
+        axum::Json(serde_json::json!({
+            "name": "Studio", "os": "macos", "arch": "aarch64", "load": {"cores": 8},
+            "running": 0, "queued": 0, "max_jobs": 1, "cpu_limit": 4,
+        }))
+    };
+    let routes = Router::new()
+        .route(
+            "/api/v1/remote-work/worker/status",
+            axum::routing::get(status),
+        )
+        .fallback(|| async { StatusCode::UNAUTHORIZED });
+    let tls = axum_server::tls_rustls::RustlsConfig::from_der(
+        vec![cert.cert.der().to_vec()],
+        cert.signing_key.serialize_der(),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        axum_server::from_tcp_rustls(socket, tls)
+            .unwrap()
+            .serve(routes.into_make_service())
+            .await
+            .unwrap();
+    });
+    let pins = Pins::of_pem(&cert.cert.pem()).unwrap();
+    a.secrets
+        .0
+        .lock()
+        .unwrap()
+        .insert("ref".into(), ident::new_token());
+    let row = crate::store::ComputerRow {
+        id: "m1".into(),
+        name: "Studio".into(),
+        address,
+        cert_pin: pins.cert,
+        key_pin: pins.key,
+        token_ref: "ref".into(),
+        created_at: crate::store::now(),
+        last_seen_at: None,
+    };
+    a.rw.store.add_computer(&row, "u1").await.unwrap();
+    let listed = a.rw.control.computers().await.unwrap().remove(0);
+    assert_eq!(listed.state, ComputerState::Online);
+    assert!(listed.control.is_none());
+    let err =
+        a.rw.screens
+            .open_there("m1", false, "u1")
+            .await
+            .unwrap_err();
+    assert!(err.to_string().contains("Update Otto on Studio"), "{err}");
 }
 
 #[tokio::test]

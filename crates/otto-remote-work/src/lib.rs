@@ -13,7 +13,11 @@
 //! [`confine`] keeps every path inside its folder, and [`routes`] is what the
 //! person's Otto shows. The token is a right to run commands: it is of its own
 //! kind, no other route accepts it, and [`wire`] accepts nothing else.
+//!
+//! [`screen`] is a right of its own: to see and control the other Mac. The two
+//! apps do that between them; this crate decides who may, and hands them the key.
 
+pub mod apps;
 pub mod bonjour;
 pub mod confine;
 pub mod control;
@@ -24,6 +28,7 @@ pub mod places;
 pub mod proc;
 pub mod remote;
 pub mod routes;
+pub mod screen;
 pub mod send;
 pub mod store;
 pub mod types;
@@ -34,6 +39,7 @@ pub mod worker;
 mod tests;
 
 use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,13 +47,14 @@ use std::time::Duration;
 use otto_core::auth::BoxFuture;
 use otto_core::secrets::{delete_async, SecretStore};
 use otto_core::{Error, Id, Result};
-use otto_state::DbPool;
+use otto_state::{DbPool, NewAuditEntry};
 
 pub use routes::{protected_router, restart_impact};
 pub use wire::public_router;
 
 use crate::pair::{Asked, Asker};
-use crate::store::{HostRow, Store};
+use crate::screen::{ControlChange, DesktopApp, Screens};
+use crate::store::{ClientRow, ControlRow, HostRow, Rights, Store};
 use crate::types::{
     AllowedClient, Asking, FolderKind, HostFolder, HostJob, HostView, Load, Nearby, Outline,
     PendingClient,
@@ -92,14 +99,24 @@ pub trait Host: Send + Sync + 'static {
     fn tool_env(&self) -> BoxFuture<'_, BTreeMap<String, String>>;
     /// Something listed here changed: open windows read it again.
     fn changed(&self);
-    /// A computer waits for an answer on this Mac: tell the person.
-    fn asked(&self, client: &str) -> BoxFuture<'_, ()>;
+    /// A computer waits for an answer on this Mac: tell the person. `control`:
+    /// this Mac may be controlled, so Rooms is where they answer.
+    fn asked(&self, client: &str, control: bool) -> BoxFuture<'_, ()>;
+    /// Whether the network listener is turned on. It serves from the next start
+    /// of Otto on ([`Self::listener`]).
+    fn network_on(&self) -> BoxFuture<'_, bool>;
+    /// Turn it on, for `user`.
+    fn turn_network_on(&self, user: &str) -> BoxFuture<'_, Result<()>>;
+    /// Whether Tailscale reaches `ip` without a relay; None when it cannot tell.
+    fn tailnet_direct(&self, ip: IpAddr) -> BoxFuture<'_, Option<bool>>;
+    /// For what happens outside a request: the end of a session.
+    fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()>;
 }
 
 /// What the host (otto-server) hands the routes.
 pub trait RemoteWorkCtx: Send + Sync + 'static {
     fn remote_work(&self) -> &Arc<RemoteWork>;
-    fn audit(&self, entry: otto_state::NewAuditEntry) -> BoxFuture<'_, ()>;
+    fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()>;
 }
 
 /// Both sides, for one daemon.
@@ -111,6 +128,7 @@ pub struct RemoteWork {
     pub(crate) control: Arc<control::Control>,
     pub(crate) asked: Asked,
     pub(crate) asker: Arc<Asker>,
+    pub(crate) screens: Arc<Screens>,
     /// What is announced now, and the process that does it.
     announced: Mutex<Option<(Listener, bonjour::Announcement)>>,
 }
@@ -121,11 +139,15 @@ impl RemoteWork {
         data_dir: PathBuf,
         secrets: Arc<dyn SecretStore>,
         host: Arc<dyn Host>,
+        app: Arc<dyn DesktopApp>,
     ) -> Arc<Self> {
         let store = Store::new(pool);
+        let worker = worker::Worker::new(store.clone(), data_dir.clone(), host.clone());
+        let control = control::Control::new(store.clone(), data_dir, secrets.clone(), host.clone());
         Arc::new(Self {
-            worker: worker::Worker::new(store.clone(), data_dir.clone(), host.clone()),
-            control: control::Control::new(store.clone(), data_dir, secrets.clone(), host.clone()),
+            screens: Screens::new(store.clone(), host.clone(), control.clone(), app),
+            worker,
+            control,
             asked: Asked::new(store.clone(), host.clone()),
             asker: Asker::new(store.clone(), host.clone(), secrets.clone()),
             announced: Mutex::default(),
@@ -137,6 +159,13 @@ impl RemoteWork {
 
     /// Once, when the daemon runs: pick up what went on without it.
     pub async fn run(self: Arc<Self>) {
+        // It ends with this one: the daemon stops both by dropping it.
+        let app = self.screens.clone().run();
+        let work = self.look_after_work();
+        tokio::join!(app, work);
+    }
+
+    async fn look_after_work(&self) {
         for (what, r) in [
             ("jobs", self.worker.resume().await),
             ("runs", self.control.resume().await),
@@ -167,9 +196,10 @@ impl RemoteWork {
         }
     }
 
-    /// Be findable while this Mac runs work, and only then.
+    /// Be findable while this Mac runs work or may be controlled, and only then.
     async fn announce(&self) {
-        let on = self.store.host().await.enabled && proc::supported();
+        let on = (self.store.host().await.enabled && proc::supported())
+            || self.store.control().await.enabled;
         let want = self.host.listener().filter(|_| on);
         let mut now = self.announced.lock().unwrap_or_else(|e| e.into_inner());
         if now.as_ref().map(|(l, _)| l) == want.as_ref() {
@@ -193,6 +223,7 @@ impl RemoteWork {
                 .unwrap_or_default()
         };
         Ok(HostView {
+            control: self.screens.view().await,
             supported: proc::supported(),
             enabled: row.enabled,
             can_manage,
@@ -241,6 +272,8 @@ impl RemoteWork {
                     created_at: c.created_at,
                     last_seen_at: c.last_seen_at,
                     last_ip: c.last_ip,
+                    can_work: c.can_work,
+                    can_control: c.can_control,
                 })
                 .collect(),
         })
@@ -255,7 +288,7 @@ impl RemoteWork {
         }
         self.store.set_host(next).await?;
         if !next.enabled {
-            self.store.deny_open_pairings().await?;
+            self.deny_unless_open().await?;
             let why = format!("{} stopped running work", self.host.computer_name());
             self.worker.stop_all(None, &why).await?;
         }
@@ -265,7 +298,45 @@ impl RemoteWork {
         Ok(())
     }
 
-    /// Take a computer's right to run work here, and end what it runs.
+    /// Nobody can be let in any more: whoever waits gets a "no".
+    async fn deny_unless_open(&self) -> Result<()> {
+        if self.store.host().await.enabled || self.store.control().await.enabled {
+            return Ok(());
+        }
+        self.store.deny_open_pairings().await
+    }
+
+    /// Change whether and what other Macs control here.
+    pub async fn set_control(&self, change: ControlChange, user: &str) -> Result<ControlRow> {
+        let now = self.screens.set(change, user).await?;
+        if !now.enabled {
+            self.deny_unless_open().await?;
+        }
+        self.announce().await;
+        self.host.changed();
+        Ok(now)
+    }
+
+    /// Give or take the rights of a computer; what it may not do any more ends.
+    pub async fn set_client_rights(
+        &self,
+        id: &str,
+        work: Option<bool>,
+        control: Option<bool>,
+    ) -> Result<(ClientRow, Rights)> {
+        let (client, now) = self.screens.set_client_rights(id, work, control).await?;
+        if client.can_work && !now.work {
+            let why = format!(
+                "{} took the right to run commands back",
+                self.host.computer_name()
+            );
+            self.worker.stop_all(Some(id), &why).await?;
+        }
+        self.host.changed();
+        Ok((client, now))
+    }
+
+    /// Take every right of a computer here, and end what it does.
     pub async fn remove_client(&self, id: &str) -> Result<String> {
         // The token first: from here on nothing new comes in.
         let name = self
@@ -273,6 +344,8 @@ impl RemoteWork {
             .remove_client(id)
             .await?
             .ok_or_else(|| Error::NotFound("this computer is not in the list".into()))?;
+        self.screens
+            .end_client(id, "This computer was removed on that Mac.");
         self.worker.forget_client(id).await?;
         self.host.changed();
         Ok(name)
@@ -291,6 +364,7 @@ impl RemoteWork {
                 "{open} of your runs go on there: cancel them first"
             )));
         }
+        self.screens.close_all_there(id);
         if let Ok(remote) = self.control.remote(&row).await {
             let _ = remote.leave().await;
         }
@@ -336,7 +410,7 @@ impl RemoteWork {
         self.asker.ask(address, fingerprint, name, by).await
     }
 
-    /// Macs on this network that offer to run work, without this one.
+    /// Macs on this network that run work or may be controlled, without this one.
     pub async fn nearby(&self) -> Result<Vec<Nearby>> {
         let own = self.host.listener().map(|l| l.fingerprint);
         let own = own.and_then(|f| ident::clean_fingerprint(&f).ok());

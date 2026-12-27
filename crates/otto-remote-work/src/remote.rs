@@ -2,6 +2,7 @@
 //! what may be done next depends on it: an answer, a refusal, a wrong
 //! identity, or nothing at all.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,11 +13,15 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::ident::{self, Pins, Trust};
-use crate::types::{JobOutput, JobView, RepoHead, SubmitJob, WorkerStatus};
+use crate::types::{
+    JobOutput, JobView, RepoHead, ScreenAsk, ScreenOpened, StatusAnswer, SubmitJob,
+};
 
 const BASE: &str = "/api/v1/remote-work/worker";
 /// For questions with a short answer. Transfers have no limit.
 const SHORT: Duration = Duration::from_secs(12);
+/// Opening a screen may open Otto there first (10 s), and waits for it (20 s).
+const OPEN_SCREEN: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fail {
@@ -126,7 +131,13 @@ pub async fn checked(resp: Response) -> Answer<Response> {
 const MAX_JSON: usize = 4 * 1024 * 1024;
 
 pub async fn json<T: DeserializeOwned>(req: RequestBuilder) -> Answer<T> {
+    json_from(req).await.map(|(answer, _)| answer)
+}
+
+/// The answer, and the address it came from.
+async fn json_from<T: DeserializeOwned>(req: RequestBuilder) -> Answer<(T, Option<SocketAddr>)> {
     let mut resp = checked(req.send().await.map_err(fail)?).await?;
+    let from = resp.remote_addr();
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(fail)? {
         if body.len() + chunk.len() > MAX_JSON {
@@ -135,7 +146,9 @@ pub async fn json<T: DeserializeOwned>(req: RequestBuilder) -> Answer<T> {
         body.extend_from_slice(&chunk);
     }
     // An answer that breaks off is no answer; whether it was heard is not known.
-    serde_json::from_slice(&body).map_err(|_| Fail::Broken("its answer cannot be read".into()))
+    serde_json::from_slice(&body)
+        .map(|answer| (answer, from))
+        .map_err(|_| Fail::Broken("its answer cannot be read".into()))
 }
 
 /// A paired computer.
@@ -161,8 +174,26 @@ impl Remote {
             .bearer_auth(&self.token)
     }
 
-    pub async fn status(&self) -> Answer<WorkerStatus> {
-        json(self.req(Method::GET, "/status").timeout(SHORT)).await
+    pub async fn status(&self) -> Answer<(StatusAnswer, Option<SocketAddr>)> {
+        json_from(self.req(Method::GET, "/status").timeout(SHORT)).await
+    }
+
+    /// Ask to see and control it. The address that answered is where its app
+    /// listens too.
+    pub async fn open_screen(&self, ask: &ScreenAsk) -> Answer<(ScreenOpened, Option<SocketAddr>)> {
+        json_from(
+            self.req(Method::POST, "/screen")
+                .timeout(OPEN_SCREEN)
+                .json(ask),
+        )
+        .await
+    }
+
+    pub async fn close_screen(&self, session: &str) -> Answer<()> {
+        let req = self
+            .req(Method::DELETE, &format!("/screen/{session}"))
+            .timeout(SHORT);
+        checked(req.send().await.map_err(fail)?).await.map(|_| ())
     }
 
     pub async fn head(&self, repo: &str) -> Answer<Option<String>> {

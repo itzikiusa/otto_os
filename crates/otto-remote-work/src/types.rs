@@ -2,6 +2,7 @@
 //! mirrored by `ui/src/lib/api/types/remoteWork.ts`).
 
 use otto_core::Id;
+use otto_screen_link::desktop::Permissions;
 use serde::{Deserialize, Serialize};
 
 /// A file left at home, and why.
@@ -59,6 +60,74 @@ pub struct WorkerStatus {
     pub cpu_limit: u32,
 }
 
+/// Whether a Mac can be controlled now, by the one that asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", from = "String")]
+pub enum ControlState {
+    Ready,
+    /// Ready, and its screen is locked: it wants its password first.
+    Locked,
+    /// Another computer controls it.
+    InUse,
+    /// The person there pressed Stop.
+    Stopped,
+    /// Otto's app does not run there; it is opened when someone asks.
+    NoApp,
+    /// macOS does not let Otto show the screen there.
+    NoCapture,
+    Off,
+}
+
+impl From<String> for ControlState {
+    /// A state this Otto does not know must not make the whole answer unreadable.
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "ready" => Self::Ready,
+            "locked" => Self::Locked,
+            "in_use" => Self::InUse,
+            "stopped" => Self::Stopped,
+            "no_app" => Self::NoApp,
+            "no_capture" => Self::NoCapture,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// What a computer may do with the screen of the one it asks. When it is not
+/// `allowed`, the rest says no more than whether this is turned on there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerControl {
+    pub allowed: bool,
+    pub state: ControlState,
+    #[serde(default)]
+    pub used_by: Option<String>,
+    /// macOS there allows the screen, not the mouse and keyboard.
+    #[serde(default)]
+    pub view_only: bool,
+    #[serde(default)]
+    pub screens: u32,
+}
+
+/// The whole answer of `GET /remote-work/worker/status`. `control` is missing
+/// when the other Otto is older than this.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusAnswer {
+    #[serde(flatten)]
+    pub work: WorkerStatus,
+    #[serde(default)]
+    pub control: Option<ComputerControl>,
+}
+
+/// How a computer is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetPath {
+    Local,
+    Direct,
+    /// Through a relay of Tailscale: it works, with more delay.
+    Relayed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputerState {
@@ -85,9 +154,12 @@ pub struct Computer {
     pub status: Option<WorkerStatus>,
     /// The one "least busy" would pick now.
     pub least_busy: bool,
+    /// None while it does not answer, and when its Otto is older.
+    pub control: Option<ComputerControl>,
+    pub path: Option<NetPath>,
 }
 
-/// A Mac on this network that offers to run work (Bonjour).
+/// A Mac on this network that runs work or may be controlled (Bonjour).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Nearby {
     pub name: String,
@@ -129,7 +201,7 @@ pub struct PendingClient {
     pub expires_at: String,
 }
 
-/// A computer allowed to run work here.
+/// A computer with a right here: to run commands, to control this Mac, or both.
 #[derive(Debug, Clone, Serialize)]
 pub struct AllowedClient {
     pub id: Id,
@@ -137,6 +209,53 @@ pub struct AllowedClient {
     pub created_at: String,
     pub last_seen_at: String,
     pub last_ip: Option<String>,
+    pub can_work: bool,
+    pub can_control: bool,
+}
+
+/// `GET /remote-work/host/apps`: an app on this Mac, to choose what others see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostApp {
+    /// Its bundle id.
+    pub id: String,
+    pub name: String,
+}
+
+/// Who controls this Mac now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ControlSession {
+    pub client_id: Id,
+    pub client_name: String,
+    pub since: String,
+}
+
+/// This Mac as one that others control.
+#[derive(Debug, Clone, Serialize)]
+pub struct ControlView {
+    pub enabled: bool,
+    /// Bundle ids of the only apps on view; None = every screen and app.
+    pub apps: Option<Vec<String>>,
+    /// Lock this Mac again after a session that unlocked it.
+    pub relock: bool,
+    pub app_running: bool,
+    pub permissions: Option<Permissions>,
+    /// The network listener serves: others can reach this Mac.
+    pub reachable: bool,
+    /// It is turned on, and starts with the next start of Otto.
+    pub restart_needed: bool,
+    /// The person here pressed Stop.
+    pub stopped: bool,
+    pub session: Option<ControlSession>,
+}
+
+/// `POST /remote-work/computers/{id}/screen`: this Mac views and controls that
+/// one. The key is not in it: it goes to the app, never to a web view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScreenSession {
+    pub session: Id,
+    pub computer_id: Id,
+    pub name: String,
+    pub view_only: bool,
 }
 
 /// A job another computer runs here.
@@ -193,6 +312,7 @@ pub struct HostView {
     pub pending: Vec<PendingClient>,
     pub clients: Vec<AllowedClient>,
     pub jobs: Vec<HostJob>,
+    pub control: ControlView,
 }
 
 /// A file a run brought back.
@@ -355,6 +475,32 @@ pub struct PairPolled {
     pub status: String,
     /// Once, with `approved`.
     pub token: Option<String>,
+}
+
+/// `POST /remote-work/worker/screen`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenAsk {
+    pub protocol: u32,
+    /// End the session of another computer, if there is one.
+    #[serde(default)]
+    pub take_over: bool,
+}
+
+/// The answer: where the app there listens, and the key of this one session.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ScreenOpened {
+    pub session: Id,
+    pub key: String,
+    pub port: u16,
+    pub name: String,
+    pub view_only: bool,
+}
+
+/// The key never reaches a log.
+impl std::fmt::Debug for ScreenOpened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ScreenOpened({} on {})", self.session, self.name)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

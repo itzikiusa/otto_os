@@ -25,6 +25,7 @@ recap writes need `Agents:Edit`; `/room-settings` and `/room-recap-settings` are
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/sessions/{id}/room` | Start a room for an owned live session |
+| POST | `/rooms` | Start a room without a session: people, chat, voice and screens |
 | GET | `/rooms` | List the owner's rooms |
 | DELETE | `/rooms/{id}` | End a room, leaving its session running |
 | POST | `/rooms/{id}/invites` | Create a single-use invitation |
@@ -34,6 +35,7 @@ recap writes need `Agents:Edit`; `/room-settings` and `/room-recap-settings` are
 | POST | `/room-prompt/{id}` | Room capability + current driver grant (`x-otto-grant-epoch`): `{text, submit}` — submit a prompt (bracketed text + Enter) or raw keys (`submit: false`, e.g. Esc) |
 | POST | `/room-paste/{id}` | Room capability + driver grant: raw `image/png` body (≤ 100 MB) stored on the host; its path is typed into the terminal |
 | GET, PUT | `/room-settings` | Read/configure public origin and media connectivity |
+| GET | `/room-settings/check` | Root only: where invitations point now, and short-lived servers for the settings page to try |
 | WS | `/ws/rooms/{id}` | Membership, admission, chat, media and recap control |
 | WS | `/ws/rooms/{id}/terminal` | Narrow room-authorized terminal stream (also answers `{"type":"search","query"}` with `search_result`; over-rate frames get an `error`, the socket stays open) |
 | POST | `/rooms/{id}/recaps` | Prepare a consent-gated recap |
@@ -7487,11 +7489,12 @@ The git cache's size and clear are functions for the Storage settings page: `ott
 
 ## Remote work (`/remote-work/*`)
 
-Run a command of a repository on another of your Macs
-(docs/features/remote-work.md). Storage: `remote_work_host`,
-`remote_work_pairings`, `remote_work_clients`, `remote_work_jobs` (the Mac that
-runs work), `remote_work_computers`, `remote_work_runs` (the Mac that sends it),
-migration `0332_remote_work`. Code: `crates/otto-remote-work`, behind
+Run a command of a repository on another of your Macs, and view and control
+another Mac (docs/features/remote-work.md). Storage: `remote_work_host`,
+`remote_work_pairings`, `remote_work_clients`, `remote_control_clients`,
+`remote_work_jobs` (the Mac that runs work or is controlled),
+`remote_work_computers`, `remote_work_runs` (the Mac that sends it), migrations
+`0332_remote_work` and `0333_screen_control`. Code: `crates/otto-remote-work`, behind
 `RemoteWorkCtx`. Types: `types.rs`, mirrored in
 `ui/src/lib/api/types/remoteWork.ts`.
 
@@ -7504,6 +7507,12 @@ share or MCP token. The *Auth* column adds:
   phone (403).
 - *on this Mac* — a person whose window talks to this daemon over loopback. A
   password used from another computer is not enough (403).
+- *yes to macOS* — *on this Mac*, and that person says yes to macOS itself
+  (Touch ID or the password; up to 120 s, so use a long timeout). Otto's desktop
+  app asks for it and is opened when it does not run (502 when it does not come);
+  without a yes: 403. A program with the person's sign-in cannot give it. 409
+  while another Mac controls this one: whoever controls it is "on this Mac" for
+  every other check.
 
 An agent starts a run only through the governed `otto.remote_run`: after a
 person's approval, or that person's own standing rule, the call is replayed as
@@ -7514,21 +7523,28 @@ names (`repository`).
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| GET /remote-work/host | read | — | `HostView {supported, enabled, can_manage, max_jobs, cpu_limit, cores, name, addresses: string[], fingerprint, pending: PendingClient[] {id, name, peer_ip, code, expires_at}, clients: AllowedClient[] {id, name, created_at, last_seen_at, last_ip}, jobs: HostJob[] {id, client_name, repo_name, command, state, created_at, started_at}}` — this Mac as a worker. `addresses` is empty while the network listener is off; `can_manage` = a person on this Mac |
-| PUT /remote-work/host | person; `enabled: true` on this Mac | `{enabled?, max_jobs? (1–8), cpu_limit? (0–256, 0 = half the cores)}` | `HostView`. Off by default. Turning it off ends the commands that run here. Audited `remote_work.host` |
+| GET /remote-work/host | read | — | `HostView {supported, enabled, can_manage, max_jobs, cpu_limit, cores, name, addresses: string[], fingerprint, pending: PendingClient[] {id, name, peer_ip, code, expires_at}, clients: AllowedClient[] {id, name, created_at, last_seen_at, last_ip, can_work, can_control}, jobs: HostJob[] {id, client_name, repo_name, command, state, created_at, started_at}, control: ControlView}` — this Mac as a worker. `addresses` is empty while the network listener is off; `can_manage` = a person on this Mac. `ControlView {enabled, apps: string[] \| null (bundle ids; null = everything), relock, app_running, permissions: {capture, control, control_place, stays_awake, locked, screens, supported} \| null, reachable, restart_needed, stopped, session: {client_id, client_name, since} \| null}`: `reachable` = the network listener serves; `restart_needed` = it is turned on and starts with the next start of Otto; `stopped` = the person here pressed Stop |
+| PUT /remote-work/host | person; `enabled: true` and `control_relock: false` on this Mac; `control_enabled: true` and a wider `control_apps` yes to macOS | `{enabled?, max_jobs? (1–8), cpu_limit? (0–256, 0 = half the cores), control_enabled?, control_apps? (1–200 bundle ids; null = every screen and app), control_relock?}` | `HostView`. Both are off by default. `enabled: false` ends the commands that run here, `control_enabled: false` the session. Turning control on also turns the network listener on when it is off (`restart_needed`) and clears a Stop; 409 on a Mac that cannot be controlled (before macOS 14, or without a built-in video encoder). Another list of apps ends the session. What needs this Mac is refused with 409 while it is controlled. Audited `remote_work.host`, `remote_work.control` |
+| GET /remote-work/host/apps | read | — | `HostApp[] {id, name}`, by name: the apps on this Mac with their bundle ids, to choose `control_apps` from |
 | GET /remote-work/host/disk | read | — | `HostFolder[] {kind: repository\|runs\|snapshot, client_id, client_name, repo_key, repo_name, bytes, in_use}`, the largest first: everything remote work keeps on this Mac. `repository` = the files and caches of another computer's repository; `runs` = output and result files of the commands one computer ran here (`repo_key` is empty; an empty `client_id` = left by computers no longer in the list); `snapshot` = a copy of one of this Mac's own repositories, made to send changes only (`client_id` is empty) |
 | POST /remote-work/host/clean | person | one of the list, `{kind: "repository", client_id, repo_key}`, `{kind: "runs", client_id}` or `{kind: "snapshot", repo_key}`, or `{}` for every folder not in use | `HostFolder[]`, what is left. 409 while a command, a transfer or a run uses the named folder; of `runs` only ended ones go. Audited `remote_work.clean` |
-| POST /remote-work/host/pairings/{id}/approve | person, on this Mac | — | `HostView`. 409 while this Mac does not run work, 404 when the request has ended. Audited `remote_work.pair.approve` |
+| POST /remote-work/host/pairings/{id}/approve | person, on this Mac; with `control` yes to macOS | none, or `{control?, commands?}` | `HostView`. What that Mac may do here. No body = commands only, and 409 while this Mac does not run work; both false: 400. 404 when the request has ended, 409 while this Mac is controlled. Audited `remote_work.pair.approve` |
 | POST /remote-work/host/pairings/{id}/deny | person, on this Mac | — | `HostView`. Audited `remote_work.pair.deny` |
-| DELETE /remote-work/host/clients/{id} | person | — | `HostView`. Its token is dead at once, its commands end and its folders are deleted. Audited `remote_work.client.remove` |
+| PATCH /remote-work/host/clients/{id} | person; `can_work: true` on this Mac, `can_control: true` yes to macOS | `{can_work?, can_control?}` | `HostView`. A right that is taken ends what it allowed, at once. 400 when none would be left (remove the computer instead), 409 for a new right while this Mac is controlled. Audited `remote_work.client.rights` |
+| DELETE /remote-work/host/clients/{id} | person | — | `HostView`. Its token is dead at once, its session and commands end and its folders are deleted. Audited `remote_work.client.remove` |
+| POST /remote-work/host/control/stop | person, or a paired phone | — | `HostView`. Ends the session, and nobody controls this Mac until `control/allow`. Audited `remote_work.control.stop` |
+| POST /remote-work/host/control/allow | yes to macOS | — | `HostView`. After a Stop. Audited `remote_work.control.allow` |
+| POST /remote-work/host/control/ask | person, on this Mac | `{what: capture\|control\|stay_awake}` | `{ok: true}` — the app opens System Settings where macOS keeps that permission, or keeps this Mac awake. The answer shows in `permissions` |
 | POST /remote-work/host/jobs/{id}/stop | person, or a paired phone | — | `{ok: true}` — ends one command of another Mac, with everything it started. Audited `remote_work.job.stop` |
-| GET /remote-work/computers | read | — | `Computer[] {id, name, address, fingerprint, created_at, last_seen_at, state: online\|offline\|identity_changed\|refused, detail, status: {name, os, arch, load: {cores, load1, memory_pressure, ram_bytes, disk_free_bytes}, running, queued, max_jobs, cpu_limit} \| null, least_busy}`. Each is asked now. `identity_changed`: another certificate answered and nothing was sent to it |
+| GET /remote-work/computers | read | — | `Computer[] {id, name, address, fingerprint, created_at, last_seen_at, state: online\|offline\|identity_changed\|refused, detail, status: {name, os, arch, load: {cores, load1, memory_pressure, ram_bytes, disk_free_bytes}, running, queued, max_jobs, cpu_limit} \| null, least_busy, control: ComputerControl \| null, path: local\|direct\|relayed \| null}`. Each is asked now. `ComputerControl {allowed, state: ready\|locked\|in_use\|stopped\|no_app\|no_capture\|off, used_by, view_only, screens}`; null = no answer, or its Otto is older. When it is not `allowed`, `state` says only whether control is on there. `max_jobs: 0` = this Mac may not run commands there. `path`: on this network, or through Tailscale directly or over a relay. `identity_changed`: another certificate answered and nothing was sent to it |
 | POST /remote-work/computers | person | `{address, fingerprint?, name?}` | `Asking {id, name, address, fingerprint, code, expires_at, status: waiting\|allowed\|approved\|denied\|expired\|failed, confirmed, error, computer_id}` — asks that Mac to accept this one. Both show the same 6-digit `code`. `allowed` = that Mac said yes and the person here has not confirmed the code; `approved` = both did, and only now the computer is in the list. With `fingerprint` any other certificate is refused before anything is sent. Audited `remote_work.computer.ask` |
 | GET /remote-work/computers/pairings/{id} | read | — | `Asking`; 404 once it is forgotten (also by a restart) |
 | POST /remote-work/computers/pairings/{id}/confirm | person | `{matches}` | `Asking` — the person here compared the codes, before or after the other side answered. Without `matches: true` the computer is never stored and nothing can be sent to it, whatever it answers. `false` ends the pairing (`denied`) and gives its token back. 404 when it has ended. Audited `remote_work.computer.confirm` |
 | PATCH /remote-work/computers/{id} | person | `{name?, address?}` | `{ok: true}` — the pinned certificate must still answer at a new address. Audited `remote_work.computer.change` |
 | DELETE /remote-work/computers/{id} | person | — | `{ok: true}`, and tells the other Mac when it answers. 409 while a run is open there. Audited `remote_work.computer.remove` |
-| GET /remote-work/nearby | read | — | `Nearby[] {name, address, fingerprint, paired}` — Macs on this network that offer to run work (Bonjour `_otto-work._tcp`); takes about 2.5 s |
+| POST /remote-work/computers/{id}/screen | person, on this Mac | `{take_over?}` | `ScreenSession {session, computer_id, name, view_only}` — view and control that Mac. The key of the session goes to this Mac's desktop app and is in no answer, log or audit row. 409 `In use by <name>` when another Mac controls it and `take_over` is not set; any other reason is 502 with one sentence. Another session of this Mac with the same computer ends. Audited `remote_work.screen.view`, `remote_work.screen.view_end` |
+| DELETE /remote-work/computers/{id}/screen/{session} | person, on this Mac | — | `{ok: true}`, also when it has ended already; the other Mac is told |
+| GET /remote-work/nearby | read | — | `Nearby[] {name, address, fingerprint, paired}` — Macs on this network that run work or may be controlled (Bonjour `_otto-work._tcp`); takes about 2.5 s |
 | POST /remote-work/preview | person | `{folder}` | `SendPreview {root, repo_name, subdir, file_count, total_bytes, files (first 500), skipped: {path, reason}[] (first 200), skipped_count}` — what a run would send; nothing is sent. 400 when the folder is not in a git repository, or when the repository's settings (`core.worktree`) point to another folder |
 | GET /remote-work/runs | read | `?limit=` (1–200, default 50) | `Run[]`, newest first |
 | POST /remote-work/runs | person | `{folder, command, computer? (id or name; none = least busy), results?: string[], by_agent?, repository?}` | 201 `Run`, at once and in `preparing`. With `repository` (the `root` a person saw) the run fails and sends nothing when `folder` belongs to another one by then. Results: ≤ 32 names from the repository's top folder, `*` within one path part; no `**`, absolute path or `..` (400). 404 for an unknown computer, 409 when none is paired; when none answers the run itself becomes `failed` and says why. Audited `remote_work.run` |
@@ -7550,9 +7566,12 @@ does not know it makes it `lost`.
 
 Outside Otto's sign-in. Each request must reach the TLS listener directly: one
 that passed a proxy (Tailscale serve, Cloudflare) or whose peer is unknown gets
-403. Pairing answers only while this Mac runs work. The rest needs a **worker
-token** (`otto_wrk_…`, only its SHA-256 stored in `remote_work_clients`, dead
-after 90 days without use). No other route accepts that token, and these routes
+403. Pairing answers only while this Mac runs work or may be controlled. The rest
+needs a **worker token** (`otto_wrk_…`, only its SHA-256 stored, dead after 90
+days without use). A computer has two rights, each given by itself: to run
+commands (a row in `remote_work_clients`) and to control this Mac (one in
+`remote_control_clients`). *commands* and *control* below name the one a route
+needs; without it: 403. No other route accepts that token, and these routes
 accept no other token. Every id, folder and file is looked up inside the token's
 own computer. What it sent lies in `~/.otto/rw/<8 hex>/` (`<data dir>/rw/` when
 the data folder is not the usual one): `s` files, `c` caches, `t` temporary
@@ -7563,16 +7582,18 @@ After 30 wrong tokens in a minute an address gets 409 for the rest of it.
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| POST /remote-work/worker/pair/start | public, direct | `{name, commitment}` | `{pairing_id, name, nonce}` — `commitment` = SHA-256 of the asking side's nonce, so neither side can choose the code. Ends after 30 seconds without the next step. ≤ 6 a minute per address, and none while 5 requests in total or 2 of this address wait for the person (409); 403 while this Mac does not run work |
+| POST /remote-work/worker/pair/start | public, direct | `{name, commitment}` | `{pairing_id, name, nonce}` — `commitment` = SHA-256 of the asking side's nonce, so neither side can choose the code. Ends after 30 seconds without the next step. ≤ 6 a minute per address, and none while 5 requests in total or 2 of this address wait for the person (409); 403 while this Mac neither runs work nor may be controlled |
 | POST /remote-work/worker/pair/reveal | public, direct | `{pairing_id, nonce}` | `{poll_secret, expires_at}` — only now is the person here asked. Each side makes the code from both nonces and the certificate key: this Mac from its own key, the other from the key it saw, so someone in between gets two different codes. Audited `remote_work.pair.asked` |
 | POST /remote-work/worker/pair/poll | public, direct | `{pairing_id, poll_secret}` | `{status: waiting\|approved\|denied\|expired, token?}` — the token once, with `approved`. Requests end 5 minutes after the person was asked. Audited `remote_work.pair.done` |
-| GET /remote-work/worker/status | worker token | — | `WorkerStatus` (`Computer.status` above) |
-| GET /remote-work/worker/repos/{repo} | worker token | — | `{head}` — the snapshot this Mac has, or null |
-| POST /remote-work/worker/repos/{repo}/pack | worker token | `?commit=`; a git pack (≤ 8 GB) | `{head}`. One at a time per computer, the next one waits. The files must also be ≤ 8 GB and 2,000,000 written out (400). Ends when the computer is removed, the work is turned off or the disk is nearly full; what arrived is then deleted |
-| POST /remote-work/worker/jobs | worker token | `{id, repo, repo_name, subdir, commit, command (≤ 32 KB), results}` | `JobView {id, state, exit_code, error, output_bytes, started_at, finished_at, files}`. The same `id` again answers with the job there is and starts nothing. ≤ 50 waiting per computer. Audited `remote_work.job` |
-| GET /remote-work/worker/jobs/{id} | worker token | `?offset=&wait=&known=` | `{job, next, data}` — `data` is base64 |
-| POST /remote-work/worker/jobs/{id}/cancel | worker token | — | `JobView` |
-| GET /remote-work/worker/jobs/{id}/results/{n} | worker token | — | the file |
+| GET /remote-work/worker/status | worker token | — | `WorkerStatus` (`Computer.status` above) with `control: ComputerControl`. `max_jobs` is 0 for a computer that may not run commands |
+| POST /remote-work/worker/screen | worker token, control | `{protocol, take_over?}` | `{session, key, port, name, view_only}` — this Mac's app listens on `port` (UDP) for the one computer that has `key` (32 bytes, base64, for this session only). Opens the app when it does not run. 403 while control is off or stopped, 409 `In use by <name>`, 400 when one Otto must be updated, 502 when the app or macOS does not allow it. One session at a time; audited here `remote_work.screen.start` and `remote_work.screen.end` (who, how long, why it ended, the screens and apps shown) |
+| DELETE /remote-work/worker/screen/{session} | worker token | — | `{ok: true}`; ends that computer's own session only |
+| GET /remote-work/worker/repos/{repo} | worker token, commands | — | `{head}` — the snapshot this Mac has, or null |
+| POST /remote-work/worker/repos/{repo}/pack | worker token, commands | `?commit=`; a git pack (≤ 8 GB) | `{head}`. One at a time per computer, the next one waits. The files must also be ≤ 8 GB and 2,000,000 written out (400). Ends when the computer is removed, the work is turned off or the disk is nearly full; what arrived is then deleted |
+| POST /remote-work/worker/jobs | worker token, commands | `{id, repo, repo_name, subdir, commit, command (≤ 32 KB), results}` | `JobView {id, state, exit_code, error, output_bytes, started_at, finished_at, files}`. The same `id` again answers with the job there is and starts nothing. ≤ 50 waiting per computer. Audited `remote_work.job` |
+| GET /remote-work/worker/jobs/{id} | worker token, commands | `?offset=&wait=&known=` | `{job, next, data}` — `data` is base64 |
+| POST /remote-work/worker/jobs/{id}/cancel | worker token, commands | — | `JobView` |
+| GET /remote-work/worker/jobs/{id}/results/{n} | worker token, commands | — | the file |
 | DELETE /remote-work/worker/me | worker token | — | `{ok: true}` — the other Mac removed this one: its token, commands and folders go. Audited `remote_work.client.left` |
 
 ## Argo CD (`/argocd/*`)

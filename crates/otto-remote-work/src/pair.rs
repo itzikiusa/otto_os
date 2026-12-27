@@ -20,7 +20,7 @@ use crate::store::{after, now, ComputerRow, PairingRow, Store};
 use crate::types::{
     Asking, PairPoll, PairPolled, PairReveal, PairRevealed, PairStart, PairStarted,
 };
-use crate::worker::{clean_name, off};
+use crate::worker::clean_name;
 use crate::Host;
 
 const BASE: &str = "/api/v1/remote-work/worker/pair";
@@ -62,7 +62,15 @@ pub fn too_many() -> Error {
     Error::Conflict("too many attempts: wait a minute and try again".into())
 }
 
-/// The asked side: this Mac may become a worker for someone.
+fn closed() -> Error {
+    Error::Forbidden(
+        "this Mac does not run work for other computers, and does not let them control it. Turn \
+         one of the two on there"
+            .into(),
+    )
+}
+
+/// The asked side: this Mac may run commands for someone, or be controlled.
 pub struct Asked {
     store: Store,
     host: Arc<dyn Host>,
@@ -92,9 +100,14 @@ impl Asked {
         self.wrong.recent(ip, true);
     }
 
+    /// Whether a person here lets others do anything at all.
+    async fn open(&self) -> bool {
+        self.store.host().await.enabled || self.store.control().await.enabled
+    }
+
     pub async fn start(&self, req: PairStart, ip: IpAddr) -> Result<PairStarted> {
-        if !self.store.host().await.enabled {
-            return Err(off());
+        if !self.open().await {
+            return Err(closed());
         }
         if self.starts.recent(ip, true) > STARTS_PER_MINUTE {
             return Err(too_many());
@@ -142,8 +155,8 @@ impl Asked {
 
     pub async fn reveal(&self, req: PairReveal, ip: IpAddr) -> Result<PairRevealed> {
         self.check_wrong(ip)?;
-        if !self.store.host().await.enabled {
-            return Err(off());
+        if !self.open().await {
+            return Err(closed());
         }
         let gone = || Error::NotFound("this pairing has ended: start again".into());
         let row = self
@@ -175,7 +188,8 @@ impl Asked {
             return Err(gone());
         }
         self.host.changed();
-        self.host.asked(&row.client_name).await;
+        let control = self.store.control().await.enabled;
+        self.host.asked(&row.client_name, control).await;
         Ok(PairRevealed {
             poll_secret,
             expires_at,
@@ -207,7 +221,7 @@ impl Asked {
         if row.status != "approved" {
             return Ok(answer(&row.status));
         }
-        if !self.store.host().await.enabled {
+        if !self.open().await {
             return Ok(answer("denied"));
         }
         let token = ident::new_token();
@@ -226,7 +240,7 @@ impl Asked {
     }
 }
 
-/// The asking side: this Mac wants to send work.
+/// The asking side: this Mac wants to send work, or to control the other one.
 pub struct Asker {
     store: Store,
     host: Arc<dyn Host>,

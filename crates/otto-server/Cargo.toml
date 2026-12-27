@@ -41,6 +41,7 @@ otto-automation.workspace = true
 otto-rbac.workspace = true
 otto-phone.workspace = true
 otto-remote-work.workspace = true
+otto-screen-link.workspace = true
 otto-netguard.workspace = true
 tokio.workspace = true
 axum.workspace = true
@@ -127,6 +128,13 @@ sha2.workspace = true
 # Secrets store status + the confirmed "Secure secrets" migration
 # (`/admin/secrets/*`); browser-credential route tests also use its FileStore.
 otto-keychain.workspace = true
+
+# desktop_link.rs: whether the app on the other end of the socket is Otto's own.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+core-foundation = "0.10.1"
+libc = "0.2.191"
+sha1 = "0.11.0"
 
 [dev-dependencies]
 # Turn on sibling test-util fixtures for unit & integration tests without a

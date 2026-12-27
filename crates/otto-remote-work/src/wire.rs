@@ -6,12 +6,15 @@
 //! 1. the request came straight to the TLS listener ([`direct_only`]): not
 //!    through Tailscale's or Cloudflare's proxy, which end the TLS connection
 //!    themselves and would leave the pin without a meaning;
-//! 2. pairing answers only while this Mac runs work, and yields a token only
-//!    after a person here said yes;
+//! 2. pairing answers only while this Mac runs work or may be controlled, and
+//!    yields a token only after a person here said yes;
 //! 3. everything else needs a worker token, looked up in its own table: a
 //!    sign-in, API or phone token does not open these routes, and this token
 //!    opens no other;
 //! 4. every row, folder and file is found through the token's computer.
+//!
+//! A computer has two rights, each given by itself: running commands
+//! ([`commands_only`]) and controlling this Mac (`screen`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -33,8 +36,9 @@ use crate::routes::{entry, file_body, ApiErr, ApiResult};
 use crate::store::ClientRow;
 use crate::types::{
     JobOutput, JobView, PairPoll, PairPolled, PairReveal, PairRevealed, PairStart, PairStarted,
-    RepoHead, SubmitJob, WorkerStatus,
+    RepoHead, ScreenAsk, ScreenOpened, StatusAnswer, SubmitJob, WorkerStatus,
 };
+use crate::worker::off;
 use crate::RemoteWorkCtx;
 
 type Ctx = State<Arc<dyn RemoteWorkCtx>>;
@@ -49,15 +53,20 @@ pub fn public_router(ctx: Arc<dyn RemoteWorkCtx>) -> Router {
         .route("/remote-work/worker/pair/reveal", post(pair_reveal))
         .route("/remote-work/worker/pair/poll", post(pair_poll))
         .layer(DefaultBodyLimit::max(4 * 1024));
-    let work = Router::new()
-        .route("/remote-work/worker/status", get(status))
+    let commands = Router::new()
         .route("/remote-work/worker/repos/{repo}", get(head))
         .route("/remote-work/worker/repos/{repo}/pack", post(pack))
         .route("/remote-work/worker/jobs", post(submit))
         .route("/remote-work/worker/jobs/{id}", get(output))
         .route("/remote-work/worker/jobs/{id}/cancel", post(cancel))
         .route("/remote-work/worker/jobs/{id}/results/{n}", get(result))
+        .route_layer(from_fn_with_state(ctx.clone(), commands_only));
+    let work = Router::new()
+        .route("/remote-work/worker/status", get(status))
+        .route("/remote-work/worker/screen", post(open_screen))
+        .route("/remote-work/worker/screen/{session}", delete(close_screen))
         .route("/remote-work/worker/me", delete(leave))
+        .merge(commands)
         // The pack is a stream with its own limit; nothing else here is large.
         .layer(DefaultBodyLimit::max(256 * 1024))
         .route_layer(from_fn_with_state(ctx.clone(), signed_in));
@@ -154,6 +163,23 @@ async fn signed_in(State(ctx): Ctx, mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// A computer that may only control this Mac runs nothing here.
+async fn commands_only(
+    State(ctx): Ctx,
+    Extension(client): Extension<ClientRow>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !client.can_work {
+        return ApiErr(Error::Forbidden(format!(
+            "{} lets this Mac control it, not run commands there",
+            ctx.remote_work().host.computer_name()
+        )))
+        .into_response();
+    }
+    next.run(req).await
+}
+
 // ---- pairing ------------------------------------------------------------------
 
 async fn pair_start(
@@ -194,8 +220,54 @@ async fn pair_poll(
 
 // ---- work ---------------------------------------------------------------------
 
-async fn status(State(ctx): Ctx) -> ApiResult<Json<WorkerStatus>> {
-    Ok(Json(ctx.remote_work().worker.status().await?))
+async fn status(
+    State(ctx): Ctx,
+    Extension(client): Extension<ClientRow>,
+) -> ApiResult<Json<StatusAnswer>> {
+    let rw = ctx.remote_work();
+    let work = if client.can_work && rw.store.host().await.enabled {
+        rw.worker.status().await?
+    } else if client.can_control || rw.store.control().await.enabled {
+        // No commands for this one: `max_jobs` 0 says so.
+        WorkerStatus {
+            name: rw.host.computer_name(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            load: rw.host.load().await,
+            ..WorkerStatus::default()
+        }
+    } else {
+        return Err(off().into());
+    };
+    Ok(Json(StatusAnswer {
+        work,
+        control: Some(rw.screens.control_for(&client).await),
+    }))
+}
+
+/// The key in the answer goes to the app of the Mac that asks. It is in no log
+/// and in no audit row.
+async fn open_screen(
+    State(ctx): Ctx,
+    Extension(Peer(ip)): Extension<Peer>,
+    Extension(client): Extension<ClientRow>,
+    Json(req): Json<ScreenAsk>,
+) -> ApiResult<Json<ScreenOpened>> {
+    Ok(Json(
+        ctx.remote_work()
+            .screens
+            .open_here(&client, ip, &req)
+            .await?,
+    ))
+}
+
+async fn close_screen(
+    State(ctx): Ctx,
+    Extension(client): Extension<ClientRow>,
+    Path(session): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    ctx.remote_work().screens.close_here(&client.id, &session);
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn head(
@@ -285,7 +357,7 @@ async fn result(
     file_body(&path, &file).await
 }
 
-/// The other computer removed this one: its right to run work ends here too.
+/// The other computer removed this one: its rights end here too.
 async fn leave(
     State(ctx): Ctx,
     Extension(client): Extension<ClientRow>,

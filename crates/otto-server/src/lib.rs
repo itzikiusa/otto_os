@@ -34,6 +34,7 @@ pub mod design_blender;
 pub mod design_format;
 pub mod design_hall;
 pub mod design_scene3d;
+mod desktop_link;
 pub mod error;
 pub mod eval_lab_routes;
 pub mod eval_score;

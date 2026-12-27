@@ -149,7 +149,10 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
         // Root only, and more, in the handlers.
         "remote-work" => Require(Agents, rw),
         "room-recap-settings" | "room-settings"
-            if matches!(p, "/room-recap-settings" | "/room-settings") =>
+            if matches!(
+                p,
+                "/room-recap-settings" | "/room-settings" | "/room-settings/check"
+            ) =>
         {
             Require(Settings, Admin)
         }
@@ -1250,14 +1253,18 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/workspaces/{wid}/mcp/allowlist"
                     | "/mcp/otto-server/enabled"
             )
-            // Which computers may run commands here and which run this
-            // person's. A run itself is refused in its handler, like the CI
-            // actions: an agent starts one through the governed
-            // `otto.remote_run`.
+            // Which computers may run commands here or control this Mac, and
+            // which run this person's. Stopping either is open to more. A run
+            // itself is refused in its handler, like the CI actions: an agent
+            // starts one through the governed `otto.remote_run`.
             || p == "/remote-work/preview"
             || p == "/remote-work/computers"
             || p.starts_with("/remote-work/computers/")
-            || (p.starts_with("/remote-work/host") && p != "/remote-work/host/jobs/{id}/stop")
+            || (p.starts_with("/remote-work/host")
+                && !matches!(
+                    p,
+                    "/remote-work/host/jobs/{id}/stop" | "/remote-work/host/control/stop"
+                ))
             || matches!(p, "/jenkins/controllers" | "/jenkins/controllers/{id}")
             || matches!(p, "/argocd/connections" | "/argocd/connections/{id}")
             || matches!(p, "/gha/connections" | "/gha/connections/{id}")
@@ -1617,6 +1624,7 @@ mod tests {
         }
         for (m, p) in [
             (Method::POST, "/api/v1/sessions/{id}/room"),
+            (Method::POST, "/api/v1/rooms"),
             (Method::DELETE, "/api/v1/rooms/{id}"),
             (Method::POST, "/api/v1/rooms/{id}/invites"),
             (Method::POST, "/api/v1/rooms/{id}/recaps"),
@@ -1628,6 +1636,10 @@ mod tests {
         }
         assert_eq!(
             pol(Method::PUT, "/api/v1/room-settings"),
+            Require(Settings, Admin)
+        );
+        assert_eq!(
+            pol(Method::GET, "/api/v1/room-settings/check"),
             Require(Settings, Admin)
         );
     }
@@ -3003,10 +3015,15 @@ mod tests {
             (Method::POST, "/host/clean"),
             (Method::POST, "/host/pairings/{id}/approve"),
             (Method::POST, "/host/pairings/{id}/deny"),
+            (Method::PATCH, "/host/clients/{id}"),
             (Method::DELETE, "/host/clients/{id}"),
+            (Method::POST, "/host/control/allow"),
+            (Method::POST, "/host/control/ask"),
             (Method::POST, "/computers"),
             (Method::PATCH, "/computers/{id}"),
             (Method::DELETE, "/computers/{id}"),
+            (Method::POST, "/computers/{id}/screen"),
+            (Method::DELETE, "/computers/{id}/screen/{session}"),
             (Method::POST, "/preview"),
         ] {
             assert_eq!(class(m.clone(), p), Some(RouteClass::Admin), "{m} {p}");
@@ -3016,6 +3033,7 @@ mod tests {
             (Method::POST, "/runs"),
             (Method::POST, "/runs/{id}/cancel"),
             (Method::POST, "/host/jobs/{id}/stop"),
+            (Method::POST, "/host/control/stop"),
         ] {
             assert_eq!(class(m.clone(), p), None, "{m} {p}");
         }
