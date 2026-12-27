@@ -191,6 +191,23 @@ impl BrokerClustersRepo {
         rows.iter().map(row_to_cluster).collect()
     }
 
+    /// All saved clusters ordered deterministically by `(name, id)`, capped at `limit`.
+    /// Used by root-only portable connection export.
+    pub async fn list_all_ordered(&self, limit: i64) -> Result<Vec<BrokerClusterRow>> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, bootstrap_servers, security_protocol, \
+                    sasl_mechanism, sasl_username, secret_ref, tls_skip_verify, \
+                    schema_registry_url, schema_registry_username, sr_secret_ref, metrics_url, \
+                    color, ssh_config, section_id, environment, read_only, created_by, created_at \
+             FROM broker_clusters ORDER BY name, id LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("broker clusters"))?;
+        rows.iter().map(row_to_cluster).collect()
+    }
+
     pub async fn update(&self, id: &Id, u: UpdateBrokerCluster) -> Result<BrokerClusterRow> {
         // One statement (data-integrity-2-03): the safety flags
         // (`environment`, `read_only`) and the credential refs commit with the

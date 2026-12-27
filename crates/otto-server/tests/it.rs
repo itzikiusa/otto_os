@@ -68,6 +68,8 @@ mod jenkins_agent_tools;
 mod k8s_backfill_budget;
 #[path = "k8s_monitor_clickhouse.rs"]
 mod k8s_monitor_clickhouse;
+#[path = "kafka_export_import.rs"]
+mod kafka_export_import;
 #[path = "live_resources.rs"]
 mod live_resources;
 #[path = "live_work.rs"]

@@ -65,7 +65,7 @@
 
 <section class="connections-export" aria-label="Connection export">
   <h2 class="card-title">Export connections</h2>
-  <p>Export connection profiles across Otto, including database and SSH connections. Use JSON or CSV
+  <p>Export connection profiles across Otto, including database, SSH, and Kafka connections. Use JSON or CSV
     for all connection types, or choose a format supported by your database application.</p>
   {#if loading}<Skeleton rows={2} height={28} label="export formats" />{:else if formats.length}
     <div class="controls">

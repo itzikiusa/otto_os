@@ -5,11 +5,11 @@
   import { ListWindow } from '../../lib/listWindow.svelte';
   import type { Connection, ConnectionSection, ParsedConnection } from '../../lib/api/types';
   import { hostOf } from './connectionRows';
-  import { describeEndpointChange, formatEnvLabel } from './importHelpers';
+  import { describeEndpointChange, formatEnvLabel, type ImportTargetProfile } from './importHelpers';
 
   interface Props {
     imported: ParsedConnection;
-    candidates: readonly Connection[];
+    candidates: readonly ImportTargetProfile[];
     selectedId: string;
     targetSectionId: string;
     sectionPaths: ReadonlyMap<string, string>;
@@ -41,7 +41,7 @@
     const term = q.trim().toLowerCase();
     if (!term) return candidates;
     return candidates.filter((c) => {
-      const host = hostOf(c).toLowerCase();
+      const host = (c.kind === 'kafka' ? String(c.params.bootstrap_servers ?? '') : hostOf(c as Connection)).toLowerCase();
       const sec = (c.section_id ? (sectionPaths.get(c.section_id) ?? '') : 'ungrouped').toLowerCase();
       const env = formatEnvLabel(c.environment).toLowerCase();
       return (

@@ -3,16 +3,143 @@
 
 use otto_core::{
     connection_credentials::{encode_password, extract_password},
-    Error, Result,
+    Error, Id, Result,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRequest {
+    pub format: String,
+    pub scope: String,
+    #[serde(default)]
+    pub workspace_ids: Vec<Id>,
+    #[serde(default)]
+    pub include_passwords: bool,
+    /// Export only these profiles (e.g. a tree selection or a folder's rows); empty = no filter.
+    #[serde(default)]
+    pub connection_ids: Vec<Id>,
+}
+
+pub fn validate_scope(req: &ExportRequest) -> Result<()> {
+    match req.scope.as_str() {
+        "all" if req.workspace_ids.is_empty() => Ok(()),
+        "workspaces" if !req.workspace_ids.is_empty() && req.workspace_ids.len() <= 1000 => Ok(()),
+        _ => Err(invalid(
+            "Choose scope all without workspace_ids, or workspaces with 1–1000 workspace_ids",
+        )),
+    }
+}
+
+#[derive(Serialize)]
+pub struct FormatsResponse {
+    pub formats: Vec<ExportFormat>,
+}
+
+impl ExportProfile {
+    pub fn from_kafka(
+        record: Value,
+        sasl_password: Option<String>,
+        schema_registry_password: Option<String>,
+    ) -> Self {
+        Self {
+            record,
+            password: sasl_password,
+            extra_secrets: schema_registry_password
+                .into_iter()
+                .map(|pw| ("schema_registry_password".into(), pw))
+                .collect(),
+        }
+    }
+}
+
+pub fn no_store_headers() -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        axum::http::header::PRAGMA,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    headers
+}
+
+pub async fn require_root(pool: &otto_state::DbPool, id: &Id) -> Result<()> {
+    let actor = otto_state::UsersRepo::new(pool.clone()).get(id).await?;
+    if actor.disabled {
+        return Err(Error::Forbidden(
+            "connection export requires an active root user".into(),
+        ));
+    }
+    if !actor.is_root {
+        return Err(Error::Forbidden("root role required".into()));
+    }
+    Ok(())
+}
+
+pub fn lookup_format(id: &str) -> Result<ExportFormat> {
+    formats()
+        .into_iter()
+        .find(|f| f.id == id)
+        .ok_or_else(|| invalid("Unknown connection export format"))
+}
+
+pub async fn run_export(
+    connections: &crate::ConnectionsService,
+    pool: &otto_state::DbPool,
+    user_id: &Id,
+    req: &ExportRequest,
+    kinds: &[&str],
+    extra: Vec<ExportProfile>,
+) -> Result<ExportResult> {
+    let profiles = connections
+        .export_profiles_batch(
+            user_id,
+            req.scope == "all",
+            &req.workspace_ids,
+            &req.connection_ids,
+            req.include_passwords,
+            kinds,
+        )
+        .await?;
+    let result = merge_and_render(&req.format, profiles, extra, req.include_passwords)?;
+    require_root(pool, user_id).await?;
+    Ok(result)
+}
+
+pub fn merge_and_render(
+    format: &str,
+    mut profiles: Vec<ExportProfile>,
+    extra: Vec<ExportProfile>,
+    include_passwords: bool,
+) -> Result<ExportResult> {
+    profiles.extend(extra);
+    if profiles.len() > 10_000 {
+        return Err(invalid("Connection export exceeds 10,000 profiles"));
+    }
+    profiles.sort_by(|a, b| {
+        let an = a.record["name"].as_str().unwrap_or("");
+        let bn = b.record["name"].as_str().unwrap_or("");
+        an.cmp(bn).then_with(|| {
+            let ai = a.record["id"].as_str().unwrap_or("");
+            let bi = b.record["id"].as_str().unwrap_or("");
+            ai.cmp(bi)
+        })
+    });
+    render(format, profiles, include_passwords)
+}
 
 // Deliberately no Debug: these transient values can contain opted-in secrets.
 #[derive(Clone)]
 pub struct ExportProfile {
     pub record: Value,
     pub password: Option<String>,
+    /// Additional named secrets injected only when `include_passwords` is true
+    /// (e.g. `("schema_registry_password", pw)` for Kafka clusters).
+    pub extra_secrets: Vec<(String, String)>,
 }
 #[derive(Serialize)]
 pub struct ExportFormat {
@@ -522,6 +649,9 @@ pub fn render(
                 if let Some(password) = &profile.password {
                     record["password"] = json!(password);
                 }
+                for (key, value) in &profile.extra_secrets {
+                    record[key] = json!(value);
+                }
             }
             let p = &record["params"];
             match format {
@@ -736,6 +866,7 @@ mod tests {
         ExportProfile {
             record: json!({"id":format!("id-{kind}"),"name":"Example \"quoted\", café","kind":kind,"workspace_id":"ws-a","params":{"host":"db.example.test","port":3306,"user":"alice","db":"app","advanced":{"retained":true}},"secret_ref":"opaque-key","first_command":null,"environment":"prod","read_only":true}),
             password: Some("p@ss:/%\"雪".into()),
+            extra_secrets: Vec::new(),
         }
     }
     #[test]
@@ -949,5 +1080,30 @@ mod tests {
             xml("a&b<c>d\"e'f").as_ref(),
             "a&amp;b&lt;c&gt;d&quot;e&apos;f"
         );
+    }
+
+    #[test]
+    fn export_request_scope_and_unknown_options_validation() {
+        let req = ExportRequest {
+            format: "json".into(),
+            scope: "workspaces".into(),
+            workspace_ids: vec!["a".into()],
+            include_passwords: false,
+            connection_ids: vec![],
+        };
+        assert!(validate_scope(&req).is_ok());
+        assert!(validate_scope(&ExportRequest {
+            scope: "all".into(),
+            ..req
+        })
+        .is_err());
+        let parsed: ExportRequest =
+            serde_json::from_value(json!({"format":"json","scope":"all"})).unwrap();
+        assert!(!parsed.include_passwords);
+        assert!(validate_scope(&parsed).is_ok());
+        assert!(serde_json::from_value::<ExportRequest>(
+            json!({"format":"json","scope":"all","passwords":true})
+        )
+        .is_err());
     }
 }

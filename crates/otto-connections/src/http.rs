@@ -24,10 +24,10 @@ use otto_state::{capability_for_role, DbPool, GrantsRepo};
 use serde::{Deserialize, Serialize};
 
 use crate::conn_import::{
-    self, ImportCreateReq, ImportCreateResult, ImportFailure, ImportScanResult, ImportSource,
-    SourceStatus,
+    self, ImportConnectionKind, ImportCreateReq, ImportCreateResult, ImportFailure,
+    ImportScanResult, ImportSource, SourceStatus,
 };
-use crate::service::{key_perms_warning_for, ConnectionsService, DbTester, Spawner};
+use crate::service::{key_perms_warning_for, ConnectionsService, DbTester, KafkaImporter, Spawner};
 
 /// Server-side context required by the connections routes.
 pub trait ConnectionsCtx: Send + Sync + 'static {
@@ -46,6 +46,11 @@ pub trait ConnectionsCtx: Send + Sync + 'static {
     /// Optional shared feature-grant cache (`AuthCache::grant_cache`) so
     /// global-connection checks avoid redundant SQLite `user_grants` reads.
     fn grant_cache(&self) -> Option<otto_state::GrantCache> {
+        None
+    }
+    /// Optional hook to create/update Kafka cluster profiles (`kind: "kafka"`)
+    /// during connection import. Returns `None` when `otto-brokers` isn't wired.
+    fn kafka_importer(&self) -> Option<Arc<dyn KafkaImporter>> {
         None
     }
 }
@@ -68,6 +73,9 @@ impl ConnectionsCtx for Arc<dyn ConnectionsCtx> {
     }
     fn grant_cache(&self) -> Option<otto_state::GrantCache> {
         (**self).grant_cache()
+    }
+    fn kafka_importer(&self) -> Option<Arc<dyn KafkaImporter>> {
+        (**self).kafka_importer()
     }
 }
 
@@ -431,6 +439,8 @@ async fn import_create(
     let mut failed = Vec::new();
     let mut updated = Vec::new();
     let mut skipped = Vec::new();
+    let mut created_clusters = Vec::new();
+    let mut updated_clusters = Vec::new();
     for item in req.connections {
         let name = item.name.clone();
         if item.action == "skip" {
@@ -447,6 +457,44 @@ async fn import_create(
         // Connections are a global library — created workspace-independent
         // (mirrors `create_connection`; the path workspace only authorizes).
         let is_update = item.action == "update";
+        if item.kind == ImportConnectionKind::Kafka {
+            let result = async {
+                let importer = ctx
+                    .kafka_importer()
+                    .ok_or_else(|| Error::Invalid("Kafka import is not enabled".into()))?;
+                if is_update {
+                    let id = item
+                        .target_id
+                        .clone()
+                        .ok_or_else(|| Error::Invalid("update requires target_id".into()))?;
+                    let kafka_item =
+                        conn_import::build_kafka_import_item(item, req.section_id.clone(), true)?;
+                    importer.update_kafka_cluster(&id, kafka_item).await
+                } else {
+                    if item.target_id.is_some() {
+                        return Err(Error::Invalid("create must not include target_id".into()));
+                    }
+                    let kafka_item =
+                        conn_import::build_kafka_import_item(item, req.section_id.clone(), false)?;
+                    importer.create_kafka_cluster(&user.id, kafka_item).await
+                }
+            }
+            .await;
+            match result {
+                Ok(cluster) if is_update => updated_clusters.push(cluster),
+                Ok(cluster) => created_clusters.push(cluster),
+                Err(e) => {
+                    if matches!(e, Error::Internal(_)) {
+                        tracing::error!(name = %name, error = %e, "kafka connection import internal error");
+                    }
+                    failed.push(ImportFailure {
+                        name,
+                        error: e.public_message(),
+                    });
+                }
+            }
+            continue;
+        }
         let result = async {
             if is_update {
                 let id = item
@@ -488,6 +536,8 @@ async fn import_create(
         updated,
         skipped,
         failed,
+        created_clusters,
+        updated_clusters,
     }))
 }
 

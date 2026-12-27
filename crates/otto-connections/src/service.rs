@@ -117,6 +117,23 @@ pub trait DbTester: Send + Sync {
     fn forget_secret(&self, _secret_ref: &str) {}
 }
 
+/// Optional hook letting `/workspaces/{id}/connections/import/create` provision
+/// or update Kafka cluster profiles (`kind: "kafka"`) via `otto-brokers`
+/// without making `otto-connections` depend on `otto-brokers`.
+pub trait KafkaImporter: Send + Sync {
+    fn create_kafka_cluster<'a>(
+        &'a self,
+        user_id: &'a Id,
+        item: crate::conn_import::KafkaImportItem,
+    ) -> otto_core::auth::BoxFuture<'a, Result<serde_json::Value>>;
+
+    fn update_kafka_cluster<'a>(
+        &'a self,
+        id: &'a Id,
+        item: crate::conn_import::KafkaImportItem,
+    ) -> otto_core::auth::BoxFuture<'a, Result<serde_json::Value>>;
+}
+
 /// Wait for a newly spawned connection PTY to emit initial shell output/prompt
 /// before typing `first_command`, with a 1.5 s fallback ceiling for silent hosts.
 pub async fn wait_for_first_command_ready<B: AsRef<[u8]> + Clone>(
@@ -413,7 +430,11 @@ impl ConnectionsService {
         };
         let record = serde_json::to_value(connection)
             .map_err(|_| Error::Internal("Could not serialize connection profile".into()))?;
-        Ok(crate::conn_export::ExportProfile { record, password })
+        Ok(crate::conn_export::ExportProfile {
+            record,
+            password,
+            extra_secrets: Vec::new(),
+        })
     }
 
     /// Explicit root-only batch portable export. Acquires `credentials_lock`
@@ -529,7 +550,11 @@ impl ConnectionsService {
                     "Connection export exceeds 32 MiB; select fewer workspaces".into(),
                 ));
             }
-            profiles.push(crate::conn_export::ExportProfile { record, password });
+            profiles.push(crate::conn_export::ExportProfile {
+                record,
+                password,
+                extra_secrets: Vec::new(),
+            });
         }
         Ok(profiles)
     }

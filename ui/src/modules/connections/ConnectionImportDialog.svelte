@@ -18,57 +18,32 @@
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
+  import { brokers } from '../../lib/stores/brokers.svelte';
+  import { engineGlyph } from '../../lib/database/engineGlyph';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { buildSectionIndex, orderedSections, sectionPath } from './connectionRows';
   import {
-    buildImportItem,
-    buildSavedConnectionIndex,
-    computeSelectionSummary,
-    folderSections,
-    stillNeedsPassword,
-    defaultImportEnvironment,
-    describeEndpointChange,
-    formatEnvLabel,
-    matchUniqueTarget,
-    reconcileImportResults,
-    summarizeParsedConnection,
-    type ImportRowAction,
-    type ImportRowOutcome,
+    brokerClusterToTarget, buildImportItem, buildSavedConnectionIndex,
+    computeSelectionSummary, defaultImportEnvironment, describeEndpointChange,
+    folderSections, formatEnvLabel, matchUniqueTarget, reconcileImportResults,
+    stillNeedsPassword, summarizeParsedConnection,
+    type ImportRowAction, type ImportRowOutcome, type ImportTargetProfile,
   } from './importHelpers';
   import ImportTargetPicker from './ImportTargetPicker.svelte';
-  import ImportPasswordsStep from './ImportPasswordsStep.svelte';
+  import ImportPasswordsStep, { type PasswordPromptRow } from './ImportPasswordsStep.svelte';
   import { api, importSources, importScan, importCreate } from '../../lib/api/client';
   import type {
-    Connection,
-    ConnectionKind,
-    ConnectionSection,
-    Environment,
-    ImportSource,
-    ImportScanResult,
-    SourceStatus,
-    ParsedConnection,
-    ImportCreateItem,
+    ConnectionSection, Environment, ImportConnectionKind, ImportCreateItem,
+    ImportScanResult, ImportSource, ParsedConnection, SourceStatus,
   } from '../../lib/api/types';
 
   const MAX_FILE_BYTES = 8 * 1024 * 1024;
-
-  interface Props {
-    /** Workspace the import endpoints are scoped to (same one the page uses). */
-    wsId: string;
-    onclose: () => void;
-    /** Called after a successful create/update so the page can refresh its list. */
-    onimported: () => void;
-  }
+  interface Props { wsId: string; onclose: () => void; onimported: () => void; }
   let { wsId, onclose, onimported }: Props = $props();
 
-  const kindIcons: Record<ConnectionKind, IconName> = {
-    ssh: 'key',
-    mysql: 'db',
-    postgres: 'db',
-    redis: 'zap',
-    mongodb: 'db',
-    clickhouse: 'db',
-    custom: 'terminal',
+  const kindIcons: Record<ImportConnectionKind, IconName> = {
+    ssh: 'key', mysql: 'db', postgres: 'db', redis: 'zap',
+    mongodb: 'db', clickhouse: 'db', custom: 'terminal', kafka: engineGlyph('kafka'),
   };
 
   type Step = 'pick' | 'preview' | 'passwords';
@@ -99,7 +74,7 @@
   let warnings = $state.raw<string[]>([]);
   let rows = $state.raw<ParsedConnection[]>([]);
   let keep = $state<boolean[]>([]);
-  let existing = $state.raw<Connection[]>([]);
+  let existing = $state.raw<ImportTargetProfile[]>([]);
   let actions = $state<ImportRowAction[]>([]);
   let targets = $state<string[]>([]);
   /** A created row's environment: Production when its name or host reads as prod, so prod arrives guarded. */
@@ -114,7 +89,7 @@
   let creating = $state(false);
 
   // Step 4 — created profiles that still need a password.
-  let pwRows = $state.raw<Connection[]>([]);
+  let pwRows = $state.raw<PasswordPromptRow[]>([]);
 
   const sectionIdx = $derived(buildSectionIndex(connectionList.sections));
   const orderedSectionList = $derived(orderedSections(connectionList.sections));
@@ -153,7 +128,7 @@
   const activeLabel = $derived(
     fileName ?? sources.find((s) => s.source === activeSource)?.label ?? activeSource ?? '',
   );
-  const savedPasswordCount = $derived(rows.filter((r, i) => r.supported && keep[i] && r.saved_password).length);
+  const savedPasswordCount = $derived(rows.filter((r, i) => r.supported && keep[i] && (r.saved_password || r.saved_sr_password)).length);
   const hasFolders = $derived(rows.some((r) => r.supported && r.folder));
   const actionableCount = $derived(
     rows.filter((r, i) => r.supported && keep[i] && (actions[i] ?? 'create') !== 'skip').length,
@@ -237,12 +212,17 @@
     pickerRowIndex = null;
     scanPath = path;
     try {
-      const [res, saved] = await Promise.all([
+      const [res, savedConns] = await Promise.all([
         load(),
         connectionList.refresh().then(() => connectionList.rows),
+        brokers.load(wsId, { withSections: false }).catch(() => {}),
       ]);
       if (seq !== scanSeq) return;
       activeSource = res.source;
+      const saved: ImportTargetProfile[] = [
+        ...savedConns,
+        ...brokers.clusters.map(brokerClusterToTarget),
+      ];
       existing = saved;
       const idx = buildSavedConnectionIndex(saved);
       targets = res.connections.map((c) => matchUniqueTarget(idx, c));
@@ -293,7 +273,7 @@
     keep = rows.map(() => false);
   }
 
-  function mergeSavedConnections(savedOnes: readonly Connection[]): void {
+  function mergeSavedConnections(savedOnes: readonly ImportTargetProfile[]): void {
     if (savedOnes.length === 0) return;
     const map = new Map(existing.map((c) => [c.id, c]));
     for (const c of savedOnes) map.set(c.id, c);
@@ -331,7 +311,7 @@
         },
       );
       for (const i of submittedIndices) {
-        const c = rows[i] as ParsedConnection & { kind: ConnectionKind };
+        const c = rows[i] as ParsedConnection & { kind: ImportConnectionKind };
         picked.push(buildImportItem(c, actions[i] === 'update' ? 'update' : 'create', {
           target: connIndex.byId.get(targets[i]),
           environment: envs[i] ?? 'dev',
@@ -353,9 +333,18 @@
       }
       rowOutcomes = nextOutcomes;
       keep = nextKeep;
-      mergeSavedConnections([...res.created, ...res.updated]);
+      const createdClusters = res.created_clusters ?? [];
+      const updatedClusters = res.updated_clusters ?? [];
+      mergeSavedConnections([
+        ...res.created,
+        ...res.updated,
+        ...createdClusters.map(brokerClusterToTarget),
+        ...updatedClusters.map(brokerClusterToTarget),
+      ]);
 
-      const made = res.created.length + res.updated.length;
+      const createdTotal = res.created.length + createdClusters.length;
+      const updatedTotal = res.updated.length + updatedClusters.length;
+      const made = createdTotal + updatedTotal;
       if (made > 0) onimported();
 
       const remainingFailed = Object.values(nextOutcomes).filter((o) => o.status === 'failed').length;
@@ -369,14 +358,17 @@
       if (made > 0) {
         toasts.success(
           `Imported ${made}`,
-          `${res.created.length} created, ${res.updated.length} updated, ${res.skipped.length} skipped. Existing passwords are retained on updates.`,
+          `${createdTotal} created, ${updatedTotal} updated, ${res.skipped.length} skipped. Existing passwords are retained on updates.`,
         );
       } else {
         toasts.info('Nothing imported');
       }
-      const needPw = [...batchOutcomes.entries()]
-        .filter(([i, o]) => o.status === 'created' && o.conn && stillNeedsPassword(rows[i], savePasswords))
-        .map(([, o]) => o.conn as Connection);
+      const needPw: PasswordPromptRow[] = [];
+      for (const [i, o] of batchOutcomes.entries()) {
+        if (o.status !== 'created' || !stillNeedsPassword(rows[i], savePasswords)) continue;
+        if (o.conn) needPw.push({ type: 'connection', conn: o.conn });
+        else if (o.cluster) needPw.push({ type: 'kafka', cluster: o.cluster });
+      }
       if (needPw.length > 0) {
         pwRows = needPw;
         step = 'passwords';
@@ -628,7 +620,7 @@
                       </button>
                     {/if}
                     {#if c.kind}<Badge variant="outline" label={c.kind} />{/if}
-                    {#if c.saved_password && savePasswords}
+                    {#if (c.saved_password || c.saved_sr_password) && savePasswords && !c.needs_password}
                       <Badge tone="ok" label="Password → Keychain" title="The password from this file is saved in the Keychain, never in Otto’s database" />
                     {:else if stillNeedsPassword(c, savePasswords)}
                       <Badge tone="warn" label="Needs password" title="No password is imported — set it before connecting" />
