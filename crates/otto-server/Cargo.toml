@@ -41,6 +41,7 @@ otto-automation.workspace = true
 otto-rbac.workspace = true
 otto-phone.workspace = true
 otto-remote-work.workspace = true
+otto-screen-link.workspace = true
 otto-netguard.workspace = true
 tokio.workspace = true
 axum.workspace = true

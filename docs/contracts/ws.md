@@ -2299,8 +2299,9 @@ computer) shows in every other client without a reload.
   step of a run: it starts, waits for the person (`waiting_2fa`, `needs_you`),
   ends, is renewed or expires. It carries no state: the page asks `GET /signins`.
 - `remote_work` is sent only by the daemon, id-less and to every client: another
-  Mac asks to run work here or was answered, a computer or a command changed, or a
-  run changed state. It carries nothing else: the pages ask `/remote-work/*`,
+  Mac asks to run work here or to control this one, or was answered; control was
+  turned on, stopped or allowed, or a session started or ended; a computer or a
+  command changed, or a run changed state. It carries nothing else: the pages ask `/remote-work/*`,
   which answers root only. A run's output has no event: `GET
   /remote-work/runs/{id}/output?wait=` waits for it.
 - `media_job`, `media_clip` and `product_story` are also sent by the daemon

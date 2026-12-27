@@ -140,6 +140,15 @@ export OTTO_E2E_BIN="$PWD/target/debug/ottod" OTTO_E2E_REQUIRE_FAKES=1 OTTO_SECR
 node ui/scripts/probe-detachable-panes.mjs
 ```
 
+The picture engine behind My computers in Rooms has its own probe. It needs
+Screen Recording for the app that starts it, so run it from Terminal and
+allow Terminal, not Otto. It captures every display and the app in front,
+measures frame rate, delay and the time to switch, and sends no input:
+
+```sh
+cargo run --locked --manifest-path "$desktop/Cargo.toml" --example screen_probe
+```
+
 The plugin frame tests need the frontend and the plugin proxy on the same
 origin. Use the embedded build above and let Playwright launch an isolated
 daemon. Keep its port free. This avoids changing the framing policy to allow

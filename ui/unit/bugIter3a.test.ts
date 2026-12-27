@@ -435,18 +435,21 @@ test('RecoveryView.loadOlder drops stale vault response and RoomLobby/StartRoomM
   assert.equal(rl.rooms.length, 0, 'unmounted RoomLobby drops late response');
 
   const dStart = deferred<{ room_id: string }>();
-  let closed = 0;
+  let closed = 0, windows = 0, remembered = 0;
   const srm = componentFunctions(src('modules/rooms/StartRoomModal.svelte'), ['start'], {
     sessionId: 's1',
     name: 'Ada',
     busy: false,
     error: '',
     created: null,
+    opened: false,
+    invitation: null,
+    invite: async () => {},
     destroyed: false,
     loadErrorText: String,
     baseUrl: () => 'http://127.0.0.1:7700',
-    rememberRoom() {},
-    openHostedRoom: async () => {},
+    rememberRoom: () => remembered++,
+    openHostedRoom: async () => { windows++; },
     onclose: () => closed++,
     api: { post: () => dStart.promise },
   });
@@ -455,6 +458,8 @@ test('RecoveryView.loadOlder drops stale vault response and RoomLobby/StartRoomM
   dStart.resolve({ room_id: 'r1' });
   await pStart;
   assert.equal(closed, 0, 'unmounted StartRoomModal must not call onclose');
+  assert.equal(windows, 0, 'nor open a window nobody waits for');
+  assert.equal(remembered, 1, 'but the room that was made can still be opened from Rooms');
 });
 
 // 17. threads/runtime/{runtimeThreads,councilStage,councilStore} — URL encoding

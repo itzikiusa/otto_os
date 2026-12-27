@@ -21,7 +21,8 @@ pub type SharedRoom = Arc<Mutex<Room>>;
 struct RoomIndex {
     by_id: HashMap<String, SharedRoom>,
     /// `session_id -> room_id` index so `create()` checks for an existing
-    /// session room in O(1) without locking every active room.
+    /// session room in O(1) without locking every active room. A room without
+    /// a session is not in here.
     by_session: HashMap<String, String>,
     /// `owner -> room_ids` index so `for_owner()` returns only the owner's
     /// rooms without locking unrelated rooms.
@@ -134,10 +135,13 @@ struct Invite {
 pub struct Room {
     pub recap: Option<crate::recap::Capture>,
     pub id: String,
-    pub session: String,
+    /// The shared session. `None` = a room of people and screens only: no
+    /// terminal, transcript, prompt or paste, and no manager authority. Every
+    /// path that needs the session must refuse on `None`, never pass.
+    pub session: Option<String>,
     pub owner: String,
     pub title: String,
-    pub provider: String,
+    pub provider: Option<String>,
     pub spawn_seq: u64,
     pub host: String,
     pub driver: String,
@@ -167,6 +171,10 @@ pub(crate) fn invalid(s: &str) -> Error {
 pub(crate) fn forbidden(s: &str) -> Error {
     Error::Forbidden(s.into())
 }
+/// What a session-only path answers in a room without one.
+pub fn no_session() -> Error {
+    Error::Conflict("This room has no session".into())
+}
 fn name(s: &str) -> Result<String> {
     let s = s.trim();
     if s.is_empty() || s.len() > 120 || s.chars().any(char::is_control) {
@@ -187,6 +195,26 @@ impl RoomRegistry {
         display_name: &str,
         title: &str,
         provider: &str,
+    ) -> Result<RoomCredential> {
+        self.insert(Some((session, provider)), owner, display_name, title)
+            .await
+    }
+    /// A room of people and screens only (see [`Room::session`]).
+    pub async fn create_without_session(
+        &self,
+        owner: &str,
+        display_name: &str,
+        title: &str,
+    ) -> Result<RoomCredential> {
+        self.insert(None, owner, display_name, title).await
+    }
+    /// `shared` is `(session id, provider)`.
+    async fn insert(
+        &self,
+        shared: Option<(&str, &str)>,
+        owner: &str,
+        display_name: &str,
+        title: &str,
     ) -> Result<RoomCredential> {
         let display_name = name(display_name)?;
         let mut index = self.rooms.lock().await;
@@ -209,15 +237,17 @@ impl RoomRegistry {
         if index.by_id.len() >= 32 {
             return Err(Error::Conflict("Maximum active rooms reached".into()));
         }
-        if let Some(existing_id) = index.by_session.get(session).cloned() {
-            let still_active = index
-                .by_id
-                .get(&existing_id)
-                .is_some_and(|r| r.try_lock().map(|g| !g.ended).unwrap_or(true));
-            if still_active {
-                return Err(Error::Conflict("Session already has a room".into()));
+        if let Some((session, _)) = shared {
+            if let Some(existing_id) = index.by_session.get(session).cloned() {
+                let still_active = index
+                    .by_id
+                    .get(&existing_id)
+                    .is_some_and(|r| r.try_lock().map(|g| !g.ended).unwrap_or(true));
+                if still_active {
+                    return Err(Error::Conflict("Session already has a room".into()));
+                }
+                index.by_session.remove(session);
             }
-            index.by_session.remove(session);
         }
         let id = uuid::Uuid::new_v4().to_string();
         let (token, hash) = Capability::issue();
@@ -226,10 +256,10 @@ impl RoomRegistry {
         let room = Room {
             recap: None,
             id: id.clone(),
-            session: session.into(),
+            session: shared.map(|(session, _)| session.into()),
             owner: owner.into(),
             title: title.into(),
-            provider: provider.into(),
+            provider: shared.map(|(_, provider)| provider.into()),
             spawn_seq: 0,
             host: member_id.clone(),
             driver: member_id.clone(),
@@ -251,7 +281,9 @@ impl RoomRegistry {
             signal: broadcast::channel(128).0,
             ended: false,
         };
-        index.by_session.insert(session.into(), id.clone());
+        if let Some((session, _)) = shared {
+            index.by_session.insert(session.into(), id.clone());
+        }
         index
             .by_owner
             .entry(owner.into())
@@ -312,7 +344,7 @@ impl RoomRegistry {
         let mut room = room.lock().await;
         room.live()?;
         if room.owner != owner {
-            return Err(forbidden("Only the session owner can invite"));
+            return Err(forbidden("Only the room owner can invite"));
         }
         if role == RoomRole::Host {
             return Err(invalid("Invitations cannot grant host"));
@@ -400,7 +432,7 @@ impl RoomRegistry {
         let room = room.lock().await;
         let member = Self::authenticate_in(&room, token)?;
         room.admitted(&member)?;
-        Ok(room.session.clone())
+        room.session.clone().ok_or_else(no_session)
     }
     /// [`Self::member_session`] plus when the room was created (wall clock):
     /// a member reads the conversation of the room's own lifetime only.
@@ -416,8 +448,9 @@ impl RoomRegistry {
         let room = room.lock().await;
         let member = Self::authenticate_in(&room, token)?;
         room.admitted(&member)?;
+        let session = room.session.clone().ok_or_else(no_session)?;
         let age = chrono::Duration::from_std(room.created.elapsed()).unwrap_or_default();
-        Ok((room.session.clone(), Utc::now() - age))
+        Ok((session, Utc::now() - age))
     }
     /// `(room id, session, member)` for the member who drives the terminal
     /// under grant `epoch` — the room-capability HTTP writes. `room_input`
@@ -435,10 +468,11 @@ impl RoomRegistry {
         let room = room.lock().await;
         let member = Self::authenticate_in(&room, token)?;
         room.admitted(&member)?;
+        let session = room.session.clone().ok_or_else(no_session)?;
         if room.driver != member || room.grant_epoch != epoch {
             return Err(Error::Forbidden("You don't control the terminal".into()));
         }
-        Ok((room.id.clone(), room.session.clone(), member))
+        Ok((room.id.clone(), session, member))
     }
     pub async fn admit(&self, id: &str, host: &str, member: &str, role: RoomRole) -> Result<()> {
         let room = self.get(id).await?;
@@ -548,17 +582,19 @@ impl Room {
     pub fn summary_snapshot(&self, id: &str) -> Result<RoomSnapshot> {
         let member = self.member(id)?;
         let admitted = member.view.admission == RoomAdmission::Admitted;
+        // Without a session there is no terminal to name or to drive.
+        let terminal = admitted && self.session.is_some();
         Ok(RoomSnapshot {
             recap: None,
             room_id: self.id.clone(),
             member_id: id.into(),
             admission: member.view.admission,
-            session_id: admitted.then(|| self.session.clone()),
+            session_id: terminal.then(|| self.session.clone()).flatten(),
             session_title: admitted.then(|| self.title.clone()),
-            provider: admitted.then(|| self.provider.clone()),
+            provider: terminal.then(|| self.provider.clone()).flatten(),
             host_member_id: admitted.then(|| self.host.clone()),
-            driver_member_id: admitted.then(|| self.driver.clone()),
-            grant_epoch: admitted.then_some(self.grant_epoch),
+            driver_member_id: terminal.then(|| self.driver.clone()),
+            grant_epoch: terminal.then_some(self.grant_epoch),
             expires_at: admitted.then(|| self.expires.to_rfc3339()),
             members: admitted.then(|| self.visible_members(id)),
             messages: None,
@@ -574,6 +610,8 @@ impl Room {
     pub fn snapshot(&self, id: &str) -> Result<RoomSnapshot> {
         let member = self.member(id)?;
         let admitted = member.view.admission == RoomAdmission::Admitted;
+        // Without a session there is no terminal to name or to drive.
+        let terminal = admitted && self.session.is_some();
         let snap = RoomSnapshot {
             recap: if admitted {
                 self.recap.as_ref().map(|r| r.view.clone())
@@ -583,12 +621,12 @@ impl Room {
             room_id: self.id.clone(),
             member_id: id.into(),
             admission: member.view.admission,
-            session_id: admitted.then(|| self.session.clone()),
+            session_id: terminal.then(|| self.session.clone()).flatten(),
             session_title: admitted.then(|| self.title.clone()),
-            provider: admitted.then(|| self.provider.clone()),
+            provider: terminal.then(|| self.provider.clone()).flatten(),
             host_member_id: admitted.then(|| self.host.clone()),
-            driver_member_id: admitted.then(|| self.driver.clone()),
-            grant_epoch: admitted.then_some(self.grant_epoch),
+            driver_member_id: terminal.then(|| self.driver.clone()),
+            grant_epoch: terminal.then_some(self.grant_epoch),
             expires_at: admitted.then(|| self.expires.to_rfc3339()),
             members: admitted.then(|| self.visible_members(id)),
             messages: admitted.then(|| self.messages.iter().cloned().collect()),

@@ -33,6 +33,48 @@ pub(super) fn setup() -> Result<()> {
     crate::build_menu(&app()).map_err(err)?;
     start(&app())
 }
+/// Like `run`, but in nobody's way: no main window, no Dock icon, and the app
+/// never comes to the front. For a probe on a Mac that someone is using.
+pub fn run_aside(fixture: Fixture, start: impl FnOnce(&AppHandle) -> Result<()> + 'static) {
+    if !cfg!(debug_assertions) {
+        panic!("Run native probes in a debug build")
+    }
+    assert!(is_main() && MODE.set(fixture).is_ok());
+    START.set(Some(Box::new(start)));
+    let runtime = tokio::runtime::Runtime::new().expect("probe runtime");
+    let _entered = runtime.enter();
+    // macOS brings an app that may have windows to the front as it starts, so
+    // until then this one may not.
+    policy(2);
+    let _ = app().run_on_main_thread(|| {
+        policy(1);
+        let start = START.take().expect("the probe");
+        if let Err(message) = start(&app()) {
+            eprintln!("probe startup failed: {message}");
+            std::process::exit(1);
+        }
+    });
+    // SAFETY: main thread; the shared application lives as long as the process.
+    unsafe {
+        let shared: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+        let _: () = objc2::msg_send![shared, run];
+    }
+}
+/// 1: windows but no Dock icon. 2: neither.
+fn policy(kind: isize) {
+    // SAFETY: main thread; the shared application lives as long as the process.
+    unsafe {
+        let shared: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+        let _: bool = objc2::msg_send![shared, setActivationPolicy: kind];
+    }
+}
+/// The page in `view` as a caller of commands.
+pub(crate) fn page(view: &Webview) -> Result<Document> {
+    assert!(MODE.get().is_some());
+    Ok(view.reserve("probe")?.0)
+}
 pub fn run(fixture: Fixture, start: impl FnOnce(&AppHandle) -> Result<()> + 'static) {
     if !cfg!(debug_assertions) {
         panic!("Run native probes in a debug build")
@@ -106,6 +148,7 @@ pub fn restore_fixture_layout(win: &Window, saved: &crate::windows::WinFrame) {
         .restore(serde_json::from_slice(&json).unwrap());
     crate::windows::placement::place(win, &frame);
 }
+pub use crate::screen::probe as screen;
 pub use crate::{
     panes::{intercept_close, menu_host, original_frame},
     windows::{is_status_writer, mark_quitting, primary_window, reopen},

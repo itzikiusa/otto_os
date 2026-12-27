@@ -21,12 +21,16 @@ On the Mac that will run the work:
 On your own Mac:
 
 3. **Settings → Remote computers → Add computer…**. Macs on the same network that
-   offer to run work are listed (Bonjour). For any other, enter its address: a
+   offer to run work are listed (Bonjour), and those in your Tailscale network whose
+   Otto answers on the usual port, 7701. Each Mac is listed once. For any other, enter its address: a
    LAN name, or its Tailscale IP address with the listener's port. The
    `https://….ts.net` address of `tailscale serve` does not work here (§4).
+   One address is enough: the other Mac tells yours its others (Tailscale, `.local`,
+   local network), and Otto uses the one that works where you are.
 4. Both Macs show the same 6-digit code. Compare them, and say so **on both**:
-   **The codes match, approve** on the Mac that will run the work, and **The codes
-   match** on yours. Until you did, your Mac does not keep the other one and sends
+   tick **Run commands** and press **The codes match, approve** on the Mac that will
+   run the work, and **The codes match** on yours. (**Control this Mac** is another
+   right: see [Rooms](./session-rooms.md).) Until you did, your Mac does not keep the other one and sends
    it nothing, even when it says that it was approved. If the codes differ, press
    **They differ**: another computer answered.
 
@@ -41,7 +45,9 @@ installed on the other Mac.
 
 The form shows what will be sent and what stays here, file by file, before
 anything leaves this Mac. Choose a computer or **Least busy**: the one with the
-fewest running and waiting commands and the lowest load for its cores.
+fewest running and waiting commands and the lowest load for its cores. A Mac that
+lets this one only control it is not in the list. To let it run commands too, turn
+on **Let this Mac run work** there and choose **Allow…** next to this Mac.
 
 **Files to bring back** are names from the project's top folder, such as
 `dist/app.zip` or `coverage/*.xml` (`*` stays within one folder; `**` is not
@@ -121,7 +127,8 @@ press **Stop waiting…**: the command may still run there.
 
 ## 4. Security
 
-Pairing gives the other Mac the right to **run any command** on this one, as you.
+Approving a Mac with **Run commands** gives it the right to **run any command** on
+this one, as you.
 
 | Layer | What it does |
 |---|---|
@@ -217,8 +224,9 @@ can print it in a sandbox and go on. Look further down for the real error.
 
 - **No address under "Let this Mac run work".** The network listener is off:
   Settings → Daemon.
-- **Not reachable.** The other Mac sleeps, Otto is not running there, or its address
-  changed. **Change address…** keeps the pairing.
+- **Not reachable.** The other Mac sleeps, Otto is not running there, or it answers at
+  none of the addresses it told. Away from its network it needs Tailscale, on both Macs.
+  **Change address…** keeps the pairing.
 - **"No route to host", or no Mac is found nearby.** The other Mac is away, or macOS
   does not let Otto use the local network: System Settings → Privacy & Security →
   Local Network, on both Macs. A guest Wi-Fi often keeps computers apart as well.
@@ -230,9 +238,9 @@ can print it in a sandbox and go on. Look further down for the real error.
   and no tag: see *git there knows one commit* in §3.
 - **"command not found".** The tool is not installed there, or not on the `PATH`
   of a login shell.
-- **Refuses this Mac.** The work is turned off there, or that Mac took the
-  permission back (it also ends after 90 days without use). In the second case
-  remove it here and pair it again.
+- **Refuses this Mac.** That Mac took the permission back (it also ends after 90
+  days without use): remove it here and pair it again. When a run says that the Mac
+  does not run work for other computers, that is only turned off there.
 - **"the git settings of … point to another folder".** The repository's
   `core.worktree` names a folder elsewhere. Otto sends only a repository's own folder.
 - **"the folder for these files was replaced by something else".** Delete that

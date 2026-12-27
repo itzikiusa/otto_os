@@ -1,9 +1,11 @@
 //! Menu-bar (tray) item + its popover.
 //!
-//! The status item shows Otto's paired O glyph in three states:
+//! The status item shows Otto's paired O glyph in four states:
 //!   * idle      — template glyph (tinted by macOS for light/dark menu bars);
 //!   * running   — template glyph + a dot (work is running);
-//!   * needs you — amber glyph + dot (an approval or question is waiting).
+//!   * needs you — amber glyph + dot (an approval or question is waiting);
+//!   * controlled — red glyph + an open ring (another Mac controls this one).
+//!     It wins over the others, and either click opens the menu with Stop on top.
 //!
 //! The Rust side holds no bearer token, so it can't ask the daemon itself: the
 //! primary app window reports live counts through `tray_set_status` (driving
@@ -22,7 +24,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::native::{AppHandle, LogicalPosition, WebviewUrl, WebviewWindowBuilder};
-use muda::{Menu, PredefinedMenuItem, Submenu};
+use muda::{CheckMenuItem, Menu, PredefinedMenuItem, Submenu};
 use serde::Serialize;
 use tray_icon::{Icon, TrayIcon};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -43,12 +45,15 @@ pub const MENU_OPEN: &str = "tray-open";
 pub const MENU_ASK: &str = "tray-ask";
 pub const MENU_SETTINGS: &str = "tray-settings";
 pub const MENU_RESTART_DAEMON: &str = "tray-restart-daemon";
+pub const MENU_STOP_CONTROL: &str = "tray-stop-control";
+pub const MENU_AWAKE_ON_POWER: &str = "tray-awake-on-power";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Glyph {
     Idle,
     Running,
     NeedsYou,
+    Controlled,
 }
 
 impl Glyph {
@@ -72,6 +77,8 @@ static CURRENT: Mutex<TrayState> = Mutex::new(TrayState {
     glyph: None,
     tooltip: None,
 });
+/// Running, needs you: what the glyph goes back to when nobody controls this Mac.
+static COUNTS: Mutex<(u32, u32)> = Mutex::new((0, 0));
 static LAST_BLUR_HIDE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
@@ -90,6 +97,8 @@ const ICON_PX: u32 = 36;
 /// Amber for "needs you" — visible on both light and dark menu bars (a
 /// non-template image is drawn as-is, so it can't use the system tint).
 const AMBER: [u8; 3] = [0xBB, 0x79, 0x00];
+/// Red for "controlled", drawn as-is for the same reason.
+const RED: [u8; 3] = [0xE0, 0x35, 0x2B];
 
 fn coverage(px: u32, py: u32, inside: impl Fn(f64, f64) -> bool) -> f64 {
     const N: u32 = 4;
@@ -107,7 +116,7 @@ fn coverage(px: u32, py: u32, inside: impl Fn(f64, f64) -> bool) -> f64 {
 }
 
 /// Render one glyph state. Template variants are black-on-transparent (macOS
-/// recolours them); the needs-you variant is amber and drawn as-is.
+/// recolours them); needs-you is amber, controlled is red, both drawn as-is.
 pub fn render(glyph: Glyph) -> Vec<u8> {
     // Undo the -18° shear of ui/public/favicon.svg. Each O is a 5.5-wide
     // stroke around a capsule of radius 6.5 with a 9-unit straight section.
@@ -123,16 +132,21 @@ pub fn render(glyph: Glyph) -> Vec<u8> {
     };
     // The lower-right corner leaves the upper loop fully readable.
     let (dot_x, dot_y, dot_r) = (30.5_f64, 30.5_f64, 4.5_f64);
-    let dot = move |x: f64, y: f64| (x - dot_x).powi(2) + (y - dot_y).powi(2) <= dot_r * dot_r;
+    // Open in the middle while controlled: the state does not depend on colour.
+    let hole = if glyph == Glyph::Controlled { 2.0 } else { 0.0 };
+    let dot = move |x: f64, y: f64| {
+        let d2 = (x - dot_x).powi(2) + (y - dot_y).powi(2);
+        (hole * hole..=dot_r * dot_r).contains(&d2)
+    };
     // A thin transparent ring separates the status dot from the glyph.
     let ring = move |x: f64, y: f64| {
         (x - dot_x).powi(2) + (y - dot_y).powi(2) <= (dot_r + 1.5) * (dot_r + 1.5)
     };
     let with_dot = glyph != Glyph::Idle;
-    let rgb = if glyph == Glyph::NeedsYou {
-        AMBER
-    } else {
-        [0, 0, 0]
+    let rgb = match glyph {
+        Glyph::NeedsYou => AMBER,
+        Glyph::Controlled => RED,
+        Glyph::Idle | Glyph::Running => [0, 0, 0],
     };
     let mut buf = Vec::with_capacity((ICON_PX * ICON_PX * 4) as usize);
     for py in 0..ICON_PX {
@@ -153,10 +167,12 @@ fn cached_rgba(glyph: Glyph) -> &'static [u8] {
     static IDLE: OnceLock<Vec<u8>> = OnceLock::new();
     static RUNNING: OnceLock<Vec<u8>> = OnceLock::new();
     static NEEDS_YOU: OnceLock<Vec<u8>> = OnceLock::new();
+    static CONTROLLED: OnceLock<Vec<u8>> = OnceLock::new();
     let slot = match glyph {
         Glyph::Idle => &IDLE,
         Glyph::Running => &RUNNING,
         Glyph::NeedsYou => &NEEDS_YOU,
+        Glyph::Controlled => &CONTROLLED,
     };
     slot.get_or_init(|| render(glyph)).as_slice()
 }
@@ -175,7 +191,8 @@ pub fn init(app: &AppHandle) {
 }
 
 /// The right-click menu. Rebuilt when keep awake turns on or off (its
-/// submenu's label and Turn Off item follow the state).
+/// submenu's label and Turn Off item follow the state), and when another Mac
+/// starts or stops controlling this one.
 fn menu() -> muda::Result<Menu> {
     let awake = crate::keep_awake::state().active;
     let item = |id: &str, text: &str| crate::menu_item(id, text, true, None::<&str>);
@@ -193,10 +210,18 @@ fn menu() -> muda::Result<Menu> {
             &item(crate::keep_awake::MENU_CUSTOM, "For a Custom Time…")?,
             &item("keep-awake-on", "Indefinitely")?,
             &PredefinedMenuItem::separator(),
+            &CheckMenuItem::with_id(
+                MENU_AWAKE_ON_POWER,
+                "Always While on Power",
+                true,
+                crate::screen::awake::on(),
+                None,
+            ),
+            &PredefinedMenuItem::separator(),
             &crate::menu_item("keep-awake-off", "Turn Off", awake, None::<&str>)?,
         ],
     )?;
-    Menu::with_items(&[
+    let menu = Menu::with_items(&[
         &crate::menu_item(MENU_OPEN, "Open Otto", true, None::<&str>)?,
         &crate::menu_item(MENU_ASK, "Ask Otto…", true, None::<&str>)?,
         &PredefinedMenuItem::separator(),
@@ -208,7 +233,49 @@ fn menu() -> muda::Result<Menu> {
         // Same id as the app menu's Quit: main.rs runs the snapshot-then-
         // exit path for it.
         &crate::menu_item("quit", "Quit Otto", true, None::<&str>)?,
-    ])
+    ])?;
+    if let Some(name) = crate::screen::controller() {
+        let line = menu_text(&controlled_by(&name));
+        menu.insert_items(
+            &[
+                &crate::menu_item("tray-controlled-by", &line, false, None::<&str>)?,
+                &item(MENU_STOP_CONTROL, "Stop")?,
+                &PredefinedMenuItem::separator(),
+            ],
+            0,
+        )?;
+    }
+    Ok(menu)
+}
+
+fn controlled_by(name: &str) -> String {
+    format!("Controlled by {name}")
+}
+
+/// A menu takes one & as the mark of a shortcut letter.
+fn menu_text(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+/// Another Mac started or stopped controlling this one, or "Always While on
+/// Power" changed.
+pub fn show_controlled(app: &AppHandle) {
+    let _ = app.run_on_main_thread(|| {
+        let Some(tray) = tray() else { return };
+        // Stop must be one click away, not behind the popover.
+        tray.set_show_menu_on_left_click(crate::screen::controller().is_some());
+        if let Ok(m) = menu() {
+            tray.set_menu(Some(Box::new(m)));
+        }
+        show_look();
+    });
+}
+
+pub fn toggle_awake_on_power(app: &AppHandle) {
+    if let Err(e) = crate::screen::awake::set(!crate::screen::awake::on()) {
+        crate::lifecycle::durable(&format!("stay awake on power failed: {e}"));
+    }
+    show_controlled(app);
 }
 
 /// Keep awake changed or its countdown ticked: the time left as the status
@@ -252,7 +319,10 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             ..
         } = event
         {
-            crate::panic_guard::guard("tray", || toggle_popover(&app, Some(rect)));
+            // Then the click has opened the menu.
+            if crate::screen::controller().is_none() {
+                crate::panic_guard::guard("tray", || toggle_popover(&app, Some(rect)));
+            }
         }
     }));
     *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = TrayState {
@@ -262,8 +332,23 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn set_glyph(_: &AppHandle, glyph: Glyph, tooltip: &str) {
-    crate::native::on_main(|| render_glyph(glyph, tooltip));
+/// Being controlled hides the counts: nothing else here matters as much.
+fn look(controller: Option<&str>, (running, needs_you): (u32, u32)) -> (Glyph, String) {
+    match controller {
+        Some(name) => (Glyph::Controlled, controlled_by(name)),
+        None => (
+            Glyph::from_counts(running, needs_you),
+            tooltip_for(running, needs_you),
+        ),
+    }
+}
+
+fn show_look() {
+    crate::native::on_main(|| {
+        let counts = *COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+        let (glyph, tooltip) = look(crate::screen::controller().as_deref(), counts);
+        render_glyph(glyph, &tooltip);
+    });
 }
 fn render_glyph(glyph: Glyph, tooltip: &str) {
     let mut cur = CURRENT.lock().unwrap_or_else(|p| p.into_inner());
@@ -279,7 +364,7 @@ fn render_glyph(glyph: Glyph, tooltip: &str) {
         cur.tooltip = Some(tooltip.to_string());
     }
     if glyph_changed {
-        let icon_res = if glyph != Glyph::NeedsYou {
+        let icon_res = if matches!(glyph, Glyph::Idle | Glyph::Running) {
             tray.set_icon_templated(Some(icon(glyph)))
         } else {
             tray.set_icon(Some(icon(glyph)))
@@ -314,11 +399,8 @@ pub fn tray_set_status(
     if !crate::windows::is_status_writer(&app, &webview) {
         return;
     }
-    set_glyph(
-        &app,
-        Glyph::from_counts(running, needs_you),
-        &tooltip_for(running, needs_you),
-    );
+    *COUNTS.lock().unwrap_or_else(|p| p.into_inner()) = (running, needs_you);
+    show_look();
 }
 
 // ---- popover -------------------------------------------------------------
@@ -493,7 +575,12 @@ mod tests {
 
     #[test]
     fn glyph_buffers_have_the_right_size_and_shape() {
-        for g in [Glyph::Idle, Glyph::Running, Glyph::NeedsYou] {
+        for g in [
+            Glyph::Idle,
+            Glyph::Running,
+            Glyph::NeedsYou,
+            Glyph::Controlled,
+        ] {
             let buf = render(g);
             assert_eq!(buf.len(), (ICON_PX * ICON_PX * 4) as usize);
             // The shared stroke is solid and both loops are open.
@@ -506,6 +593,32 @@ mod tests {
         assert_eq!(alpha_at(&render(Glyph::Idle), 30, 30), 0);
         assert_eq!(alpha_at(&render(Glyph::Running), 30, 30), 255);
         assert_eq!(alpha_at(&render(Glyph::NeedsYou), 30, 30), 255);
+        // Controlled carries a ring: open in the middle, solid around it.
+        let ring = render(Glyph::Controlled);
+        assert_eq!(alpha_at(&ring, 30, 30), 0);
+        assert_eq!(alpha_at(&ring, 33, 30), 255);
+        assert_eq!(alpha_at(&ring, 27, 30), 255);
+    }
+
+    #[test]
+    fn being_controlled_wins_over_the_counts_and_gives_them_back() {
+        let (glyph, tooltip) = look(Some("Studio Mac"), (3, 1));
+        assert_eq!(glyph, Glyph::Controlled);
+        assert_eq!(tooltip, "Controlled by Studio Mac");
+        let (glyph, tooltip) = look(None, (3, 1));
+        assert_eq!(glyph, Glyph::NeedsYou);
+        assert_eq!(tooltip, "Otto — 1 needs you · 3 running");
+        let red = render(Glyph::Controlled);
+        let i = ((18 * ICON_PX + 18) * 4) as usize;
+        assert_eq!(&red[i..i + 3], &RED);
+    }
+
+    #[test]
+    fn a_name_with_an_ampersand_stays_whole_in_the_menu() {
+        assert_eq!(
+            menu_text(&controlled_by("Tom & Ann")),
+            "Controlled by Tom && Ann"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Owner-side room lifecycle: open a room on a live session, list, end and
-//! invite. The handlers authenticate the owner (and check session ownership
+//! Owner-side room lifecycle: open a room (on a live session, or without
+//! one), list, end and invite. The handlers authenticate the owner (and check session ownership
 //! and the workspace role) before calling in; `owner` is the effective user
 //! and `actor` the real user recorded in the audit trail.
 use crate::{auth::eligible, authority, ice, RoomsCtx};
@@ -61,6 +61,32 @@ pub async fn open(
     authority::maintain_erased(ctx.clone_arc(), room);
     Ok(credentials)
 }
+/// Open a room of people and screens only: no session, so no terminal, no
+/// manager authority and nothing of the owner's work is shared by itself. It
+/// ends like any other room: by the host, when the host is gone, or after 8 h.
+pub async fn open_without_session(
+    ctx: &dyn RoomsCtx,
+    owner: &str,
+    actor: &str,
+    name: &str,
+) -> Result<RoomCredential> {
+    let title = format!("{}’s room", name.trim());
+    let credentials = ctx
+        .rooms()
+        .create_without_session(owner, name, &title)
+        .await?;
+    let room = ctx.rooms().get(&credentials.room_id).await?;
+    authority::audit(
+        ctx,
+        &credentials.room_id,
+        Some(actor.into()),
+        Some(credentials.member_id.clone()),
+        "create",
+    )
+    .await;
+    authority::maintain_erased(ctx.clone_arc(), room);
+    Ok(credentials)
+}
 /// The owner's live rooms, each as the host sees it.
 pub async fn list(ctx: &dyn RoomsCtx, owner: &str) -> Result<Vec<RoomSnapshot>> {
     let mut result = vec![];
@@ -70,7 +96,15 @@ pub async fn list(ctx: &dyn RoomsCtx, owner: &str) -> Result<Vec<RoomSnapshot>> 
             if room.owner != owner || room.live().is_err() {
                 continue;
             }
-            (room.session.clone(), room.id.clone())
+            let Some(session) = room.session.clone() else {
+                // No manager authority to ask. A host pruned a moment ago has
+                // no view of the room any more, and the room is about to end.
+                if let Ok(row) = room.summary_snapshot(&room.host) {
+                    result.push(row);
+                }
+                continue;
+            };
+            (session, room.id.clone())
         };
         let auth = ctx.authority(&session_id).await;
         let mut room = shared.lock().await;
@@ -112,16 +146,28 @@ pub async fn invite(
     actor: &str,
     role: RoomRole,
 ) -> Result<RoomInvite> {
-    let (origin, pin) = ice::invite_origin(ctx).await?;
+    let addresses = ice::invite_addresses(ctx).await?;
     let invite = ctx.rooms().invite(id, owner, role).await?;
-    let url = match pin {
-        Some(sha256) => format!("{origin}/#/room/{id}/{invite}/{sha256}"),
-        None => format!("{origin}/#/room/{id}/{invite}"),
-    };
+    let choices: Vec<RoomInviteChoice> = addresses
+        .into_iter()
+        .map(|address| RoomInviteChoice {
+            reach: address.reach,
+            url: match (&address.origin, &address.pin) {
+                (origin, Some(sha256)) => format!("{origin}/#/room/{id}/{invite}/{sha256}"),
+                (origin, None) => format!("{origin}/#/room/{id}/{invite}"),
+            },
+        })
+        .collect();
+    let best = choices
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::Internal("no address for this invitation".into()))?;
     authority::audit(ctx, id, Some(actor.into()), None, "invite").await;
     Ok(RoomInvite {
         invite,
-        url,
+        url: best.url,
+        reach: best.reach,
+        choices,
         expires_at: (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339(),
     })
 }

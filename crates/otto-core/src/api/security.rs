@@ -67,6 +67,8 @@ pub struct SecurityPostureFacts {
     pub phone_tunnel_host: Option<String>,
     /// Computers that may run commands here (0 when this Mac runs no work).
     pub remote_work_clients: i64,
+    /// Computers that may see and control this Mac (0 while that is off).
+    pub remote_control_clients: i64,
     pub active_api_tokens: i64,
     pub enabled_plugins: usize,
     pub unrestricted_plugins: Vec<String>,
@@ -262,6 +264,12 @@ pub fn evaluate_security_posture(
             facts.remote_work_clients
         ));
     }
+    if facts.remote_control_clients > 0 {
+        open.push(format!(
+            "{} other computer(s) may see and control this Mac",
+            facts.remote_control_clients
+        ));
+    }
     let (a_status, a_detail, a_rem) = if open.is_empty() {
         (a_status, a_detail, a_rem)
     } else {
@@ -270,7 +278,7 @@ pub fn evaluate_security_posture(
             format!("{a_detail}; {}", open.join("; ")),
             Some(
                 "Turn off what you do not use: the tunnel in Settings → Phone access, remote \
-                 work in Settings → Remote computers."
+                 work in Settings → Remote computers, control of this Mac in Rooms."
                     .into(),
             ),
         )
@@ -473,6 +481,7 @@ mod posture_tests {
             has_encrypted_secrets: true,
             phone_tunnel_host: Some("otto.example.com".into()),
             remote_work_clients: 2,
+            remote_control_clients: 3,
             ..Default::default()
         };
         let (_, checks) = evaluate_security_posture(&facts);
@@ -487,7 +496,12 @@ mod posture_tests {
             check.detail
         );
         assert!(
-            check.detail.contains("2 other computer(s)"),
+            check.detail.contains("2 other computer(s) may run"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("3 other computer(s) may see"),
             "{}",
             check.detail
         );

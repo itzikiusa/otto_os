@@ -25,6 +25,7 @@ mod quit;
 mod remote_otto;
 mod room_trust;
 mod rooms;
+mod screen;
 mod shortcuts;
 mod snip;
 mod supervisor;
@@ -105,6 +106,8 @@ fn menu_event(app: &native::AppHandle, id: &str) {
             let _ = popout::open_in_otto(app.clone(), None);
         }
         tray::MENU_ASK => tray::ask(app),
+        tray::MENU_STOP_CONTROL => screen::stop_by_person(),
+        tray::MENU_AWAKE_ON_POWER => tray::toggle_awake_on_power(app),
         id if id.starts_with(keep_awake::MENU_PREFIX) => keep_awake::on_menu(app, id),
         tray::MENU_SETTINGS => {
             let _ = popout::open_in_otto(app.clone(), Some("settings/appearance".into()));
@@ -195,6 +198,10 @@ fn setup(app: &native::AppHandle) -> Result<(), String> {
     // input context routes arrow/function keys to navigation selectors.
     let _ = window.set_focus();
 
+    // Screens of other Macs, and this one for them: the app's link to the
+    // daemon. Nothing is shown or controlled before the daemon allows it.
+    screen::init();
+
     // Menu-bar status icon only (both the assistant bar and the tray
     // popover build lazily on first summon so boot avoids spare
     // WebContent processes).
@@ -268,6 +275,7 @@ fn run_event(app: &crate::native::AppHandle, event: crate::native::RunEvent) {
                 lifecycle::destroyed(&label, remaining);
                 panes::destroyed(app, &label);
                 host_rooms::destroyed(&label);
+                screen::window_destroyed();
                 if windows::is_popout(&label) {
                     popout::on_destroyed(&label);
                 }
@@ -291,6 +299,7 @@ fn run_event(app: &crate::native::AppHandle, event: crate::native::RunEvent) {
         // ExitRequested: bound whatever teardown follows.
         crate::native::RunEvent::Exit => {
             quit::arm("exit");
+            screen::shutdown();
             lifecycle::clean_exit("exit (clean)");
         }
     }

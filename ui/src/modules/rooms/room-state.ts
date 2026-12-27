@@ -15,9 +15,6 @@ export function roomSocketAddress(origin: string, roomId: string, terminal = fal
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   return url.href;
 }
-export function reconcilePin(pin: string | null, sources: readonly string[]): string | null {
-  return pin && sources.includes(pin) ? pin : null;
-}
 export function normalizedPoint(x: number, y: number, box: {left: number; top: number; width: number; height: number}, sourceWidth: number, sourceHeight: number): {x: number; y: number} | null {
   if (sourceWidth <= 0 || sourceHeight <= 0 || box.width <= 0 || box.height <= 0) return null;
   const scale = Math.min(box.width / sourceWidth, box.height / sourceHeight);

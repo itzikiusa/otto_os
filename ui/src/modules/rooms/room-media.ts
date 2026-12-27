@@ -1,5 +1,6 @@
 import type { RoomAction, RoomEvent, RoomMember, RoomPresentation, RoomSnapshot, RoomSubscriptionTier } from '../../lib/api/room-types';
-import { allocateVideoBudget, audioContributors, CaptureGeometry, CaptureSlot, highestTier } from './room-media-policy.ts';
+import { allocateVideoBudget, audioContributors, CAPTURE_LIMIT, CaptureGeometry, CaptureSlot, highestTier, selectedPath, tierRank } from './room-media-policy.ts';
+import type { VideoPath } from './room-media-policy.ts';
 
 export interface RoomMediaState {
   audioJoined: boolean; muted: boolean; presenting: boolean; error: string | null;
@@ -59,6 +60,31 @@ export function parseMediaEnvelope(v: unknown): MediaEnvelope | null {
     || (d.sdp.match(/^m=/gm)?.length ?? 0) > 8) return null;
   return { version: 1, kind: 'description', description: { type: d.type, sdp: d.sdp }, bindings };
 }
+/** Which kinds of address the given servers find for this window. Resolves early
+ * once the answer cannot change, and after `timeoutMs` with what was found. */
+export async function findRoutes(configuration: RTCConfiguration, timeoutMs = 8000,
+  createPeer: RoomMediaEnvironment['createPeer'] = c => new RTCPeerConnection(c)): Promise<{ outside: boolean; relay: boolean }> {
+  const found = { outside: false, relay: false };
+  const wantsRelay = (configuration.iceServers ?? []).some(s => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(url => /^turns?:/.test(url)));
+  const pc = createPeer(configuration);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(resolve, timeoutMs);
+      const finish = () => { clearTimeout(deadline); resolve(); };
+      pc.onicecandidate = event => {
+        if (!event.candidate) { finish(); return; }
+        const type = event.candidate.type ?? / typ (\w+)/.exec(event.candidate.candidate)?.[1];
+        if (type === 'srflx') found.outside = true;
+        if (type === 'relay') found.relay = true;
+        if (found.relay || (found.outside && !wantsRelay)) finish();
+      };
+      // A data channel is enough to look for addresses: no microphone or screen.
+      pc.createDataChannel('check');
+      pc.setLocalDescription().catch(error => { clearTimeout(deadline); reject(error); });
+    });
+  } finally { pc.onicecandidate = null; pc.close(); }
+  return found;
+}
 interface VideoSlot { sender: RTCRtpSender; stream: MediaStream }
 interface Outgoing extends VideoSlot { source: RoomPresentation }
 interface Incoming { stream: MediaStream; generation: number }
@@ -69,6 +95,8 @@ interface Peer {
   videoSlots: VideoSlot[]; audioWork: Promise<void>;
   audio: MediaStreamTrack | null; audioStream: MediaStream | null; audioSender: RTCRtpSender | null; mix: MediaStreamAudioDestinationNode | null;
   deadline: ReturnType<typeof setTimeout> | null; demandKey: string; bindingKey: string;
+  /** Null until the browser has chosen a pair of addresses: relayed limits apply. */
+  path: VideoPath | null;
 }
 
 /** Host-routed media; ordinary owner credentials and media bytes never enter signaling. */
@@ -92,6 +120,7 @@ export class RoomMediaClient {
   private captureDeadline: ReturnType<typeof setTimeout> | null = null;
   private iceRefresh: ReturnType<typeof setTimeout> | null = null;
   private ackTimer: ReturnType<typeof setInterval> | null = null;
+  private pathTimer: ReturnType<typeof setInterval> | null = null;
   private ownSource: string | null = null;
   private replacingSource: string | null = null;
   private geometry: CaptureGeometry | null = null;
@@ -243,14 +272,15 @@ export class RoomMediaClient {
     if (!this.canPresent()) { this.error('Ask the host for permission to present first.'); return; }
     const gen = this.self()?.generation;
     try {
-      const stream = await this.screen.acquire(() => this.env.getDisplayMedia({ video: { width: { ideal: 1920 },
-        height: { ideal: 1080 }, frameRate: { ideal: 15, max: 15 } }, audio: false }), () => this.canPresent() && this.self()?.generation === gen);
+      const stream = await this.screen.acquire(() => this.env.getDisplayMedia({ video: { width: { ideal: CAPTURE_LIMIT.width },
+        height: { ideal: CAPTURE_LIMIT.height }, frameRate: { ideal: CAPTURE_LIMIT.frameRate, max: CAPTURE_LIMIT.frameRate } }, audio: false }), () => this.canPresent() && this.self()?.generation === gen);
       if (!stream) return;
       const track = stream.getVideoTracks()[0];
       if (!track) { this.screen.stop(); this.error('The selected source did not provide video. Try another window.'); return; }
       for (const audio of stream.getAudioTracks()) audio.stop();
       track.contentHint = 'detail';
-      await track.applyConstraints({ width: { max: 1920 }, height: { max: 1080 }, frameRate: { max: 15 } }).catch(() => {});
+      // Slow until somebody watches: reconcile() raises the rate to the demand.
+      await track.applyConstraints({ width: { max: CAPTURE_LIMIT.width }, height: { max: CAPTURE_LIMIT.height }, frameRate: { max: 15 } }).catch(() => {});
       if (this.screen.value !== stream || !this.canPresent()) { for (const t of stream.getTracks()) t.stop(); return; }
       track.addEventListener('ended', () => { if (this.screen.value === stream) this.stopPresentation(); }, { once: true });
       const settings = track.getSettings();
@@ -286,10 +316,11 @@ export class RoomMediaClient {
     // Local preview demand controls capture quality, but the server only
     // accepts subscriptions to another participant's source.
     const remote = (id: string) => this.source(id)?.member_id !== this.options.memberId;
-    // Release old pins before upgrading new ones.
-    for (const [id, sub] of previous) if (remote(id) && (!current.has(id) || (sub.tier === 'full' && current.get(id)?.tier !== 'full')))
+    // Shrink and release before asking for more. A screen that only gets
+    // smaller is never hidden in between: its picture would go away.
+    for (const [id, sub] of previous) if (remote(id) && !current.has(id))
       this.send({ type: 'subscribe', source_id: id, source_generation: sub.generation, tier: 'hidden' });
-    for (const [id, sub] of current) if (remote(id) && (previous.get(id)?.tier !== sub.tier || previous.get(id)?.generation !== sub.generation))
+    for (const [id, sub] of [...current].sort(([, a], [, b]) => tierRank[a.tier] - tierRank[b.tier])) if (remote(id) && (previous.get(id)?.tier !== sub.tier || previous.get(id)?.generation !== sub.generation))
       this.send({ type: 'subscribe', source_id: id, source_generation: sub.generation, tier: sub.tier });
     this.subscriptions.set(this.options.memberId, current); this.mediaRev++; this.publishStreams(); this.schedule();
   }
@@ -331,7 +362,7 @@ export class RoomMediaClient {
     if (peer.pendingSignals >= 32) { this.closePeer(peer.id); this.error('Too many pending media messages. Rejoin the media connection.'); return; }
     peer.pendingSignals++;
     peer.signals = peer.signals.then(() => this.applySignal(peer, media)).catch(() => {
-      if (this.peers.get(peer.id) === peer) this.error('Media negotiation failed. Rejoin audio or restart sharing; chat and terminal remain available.');
+      if (this.peers.get(peer.id) === peer) this.error('Voice and screens stopped working. Join audio or share your screen again. The rest of the room is not affected.');
     }).finally(() => { peer.pendingSignals--; });
   }
   private signal(peer: Peer, media: MediaEnvelope): void {
@@ -347,8 +378,10 @@ export class RoomMediaClient {
       const pc = this.env.createPeer(this.rtc);
       const peer: Peer = { id: member.id, generation: member.generation, pc, makingOffer: false, ignoreOffer: false, settingAnswer: false,
         pendingIce: [], signals: Promise.resolve(), pendingSignals: 0, bindings: [], unbound: new Map(), outgoing: new Map(), incoming: new Map(),
-        videoSlots: [], audioWork: Promise.resolve(), audio: null, audioStream: null, audioSender: null, mix: null, deadline: null, demandKey: '', bindingKey: '' };
+        videoSlots: [], audioWork: Promise.resolve(), audio: null, audioStream: null, audioSender: null, mix: null, deadline: null, demandKey: '', bindingKey: '', path: null };
       this.peers.set(member.id, peer);
+      // A connection can move between a direct path and a relay while it lives.
+      this.pathTimer ??= setInterval(() => { for (const current of this.peers.values()) void this.refreshPath(current); }, 5000);
       pc.onicecandidate = e => this.signal(peer, { version: 1, kind: 'ice', candidate: e.candidate?.toJSON() ?? null });
       pc.onnegotiationneeded = async () => {
         try {
@@ -359,7 +392,7 @@ export class RoomMediaClient {
           await pc.setLocalDescription();
           if (this.peers.get(peer.id) !== peer) return;
           if (pc.localDescription) this.signal(peer, { version: 1, kind: 'description', description: pc.localDescription.toJSON(), bindings: this.bindings(peer) });
-        } catch { if (this.peers.get(peer.id) === peer) this.error('Media negotiation couldn’t start. Check the host connection setup.'); }
+        } catch { if (this.peers.get(peer.id) === peer) this.error('Voice and screens couldn’t start. Join audio or share your screen again.'); }
         finally { peer.makingOffer = false; }
       };
       pc.ontrack = e => {
@@ -370,17 +403,32 @@ export class RoomMediaClient {
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
           this.closePeer(peer.id); this.state.connection = 'failed';
-          this.error('Media connection was lost. Check the host STUN/TURN setup, then rejoin audio or restart sharing.');
+          this.error(this.isHost
+            ? 'Voice and screens were disconnected. Join audio or share your screen again. If it keeps happening, open Connection settings on the Rooms page and use Check connection.'
+            : 'Voice and screens were disconnected. Join audio or share your screen again. If it keeps happening, ask the host to check the connection.');
         } else {
-          if (pc.connectionState === 'connected' && peer.deadline) { clearTimeout(peer.deadline); peer.deadline = null; }
+          if (pc.connectionState === 'connected') {
+            if (peer.deadline) { clearTimeout(peer.deadline); peer.deadline = null; }
+            void this.refreshPath(peer);
+          }
           this.updateConnection();
         }
       };
       peer.deadline = setTimeout(() => { if (pc.connectionState !== 'connected' && this.peers.get(peer.id) === peer) {
-        this.closePeer(peer.id); this.state.connection = 'failed'; this.error('Media couldn’t connect. Ask the host to configure STUN/TURN for this network.');
+        this.closePeer(peer.id); this.state.connection = 'failed'; this.error(this.isHost
+          ? 'Voice and screens couldn’t connect on this network. Open Connection settings on the Rooms page and use Check connection to see what is missing.'
+          : 'Voice and screens couldn’t connect on this network. Ask the host to check the connection.');
       } }, 20_000);
       this.updateConnection(); return peer;
-    } catch { this.error('WebRTC media is unavailable in this client. Chat and terminal remain available.'); return null; }
+    } catch { this.error('Voice and screens don’t work in this window. Open the room in the Otto app or another browser.'); return null; }
+  }
+  private async refreshPath(peer: Peer): Promise<void> {
+    const rows: Record<string, unknown>[] = [];
+    try { (await peer.pc.getStats?.())?.forEach((row: Record<string, unknown>) => { rows.push(row); }); }
+    catch { return; }
+    const path = selectedPath(rows);
+    if (!path || path === peer.path || this.peers.get(peer.id) !== peer) return;
+    peer.path = path; this.mediaRev++; this.schedule();
   }
   private async applySignal(peer: Peer, media: Exclude<MediaEnvelope, { kind: 'demand' }>): Promise<void> {
     if (this.peers.get(peer.id) !== peer) return;
@@ -521,12 +569,20 @@ export class RoomMediaClient {
     const budgets = allocateVideoBudget(outgoing.map(({ peer, video }) => {
       const settings = video.sender.track?.getSettings();
       // Incoming publishers may already be downscaled to aggregate demand.
-      const upstream = allocateVideoBudget([{ key: video.source.id, viewerId: self.id, tier: this.aggregate(video.source), width: video.source.width, height: video.source.height }])[0];
+      const upstream = allocateVideoBudget([{ key: video.source.id, viewerId: self.id, tier: this.aggregate(video.source), width: video.source.width, height: video.source.height,
+        path: this.peers.get(video.source.member_id)?.path ?? undefined }])[0];
       const divisor = this.isHost && video.source.member_id !== self.id ? upstream.scaleResolutionDownBy : 1;
-      return { key: `${peer.id}:${video.source.id}`, viewerId: peer.id,
+      return { key: `${peer.id}:${video.source.id}`, viewerId: peer.id, path: peer.path ?? undefined,
         tier: this.isHost ? this.subscription(peer.id, video.source) : this.publisherDemand?.tier ?? 'hidden',
         width: settings?.width ?? Math.floor(video.source.width / divisor), height: settings?.height ?? Math.floor(video.source.height / divisor) };
     }));
+    // The hint belongs to the track, which every viewer of this source shares:
+    // one viewer who gets smooth video is enough. Each sender still keeps
+    // what its own viewer needs (degradationPreference below).
+    for (const track of new Set(outgoing.map(({ video }) => video.sender.track))) {
+      const hint = outgoing.some(({ video }, i) => video.sender.track === track && budgets[i].degradation === 'maintain-framerate') ? 'motion' : 'detail';
+      if (track && track.contentHint !== hint) track.contentHint = hint;
+    }
     for (let i = 0; i < outgoing.length; i++) {
       const { peer, video } = outgoing[i], sender = video.sender, b = budgets[i], parameters = sender.getParameters();
       // A newly added sender can expose encodings before it has negotiated
@@ -536,14 +592,14 @@ export class RoomMediaClient {
       if (!parameters.encodings?.length || !parameters.codecs?.length || peer.pc.signalingState !== 'stable') continue;
       const targetBitrate = Math.floor(b.maxBitrate / parameters.encodings.length);
       const targetFps = b.maxFramerate || 1;
-      const alreadyApplied = parameters.degradationPreference === 'maintain-resolution' && parameters.encodings.every(e =>
+      const alreadyApplied = parameters.degradationPreference === b.degradation && parameters.encodings.every(e =>
         e.active === b.active &&
         e.maxBitrate === targetBitrate &&
         e.maxFramerate === targetFps &&
         e.scaleResolutionDownBy === b.scaleResolutionDownBy
       );
       if (alreadyApplied) continue;
-      parameters.degradationPreference = 'maintain-resolution';
+      parameters.degradationPreference = b.degradation;
       for (const encoding of parameters.encodings) {
         encoding.active = b.active; encoding.maxBitrate = targetBitrate;
         // WebKit can exceed this cadence despite accepting the parameter. The
@@ -557,7 +613,9 @@ export class RoomMediaClient {
     if (own && track) {
       const demand = highestTier([this.subscription(self.id, own), this.isHost ? this.aggregate(own) : this.publisherDemand?.tier ?? 'hidden']);
       const b = allocateVideoBudget([{ key: own.id, viewerId: self.id, tier: demand, width: own.width, height: own.height }])[0];
-      const key = `${own.id}:${demand}`;
+      // Capture as fast as the fastest copy that is sent, never faster.
+      const frameRate = Math.max(b.maxFramerate, ...outgoing.map(({ video }, i) => video.source.id === own.id ? budgets[i].maxFramerate : 0)) || 1;
+      const key = `${own.id}:${frameRate}`;
       if (key !== this.constraintKey) {
         this.constraintKey = key;
         this.qualityChanging = true;
@@ -565,7 +623,7 @@ export class RoomMediaClient {
           // Keep source geometry independent of encoding quality. Resolution
           // constraints can crop a canvas/window and feed a metadata resize
           // back into another resize. Each RTP sender already scales its copy.
-          await track.applyConstraints({ frameRate: { max: b.maxFramerate || 1 } });
+          await track.applyConstraints({ frameRate: { max: frameRate } });
         } catch { /* Some capture sources cannot change resolution in place. */ }
         finally {
           this.qualityChanging = false;
@@ -691,6 +749,7 @@ export class RoomMediaClient {
     const peer = this.peers.get(id); if (!peer) return;
     this.peers.delete(id); if (peer.deadline) clearTimeout(peer.deadline);
     peer.pc.ontrack = null; peer.pc.onicecandidate = null; peer.pc.onnegotiationneeded = null; peer.pc.onconnectionstatechange = null;
+    if (!this.peers.size && this.pathTimer) { clearInterval(this.pathTimer); this.pathTimer = null; }
     this.removeAudio(peer); for (const receiver of peer.pc.getReceivers()) receiver.track.stop();
     peer.pc.close(); peer.pendingIce = []; peer.unbound.clear(); peer.incoming.clear(); peer.outgoing.clear();
     this.rebuildGraph(); this.publishStreams(); this.updateConnection();

@@ -75,7 +75,8 @@ test('a failed refresh keeps the loaded recap, so LoadState shows its stale bar'
 function startSheet(post: () => Promise<unknown>, open: () => Promise<void>) {
   const closed: boolean[] = [];
   const state = componentFunctions(new URL('../src/modules/rooms/StartRoomModal.svelte', import.meta.url), ['start'], {
-    sessionId: 's1', name: 'Ada', busy: false, error: '', created: null, loadErrorText,
+    sessionId: 's1', name: 'Ada', busy: false, error: '', created: null, opened: false, destroyed: false, loadErrorText,
+    invitation: null, invite: async () => {},
     api: { post }, baseUrl: () => 'http://daemon', rememberRoom: () => {}, openHostedRoom: open,
     onclose: () => closed.push(true),
   });

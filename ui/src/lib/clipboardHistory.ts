@@ -29,11 +29,18 @@ export interface ClipStatus {
   paused: boolean;
   /** macOS "Paste from Other Apps" for Otto: allowed (or never asked), ask, denied. */
   access: 'allowed' | 'ask' | 'denied';
-  /** Accessibility granted: Return pastes; otherwise it copies only. */
+  /** Otto may press keys: Return pastes; otherwise it copies only. */
   accessibility: boolean;
+  /** Where macOS keeps that permission: `override` from macOS 27.3. */
+  control_place: 'accessibility' | 'override';
   count: number;
   /** The app Return pastes into (frontmost when the panel opened). */
   target: string | null;
+}
+
+/** The page in System Settings that lets Otto press keys, by its name there. */
+export function pressKeysPlace(s: Pick<ClipStatus, 'control_place'> | null): string {
+  return s?.control_place === 'override' ? 'System & App Protection Override' : 'Accessibility';
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {

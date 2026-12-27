@@ -4,6 +4,14 @@
   import { confirmer } from '../../lib/confirm.svelte';
   let { room, send, disabled = false }: {room: RoomSnapshot; send: (action: RoomAction) => boolean; disabled?: boolean} = $props();
   const host = $derived(room.member_id === room.host_member_id);
+  /** Without a session there is no terminal: nothing to control, and one kind of guest. */
+  const terminal = $derived(!!room.session_id);
+  function standing(member: RoomMember): string {
+    if (member.admission === 'pending') return 'Waiting for admission';
+    if (member.role === 'host') return 'Host';
+    if (!terminal) return 'Guest';
+    return member.role === 'editor' ? 'May be granted control' : 'View only';
+  }
   let destroyed = false;
   const busyMembers = new Set<string>();
   $effect(() => () => { destroyed = true; });
@@ -22,7 +30,7 @@
     const targetRoom = room.room_id;
     if (typeof busyMembers !== 'undefined') busyMembers.add(member.id);
     try {
-      if (await confirmer.ask(`${member.name} will lose access to the terminal, chat and media immediately.`, {title: 'Remove participant?', confirmLabel: 'Remove', danger: true})) {
+      if (await confirmer.ask(`${member.name} will lose access to the ${terminal ? 'terminal, ' : ''}chat, voice and shared screens immediately.`, {title: 'Remove participant?', confirmLabel: 'Remove', danger: true})) {
         if (!disabled && !(typeof destroyed === 'boolean' && destroyed) && room.room_id === targetRoom) decide(member, {type: 'remove', member_id: member.id}, (m) => !m);
       }
     } finally { if (typeof busyMembers !== 'undefined') busyMembers.delete(member.id); }
@@ -79,18 +87,18 @@
   <ul bind:this={listEl}>{#each room.members ?? [] as member (member.id)}
     <li data-member={member.id}>
       <div class="identity"><strong>{member.name}{member.id === room.member_id ? ' (you)' : ''}</strong>
-        <span>{member.admission === 'pending' ? 'Waiting for admission' : member.role === 'host' ? 'Host' : member.role === 'editor' ? 'May be granted control' : 'View only'} · {member.connected ? 'Connected' : 'Reconnecting'}</span>
-        {#if room.driver_member_id === member.id}<span class="driver">Controls terminal</span>{/if}
+        <span>{standing(member)} · {member.connected ? 'Connected' : 'Reconnecting'}</span>
+        {#if terminal && room.driver_member_id === member.id}<span class="driver">Controls terminal</span>{/if}
         {#if member.audio_joined}<span>{member.room_muted ? 'Muted by host' : member.muted ? 'Microphone muted' : 'Microphone on'}</span>{/if}
       </div>
       {#if host && member.id !== room.member_id}<div class="actions">
         {#if member.admission === 'pending'}
-          <button class="btn small" {disabled} onclick={() => decide(member, {type: 'admit', member_id: member.id, role: 'viewer'})}>Admit view only</button>
-          {#if member.role === 'editor'}<button class="btn small" {disabled} onclick={() => decide(member, {type: 'admit', member_id: member.id, role: 'editor'})}>Admit — may be granted control</button>{/if}
+          <button class="btn small" {disabled} onclick={() => decide(member, {type: 'admit', member_id: member.id, role: 'viewer'})}>{terminal ? 'Admit view only' : 'Admit'}</button>
+          {#if terminal && member.role === 'editor'}<button class="btn small" {disabled} onclick={() => decide(member, {type: 'admit', member_id: member.id, role: 'editor'})}>Admit — may be granted control</button>{/if}
           <button class="btn small" {disabled} onclick={() => decide(member, {type: 'reject', member_id: member.id})}>Decline</button>
         {:else}
-          <label>Access <select class="input" {disabled} value={member.role} onchange={(event) => void changeRole(member, event.currentTarget.value === 'editor' ? 'editor' : 'viewer', event.currentTarget)}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>
-          {#if member.control_requested}<button class="btn small" {disabled} onclick={() => grant(member)}>Give control…</button>{/if}
+          {#if terminal}<label>Access <select class="input" {disabled} value={member.role} onchange={(event) => void changeRole(member, event.currentTarget.value === 'editor' ? 'editor' : 'viewer', event.currentTarget)}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>{/if}
+          {#if terminal && member.control_requested}<button class="btn small" {disabled} onclick={() => grant(member)}>Give control…</button>{/if}
           {#if member.audio_joined}<button class="btn small" {disabled} onclick={() => send({type: 'mute', member_id: member.id, muted: !member.room_muted})}>{member.room_muted ? 'Allow microphone' : 'Mute in room'}</button>{/if}
           {#if member.presenter_requested}<button class="btn small" {disabled} onclick={() => decide(member, {type: 'grant_present', member_id: member.id, allowed: true}, (m) => !m?.presenter_requested)}>Allow presentation</button>{/if}
           {#if member.presenter_allowed}<button class="btn small" {disabled} onclick={() => decide(member, {type: 'grant_present', member_id: member.id, allowed: false}, (m) => !m?.presenter_allowed)}>Stop presenting access</button>{/if}

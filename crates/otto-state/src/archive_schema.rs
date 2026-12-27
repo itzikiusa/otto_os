@@ -129,6 +129,7 @@ pub fn excluded_table(name: &str, portable: bool) -> bool {
             | "remote_work_host"
             | "remote_work_pairings"
             | "remote_work_clients"
+            | "remote_control_clients"
             | "remote_work_jobs"
             | "remote_work_computers"
             | "remote_work_runs"

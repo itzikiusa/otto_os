@@ -252,6 +252,7 @@ const PUBLIC_ROUTES: &[&str] = &[
     // Another Mac's requests (remote work): refused here before the token is
     // looked at (403), because this probe has no direct TLS connection.
     "DELETE /api/v1/remote-work/worker/me",
+    "DELETE /api/v1/remote-work/worker/screen/{session}",
     "GET /api/v1/remote-work/worker/jobs/{id}",
     "GET /api/v1/remote-work/worker/jobs/{id}/results/{n}",
     "GET /api/v1/remote-work/worker/repos/{repo}",
@@ -262,6 +263,7 @@ const PUBLIC_ROUTES: &[&str] = &[
     "POST /api/v1/remote-work/worker/pair/reveal",
     "POST /api/v1/remote-work/worker/pair/start",
     "POST /api/v1/remote-work/worker/repos/{repo}/pack",
+    "POST /api/v1/remote-work/worker/screen",
     // Inbound webhooks — per-workspace webhook key.
     "POST /api/v1/webhooks/{workspace_id}",
     // Room guests join with an invite credential.

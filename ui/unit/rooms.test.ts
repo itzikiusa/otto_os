@@ -1,7 +1,7 @@
 import { terminalReply } from '../src/lib/components/terminalInput.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRoomInvite, roomSocketAddress, reconcilePin, normalizedPoint } from '../src/modules/rooms/room-state.ts';
+import { parseRoomInvite, roomSocketAddress, normalizedPoint } from '../src/modules/rooms/room-state.ts';
 
 test('invites require an explicit secure host and exactly one fragment capability', () => {
   assert.deepEqual(parseRoomInvite('https://host.test/#/room/room-1/secret_1234567890'), { origin: 'https://host.test', roomId: 'room-1', invite: 'secret_1234567890', url: 'https://host.test/#/room/room-1/secret_1234567890' });
@@ -10,11 +10,6 @@ test('invites require an explicit secure host and exactly one fragment capabilit
 });
 test('room sockets carry no query credential and use the room endpoint', () => {
   assert.equal(roomSocketAddress('https://host.test', 'r', true), 'wss://host.test/ws/rooms/r/terminal');
-});
-test('pin is local and a stopped source falls back to the terminal', () => {
-  assert.equal(reconcilePin('a', ['a', 'b']), 'a');
-  assert.equal(reconcilePin('a', ['b']), null);
-  assert.equal(reconcilePin(null, ['b']), null);
 });
 test('annotation positions account for letterboxing and reject the margins', () => {
   assert.deepEqual(normalizedPoint(150, 100, {left: 0, top: 0, width: 300, height: 200}, 1600, 900), {x: .5, y: .5});

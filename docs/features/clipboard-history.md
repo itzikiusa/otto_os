@@ -18,11 +18,13 @@ capture, storage, search and paste never touch the daemon. See
    **Allow**. While it is set to *Ask* or *Deny*, Otto reads nothing (an *Ask*
    would pop an alert at every copy) and the panel says so with an **Open
    System Settings** button.
-3. **Accessibility (optional, for Return to paste).** To paste for you Otto
-   presses ⌘V in the app in front, which needs System Settings → Privacy &
-   Security → **Accessibility** for Otto. Without it Return copies the entry
-   and the panel says "Copied. To paste for you, Otto needs Accessibility" with
-   a button that opens that pane (Otto is added to the list).
+3. **Permission to press keys (optional, for Return to paste).** To paste for
+   you Otto presses ⌘V in the app in front. macOS allows that in System
+   Settings → Privacy & Security → **Accessibility**, and from macOS 27.3 in
+   **System & App Protection Override**. Without it Return copies the entry and
+   the panel says "Copied. To paste for you, Otto needs …", with the name of that
+   page and a button that opens it. If Otto is not in
+   the list there, add it with **+**.
 
 ## Walkthrough
 
@@ -78,7 +80,7 @@ capture, storage, search and paste never touch the daemon. See
 
 - **Nothing new shows up** — check the panel's banner: paused, or macOS's
   Paste from Other Apps is set to Ask or Deny for Otto (set it to Allow).
-- **Return only copies** — grant Accessibility to Otto (button in the panel or
+- **Return only copies** — let Otto press keys (step 3; button in the panel or
   Settings), then try again. A rebuilt or moved app may need it granted again.
 - **The shortcut does nothing** — another app holds the chord; Settings →
   Clipboard history shows the error. Pick another chord there.

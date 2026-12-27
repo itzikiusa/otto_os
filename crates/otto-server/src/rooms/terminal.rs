@@ -15,6 +15,7 @@ use otto_core::{api::RoomEvent, Error, Result};
 use otto_rooms::{
     auth::socket_token,
     capability::TokenBucket,
+    no_session,
     terminal::{
         decode_input, flow_deadline, room_snapshot_lines, search_result_frame, searchable_query,
         FlowGate, Frame, ResyncQueue, ACK_BURST, ACK_RATE, MAX_SEARCH_RESULTS,
@@ -50,7 +51,9 @@ pub async fn upgrade(
                 Error::Forbidden("Connect the room before viewing the terminal".into()).into(),
             );
         }
-        (member.view.generation, room.session.clone(), room.spawn_seq)
+        // A room without a session has no terminal to attach to.
+        let session = room.session.clone().ok_or_else(no_session)?;
+        (member.view.generation, session, room.spawn_seq)
     };
     let handle = ctx
         .manager
@@ -182,7 +185,10 @@ async fn serve(
     // guard does not start a process and does not claim ordinary input.
     let (session, is_guest) = {
         let room = shared.lock().await;
-        (room.session.clone(), member != room.host)
+        let Some(session) = room.session.clone() else {
+            return;
+        };
+        (session, member != room.host)
     };
     let _attach = ctx.manager.attach(&session);
     let mut output = handle.subscribe();

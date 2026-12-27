@@ -598,6 +598,109 @@ async fn a_member_learns_when_the_room_began() {
     assert!(since >= before && since <= chrono::Utc::now());
 }
 
+/// Everything that is about people works in a room without a session;
+/// everything that is about a terminal is refused, for the host too.
+#[tokio::test]
+async fn a_room_without_a_session_keeps_every_rule_and_has_no_terminal() {
+    let reg = RoomRegistry::new();
+    let host = reg
+        .create_without_session("owner", "Host", "Host’s room")
+        .await
+        .unwrap();
+    assert!(reg
+        .invite(&host.room_id, "other", RoomRole::Viewer)
+        .await
+        .is_err());
+    let invite = reg
+        .invite(&host.room_id, "owner", RoomRole::Editor)
+        .await
+        .unwrap();
+    let guest = reg.join(&host.room_id, &invite, "Guest").await.unwrap();
+    // Waiting: no title, no people, no session either.
+    let pending =
+        serde_json::to_value(reg.snapshot(&host.room_id, &guest.member_id).await.unwrap()).unwrap();
+    assert_eq!(pending.as_object().unwrap().len(), 3);
+    // Not admitted is still the first answer.
+    assert!(matches!(
+        reg.member_session(&host.room_id, &guest.token).await,
+        Err(otto_core::Error::Forbidden(_))
+    ));
+    reg.admit(
+        &host.room_id,
+        &host.member_id,
+        &guest.member_id,
+        RoomRole::Editor,
+    )
+    .await
+    .unwrap();
+    for token in [&host.token, &guest.token] {
+        for refused in [
+            reg.member_session(&host.room_id, token).await.err(),
+            reg.member_session_since(&host.room_id, token).await.err(),
+            // Epoch 0 is the room's own: only the missing session refuses it.
+            reg.driver_session(&host.room_id, token, 0).await.err(),
+        ] {
+            assert!(
+                matches!(refused, Some(otto_core::Error::Conflict(_))),
+                "{refused:?}"
+            );
+        }
+    }
+    let shared = reg.get(&host.room_id).await.unwrap();
+    let mut room = shared.lock().await;
+    room.connect(&host.member_id).unwrap();
+    room.connect(&guest.member_id).unwrap();
+    for (actor, action) in [
+        (&guest.member_id, RoomAction::RequestControl),
+        (
+            &host.member_id,
+            RoomAction::GrantControl {
+                member_id: guest.member_id.clone(),
+            },
+        ),
+        (&host.member_id, RoomAction::ReleaseControl),
+    ] {
+        assert!(room.apply(actor, action).is_err());
+    }
+    assert_eq!(room.driver, host.member_id);
+    assert!(!room.members[&guest.member_id].view.control_requested);
+    room.apply(
+        &guest.member_id,
+        RoomAction::Chat {
+            text: "Hello".into(),
+            nonce: "1".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(room.messages[0].name, "Guest");
+    // Sharing a screen still needs the host's yes.
+    let share = || RoomAction::StartPresent {
+        title: "Screen".into(),
+        width: 1280,
+        height: 720,
+    };
+    assert!(room.apply(&guest.member_id, share()).is_err());
+    room.apply(
+        &host.member_id,
+        RoomAction::GrantPresent {
+            member_id: guest.member_id.clone(),
+            allowed: true,
+        },
+    )
+    .unwrap();
+    room.apply(&guest.member_id, share()).unwrap();
+    // Leaving never hands anything to the session manager.
+    assert_eq!(
+        room.apply(&guest.member_id, RoomAction::Leave).unwrap(),
+        Effect::None
+    );
+    assert!(room.presentations.is_empty());
+    assert_eq!(
+        room.apply(&host.member_id, RoomAction::End).unwrap(),
+        Effect::End
+    );
+}
+
 #[tokio::test]
 async fn presentation_actions_do_not_panic_for_missing_members() {
     let (reg, host, guest) = admitted_room().await;
