@@ -412,7 +412,8 @@ test.describe('room parity, live', () => {
         return blob.size;
       });
       expect(png).toBeGreaterThan(0);
-      await expect.poll(() => terminalText(host), {timeout: 15_000}).toMatch(/snips\/[^\s]+\.png/);
+      // A long data folder wraps the path onto the next row.
+      await expect.poll(async () => (await terminalText(host)).replace(/\s*\n/g, ''), {timeout: 15_000}).toMatch(/snips\/[^\s]+\.png/);
       await shot(host, 'host-sees-pasted-image-path');
 
       // 6. Chat view: the conversation (or its empty state) and the composer.
