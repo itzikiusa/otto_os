@@ -72,44 +72,23 @@ impl Rights {
             (false, false) => "none",
         }
     }
-
-    /// Nothing, for a word this Otto does not know.
-    fn parse(s: &str) -> Self {
-        Self {
-            work: matches!(s, "work" | "both"),
-            control: matches!(s, "control" | "both"),
-        }
-    }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct PairingRow {
-    pub id: Id,
-    pub client_name: String,
-    pub peer_ip: String,
-    pub commitment: String,
-    pub nonce: String,
-    pub code: Option<String>,
-    pub poll_secret_hash: Option<String>,
-    pub status: String,
-    pub expires_at: String,
+/// A computer a person here just let in.
+pub struct NewClient {
+    pub name: String,
+    pub token_hash: String,
+    pub ip: String,
+    pub rights: Rights,
 }
-from_row!(PairingRow {
-    id,
-    client_name,
-    peer_ip,
-    commitment,
-    nonce,
-    code,
-    poll_secret_hash,
-    status,
-    expires_at
-});
 
 #[derive(Debug, Clone)]
 pub struct ClientRow {
     pub id: Id,
     pub name: String,
+    /// Of the token it came with. An id alone proves nothing: other programs of
+    /// this person can write to these tables.
+    pub token_hash: String,
     pub created_at: String,
     pub last_seen_at: String,
     pub last_ip: Option<String>,
@@ -119,6 +98,7 @@ pub struct ClientRow {
 from_row!(ClientRow {
     id,
     name,
+    token_hash,
     created_at,
     last_seen_at,
     last_ip,
@@ -131,7 +111,7 @@ from_row!(ClientRow {
 macro_rules! clients_sql {
     ($rest:literal) => {
         concat!(
-            "SELECT id, name, created_at, MAX(seen) AS last_seen_at, last_ip, \
+            "SELECT id, name, token_hash, created_at, MAX(seen) AS last_seen_at, last_ip, \
              MAX(work) AS can_work, MAX(control) AS can_control FROM ( \
              SELECT id, name, token_hash, created_at, last_seen_at AS seen, last_ip, \
              1 AS work, 0 AS control FROM remote_work_clients \
@@ -217,7 +197,8 @@ impl ComputerRow {
     }
 }
 
-/// A computer that may control this Mac, as it is in the file.
+/// An allowed computer as it is in the file, with its code.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SealedClient {
     pub id: Id,
     pub name: String,
@@ -232,7 +213,7 @@ from_row!(SealedClient {
 });
 
 /// Everything the codes cover, and the codes. Not `Debug`: they are in no log.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct ControlState {
     pub enabled: bool,
     pub stopped: bool,
@@ -272,6 +253,19 @@ impl SealedClient {
     pub fn code_with(&self, key: &str) -> String {
         crate::seal::code(key, &("client", &self.id, &self.name, &self.token_hash))
     }
+
+    /// Its code in the table of those that run commands.
+    pub fn work_code_with(&self, key: &str) -> String {
+        crate::seal::code(key, &("work", &self.id, &self.name, &self.token_hash))
+    }
+
+    /// Whether the row of a computer that runs commands is as its pairing wrote it.
+    pub fn is_known(&self, key: &str) -> bool {
+        let want = self.work_code_with(key);
+        self.code
+            .as_deref()
+            .is_some_and(|c| crate::ident::same(c, &want))
+    }
 }
 
 /// A change of what the codes cover.
@@ -284,17 +278,29 @@ pub enum ControlOp {
     Stopped(bool),
     /// Give a computer these rights instead of those it has. It keeps its token.
     Rights(Id, Rights),
-    /// Take every right of a computer.
-    Remove(Id),
-    /// Turn an approved pairing into an allowed computer with this token hash,
-    /// exactly once. The flag: the person gave it the right to control.
-    Consume(Box<PairingRow>, String, bool),
+    /// Take every right of a computer; with a token hash only the rows with that.
+    Remove(Id, Option<String>),
+    Allow(Box<NewClient>),
+}
+
+/// What a change is written with.
+#[derive(Clone, Copy)]
+pub struct With<'a> {
+    /// The state it was decided on, and whether that is as a person left it.
+    pub judged: &'a ControlState,
+    pub trusted: bool,
+    /// New codes over everything, with this key.
+    pub key: Option<&'a str>,
+    /// The key of the rows of computers that run commands.
+    pub work: Option<&'a str>,
 }
 
 pub struct Wrote {
     pub done: bool,
     /// The computer that was removed.
     pub name: Option<String>,
+    /// What is there now. None: something else wrote to it as well.
+    pub now: Option<ControlState>,
 }
 
 impl Wrote {
@@ -302,6 +308,7 @@ impl Wrote {
         Self {
             done: true,
             name: None,
+            now: None,
         }
     }
 
@@ -309,6 +316,7 @@ impl Wrote {
         Self {
             done: false,
             name: None,
+            now: None,
         }
     }
 }
@@ -419,11 +427,33 @@ impl Store {
         self.control_state().await.unwrap().row()
     }
 
-    /// One change, and with a `key` new codes over everything, in one step.
-    /// `false`: what it is about is not there (any more), and nothing changed.
-    pub async fn control_write(&self, op: &ControlOp, key: Option<&str>) -> Result<Wrote> {
+    /// The row of a computer that may run commands.
+    pub async fn worker_client(&self, id: &str) -> Result<Option<SealedClient>> {
+        sqlx::query_as("SELECT id, name, token_hash, code FROM remote_work_clients WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)
+    }
+
+    /// One change, and with a key new codes over everything, in one step.
+    /// `done: false`: what it is about is not there (any more), and nothing
+    /// changed.
+    pub async fn control_write(&self, op: &ControlOp, with: With<'_>) -> Result<Wrote> {
         let mut tx = self.pool.begin().await.map_err(db)?;
-        let wrote = match op {
+        // Changes nothing: from here on nobody else writes to the file.
+        sqlx::query("UPDATE remote_work_host SET updated_at = updated_at WHERE id = 1")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let same = control_state(&mut tx).await? == *with.judged;
+        // New codes would say that a person allowed what is there now.
+        if with.key.is_some() && !same {
+            return Err(Error::Conflict(
+                "these settings were changed meanwhile. Try again".into(),
+            ));
+        }
+        let mut wrote = match op {
             ControlOp::Codes => Wrote::yes(),
             ControlOp::Set(row) => set_control(&mut tx, row).await?,
             ControlOp::Anew(row) => {
@@ -434,16 +464,17 @@ impl Store {
                 set_control(&mut tx, row).await?
             }
             ControlOp::Stopped(stopped) => set_stopped(&mut tx, *stopped).await?,
-            ControlOp::Rights(id, rights) => set_client_rights(&mut tx, id, *rights).await?,
-            ControlOp::Remove(id) => remove_client(&mut tx, id).await?,
-            ControlOp::Consume(p, token_hash, control) => {
-                consume_pairing(&mut tx, p, token_hash, *control).await?
+            ControlOp::Rights(id, rights) => {
+                let sealed = with.trusted && same;
+                set_client_rights(&mut tx, id, *rights, sealed, with.work).await?
             }
+            ControlOp::Remove(id, token) => remove_client(&mut tx, id, token.as_deref()).await?,
+            ControlOp::Allow(new) => allow_client(&mut tx, new, with.work).await?,
         };
         if !wrote.done {
             return Ok(wrote);
         }
-        if let Some(key) = key {
+        if let Some(key) = with.key {
             let state = control_state(&mut tx).await?;
             sqlx::query("UPDATE remote_work_host SET control_code = ? WHERE id = 1")
                 .bind(state.host_code(key))
@@ -459,121 +490,11 @@ impl Store {
                     .map_err(db)?;
             }
         }
+        if same {
+            wrote.now = Some(control_state(&mut tx).await?);
+        }
         tx.commit().await.map_err(db)?;
         Ok(wrote)
-    }
-
-    // ---- pairings (asked side) --------------------------------------------
-
-    pub async fn add_pairing(&self, p: &PairingRow) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO remote_work_pairings \
-             (id, client_name, peer_ip, commitment, nonce, status, created_at, expires_at) \
-             VALUES (?, ?, ?, ?, ?, 'started', ?, ?)",
-        )
-        .bind(&p.id)
-        .bind(&p.client_name)
-        .bind(&p.peer_ip)
-        .bind(&p.commitment)
-        .bind(&p.nonce)
-        .bind(now())
-        .bind(&p.expires_at)
-        .execute(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(())
-    }
-
-    pub async fn pairing(&self, id: &str) -> Result<Option<PairingRow>> {
-        sqlx::query_as(
-            "SELECT id, client_name, peer_ip, commitment, nonce, code, poll_secret_hash, \
-             status, expires_at FROM remote_work_pairings WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db)
-    }
-
-    /// The nonce was shown: the code exists now, and a person is asked until
-    /// `expires_at`. Once per pairing.
-    pub async fn reveal_pairing(
-        &self,
-        id: &str,
-        code: &str,
-        secret_hash: &str,
-        expires_at: &str,
-    ) -> Result<bool> {
-        let r = sqlx::query(
-            "UPDATE remote_work_pairings SET status = 'waiting', code = ?, \
-             poll_secret_hash = ?, expires_at = ? \
-             WHERE id = ? AND status = 'started' AND expires_at > ?",
-        )
-        .bind(code)
-        .bind(secret_hash)
-        .bind(expires_at)
-        .bind(id)
-        .bind(now())
-        .execute(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(r.rows_affected() == 1)
-    }
-
-    /// A person's answer; only while the pairing waits for one.
-    pub async fn decide_pairing(&self, id: &str, approve: bool) -> Result<bool> {
-        let r = sqlx::query(
-            "UPDATE remote_work_pairings SET status = ? \
-             WHERE id = ? AND status = 'waiting' AND expires_at > ?",
-        )
-        .bind(if approve { "approved" } else { "denied" })
-        .bind(id)
-        .bind(now())
-        .execute(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(r.rows_affected() == 1)
-    }
-
-    /// Yes, with these rights; only while the pairing waits for an answer.
-    pub async fn approve_pairing(&self, id: &str, rights: Rights) -> Result<bool> {
-        let r = sqlx::query(
-            "UPDATE remote_work_pairings SET status = 'approved', rights = ? \
-             WHERE id = ? AND status = 'waiting' AND expires_at > ?",
-        )
-        .bind(rights.as_str())
-        .bind(id)
-        .bind(now())
-        .execute(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(r.rows_affected() == 1)
-    }
-
-    /// Pairings that still need something, oldest first.
-    pub async fn open_pairings(&self) -> Result<Vec<PairingRow>> {
-        sqlx::query_as(
-            "SELECT id, client_name, peer_ip, commitment, nonce, code, poll_secret_hash, \
-             status, expires_at FROM remote_work_pairings \
-             WHERE status IN ('started','waiting') AND expires_at > ? ORDER BY created_at",
-        )
-        .bind(now())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db)
-    }
-
-    /// When this Mac neither runs work nor may be controlled, everyone who waits
-    /// gets a "no".
-    pub async fn deny_open_pairings(&self) -> Result<()> {
-        sqlx::query(
-            "UPDATE remote_work_pairings SET status = 'denied' \
-             WHERE status IN ('started','waiting','approved')",
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(())
     }
 
     // ---- allowed computers -------------------------------------------------
@@ -1020,14 +941,14 @@ async fn set_stopped(conn: &mut SqliteConnection, stopped: bool) -> Result<Wrote
     Ok(Wrote::yes())
 }
 
-/// What both tables keep of a computer, and the code of the one with the right
-/// to control.
+/// What both tables keep of a computer, and the code each has of its own.
 struct Whole {
     name: String,
     token_hash: String,
     created_at: String,
     last_seen_at: String,
     last_ip: Option<String>,
+    work_code: Option<String>,
     code: Option<String>,
 }
 from_row!(Whole {
@@ -1036,6 +957,7 @@ from_row!(Whole {
     created_at,
     last_seen_at,
     last_ip,
+    work_code,
     code
 });
 
@@ -1048,7 +970,8 @@ async fn add_client(
     if rights.work {
         sqlx::query(
             "INSERT INTO remote_work_clients \
-             (id, name, token_hash, created_at, last_seen_at, last_ip) VALUES (?, ?, ?, ?, ?, ?)",
+             (id, name, token_hash, created_at, last_seen_at, last_ip, code) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(&c.name)
@@ -1056,6 +979,7 @@ async fn add_client(
         .bind(&c.created_at)
         .bind(&c.last_seen_at)
         .bind(&c.last_ip)
+        .bind(&c.work_code)
         .execute(&mut *conn)
         .await
         .map_err(db)?;
@@ -1080,70 +1004,103 @@ async fn add_client(
     Ok(())
 }
 
-async fn take_client(conn: &mut SqliteConnection, id: &str) -> Result<Option<Whole>> {
-    let mut row: Option<Whole> = None;
+/// Out of both tables. The second: it had the right to control.
+async fn take_client(
+    conn: &mut SqliteConnection,
+    id: &str,
+    token_hash: Option<&str>,
+) -> Result<Option<(Whole, bool)>> {
+    let mut rows: [Option<Whole>; 2] = [None, None];
     // The control row first: a trigger deletes it with the other one.
-    for gone in [
-        "DELETE FROM remote_control_clients WHERE id = ? \
-         RETURNING name, token_hash, created_at, last_seen_at, last_ip, code",
-        "DELETE FROM remote_work_clients WHERE id = ? \
-         RETURNING name, token_hash, created_at, last_seen_at, last_ip, NULL AS code",
-    ] {
-        let was: Option<Whole> = sqlx::query_as(gone)
+    for (row, gone) in rows.iter_mut().zip([
+        "DELETE FROM remote_control_clients WHERE id = ?1 \
+         AND token_hash = COALESCE(?2, token_hash) RETURNING name, token_hash, \
+         created_at, last_seen_at, last_ip, NULL AS work_code, code",
+        "DELETE FROM remote_work_clients WHERE id = ?1 \
+         AND token_hash = COALESCE(?2, token_hash) RETURNING name, token_hash, \
+         created_at, last_seen_at, last_ip, code AS work_code, NULL AS code",
+    ]) {
+        *row = sqlx::query_as(gone)
             .bind(id)
+            .bind(token_hash)
             .fetch_optional(&mut *conn)
             .await
             .map_err(db)?;
-        row = row.or(was);
     }
-    Ok(row)
-}
-
-async fn remove_client(conn: &mut SqliteConnection, id: &str) -> Result<Wrote> {
-    let name = take_client(conn, id).await?.map(|c| c.name);
-    Ok(Wrote {
-        done: name.is_some(),
-        name,
+    Ok(match rows {
+        [Some(mut control), work] => {
+            control.work_code = work.and_then(|w| w.work_code);
+            Some((control, true))
+        }
+        [None, work] => work.map(|w| (w, false)),
     })
 }
 
-async fn set_client_rights(conn: &mut SqliteConnection, id: &str, rights: Rights) -> Result<Wrote> {
-    let Some(c) = take_client(conn, id).await? else {
+async fn remove_client(
+    conn: &mut SqliteConnection,
+    id: &str,
+    token_hash: Option<&str>,
+) -> Result<Wrote> {
+    let name = take_client(conn, id, token_hash)
+        .await?
+        .map(|(c, _)| c.name);
+    Ok(Wrote {
+        done: name.is_some(),
+        name,
+        now: None,
+    })
+}
+
+/// `sealed`: the rows of those that may control are as a person left them.
+async fn set_client_rights(
+    conn: &mut SqliteConnection,
+    id: &str,
+    rights: Rights,
+    sealed: bool,
+    work_key: Option<&str>,
+) -> Result<Wrote> {
+    let Some((mut c, had_control)) = take_client(conn, id, None).await? else {
         return Ok(Wrote::no());
     };
+    let row = SealedClient {
+        id: id.to_string(),
+        name: c.name.clone(),
+        token_hash: c.token_hash.clone(),
+        code: c.work_code.clone(),
+    };
+    if had_control {
+        // Its own code vouches for it.
+        if let Some(key) = work_key.filter(|_| sealed) {
+            c.work_code = Some(row.work_code_with(key));
+        }
+    } else if rights.control && !work_key.is_some_and(|key| row.is_known(key)) {
+        return Err(crate::seal::pair_again(&c.name));
+    }
     add_client(conn, id, rights, &c).await?;
     Ok(Wrote::yes())
 }
 
-async fn consume_pairing(
+async fn allow_client(
     conn: &mut SqliteConnection,
-    p: &PairingRow,
-    token_hash: &str,
-    control: bool,
+    new: &NewClient,
+    work_key: Option<&str>,
 ) -> Result<Wrote> {
-    let rights: Option<(String,)> = sqlx::query_as(
-        "UPDATE remote_work_pairings SET status = 'consumed', poll_secret_hash = NULL \
-         WHERE id = ? AND status = 'approved' AND expires_at > ? RETURNING rights",
-    )
-    .bind(&p.id)
-    .bind(now())
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db)?;
-    let rights = rights.map(|r| Rights::parse(&r.0));
-    // Control is what the person said, not what is written there.
-    let Some(rights) = rights.filter(|r| (r.work || r.control) && r.control == control) else {
-        return Ok(Wrote::no());
+    let row = SealedClient {
+        id: otto_core::new_id(),
+        name: new.name.clone(),
+        token_hash: new.token_hash.clone(),
+        code: None,
     };
     let at = now();
     let c = Whole {
-        name: p.client_name.clone(),
-        token_hash: token_hash.to_string(),
+        work_code: work_key.map(|key| row.work_code_with(key)),
+        name: row.name,
+        token_hash: row.token_hash,
         created_at: at.clone(),
         last_seen_at: at,
-        last_ip: Some(p.peer_ip.clone()),
+        last_ip: Some(new.ip.clone()),
         code: None,
     };
-    add_client(conn, &otto_core::new_id(), rights, &c).await?;
+    add_client(conn, &row.id, new.rights, &c).await?;
     Ok(Wrote::yes())
 }

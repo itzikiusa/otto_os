@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,11 +25,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::ident::{self, Pins, Trust};
-use crate::pair::pins_of;
 use crate::remote::{Fail, Remote};
 use crate::screen::{AppEvent, AppEvents, DesktopApp, GrantScreen, StartScreen};
 use crate::send::tests::repo;
-use crate::store::{ControlOp, ControlRow, HostRow, PairingRow, Rights};
+use crate::store::{ControlOp, ControlRow, HostRow, Rights};
 use crate::types::{
     ComputerState, ControlState, FolderKind, NetPath, Run, RunState, ScreenAsk, ScreenOpened,
     StartRun, StatusAnswer, SubmitJob,
@@ -37,12 +36,28 @@ use crate::types::{
 use crate::{proc, Host, Listener, Load, RemoteWork, RemoteWorkCtx};
 
 #[derive(Default)]
-struct MemSecrets(Mutex<HashMap<String, String>>, AtomicBool);
+struct MemSecrets(
+    Mutex<HashMap<String, String>>,
+    AtomicBool,
+    /// Writes it still takes, and one more; 0 = all.
+    AtomicUsize,
+    /// A write waits as long as this is on.
+    AtomicBool,
+);
 
 impl MemSecrets {
     /// A locked Keychain.
     fn answers(&self, yes: bool) {
         self.1.store(!yes, Ordering::SeqCst);
+    }
+    fn takes(&self, writes: usize) {
+        self.2.store(writes + 1, Ordering::SeqCst);
+    }
+    fn takes_all(&self) {
+        self.2.store(0, Ordering::SeqCst);
+    }
+    fn is_late(&self, yes: bool) {
+        self.3.store(yes, Ordering::SeqCst);
     }
     fn check(&self) -> otto_core::Result<()> {
         match self.1.load(Ordering::SeqCst) {
@@ -55,6 +70,14 @@ impl MemSecrets {
 impl SecretStore for MemSecrets {
     fn put(&self, key: &str, value: &str) -> otto_core::Result<()> {
         self.check()?;
+        match self.2.load(Ordering::SeqCst) {
+            0 => {}
+            1 => return Err(otto_core::Error::Internal("full".into())),
+            n => self.2.store(n - 1, Ordering::SeqCst),
+        }
+        while self.3.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         self.0.lock().unwrap().insert(key.into(), value.into());
         Ok(())
     }
@@ -251,11 +274,16 @@ impl DesktopApp for FakeApp {
     }
     fn wake(&self) -> BoxFuture<'_, bool> {
         self.note("wake".into());
-        let comes = self.comes.load(Ordering::SeqCst);
-        if comes {
-            self.allow(all_allowed());
-        }
-        Box::pin(async move { comes })
+        Box::pin(async {
+            while self.slow.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let comes = self.comes.load(Ordering::SeqCst);
+            if comes {
+                self.allow(all_allowed());
+            }
+            comes
+        })
     }
 }
 
@@ -328,6 +356,7 @@ async fn otto(name: &'static str) -> Otto {
     );
     // Not `run`: that would announce this test on the real network.
     tokio::spawn(rw.screens.clone().run());
+    tokio::spawn(rw.screens.clone().look_after_session());
     let ctx = Arc::new(Ctx {
         rw: rw.clone(),
         audit: Mutex::default(),
@@ -391,8 +420,7 @@ async fn pair_for(a: &Otto, b: &Otto, address: &str, rights: Rights) -> String {
     let pending = view.pending.last().expect("a request to answer").clone();
     assert_eq!(pending.code, asking.code, "both screens show the same code");
     assert_eq!(pending.name, a.host.name);
-    let row = b.rw.store.pairing(&pending.id).await.unwrap().unwrap();
-    assert!(b.rw.asked.approve(&row, rights).await.unwrap());
+    assert!(b.rw.asked.answer(&pending.id, Some(rights)));
     a.rw.asker.answer(&asking.id, true).unwrap();
     for _ in 0..100 {
         if let Some(id) = a.rw.asking(&asking.id).unwrap().computer_id {
@@ -401,6 +429,11 @@ async fn pair_for(a: &Otto, b: &Otto, address: &str, rights: Rights) -> String {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("not paired: {:?}", a.rw.asking(&asking.id));
+}
+
+/// The request a person at `o` is asked about first.
+fn asks(o: &Otto) -> String {
+    o.rw.asked.waiting().remove(0).id
 }
 
 /// A repository to send, outside both data folders.
@@ -530,19 +563,15 @@ async fn pairing_needs_the_person_there_and_keeps_the_token_in_the_keychain() {
     assert_eq!(a.rw.asking(&asking.id).unwrap().status, "waiting");
     assert!(b.rw.store.clients().await.unwrap().is_empty());
 
-    let id = b.rw.store.open_pairings().await.unwrap()[0].id.clone();
-    assert!(b.rw.store.decide_pairing(&id, false).await.unwrap());
-    assert!(
-        !b.rw.store.decide_pairing(&id, true).await.unwrap(),
-        "no stays no"
-    );
+    let id = asks(&b);
+    assert!(b.rw.asked.answer(&id, None));
+    assert!(!b.rw.asked.answer(&id, Some(COMMANDS)), "no stays no");
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(a.rw.asking(&asking.id).unwrap().status, "denied");
     assert!(a.secrets.0.lock().unwrap().is_empty());
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let computer = pair(&a, &b, &b.address).await;
-    let token = a.secrets.0.lock().unwrap().values().next().unwrap().clone();
+    let token = a.secrets.0.lock().unwrap()[&crate::keys::token_ref(&computer)].clone();
     assert!(token.starts_with(ident::TOKEN_PREFIX));
     // The worker keeps the hash only.
     let (hash,): (String,) = sqlx::query_as("SELECT token_hash FROM remote_work_clients")
@@ -575,8 +604,7 @@ async fn a_mac_that_approves_itself_is_not_kept() {
     turn_on(&b).await;
     let ask = || async {
         let asking = a.rw.ask(&b.address, None, None, "u1").await.unwrap();
-        let id = b.rw.store.open_pairings().await.unwrap()[0].id.clone();
-        assert!(b.rw.store.decide_pairing(&id, true).await.unwrap());
+        assert!(b.rw.asked.answer(&asks(&b), Some(COMMANDS)));
         for _ in 0..100 {
             let now = a.rw.asking(&asking.id).unwrap();
             if now.status == "allowed" {
@@ -619,8 +647,7 @@ async fn a_mac_that_approves_itself_is_not_kept() {
     let slow = cable(&b).await;
     let asking = a.rw.ask(&slow.address, None, None, "u1").await.unwrap();
     slow.slow.send_replace(true);
-    let id = b.rw.store.open_pairings().await.unwrap()[0].id.clone();
-    assert!(b.rw.store.decide_pairing(&id, true).await.unwrap());
+    assert!(b.rw.asked.answer(&asks(&b), Some(COMMANDS)));
     for _ in 0..3000 {
         if !b.rw.store.clients().await.unwrap().is_empty() {
             break;
@@ -658,30 +685,31 @@ async fn a_mac_that_approves_itself_is_not_kept() {
 async fn half_done_requests_keep_no_one_out_and_one_address_asks_twice() {
     let (a, b) = (otto("Laptop").await, otto("Studio").await);
     turn_on(&b).await;
-    let row = |status: &str, ip: &str| PairingRow {
-        id: otto_core::new_id(),
-        client_name: "x".into(),
-        peer_ip: ip.into(),
-        status: status.into(),
-        expires_at: crate::store::after(chrono::Duration::minutes(5)),
-        ..PairingRow::default()
-    };
     for n in 0..20 {
-        let one = row("started", &format!("192.0.2.{n}"));
-        b.rw.store.add_pairing(&one).await.unwrap();
+        let one = crate::types::PairStart {
+            name: "x".into(),
+            commitment: "0".repeat(64),
+        };
+        let from = format!("192.0.2.{n}").parse().unwrap();
+        b.rw.asked.start(one, from).await.unwrap();
     }
     a.rw.ask(&b.address, None, None, "u1").await.unwrap();
     a.rw.ask(&b.address, None, None, "u1").await.unwrap();
     let err = a.rw.ask(&b.address, None, None, "u1").await.unwrap_err();
     assert!(err.to_string().contains("wait for an answer"), "{err}");
     assert_eq!(b.rw.host_view(true).await.unwrap().pending.len(), 2);
-    // A first step without a second one ends after 30 seconds.
-    let started: Vec<_> = b.rw.store.open_pairings().await.unwrap();
-    let soon = crate::store::after(chrono::Duration::seconds(31));
-    assert!(started
-        .iter()
-        .filter(|p| p.status == "started" && p.peer_ip == "127.0.0.1")
-        .all(|p| p.expires_at < soon));
+    // A first step without a second one takes the place of others for 30 seconds.
+    let from = |n: usize| format!("198.51.100.{n}").parse().unwrap();
+    let mut taken = 20;
+    for n in 0..60 {
+        let one = crate::types::PairStart {
+            name: "x".into(),
+            commitment: "0".repeat(64),
+        };
+        taken += usize::from(b.rw.asked.start(one, from(n)).await.is_ok());
+    }
+    assert_eq!(taken, 50);
+    assert_eq!(b.rw.host_view(true).await.unwrap().pending.len(), 2);
 }
 
 #[tokio::test]
@@ -715,7 +743,7 @@ async fn a_wrong_fingerprint_stops_before_anything_is_sent() {
         err.to_string().contains("does not have that fingerprint"),
         "{err}"
     );
-    assert!(b.rw.store.open_pairings().await.unwrap().is_empty());
+    assert!(b.rw.asked.waiting().is_empty());
     let right = b.host.listener().unwrap().fingerprint;
     a.rw.ask(&b.address, Some(&right), None, "u1")
         .await
@@ -749,7 +777,7 @@ async fn a_pairing_opens_only_with_its_own_nonce_and_secret() {
     let pending = b.rw.host_view(true).await.unwrap().pending;
     assert_eq!(pending[0].name, "Laptop");
 
-    assert!(b.rw.store.decide_pairing(&id, true).await.unwrap());
+    assert!(b.rw.asked.answer(&id, Some(COMMANDS)));
     let guess = serde_json::json!({"pairing_id": id, "poll_secret": ident::random_hex()});
     assert_eq!(call("poll", guess).await.status(), 404);
     let secret = shown["poll_secret"].as_str().unwrap();
@@ -780,7 +808,7 @@ async fn only_a_worker_token_opens_the_worker() {
         ),
         ident::new_token(),
     ] {
-        let r = Remote::new(&row.address, pins_of(&row), token.clone()).unwrap();
+        let r = Remote::new(&row.address, row.key_pin.clone(), token.clone()).unwrap();
         assert!(
             matches!(r.status().await, Err(Fail::Said(401, _))),
             "{token}"
@@ -812,7 +840,7 @@ async fn guessing_tokens_is_slowed_down() {
     let b = otto("Studio").await;
     turn_on(&b).await;
     let pins = Pins::of_pem(&b.host.listener().unwrap().certificate_pem).unwrap();
-    let r = Remote::new(&b.address, pins, ident::new_token()).unwrap();
+    let r = Remote::new(&b.address, pins.key, ident::new_token()).unwrap();
     let mut last = None;
     for _ in 0..40 {
         last = r.status().await.err();
@@ -1597,7 +1625,7 @@ async fn nothing_starts_once_the_right_is_gone() {
     assert!(!store.add_job(&row()).await.unwrap(), "off");
     assert!(!store.claim_job(&waits.id).await.unwrap(), "off");
     store.set_host(ON).await.unwrap();
-    change(&b, ControlOp::Remove(client.clone())).await;
+    change(&b, ControlOp::Remove(client.clone(), None)).await;
     assert!(!store.add_job(&row()).await.unwrap(), "removed");
     assert!(!store.claim_job(&waits.id).await.unwrap(), "removed");
     // What a crash left waiting ends at the next start.
@@ -2341,7 +2369,7 @@ async fn one_controls_at_a_time_and_another_can_take_over() {
     // The one that lost it cannot end what is not its own any more.
     let row = b.rw.store.clients().await.unwrap();
     let laptop = row.iter().find(|r| r.name == "Laptop").unwrap();
-    b.rw.screens.close_here(&laptop.id, &second);
+    b.rw.screens.close_here(laptop, &second);
     assert_eq!(b.app.did(&format!("stop {second}")), 0);
 }
 
@@ -2725,7 +2753,7 @@ async fn nothing_more_is_allowed_while_the_mac_is_controlled() {
     b.host.quiet.store(false, Ordering::SeqCst);
     c.rw.ask(&b.address, None, None, "u1").await.unwrap();
     b.host.quiet.store(true, Ordering::SeqCst);
-    let pairing = b.rw.store.open_pairings().await.unwrap().remove(0).id;
+    let pairing = asks(&b);
     let approve = format!("/remote-work/host/pairings/{pairing}/approve");
     let client = format!("/remote-work/host/clients/{client}");
     for (method, path, body) in [
@@ -2783,7 +2811,7 @@ async fn the_person_chooses_the_rights_of_a_new_computer() {
     let_control(&b).await;
     let asking = a.rw.ask(&b.address, None, None, "u1").await.unwrap();
     a.rw.asker.answer(&asking.id, true).unwrap();
-    let id = b.rw.store.open_pairings().await.unwrap().remove(0).id;
+    let id = asks(&b);
     let path = format!("/remote-work/host/pairings/{id}/approve");
     let approve = |body: &'static str| {
         let (b, path) = (&b, path.clone());
@@ -2969,7 +2997,7 @@ async fn an_older_otto_there_is_named_as_the_reason() {
         .0
         .lock()
         .unwrap()
-        .insert("ref".into(), ident::new_token());
+        .insert(crate::keys::token_ref("m1"), ident::new_token());
     let row = crate::store::ComputerRow {
         id: "m1".into(),
         name: "Studio".into(),
@@ -3306,39 +3334,6 @@ async fn an_older_state_put_back_counts_no_more() {
     }
 }
 
-/// The person gives a right to the request they see, not to what is written in
-/// its place.
-#[tokio::test]
-async fn a_request_changed_in_the_database_gets_no_control() {
-    for tamper in [
-        "UPDATE remote_work_pairings SET rights = 'control'",
-        "UPDATE remote_work_pairings SET rights = 'both'",
-    ] {
-        let (a, b) = (otto("Laptop").await, otto("Studio").await);
-        turn_on(&b).await;
-        let_control(&b).await;
-        a.rw.ask(&b.address, None, None, "u1").await.unwrap();
-        let id = b.rw.store.open_pairings().await.unwrap().remove(0).id;
-        let row = b.rw.store.pairing(&id).await.unwrap().unwrap();
-        assert!(b.rw.asked.approve(&row, COMMANDS).await.unwrap());
-        sql(&b, tamper).await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(count(&b, CONTROLLERS).await, 0, "{tamper}");
-        assert!(!control_view(&b).await.changed_outside);
-    }
-    let (a, b) = (otto("Laptop").await, otto("Studio").await);
-    let_control(&b).await;
-    b.app.yes.store(true, Ordering::SeqCst);
-    a.rw.ask(&b.address, None, None, "u1").await.unwrap();
-    // Whoever knows the secret behind this hash would get the token.
-    sql(&b, "UPDATE remote_work_pairings SET poll_secret_hash = 'x'").await;
-    let id = b.rw.store.open_pairings().await.unwrap().remove(0).id;
-    let path = format!("/remote-work/host/pairings/{id}/approve");
-    let (status, text) = call(&b, As::Person, "POST", &path, r#"{"control":true}"#).await;
-    assert_eq!(status, 409, "{text}");
-    assert_eq!(b.app.did("confirm"), 0);
-}
-
 #[tokio::test]
 async fn less_control_needs_no_keychain() {
     let (a, b, computer) = two().await;
@@ -3383,25 +3378,26 @@ async fn less_control_needs_no_keychain() {
     assert_eq!(after.clients.len(), 1);
 }
 
-/// The app names the session it showed. The one that opens at that moment is
-/// another, and must not go on.
+/// The app names the session it showed, or none when a person pressed Stop in its
+/// menu before there was one. The one that opens at that moment is another, and
+/// must not go on.
 #[tokio::test]
 async fn a_stop_ends_the_session_that_is_just_opening() {
-    for how in ["app", "otto"] {
+    for how in ["an older one", "", "otto"] {
         let (a, b, computer) = two().await;
         b.app.slow.store(true, Ordering::SeqCst);
         let open = a.rw.screens.open_there(&computer, false, "u1");
         let stop = async {
             soon("the start", || b.app.did("start") == 1).await;
             match how {
-                "app" => {
-                    let session = "an older one".into();
+                "otto" => b.rw.screens.stop().await.unwrap(),
+                session => {
+                    let session = session.into();
                     b.app.say(AppEvent::Stopped { session }).await;
                     let (id, _) = b.app.last();
                     let stop = format!("stop {id}");
                     soon("the end of it", || b.app.did(&stop) == 1).await;
                 }
-                _ => b.rw.screens.stop().await.unwrap(),
             }
             b.app.slow.store(false, Ordering::SeqCst);
         };
@@ -3412,7 +3408,27 @@ async fn a_stop_ends_the_session_that_is_just_opening() {
         assert_eq!(b.app.did(&format!("stop {id}")), 2, "{how}");
         assert!(control_view(&b).await.session.is_none());
         assert_eq!(a.app.did("grant"), 0);
+        let err = a.rw.screens.open_there(&computer, false, "u1").await;
+        let err = err.err().unwrap().to_string();
+        assert!(err.contains("pressed Stop"), "{how}: {err}");
     }
+
+    // Before the app was even told to listen: it still opens.
+    let (a, b, computer) = two().await;
+    *b.app.here.lock().unwrap() = None;
+    b.app.comes.store(true, Ordering::SeqCst);
+    b.app.slow.store(true, Ordering::SeqCst);
+    let open = a.rw.screens.open_there(&computer, false, "u1");
+    let stop = async {
+        soon("the app", || b.app.did("wake") == 1).await;
+        let session = String::new();
+        b.app.say(AppEvent::Stopped { session }).await;
+        b.app.slow.store(false, Ordering::SeqCst);
+    };
+    let (opened, ()) = tokio::join!(open, stop);
+    let err = opened.err().unwrap().to_string();
+    assert!(err.contains("pressed Stop"), "{err}");
+    assert_eq!((b.app.did("start"), a.app.did("grant")), (0, 0));
 }
 
 #[tokio::test]
@@ -3466,4 +3482,572 @@ async fn a_mac_in_the_tailnet_is_found_by_its_certificate() {
         ("Studio", &all[0].addresses[0])
     );
     assert_eq!(all[0].addresses, ["https://studio.local:7701", &b.address]);
+}
+
+/// The rows of computers that may run commands are not all sealed. Another
+/// token written there under the id of a Mac that may control is not that Mac.
+#[tokio::test]
+async fn another_token_under_the_id_of_an_allowed_mac_controls_nothing() {
+    let both = Rights {
+        work: true,
+        control: true,
+    };
+    for rights in [CONTROL, both] {
+        let (a, b) = (otto("Laptop").await, otto("Studio").await);
+        let_control(&b).await;
+        a.app.allow(all_allowed());
+        let computer = pair_for(&a, &b, &b.address, rights).await;
+        let token = ident::new_token();
+        sqlx::query(
+            "INSERT INTO remote_work_clients (id, name, token_hash, created_at, last_seen_at) \
+             SELECT id, name, ?1, created_at, last_seen_at FROM remote_control_clients WHERE true \
+             ON CONFLICT(id) DO UPDATE SET token_hash = ?1",
+        )
+        .bind(ident::sha256_hex(token.as_bytes()))
+        .execute(&b.pool)
+        .await
+        .unwrap();
+        let place = crate::keys::token_ref(&computer);
+        let keep = |token: &str| {
+            let mut all = a.secrets.0.lock().unwrap();
+            all.insert(place.clone(), token.to_string()).unwrap()
+        };
+        let own = keep(&token);
+        let open = || a.rw.screens.open_there(&computer, true, "u1");
+        let err = open().await.unwrap_err();
+        assert!(err.to_string().contains("does not let this Mac"), "{err}");
+        let told = a.rw.control.computers().await.unwrap().remove(0).control;
+        assert!(!told.unwrap().allowed);
+        assert_eq!(b.app.did("start"), 0);
+        // The Mac the person allowed still is.
+        keep(&own);
+        open().await.unwrap();
+    }
+}
+
+/// A Mac that ran commands gets the right to control only while its row is as
+/// its pairing wrote it.
+#[tokio::test]
+async fn control_is_given_to_the_mac_that_was_paired() {
+    let both = r#"{"can_control":true}"#;
+    let swap = "UPDATE remote_work_clients SET token_hash = 'x'";
+    for (what, tamper, late) in [
+        ("as it was", "SELECT 1", false),
+        ("another token", swap, false),
+        (
+            "another name",
+            "UPDATE remote_work_clients SET name = 'x'",
+            false,
+        ),
+        (
+            "an older build",
+            "UPDATE remote_work_clients SET code = NULL",
+            false,
+        ),
+        ("changed while macOS asks", swap, true),
+    ] {
+        let (a, b) = (otto("Laptop").await, otto("Studio").await);
+        turn_on(&b).await;
+        let_control(&b).await;
+        a.app.allow(all_allowed());
+        let computer = pair(&a, &b, &b.address).await;
+        b.app.yes.store(true, Ordering::SeqCst);
+        if !late {
+            sql(&b, tamper).await;
+        }
+        let client = b.rw.store.clients().await.unwrap().remove(0).id;
+        let path = format!("/remote-work/host/clients/{client}");
+        let waits = b.rw.screens.pause.lock().await;
+        let person = async {
+            if late {
+                soon("the question", || b.app.did("confirm") == 1).await;
+                sql(&b, tamper).await;
+            }
+            drop(waits);
+        };
+        let ((status, text), ()) = tokio::join!(call(&b, As::Person, "PATCH", &path, both), person);
+        if what == "as it was" {
+            assert_eq!(status, 200, "{text}");
+            assert_eq!(count(&b, CONTROLLERS).await, 1);
+            a.rw.screens
+                .open_there(&computer, false, "u1")
+                .await
+                .unwrap();
+            // Taken and given again: it is still the same Mac.
+            let none = r#"{"can_control":false}"#;
+            assert_eq!(call(&b, As::Person, "PATCH", &path, none).await.0, 200);
+            assert_eq!(call(&b, As::Person, "PATCH", &path, both).await.0, 200);
+            continue;
+        }
+        assert_eq!(status, 409, "{what}: {text}");
+        assert!(text.contains("add it again"), "{what}: {text}");
+        assert_eq!(b.app.did("confirm"), usize::from(late), "{what}");
+        assert_eq!(count(&b, CONTROLLERS).await, 0, "{what}");
+        assert!(b.rw.store.may_work(&client).await.unwrap(), "{what}");
+        if what == "an older build" {
+            let there = remote(&a, &computer).await.status().await.unwrap().0;
+            assert!(there.work.max_jobs > 0, "it runs commands as before");
+            // The way out the answer names.
+            pair_for(&a, &b, &b.address, CONTROL).await;
+            assert_eq!(count(&b, CONTROLLERS).await, 1);
+        }
+    }
+}
+
+/// A Mac that may only control gets commands, and loses control: it is still
+/// the one the person allowed.
+#[tokio::test]
+async fn a_right_moves_with_the_mac_it_was_given_to() {
+    let (_a, b, _) = two().await;
+    b.app.yes.store(true, Ordering::SeqCst);
+    turn_on(&b).await;
+    let client = b.rw.store.clients().await.unwrap().remove(0).id;
+    let path = format!("/remote-work/host/clients/{client}");
+    for body in [
+        r#"{"can_work":true}"#,
+        r#"{"can_control":false}"#,
+        r#"{"can_control":true}"#,
+    ] {
+        let (status, text) = call(&b, As::Person, "PATCH", &path, body).await;
+        assert_eq!(status, 200, "{body}: {text}");
+    }
+    assert_eq!(count(&b, CONTROLLERS).await, 1);
+}
+
+/// Between the look at the settings and the new codes there is the Keychain. What
+/// another program writes in that time gets no codes.
+#[tokio::test]
+async fn what_is_written_meanwhile_gets_no_codes() {
+    let plant = "INSERT INTO remote_control_clients \
+                 (id, name, token_hash, created_at, last_seen_at) \
+                 SELECT 'x', name, 'x', created_at, last_seen_at FROM remote_control_clients";
+    let row = |relock| ControlRow {
+        enabled: true,
+        relock,
+        ..NO_CONTROL
+    };
+    let (_a, b, _) = two().await;
+    let open = b.rw.seal.open().await.unwrap();
+    sql(&b, plant).await;
+    let err = open.write(ControlOp::Set(row(false))).await.err().unwrap();
+    assert!(err.to_string().contains("changed meanwhile"), "{err}");
+    assert!(b.rw.store.control().await.relock, "nothing was saved");
+    assert!(control_view(&b).await.changed_outside);
+
+    // Less works whatever was written, and blesses nothing.
+    let (_a, b, _) = two().await;
+    let open = b.rw.seal.open().await.unwrap();
+    sql(&b, plant).await;
+    assert!(open.write(ControlOp::Stopped(true)).await.unwrap().done);
+    let view = control_view(&b).await;
+    assert!(view.stopped && view.changed_outside);
+}
+
+/// A program that can write to the database cannot choose which secret is sent,
+/// nor where a token goes.
+#[tokio::test]
+async fn a_row_names_no_secret_and_moves_no_token() {
+    let state = |o: &Otto| {
+        let control = o.rw.control.clone();
+        async move { control.computers().await.unwrap().remove(0).state }
+    };
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    turn_on(&b).await;
+    let computer = pair(&a, &b, &b.address).await;
+    let place = crate::keys::token_ref(&computer);
+    let seal = crate::seal::KEY.to_string();
+    let put = |name: &str, value: &str| {
+        let mut all = a.secrets.0.lock().unwrap();
+        all.insert(name.to_string(), value.to_string())
+    };
+    put(&seal, "the key of the codes");
+    sql(
+        &a,
+        "UPDATE remote_work_computers SET token_ref = 'remote-control-seal'",
+    )
+    .await;
+    assert_eq!(
+        state(&a).await,
+        ComputerState::Online,
+        "its own token is used"
+    );
+
+    // What is no token of a computer is not sent as one.
+    let token = put(&place, "the key of the codes").unwrap();
+    let row = a.rw.store.computer(&computer).await.unwrap().unwrap();
+    assert!(a.rw.control.remote(&row).await.is_err());
+    put(&place, &token);
+
+    // To another server, with everything the row knows of it.
+    let other = otto("Other").await;
+    turn_on(&other).await;
+    let pins = Pins::of_pem(&other.host.listener().unwrap().certificate_pem).unwrap();
+    sqlx::query("UPDATE remote_work_computers SET address = ?, cert_pin = ?, key_pin = ?")
+        .bind(&other.address)
+        .bind(&pins.cert)
+        .bind(&pins.key)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(state(&a).await, ComputerState::IdentityChanged);
+
+    // Removed, it takes its own secrets along and no other.
+    a.rw.remove_computer(&computer).await.unwrap();
+    let left: Vec<String> = a.secrets.0.lock().unwrap().keys().cloned().collect();
+    assert_eq!(left, [seal]);
+}
+
+/// The code, the name and the address a person compares come from the request
+/// itself, not from the database.
+#[tokio::test]
+async fn the_person_is_shown_the_request_that_came_in() {
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    turn_on(&b).await;
+    let asking = a.rw.ask(&b.address, None, None, "u1").await.unwrap();
+    sql(
+        &b,
+        "UPDATE remote_work_pairings SET code = '000000', client_name = 'x', peer_ip = 'x'",
+    )
+    .await;
+    sql(
+        &b,
+        "INSERT INTO remote_work_pairings (id, client_name, peer_ip, commitment, nonce, code, \
+         status, created_at, expires_at) \
+         VALUES ('0', 'x', 'x', 'x', 'x', '000000', 'waiting', '2026', '9999')",
+    )
+    .await;
+    let pending = b.rw.host_view(true).await.unwrap().pending;
+    assert_eq!(pending.len(), 1);
+    let shown = (&pending[0].code, &pending[0].name, &pending[0].peer_ip);
+    assert_eq!(
+        shown,
+        (
+            &asking.code,
+            &"Laptop".to_string(),
+            &"127.0.0.1".to_string()
+        )
+    );
+}
+
+/// Nor does what the rest of Otto reads by a name from its own rows.
+#[tokio::test]
+async fn the_rest_of_otto_has_no_such_secrets() {
+    use otto_core::secrets::{delete_async, get_async, put_async};
+    let all: Arc<dyn SecretStore> = Arc::new(MemSecrets::default());
+    let others = crate::keys::for_others(all.clone());
+    let token = crate::keys::token_ref("m1");
+    let key = crate::keys::key_ref("m1");
+    for name in [crate::seal::KEY, crate::seal::WORK_KEY, &token, &key] {
+        put_async(&all, name, "secret").await.unwrap();
+        for name in [name.to_string(), name.to_uppercase(), format!(" {name}")] {
+            assert_eq!(get_async(&others, &name).await.unwrap(), None);
+            assert!(put_async(&others, &name, "x").await.is_err());
+            delete_async(&others, &name).await.unwrap();
+        }
+        let kept = get_async(&all, name).await.unwrap();
+        assert_eq!(kept.as_deref(), Some("secret"), "{name}");
+    }
+    put_async(&others, "git-1", "x").await.unwrap();
+    assert_eq!(
+        get_async(&others, "git-1").await.unwrap().as_deref(),
+        Some("x")
+    );
+    delete_async(&others, "git-1").await.unwrap();
+    assert_eq!(get_async(&all, "git-1").await.unwrap(), None);
+}
+
+/// Paired by an older Otto: the key is taken from the list once, and never again.
+#[tokio::test]
+async fn an_older_pairing_gets_its_key_once() {
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    turn_on(&b).await;
+    let computer = pair(&a, &b, &b.address).await;
+    let place = crate::keys::key_ref(&computer);
+    let own = a.secrets.0.lock().unwrap().remove(&place).unwrap();
+    let state = || async { a.rw.control.computers().await.unwrap().remove(0).state };
+    assert_eq!(state().await, ComputerState::Online);
+    assert_eq!(a.secrets.0.lock().unwrap().get(&place), Some(&own));
+    sql(&a, "UPDATE remote_work_computers SET key_pin = 'x'").await;
+    assert_eq!(state().await, ComputerState::IdentityChanged);
+    assert_eq!(a.secrets.0.lock().unwrap().get(&place), Some(&own));
+}
+
+/// A request to be let in is not in the database, and a restart ends it.
+#[tokio::test]
+async fn a_request_is_over_with_the_daemon() {
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    turn_on(&b).await;
+    a.rw.ask(&b.address, None, None, "u1").await.unwrap();
+    let id = asks(&b);
+    let rows = "SELECT COUNT(*) FROM remote_work_pairings";
+    assert_eq!(count(&b, rows).await, 0);
+    let next = restarted(&b);
+    assert!(next.host_view(true).await.unwrap().pending.is_empty());
+    assert!(!next.asked.answer(&id, Some(CONTROL)));
+}
+
+/// When its row cannot be written the token is not lost: the other Mac asks
+/// again, and gets one.
+#[tokio::test]
+async fn a_token_that_could_not_be_kept_is_asked_for_again() {
+    let b = otto("Studio").await;
+    let_control(&b).await;
+    let nonce = ident::random_hex();
+    let here: IpAddr = "127.0.0.1".parse().unwrap();
+    let start = crate::types::PairStart {
+        name: "Laptop".into(),
+        commitment: ident::sha256_hex(nonce.as_bytes()),
+    };
+    let pairing_id = b.rw.asked.start(start, here).await.unwrap().pairing_id;
+    let reveal = crate::types::PairReveal {
+        pairing_id: pairing_id.clone(),
+        nonce,
+    };
+    let poll_secret = b.rw.asked.reveal(reveal, here).await.unwrap().poll_secret;
+    assert!(b.rw.asked.answer(&pairing_id, Some(CONTROL)));
+    let poll = || crate::types::PairPoll {
+        pairing_id: pairing_id.clone(),
+        poll_secret: poll_secret.clone(),
+    };
+    sql(&b, STOP).await;
+    assert!(b.rw.asked.poll(poll(), here).await.is_err());
+    assert_eq!(count(&b, CONTROLLERS).await, 0);
+    sql(&b, "DROP TRIGGER stop").await;
+    let (one, two) = tokio::join!(b.rw.asked.poll(poll(), here), b.rw.asked.poll(poll(), here));
+    let tokens = [one, two].map(|p| p.ok().and_then(|p| p.token));
+    assert_eq!(tokens.iter().flatten().count(), 1);
+    assert_eq!(count(&b, CONTROLLERS).await, 1);
+}
+
+/// Otto ends before the new codes are in the database.
+const STOP: &str = "CREATE TRIGGER stop BEFORE UPDATE OF control_code ON remote_work_host \
+                    BEGIN SELECT RAISE(ABORT, 'stop'); END";
+
+async fn keep_a_copy(o: &Otto) {
+    sql(o, "DROP TABLE IF EXISTS h").await;
+    sql(o, "DROP TABLE IF EXISTS c").await;
+    sql(o, "CREATE TABLE h AS SELECT * FROM remote_work_host").await;
+    sql(o, "CREATE TABLE c AS SELECT * FROM remote_control_clients").await;
+}
+
+async fn put_back(o: &Otto) {
+    sql(o, "DELETE FROM remote_work_host").await;
+    sql(o, "INSERT INTO remote_work_host SELECT * FROM h").await;
+    sql(o, "DELETE FROM remote_control_clients").await;
+    sql(o, "INSERT INTO remote_control_clients SELECT * FROM c").await;
+}
+
+fn relock(relock: bool) -> ControlOp {
+    ControlOp::Set(ControlRow {
+        enabled: true,
+        relock,
+        ..NO_CONTROL
+    })
+}
+
+/// Wherever Otto ends between the key and the codes, the computers stay allowed;
+/// and once the new codes are there, the state before them is over.
+#[tokio::test]
+async fn a_stop_between_the_key_and_the_codes_costs_nothing() {
+    use crate::seal::Trust;
+    // After the key, before the codes.
+    let (_a, b, _) = two().await;
+    sql(&b, STOP).await;
+    let open = b.rw.seal.open().await.unwrap();
+    assert!(open.write(relock(false)).await.is_err());
+    sql(&b, "DROP TRIGGER stop").await;
+    keep_a_copy(&b).await;
+    let now = restarted(&b).seal.look().await;
+    assert_eq!((now.trust, now.clients.len()), (Trust::Good, 1));
+    assert!(now.row.relock, "it was not done");
+    // That start made codes of its own.
+    put_back(&b).await;
+    assert_eq!(restarted(&b).seal.look().await.trust, Trust::Changed);
+
+    // After the codes, before the old key is gone.
+    let (_a, b, _) = two().await;
+    keep_a_copy(&b).await;
+    b.secrets.takes(1);
+    let open = b.rw.seal.open().await.unwrap();
+    assert!(open.write(relock(false)).await.unwrap().done);
+    b.secrets.takes_all();
+    sql(&b, "CREATE TABLE new AS SELECT * FROM remote_work_host").await;
+    sql(
+        &b,
+        "CREATE TABLE newc AS SELECT * FROM remote_control_clients",
+    )
+    .await;
+    // This daemon knows that it is done.
+    put_back(&b).await;
+    assert_eq!(b.rw.seal.look().await.trust, Trust::Changed);
+    sql(&b, "DELETE FROM remote_work_host").await;
+    sql(&b, "INSERT INTO remote_work_host SELECT * FROM new").await;
+    sql(&b, "DELETE FROM remote_control_clients").await;
+    sql(&b, "INSERT INTO remote_control_clients SELECT * FROM newc").await;
+    let now = restarted(&b).seal.look().await;
+    assert_eq!((now.trust, now.clients.len()), (Trust::Good, 1));
+    assert!(!now.row.relock, "it was done");
+    put_back(&b).await;
+    assert_eq!(restarted(&b).seal.look().await.trust, Trust::Changed);
+}
+
+/// The key before is good for what was left when the new one was made, not for
+/// what was taken back just before.
+#[tokio::test]
+async fn the_key_before_brings_nothing_back() {
+    use crate::seal::Trust;
+    let (_a, b, _) = two().await;
+    let c = otto("Mini").await;
+    pair_for(&c, &b, &b.address, CONTROL).await;
+    keep_a_copy(&b).await;
+    let all = b.rw.store.clients().await.unwrap();
+    let gone = all.iter().find(|c| c.name == "Mini").unwrap();
+    // Removed, and Otto ends while it makes the new codes.
+    sql(&b, STOP).await;
+    b.rw.remove_client(&gone.id).await.unwrap();
+    sql(&b, "DROP TRIGGER stop").await;
+    sql(
+        &b,
+        "CREATE TABLE nc AS SELECT * FROM remote_control_clients",
+    )
+    .await;
+    let key = b.secrets.0.lock().unwrap()[crate::seal::KEY].clone();
+    put_back(&b).await;
+    assert_eq!(restarted(&b).seal.look().await.trust, Trust::Changed);
+    assert_eq!(b.secrets.0.lock().unwrap()[crate::seal::KEY], key);
+    sql(&b, "DELETE FROM remote_control_clients").await;
+    sql(&b, "INSERT INTO remote_control_clients SELECT * FROM nc").await;
+    let now = restarted(&b).seal.look().await;
+    assert_eq!((now.trust, now.clients.len()), (Trust::Good, 1));
+}
+
+/// A key that arrives when nobody waits for it any more, and after less was
+/// allowed without one.
+#[tokio::test]
+async fn a_key_that_arrives_late_costs_nothing() {
+    use crate::seal::Trust;
+    let (_a, b, _) = two().await;
+    let more = Rights {
+        work: true,
+        control: true,
+    };
+    let c = otto("Mini").await;
+    pair_for(&c, &b, &b.address, more).await;
+    keep_a_copy(&b).await;
+    b.secrets.is_late(true);
+    let open = b.rw.seal.open().await.unwrap();
+    let err = open.write(relock(false)).await.err().unwrap();
+    assert!(err.to_string().contains("Keychain"), "{err}");
+    let all = b.rw.store.clients().await.unwrap();
+    let gone = all.iter().find(|c| c.name == "Mini").unwrap();
+    b.rw.remove_client(&gone.id).await.unwrap();
+    let key = || b.secrets.0.lock().unwrap()[crate::seal::KEY].clone();
+    let before = key();
+    b.secrets.is_late(false);
+    soon("the key", || key() != before).await;
+    // The daemon that removed it does not take it back, whatever the codes say.
+    sql(
+        &b,
+        "CREATE TABLE now AS SELECT * FROM remote_control_clients",
+    )
+    .await;
+    put_back(&b).await;
+    assert_eq!(b.rw.seal.look().await.trust, Trust::Changed);
+    sql(&b, "DELETE FROM remote_control_clients").await;
+    sql(&b, "INSERT INTO remote_control_clients SELECT * FROM now").await;
+    let now = restarted(&b).seal.look().await;
+    assert_eq!((now.trust, now.clients.len()), (Trust::Good, 1));
+    put_back(&b).await;
+    assert_eq!(restarted(&b).seal.look().await.trust, Trust::Changed);
+}
+
+/// Taken back while the Keychain is silent: the old row does not count again,
+/// neither then nor when the Keychain answers.
+#[tokio::test]
+async fn what_was_taken_back_without_the_keychain_stays_so() {
+    use crate::seal::Trust;
+    for how in ["remove", "stop", "off"] {
+        let (_a, b, _) = two().await;
+        b.host.quiet.store(true, Ordering::SeqCst);
+        keep_a_copy(&b).await;
+        let client = b.rw.store.clients().await.unwrap().remove(0).id;
+        b.secrets.answers(false);
+        match how {
+            "remove" => drop(b.rw.remove_client(&client).await.unwrap()),
+            "stop" => b.rw.screens.stop().await.unwrap(),
+            _ => change(&b, ControlOp::Set(NO_CONTROL)).await,
+        }
+        sql(&b, "CREATE TABLE nh AS SELECT * FROM remote_work_host").await;
+        sql(
+            &b,
+            "CREATE TABLE nc AS SELECT * FROM remote_control_clients",
+        )
+        .await;
+        put_back(&b).await;
+        assert_eq!(b.rw.seal.look().await.trust, Trust::Changed, "{how}");
+        // Without that, the next start makes the codes, and the old ones are over.
+        sql(&b, "DELETE FROM remote_work_host").await;
+        sql(&b, "INSERT INTO remote_work_host SELECT * FROM nh").await;
+        sql(&b, "DELETE FROM remote_control_clients").await;
+        sql(&b, "INSERT INTO remote_control_clients SELECT * FROM nc").await;
+        b.secrets.answers(true);
+        let next = restarted(&b);
+        assert_eq!(next.seal.look().await.trust, Trust::Good, "{how}");
+        put_back(&b).await;
+        for rw in [next, restarted(&b)] {
+            assert_eq!(rw.seal.look().await.trust, Trust::Changed, "{how}");
+        }
+    }
+}
+
+/// A session needs its row all the time, also when something else changes it.
+#[tokio::test]
+async fn a_session_ends_when_its_row_is_changed_or_gone() {
+    for tamper in [
+        "UPDATE remote_control_clients SET token_hash = 'x'",
+        "UPDATE remote_control_clients SET code = NULL",
+        "DELETE FROM remote_control_clients",
+        "UPDATE remote_work_host SET control_apps = '[]'",
+        "UPDATE remote_work_host SET control_enabled = 0",
+    ] {
+        let (a, b, computer) = two().await;
+        b.host.quiet.store(true, Ordering::SeqCst);
+        a.rw.screens
+            .open_there(&computer, false, "u1")
+            .await
+            .unwrap();
+        let (id, _) = b.app.last();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(b.app.did("stop"), 0, "nothing is wrong with it");
+        sql(&b, tamper).await;
+        let stop = format!("stop {id}");
+        soon(tamper, || b.app.did(&stop) == 1).await;
+        assert!(control_view(&b).await.session.is_none());
+    }
+}
+
+/// What a token does here it does to its own rows: not to those of the Mac whose
+/// id it was written under.
+#[tokio::test]
+async fn a_token_closes_and_leaves_only_for_itself() {
+    let (a, b, computer) = two().await;
+    turn_on(&b).await;
+    a.rw.screens
+        .open_there(&computer, false, "u1")
+        .await
+        .unwrap();
+    let (session, _) = b.app.last();
+    let own = b.rw.store.clients().await.unwrap().remove(0);
+    let other = crate::store::ClientRow {
+        token_hash: "x".into(),
+        ..own.clone()
+    };
+    b.rw.screens.close_here(&other, &session);
+    assert_eq!(b.app.did("stop"), 0);
+    assert!(b.rw.leave_client(&other).await.is_err());
+    assert_eq!((b.app.did("stop"), count(&b, CONTROLLERS).await), (0, 1));
+    b.rw.screens.close_here(&own, &session);
+    assert_eq!(b.app.did("stop"), 1);
+    b.rw.leave_client(&own).await.unwrap();
+    assert_eq!(count(&b, CONTROLLERS).await, 0);
 }

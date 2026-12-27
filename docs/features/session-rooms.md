@@ -23,7 +23,9 @@ one, and **Rooms with people**, to meet and work in one session.
 2. On this Mac: **Add a Mac…**, pick it, compare the six digits on both, and
    approve on the other one with **Control this Mac** ticked. Nothing is ticked
    beforehand, and **Run commands** ([Remote work](./remote-work.md)) is a
-   separate right. A Mac that was only allowed to run commands gets **Allow**.
+   separate right. A Mac that was only allowed to run commands gets **Allow**. One
+   that was allowed by an older Otto is paired again first: remove this Mac there
+   from the list, and add it again.
 3. Away from home both Macs need Tailscale. A Mac added at home opens from
    afar too: Otto keeps all its addresses and uses the one that answers. If it is not
    found by itself, its Tailscale address goes under **Not in the list?**. A computer that is

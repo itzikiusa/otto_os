@@ -16,8 +16,7 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::ident::{self, Pins, Trust};
-use crate::pair::pins_of;
+use crate::ident::{self, Trust};
 use crate::store::{ComputerRow, Store};
 use crate::types::{
     JobOutput, JobView, RepoHead, ScreenAsk, ScreenOpened, StatusAnswer, SubmitJob,
@@ -174,27 +173,32 @@ pub struct Remote {
     /// Where that is kept.
     row: Option<(Store, Id)>,
     token: String,
+    /// The list names another key than the one that was paired.
+    changed: bool,
 }
 
 impl Remote {
-    pub fn new(address: &str, pins: Pins, token: String) -> Result<Self> {
+    pub fn new(address: &str, key: String, token: String) -> Result<Self> {
         Ok(Self {
-            http: ident::client(Trust::Pinned(pins))?.0,
+            http: ident::client(Trust::Pinned(key))?.0,
             address: address.to_string(),
             others: Vec::new(),
             last: Arc::new(Mutex::new(address.to_string())),
             row: None,
             token,
+            changed: false,
         })
     }
 
-    /// A computer of the list, with all its addresses.
-    pub fn of(c: &ComputerRow, store: &Store, token: String) -> Result<Self> {
+    /// A computer of the list, with all its addresses. `key`: the fingerprint of
+    /// the key it was paired with.
+    pub fn of(c: &ComputerRow, store: &Store, token: String, key: String) -> Result<Self> {
         let others = c.others();
         let last = c.last_address.clone();
         let last = last.filter(|a| others.contains(a));
         Ok(Self {
-            http: ident::client_near(Trust::Pinned(pins_of(c)), &c.address)?,
+            changed: !ident::same(&key, &c.key_pin),
+            http: ident::client_near(Trust::Pinned(key), &c.address)?,
             last: Arc::new(Mutex::new(last.unwrap_or_else(|| c.address.clone()))),
             address: c.address.clone(),
             others,
@@ -287,6 +291,9 @@ impl Remote {
     }
 
     async fn req(&self, method: Method, path: &str) -> Answer<RequestBuilder> {
+        if self.changed {
+            return Err(Fail::Identity);
+        }
         let at = self.way().await?;
         Ok(self
             .http

@@ -38,7 +38,7 @@ use tokio::io::AsyncReadExt;
 use crate::ident::clean_address;
 use crate::screen::ControlChange;
 use crate::seal::{changed, no_keychain, Trust};
-use crate::store::{now, HostRow, Rights};
+use crate::store::{HostRow, Rights};
 use crate::types::{
     Asking, Computer, FolderKind, HostApp, HostFolder, HostView, Nearby, OutputPiece, ResultFile,
     Run, ScreenSession, SendPreview, StartRun,
@@ -412,12 +412,9 @@ async fn approve(
     if !rights.work && !rights.control {
         return Err(Error::Invalid("allow at least one of the two, or refuse".into()).into());
     }
-    let waits = rw.store.pairing(&id).await?;
-    let waits = waits
-        .filter(|p| p.status == "waiting" && p.expires_at > now())
-        .ok_or_else(request_ended)?;
+    let waits = rw.asked.waiting().into_iter().find(|r| r.id == id);
+    let waits = waits.ok_or_else(request_ended)?;
     if rights.control {
-        rw.asked.genuine(&waits)?;
         let trust = rw.seal.look().await.trust;
         if trust == Trust::Changed {
             return Err(changed().into());
@@ -431,7 +428,7 @@ async fn approve(
     } else {
         rw.screens.not_controlled()?;
     }
-    if !rw.asked.approve(&waits, rights).await? {
+    if !rw.asked.answer(&id, Some(rights)) {
         return Err(request_ended().into());
     }
     ctx.audit(entry(
@@ -452,7 +449,7 @@ async fn deny(
 ) -> ApiResult<Json<HostView>> {
     let user = at_this_mac(&auth)?;
     let rw = ctx.remote_work();
-    if !rw.store.decide_pairing(&id, false).await? {
+    if !rw.asked.answer(&id, None) {
         return Err(request_ended().into());
     }
     let action = "remote_work.pair.deny";

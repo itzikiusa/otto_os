@@ -36,6 +36,8 @@ pub async fn build_ctx(
     pool: DbPool,
     secrets: Arc<dyn SecretStore>,
 ) -> Result<BuiltCtx, String> {
+    let remote_secrets = secrets;
+    let secrets = otto_remote_work::keys::for_others(remote_secrets.clone());
     let (events, _) = broadcast::channel::<Event>(256);
     wire_approval_change_hook(&events);
 
@@ -92,6 +94,7 @@ pub async fn build_ctx(
     let ctx = ServerCtx::from_parts(CtxParts {
         pool,
         secrets,
+        remote_secrets,
         events,
         version: cfg.version.clone(),
         base_url: format!("http://127.0.0.1:{}", cfg.port),

@@ -34,7 +34,9 @@ use crate::state::{ServerCtx, ServerCtxInner};
 /// The environment-specific inputs of a [`ServerCtx`] (see the module doc).
 pub struct CtxParts {
     pub pool: DbPool,
+    /// For every feature but remote work: its own are not in it.
     pub secrets: Arc<dyn SecretStore>,
+    pub remote_secrets: Arc<dyn SecretStore>,
     pub events: broadcast::Sender<Event>,
     /// Reported by `/meta` (the daemon's `CARGO_PKG_VERSION`).
     pub version: String,
@@ -67,6 +69,7 @@ impl ServerCtx {
         let CtxParts {
             pool,
             secrets,
+            remote_secrets,
             events,
             version,
             base_url,
@@ -112,7 +115,7 @@ impl ServerCtx {
         let remote_work = otto_remote_work::RemoteWork::new(
             pool.clone(),
             data_dir.clone(),
-            secrets.clone(),
+            remote_secrets,
             Arc::new(crate::remote_work::Host {
                 pool: pool.clone(),
                 events: events.clone(),
@@ -120,7 +123,7 @@ impl ServerCtx {
                 ide: ide.clone(),
                 base_url: base_url.clone(),
             }),
-            crate::desktop_link::DesktopLink::new(data_dir.clone()),
+            otto_remote_work::desktop_link::DesktopLink::new(data_dir.clone()),
         );
         let phone_tunnel = otto_phone::tunnel::Tunnel::new(
             pool.clone(),

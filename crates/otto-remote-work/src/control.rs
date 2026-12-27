@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use otto_core::auth::BoxFuture;
-use otto_core::secrets::{get_async, SecretStore};
+use otto_core::secrets::SecretStore;
 use otto_core::supervise::spawn_boxed;
 use otto_core::{new_id, Error, Id, Result};
 use tokio::io::AsyncWriteExt;
@@ -21,6 +21,7 @@ use tokio::sync::watch;
 
 use crate::confine;
 use crate::ident::merge_addresses;
+use crate::keys;
 use crate::remote::{Answer, Fail, Remote};
 use crate::screen::path_to;
 use crate::send;
@@ -192,15 +193,7 @@ impl Control {
     // ---- computers ----------------------------------------------------------
 
     pub async fn remote(&self, c: &ComputerRow) -> Result<Remote> {
-        let token = get_async(&self.secrets, &c.token_ref)
-            .await?
-            .ok_or_else(|| {
-                Error::Conflict(format!(
-                    "the key for {} is not in the Keychain: remove it and pair it again",
-                    c.name
-                ))
-            })?;
-        Remote::of(c, &self.store, token)
+        keys::remote(&self.secrets, &self.store, c).await
     }
 
     async fn ask_status(&self, c: &ComputerRow) -> Answer<(StatusAnswer, Option<NetPath>)> {

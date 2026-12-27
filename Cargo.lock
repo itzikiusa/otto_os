@@ -5167,8 +5167,10 @@ dependencies = [
  "reqwest",
  "rustix",
  "rustls",
+ "security-framework",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
@@ -5298,13 +5300,11 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "chrono-tz",
- "core-foundation",
  "dirs 7.0.0",
  "flate2",
  "futures-util",
  "hex",
  "http-body-util",
- "libc",
  "mime_guess",
  "otto-agent-protocol",
  "otto-agent-run",
@@ -5369,11 +5369,9 @@ dependencies = [
  "reqwest",
  "reqwest_cookie_store",
  "rustix",
- "security-framework",
  "serde",
  "serde_json",
  "serde_yaml",
- "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
@@ -5660,7 +5658,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.8.6-rc.21"
+version = "0.8.6-rc.22"
 dependencies = [
  "axum",
  "axum-server",

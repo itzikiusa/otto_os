@@ -27,7 +27,7 @@ use serde_json::json;
 use crate::control::Control;
 use crate::remote::{Fail, Remote};
 use crate::routes::entry;
-use crate::seal::{changed, no_keychain, Seal, Trust};
+use crate::seal::{changed, no_keychain, pair_again, Seal, Trust};
 use crate::store::{now, ClientRow, ControlOp, ControlRow, Rights, Store};
 use crate::types::{
     ComputerControl, ControlSession, ControlState, ControlView, NetPath, ScreenAsk, ScreenOpened,
@@ -39,6 +39,8 @@ use crate::Host;
 const START: Duration = Duration::from_secs(20);
 /// How long to wait for what the app says at the end of a session, for the audit.
 const LAST_WORD: Duration = Duration::from_secs(5);
+/// How often an open session is held against what is allowed.
+const LOOK: Duration = Duration::from_secs(2);
 /// Why a session ends when the same Mac opens another one.
 const AGAIN: &str = "Opened in another window.";
 const STOPPED: &str = "Stopped by the person at that Mac.";
@@ -86,7 +88,7 @@ pub enum AppEvent {
 
 pub type AppEvents = Arc<dyn Fn(AppEvent) + Send + Sync>;
 
-/// Otto's desktop app on this Mac (otto-server: `desktop_link.rs`).
+/// Otto's desktop app on this Mac ([`crate::desktop_link`]).
 pub trait DesktopApp: Send + Sync + 'static {
     /// Wait for the app, for as long as the daemon runs. `to` is called in the
     /// order things happened. It must not wait, and does not call back.
@@ -110,8 +112,8 @@ pub trait DesktopApp: Send + Sync + 'static {
 /// A computer that controls this Mac.
 struct Hosted {
     id: Id,
-    client: Id,
-    name: String,
+    /// As it signed in, with its token hash.
+    client: ClientRow,
     ip: String,
     since: String,
     began: Instant,
@@ -302,6 +304,24 @@ impl Screens {
             .await;
     }
 
+    /// A session needs all the time what it needed to begin. Its row can be changed
+    /// or deleted by something that tells nobody here.
+    pub async fn look_after_session(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(LOOK).await;
+            let open = {
+                let s = self.state();
+                s.hosted.as_ref().map(|h| (h.id.clone(), h.client.clone()))
+            };
+            let Some((id, client)) = open else { continue };
+            // Twice: a database that is busy for a moment is no reason.
+            if self.check(&client).await.is_err() && self.check(&client).await.is_err() {
+                let why = format!("{} does not allow it any more.", self.me());
+                self.end_if(|h| h.id == id, &why, None);
+            }
+        }
+    }
+
     /// Called by the app's link; does not wait and does not call it back.
     fn hear(self: &Arc<Self>, event: AppEvent) {
         match event {
@@ -420,8 +440,8 @@ impl Screens {
             reachable,
             restart_needed: !reachable && self.host.network_on().await,
             session: self.state().hosted.as_ref().map(|h| ControlSession {
-                client_id: h.client.clone(),
-                client_name: h.name.clone(),
+                client_id: h.client.id.clone(),
+                client_name: h.client.name.clone(),
                 since: h.since.clone(),
             }),
         }
@@ -430,9 +450,10 @@ impl Screens {
     /// What `client` can do with this Mac's screen now.
     pub async fn control_for(&self, client: &ClientRow) -> ComputerControl {
         let now = self.seal.look().await;
+        let allowed = now.lets(client);
         let row = now.row;
         let mut out = ComputerControl {
-            allowed: client.can_control,
+            allowed,
             state: ControlState::Off,
             used_by: None,
             view_only: false,
@@ -442,7 +463,7 @@ impl Screens {
             return out;
         }
         out.state = ControlState::Ready;
-        if !client.can_control {
+        if !allowed {
             // Who uses this Mac, and how it is set up, is not for this one.
             return out;
         }
@@ -450,8 +471,8 @@ impl Screens {
             .state()
             .hosted
             .as_ref()
-            .filter(|h| h.client != client.id)
-            .map(|h| h.name.clone());
+            .filter(|h| h.client.id != client.id)
+            .map(|h| h.client.name.clone());
         let p = self.app.state();
         out.view_only = p.as_ref().is_some_and(|p| !p.control);
         out.screens = p.as_ref().map_or(0, |p| p.screens);
@@ -473,11 +494,12 @@ impl Screens {
 
     /// Whether `client` may control this Mac at this moment. The settings that
     /// allow it, or why not.
-    async fn check(&self, client: &str) -> Result<ControlRow> {
+    async fn check(&self, client: &ClientRow) -> Result<ControlRow> {
         let now = self.seal.look().await;
+        let allowed = now.lets(client);
         let row = now.row;
         let me = self.me();
-        if !now.clients.iter().any(|c| c == client) {
+        if !allowed {
             return Err(Error::Forbidden(format!(
                 "{me} does not let this Mac control it. Allow it there, in Rooms"
             )));
@@ -524,7 +546,7 @@ impl Screens {
     ) -> Result<ScreenOpened> {
         let _one = self.gate.lock().await;
         let me = self.me();
-        self.check(&client.id).await?;
+        self.check(client).await?;
         if ask.protocol != PROTOCOL {
             // The older of the two is the one to update.
             let old = if ask.protocol > PROTOCOL {
@@ -555,7 +577,7 @@ impl Screens {
             )));
         }
         // Opening the app takes a while: is it all still so?
-        let row = self.check(&client.id).await?;
+        let row = self.check(client).await?;
         if !ask.take_over {
             self.check_free(&client.id)?;
         }
@@ -564,7 +586,7 @@ impl Screens {
             .ok_or_else(|| Error::Internal("no random numbers for a key".into()))?;
         // Two windows of one Mac would open it in turn, without end, if the one
         // that lost it did not learn why.
-        self.end_if(|h| h.client == client.id, AGAIN, Some(REPLACED));
+        self.end_if(|h| h.client.id == client.id, AGAIN, Some(REPLACED));
         self.end_all(&format!("{} took over.", client.name));
         let id = new_id();
         {
@@ -572,8 +594,7 @@ impl Screens {
             s.opened += 1;
             s.hosted = Some(Hosted {
                 id: id.clone(),
-                client: client.id.clone(),
-                name: client.name.clone(),
+                client: client.clone(),
                 ip: ip.to_string(),
                 since: now(),
                 began: Instant::now(),
@@ -594,7 +615,7 @@ impl Screens {
         })??;
         // Whoever took the right back meanwhile found nothing to end yet, or
         // ended it already.
-        let after = self.check(&client.id).await?;
+        let after = self.check(client).await?;
         let ours = match &mut self.state().hosted {
             Some(h) if h.id == id => {
                 h.live = true;
@@ -633,8 +654,13 @@ impl Screens {
     }
 
     fn check_free(&self, client: &str) -> Result<()> {
-        match self.state().hosted.as_ref().filter(|h| h.client != client) {
-            Some(h) => Err(Error::Conflict(format!("In use by {}", h.name))),
+        match self
+            .state()
+            .hosted
+            .as_ref()
+            .filter(|h| h.client.id != client)
+        {
+            Some(h) => Err(Error::Conflict(format!("In use by {}", h.client.name))),
             None => Ok(()),
         }
     }
@@ -652,16 +678,16 @@ impl Screens {
     }
 
     /// The other Mac closed its room.
-    pub fn close_here(&self, client: &str, session: &str) {
+    pub fn close_here(&self, client: &ClientRow, session: &str) {
         self.end_if(
-            |h| h.client == client && h.id == session,
+            |h| h.client.token_hash == client.token_hash && h.id == session,
             "Closed on the other Mac.",
             None,
         );
     }
 
     pub fn end_client(&self, client: &str, why: &str) {
-        self.end_if(|h| h.client == client, why, None);
+        self.end_if(|h| h.client.id == client, why, None);
     }
 
     pub fn end_all(&self, why: &str) {
@@ -702,7 +728,7 @@ impl Screens {
         match &self.state().hosted {
             Some(h) => Err(Error::Conflict(format!(
                 "{} controls this Mac now. Stop that first",
-                h.name
+                h.client.name
             ))),
             None => Ok(()),
         }
@@ -873,7 +899,7 @@ impl Screens {
             work: work.unwrap_or(c.can_work),
             control: control.unwrap_or(c.can_control),
         };
-        let was = find().await?;
+        let mut was = find().await?;
         let want = next(&was);
         let gives = |was: &ClientRow, want: Rights| want.control && !was.can_control;
         if !want.work && !want.control {
@@ -884,9 +910,16 @@ impl Screens {
         let asked = gives(&was, want);
         if asked {
             // Before the person is asked for nothing.
-            if self.seal.look().await.trust == Trust::Changed {
-                return Err(changed());
+            match self.seal.look().await.trust {
+                Trust::Good => {}
+                Trust::Changed => return Err(changed()),
+                Trust::NoKeychain => return Err(no_keychain()),
             }
+            // The question names the Mac whose code is good, not what else is
+            // written about it.
+            let known = self.seal.known(id).await?;
+            let known = known.filter(|k| k.token_hash == was.token_hash);
+            was.name = known.ok_or_else(|| pair_again(&was.name))?.name;
             self.yes_here(&format!("let {} control this Mac", was.name))
                 .await?;
         } else if want.work && !was.can_work {
@@ -897,7 +930,11 @@ impl Screens {
         let open = self.seal.open().await?;
         // As it is after the answer. Only what was asked for changes, and a right
         // taken meanwhile is not given back without a yes.
-        let was = find().await?;
+        let name = was.name;
+        let mut was = find().await?;
+        if asked {
+            was.name = name;
+        }
         let want = next(&was);
         let changed = || Error::Conflict("this computer was changed meanwhile. Try again".into());
         if (!want.work && !want.control) || (gives(&was, want) && !asked) {
@@ -1112,8 +1149,8 @@ fn ended(h: &Hosted, why: &str, shown: &[String]) -> NewAuditEntry {
         "remote_work.screen.end",
         Some(&h.id),
         json!({
-            "client": h.name,
-            "client_id": h.client,
+            "client": h.client.name,
+            "client_id": h.client.id,
             "seconds": h.began.elapsed().as_secs(),
             "why": clip(why, 200),
             "shown": shown,

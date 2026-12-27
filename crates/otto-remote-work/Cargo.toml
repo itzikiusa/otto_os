@@ -34,9 +34,12 @@ tokio-rustls = { version = "0.26.6", default-features = false }
 x509-parser = "0.18.1"
 libc = "0.2.191"
 
-# apps.rs: the id of an installed app.
+# apps.rs: the id of an installed app. desktop_link.rs: whether the app on the
+# other end of the socket is Otto's own.
 [target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
 core-foundation = "0.10.1"
+sha1 = "0.11.0"
 
 [dev-dependencies]
 tempfile = { workspace = true }

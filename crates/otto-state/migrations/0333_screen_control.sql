@@ -11,8 +11,8 @@ ALTER TABLE remote_work_host ADD COLUMN control_stopped INTEGER NOT NULL DEFAULT
 -- Keychain: any program of this person can write to this file.
 ALTER TABLE remote_work_host ADD COLUMN control_code TEXT;
 
--- What the person allowed: 'work', 'control' or 'both'.
-ALTER TABLE remote_work_pairings ADD COLUMN rights TEXT NOT NULL DEFAULT 'work';
+-- remote_work_pairings has no rows any more: a request to be let in stays in
+-- Otto's memory, where no other program can change it or answer it.
 
 -- A Mac has several addresses, and which one reaches it depends on where both are:
 -- the others it told, as a JSON list, and the one that worked last. The pinned key
@@ -34,6 +34,11 @@ CREATE TABLE remote_control_clients (
     -- The same over id, name and token_hash.
     code          TEXT
 );
+
+-- The same over a computer that may run commands, with a key of its own: only a
+-- row as the pairing wrote it can get the right to control. NULL = paired by an
+-- older build: it runs commands as before, and is paired again for control.
+ALTER TABLE remote_work_clients ADD COLUMN code TEXT;
 
 -- "Remove" pressed in the previous build deletes the row it knows. The right to
 -- control must not survive that. The code that only takes the right to run

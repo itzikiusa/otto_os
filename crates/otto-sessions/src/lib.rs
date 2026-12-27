@@ -14,6 +14,7 @@ pub mod lifecycle;
 pub mod live_cues;
 pub mod live_events;
 pub mod live_resources;
+pub mod login_throttle;
 pub mod machine_load;
 pub mod manager;
 pub mod mcp;

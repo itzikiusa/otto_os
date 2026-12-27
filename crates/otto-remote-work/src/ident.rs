@@ -236,8 +236,8 @@ pub type Seen = Arc<Mutex<Option<Pins>>>;
 /// Whom a client accepts.
 #[derive(Debug, Clone)]
 pub enum Trust {
-    /// Exactly the paired computer.
-    Pinned(Pins),
+    /// Exactly the paired computer: the one with this key.
+    Pinned(String),
     /// A computer not known yet (pairing). With a fingerprint, only that
     /// certificate. All handshakes of one client must show the same key.
     Learn(Option<String>),
@@ -254,7 +254,7 @@ impl Verifier {
     fn accepts(&self, pins: &Pins) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let ok = match &self.trust {
-            Trust::Pinned(p) => same(&p.key, &pins.key) || same(&p.cert, &pins.cert),
+            Trust::Pinned(key) => same(key, &pins.key),
             Trust::Learn(expected) => {
                 expected.as_ref().is_none_or(|e| same(e, &pins.cert))
                     && seen.as_ref().is_none_or(|s| same(&s.key, &pins.key))
@@ -414,6 +414,18 @@ fn build(trust: Trust, names: Option<Near>) -> Result<(reqwest::Client, Seen)> {
     Ok((http, seen))
 }
 
+/// Those of `ips` this Mac has.
+pub fn present(ips: impl Iterator<Item = IpAddr>) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for ip in ips.filter(IpAddr::is_ipv4) {
+        let text = ip.to_string();
+        if !all.contains(&text) && std::net::UdpSocket::bind((ip, 0)).is_ok() {
+            all.push(text);
+        }
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,9 +459,9 @@ mod tests {
         let (one, two) = (Pins::of_der(&one).unwrap(), Pins::of_der(&two).unwrap());
         assert_ne!(one.cert, two.cert);
         assert_eq!(one.key, two.key);
-        assert!(accepts(Trust::Pinned(one.clone()), None, &two));
+        assert!(accepts(Trust::Pinned(one.key.clone()), None, &two));
         let stranger = Pins::of_der(&cert().0).unwrap();
-        assert!(!accepts(Trust::Pinned(one.clone()), None, &stranger));
+        assert!(!accepts(Trust::Pinned(one.key.clone()), None, &stranger));
         // Pairing: the fingerprint a person already checked must match, and the
         // key may not change between two requests of one pairing.
         assert!(accepts(Trust::Learn(Some(one.cert.clone())), None, &one));
@@ -600,5 +612,13 @@ mod tests {
         assert_eq!(next.len(), MAX_ADDRESSES);
         assert!(!next.contains(&had[0]), "it has that one no more");
         assert!(!next.contains(&many[0]), "the given one is not named twice");
+    }
+
+    #[test]
+    fn only_addresses_this_mac_has_now_are_told() {
+        // 192.0.2.0/24 is for documentation: no Mac has one.
+        let ips = ["192.0.2.7", "127.0.0.1", "::1", "127.0.0.1"];
+        let ips = ips.iter().map(|ip| ip.parse().unwrap());
+        assert_eq!(present(ips), ["127.0.0.1"]);
     }
 }

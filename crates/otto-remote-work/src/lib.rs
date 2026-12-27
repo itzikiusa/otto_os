@@ -21,8 +21,10 @@ pub mod apps;
 pub mod bonjour;
 pub mod confine;
 pub mod control;
+pub mod desktop_link;
 pub mod ident;
 pub mod job_git;
+pub mod keys;
 pub mod pair;
 pub mod places;
 pub mod proc;
@@ -46,7 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use otto_core::auth::BoxFuture;
-use otto_core::secrets::{delete_async, SecretStore};
+use otto_core::secrets::SecretStore;
 use otto_core::{Error, Id, Result};
 use otto_state::{DbPool, NewAuditEntry};
 
@@ -71,6 +73,18 @@ pub struct Listener {
     pub certificate_pem: String,
     pub fingerprint: String,
     pub addresses: Vec<String>,
+}
+
+/// The daemon's `network_listener` setting, turned on. A port the person chose stays.
+pub fn listener_on(was: Option<serde_json::Value>) -> serde_json::Value {
+    let port = was
+        .as_ref()
+        .and_then(|v| v.get("port"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(ident::DEFAULT_PORT);
+    serde_json::json!({"enabled": true, "port": port})
 }
 
 /// What an error says, without its kind in front ("conflict: …"). Runs and
@@ -180,7 +194,8 @@ impl RemoteWork {
         // It ends with this one: the daemon stops both by dropping it.
         let app = self.screens.clone().run();
         let work = self.look_after_work();
-        tokio::join!(app, work);
+        let sessions = self.screens.clone().look_after_session();
+        tokio::join!(app, work, sessions);
     }
 
     async fn look_after_work(&self) {
@@ -191,6 +206,10 @@ impl RemoteWork {
             if let Err(e) = r {
                 tracing::error!(error = %e, "remote work: could not pick up {what}");
             }
+        }
+        // Those paired by an older build get the key they are held to.
+        for c in self.store.computers().await.unwrap_or_default() {
+            let _ = self.control.remote(&c).await;
         }
         let mut round = 0u32;
         loop {
@@ -252,18 +271,15 @@ impl RemoteWork {
             fingerprint: listener.as_ref().map(|l| l.fingerprint.clone()),
             addresses: listener.map(|l| l.addresses).unwrap_or_default(),
             pending: self
-                .store
-                .open_pairings()
-                .await?
+                .asked
+                .waiting()
                 .into_iter()
-                .filter_map(|p| {
-                    Some(PendingClient {
-                        code: p.code?,
-                        id: p.id,
-                        name: p.client_name,
-                        peer_ip: p.peer_ip,
-                        expires_at: p.expires_at,
-                    })
+                .map(|r| PendingClient {
+                    code: r.code,
+                    id: r.id,
+                    name: r.client_name,
+                    peer_ip: r.peer_ip,
+                    expires_at: r.expires_at,
                 })
                 .collect(),
             jobs: self
@@ -321,7 +337,8 @@ impl RemoteWork {
         if self.store.host().await.enabled || self.seal.look().await.row.enabled {
             return Ok(());
         }
-        self.store.deny_open_pairings().await
+        self.asked.deny_all();
+        Ok(())
     }
 
     /// Change whether and what other Macs control here.
@@ -356,15 +373,27 @@ impl RemoteWork {
 
     /// Take every right of a computer here, and end what it does.
     pub async fn remove_client(&self, id: &str) -> Result<String> {
+        self.remove(id, None).await
+    }
+
+    /// The computer that signed in gives its rights back: those of its own token.
+    pub async fn leave_client(&self, client: &ClientRow) -> Result<()> {
+        let token = Some(client.token_hash.clone());
+        self.remove(&client.id, token).await.map(|_| ())
+    }
+
+    async fn remove(&self, id: &str, token: Option<String>) -> Result<String> {
         // The token first: from here on nothing new comes in.
-        let gone = ControlOp::Remove(id.to_string());
+        let gone = ControlOp::Remove(id.to_string(), token);
         let gone = self.seal.open().await?.write(gone).await?;
         let name = gone
             .name
             .ok_or_else(|| Error::NotFound("this computer is not in the list".into()))?;
         self.screens
             .end_client(id, "This computer was removed on that Mac.");
-        self.worker.forget_client(id).await?;
+        if self.store.worker_client(id).await?.is_none() {
+            self.worker.forget_client(id).await?;
+        }
         self.host.changed();
         Ok(name)
     }
@@ -387,7 +416,7 @@ impl RemoteWork {
             let _ = remote.leave().await;
         }
         self.store.remove_computer(id).await?;
-        delete_async(&self.secrets, &row.token_ref).await?;
+        keys::forget(&self.secrets, id).await?;
         self.host.changed();
         Ok(row.name)
     }
@@ -514,4 +543,24 @@ fn one_each(found: Vec<Nearby>) -> Vec<Nearby> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod setting {
+    use serde_json::json;
+
+    use super::listener_on;
+
+    #[test]
+    fn turning_the_network_on_keeps_the_port() {
+        assert_eq!(listener_on(None), json!({"enabled": true, "port": 7701}));
+        assert_eq!(
+            listener_on(Some(json!({"enabled": false, "port": 9000}))),
+            json!({"enabled": true, "port": 9000})
+        );
+        assert_eq!(
+            listener_on(Some(json!({"enabled": false, "port": 0}))),
+            json!({"enabled": true, "port": 7701})
+        );
+    }
 }

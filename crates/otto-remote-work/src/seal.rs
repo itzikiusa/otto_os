@@ -8,6 +8,17 @@
 //!
 //! Less control than was allowed never needs the Keychain. Stop, Off and a right
 //! taken back work at once, and get their codes when it answers.
+//!
+//! A computer that may only run commands has a code as well, from its pairing on:
+//! it may get the right to control later. That one is made with a key that stays,
+//! so commands never wait for the Keychain.
+//!
+//! What this does not cover: a program of this person that can replace Otto's
+//! item in the Keychain, or the file of secrets where that is used, or that
+//! starts ottod with a secret store of its own (`OTTO_SECRETS=file`). And until
+//! the Keychain has the new key, the state before the change can come back: with
+//! a program that ends ottod in the moment between the two writes, or while the
+//! Keychain does not answer.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,13 +27,17 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, KeyInit, Mac};
 use otto_core::secrets::{get_async, put_async, SecretStore};
 use otto_core::{Error, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use tokio::task::JoinHandle;
 
 use crate::ident;
-use crate::store::{ControlOp, ControlRow, ControlState, Store, Wrote};
+use crate::store::{
+    ClientRow, ControlOp, ControlRow, ControlState, SealedClient, Store, With, Wrote,
+};
 
 pub(crate) const KEY: &str = "remote-control-seal";
+pub(crate) const WORK_KEY: &str = "remote-work-seal";
 /// How long the Keychain has to answer, and how long it is left alone when it
 /// did not: it may be showing a question of its own.
 const ANSWER: Duration = Duration::from_secs(3);
@@ -48,23 +63,112 @@ pub enum Trust {
 }
 
 /// What counts now.
-#[derive(Debug, Clone)]
 pub struct Allowed {
     /// Off when it was changed outside Otto.
     pub row: ControlRow,
     pub trust: Trust,
-    /// Ids of the computers with the right to control.
-    pub clients: Vec<String>,
+    /// The computers with the right to control.
+    pub clients: Vec<SealedClient>,
+}
+
+impl Allowed {
+    /// Whether this computer has the right to control: with the token the
+    /// person allowed, not only under its id.
+    pub fn lets(&self, client: &ClientRow) -> bool {
+        self.clients
+            .iter()
+            .any(|c| c.id == client.id && ident::same(&c.token_hash, &client.token_hash))
+    }
+}
+
+/// What the Keychain has: the key the codes are made with. While they are made
+/// anew also the one before, because Otto can end between the two writes, and
+/// either state may then be in the database.
+#[derive(Clone, Serialize, Deserialize)]
+struct Kept {
+    key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    was: Option<Was>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Was {
+    key: String,
+    most: Most,
+}
+
+/// The most that is allowed when no person says otherwise. The codes of a state
+/// also fit less than it, so they cannot tell what was taken back since.
+#[derive(Clone, Serialize, Deserialize)]
+struct Most {
+    enabled: bool,
+    stopped: bool,
+    clients: Vec<String>,
+}
+
+impl Kept {
+    fn only(key: String) -> Self {
+        Self { key, was: None }
+    }
+
+    fn read(text: &str) -> Self {
+        serde_json::from_str(text).unwrap_or_else(|_| Self::only(text.to_string()))
+    }
+
+    fn text(&self) -> String {
+        match self.was {
+            None => self.key.clone(),
+            Some(_) => serde_json::to_string(self).unwrap_or_else(|_| self.key.clone()),
+        }
+    }
+}
+
+impl Most {
+    fn of(s: &ControlState) -> Self {
+        Self {
+            enabled: s.enabled,
+            stopped: s.stopped,
+            clients: s.clients.iter().map(|c| c.id.clone()).collect(),
+        }
+    }
+
+    fn covers(&self, s: &ControlState) -> bool {
+        (self.enabled || !s.enabled)
+            && (s.stopped || !self.stopped)
+            && s.clients.iter().all(|c| self.clients.contains(&c.id))
+    }
+
+    /// Without what `op` takes away.
+    fn after(mut self, op: &ControlOp) -> Self {
+        match op {
+            ControlOp::Set(next) => {
+                self.enabled &= next.enabled;
+                self.stopped |= next.stopped;
+            }
+            ControlOp::Stopped(stopped) => self.stopped |= *stopped,
+            ControlOp::Rights(id, rights) if !rights.control => self.clients.retain(|c| c != id),
+            ControlOp::Remove(id, _) => self.clients.retain(|c| c != id),
+            _ => {}
+        }
+        self
+    }
 }
 
 pub struct Seal {
     store: Store,
     secrets: Arc<dyn SecretStore>,
-    key: Mutex<Option<String>>,
+    kept: Mutex<Option<Kept>>,
+    /// The key that stays.
+    work_key: Mutex<Option<String>>,
+    /// What was taken back since the codes were made. None: nothing.
+    most: Mutex<Option<Most>>,
     /// When the Keychain last did not answer.
     silent: Mutex<Option<Instant>>,
-    /// The codes, or the key in the Keychain, are behind.
+    /// The codes, or the key in the Keychain, are behind. So they may be when
+    /// Otto starts: nobody knows how it ended.
     behind: AtomicBool,
+    /// The last write to the Keychain, when nobody waited for its end.
+    writing: tokio::sync::Mutex<Option<JoinHandle<bool>>>,
     /// Settings are read and written under it.
     one: tokio::sync::Mutex<()>,
 }
@@ -121,9 +225,12 @@ impl Seal {
         Arc::new(Self {
             store,
             secrets,
-            key: Mutex::default(),
+            kept: Mutex::default(),
+            work_key: Mutex::default(),
+            most: Mutex::default(),
             silent: Mutex::default(),
-            behind: AtomicBool::new(false),
+            behind: AtomicBool::new(true),
+            writing: tokio::sync::Mutex::default(),
             one: tokio::sync::Mutex::default(),
         })
     }
@@ -132,20 +239,23 @@ impl Seal {
         lock(&self.silent).is_some_and(|at| at.elapsed() < PAUSE)
     }
 
-    /// The key; None: there is none in the Keychain. Read once: whoever replaces
-    /// it later changes nothing for this daemon.
-    async fn key(&self) -> Result<Option<String>> {
-        if let Some(key) = lock(&self.key).clone() {
-            return Ok(Some(key));
+    /// None: there is no key in the Keychain. Read once: whoever replaces it later
+    /// changes nothing for this daemon.
+    async fn kept(&self) -> Result<Option<Kept>> {
+        if let Some(kept) = lock(&self.kept).clone() {
+            return Ok(Some(kept));
         }
+        let kept = self.read(KEY).await?.map(|text| Kept::read(&text));
+        lock(&self.kept).clone_from(&kept);
+        Ok(kept)
+    }
+
+    async fn read(&self, name: &str) -> Result<Option<String>> {
         if self.is_silent() {
             return Err(no_keychain());
         }
-        match tokio::time::timeout(ANSWER, get_async(&self.secrets, KEY)).await {
-            Ok(Ok(key)) => {
-                lock(&self.key).clone_from(&key);
-                Ok(key)
-            }
+        match tokio::time::timeout(ANSWER, get_async(&self.secrets, name)).await {
+            Ok(Ok(value)) => Ok(value),
             _ => {
                 *lock(&self.silent) = Some(Instant::now());
                 Err(no_keychain())
@@ -153,49 +263,152 @@ impl Seal {
         }
     }
 
-    /// One change with new codes over everything, made with a new key.
-    async fn write_sealed(&self, op: &ControlOp) -> Result<Wrote> {
-        let put = |key: String| async move {
-            let put = tokio::time::timeout(ANSWER, put_async(&self.secrets, KEY, &key)).await;
-            matches!(put, Ok(Ok(())))
+    /// Whether the Keychain took it in time. When not it may still arrive, so the
+    /// next write waits for that: the last one must be the one that stays.
+    async fn put(&self, name: &str, value: &str) -> bool {
+        let mut last = self.writing.lock().await;
+        let put = async {
+            if let Some(late) = last.as_mut() {
+                let _ = late.await;
+                *last = None;
+            }
+            let (secrets, name, value) =
+                (self.secrets.clone(), name.to_string(), value.to_string());
+            let write = async move { put_async(&secrets, &name, &value).await.is_ok() };
+            let done = last.insert(tokio::spawn(write)).await.unwrap_or(false);
+            *last = None;
+            done
         };
+        let done = tokio::time::timeout(ANSWER, put).await.unwrap_or(false);
+        if !done {
+            *lock(&self.silent) = Some(Instant::now());
+        }
+        done
+    }
+
+    /// The key of the rows of computers that run commands, made when there is
+    /// none. None: the Keychain does not answer.
+    async fn work_key(&self) -> Option<String> {
+        if let Some(key) = lock(&self.work_key).clone() {
+            return Some(key);
+        }
+        let key = match self.read(WORK_KEY).await.ok()? {
+            Some(key) => key,
+            None => {
+                let key = ident::random_hex();
+                self.put(WORK_KEY, &key).await.then_some(key)?
+            }
+        };
+        *lock(&self.work_key) = Some(key.clone());
+        Some(key)
+    }
+
+    /// The row of a computer that runs commands, when it still is as its pairing
+    /// wrote it. Not so for one from before there were codes.
+    pub async fn known(&self, id: &str) -> Result<Option<SealedClient>> {
+        let row = self.store.worker_client(id).await?;
+        let _one = self.one.lock().await;
+        let key = self.work_key().await.ok_or_else(no_keychain)?;
+        Ok(row.filter(|r| r.is_known(&key)))
+    }
+
+    /// One change with new codes over everything, made with a new key.
+    /// `judged`: the state it was decided on, which is as a person left it, or
+    /// (`Anew`) is not kept.
+    async fn write_sealed(&self, op: &ControlOp, judged: &ControlState) -> Result<Wrote> {
         if self.is_silent() {
             return Err(no_keychain());
         }
-        let (next, was) = (ident::random_hex(), lock(&self.key).clone());
-        if !put(next.clone()).await {
-            *lock(&self.silent) = Some(Instant::now());
-            // It may still arrive there, and would fit nothing.
-            self.behind.store(true, Ordering::SeqCst);
+        let work = match op {
+            ControlOp::Rights(..) | ControlOp::Allow(..) => self.work_key().await,
+            _ => None,
+        };
+        // Until all three steps are done, wherever this ends.
+        self.behind.store(true, Ordering::SeqCst);
+        let key = ident::random_hex();
+        // The state before it is good for a restart in between. Not one that
+        // something else wrote.
+        let was = lock(&self.kept)
+            .clone()
+            .filter(|_| !matches!(op, ControlOp::Anew(_)))
+            .map(|k| Was {
+                key: k.was.map_or(k.key, |w| w.key),
+                most: Most::of(judged),
+            });
+        let both = Kept {
+            key: key.clone(),
+            was,
+        };
+        if !self.put(KEY, &both.text()).await {
             return Err(no_keychain());
         }
-        let wrote = self.store.control_write(op, Some(&next)).await;
-        if wrote.as_ref().is_ok_and(|w| w.done) {
-            *lock(&self.key) = Some(next);
-            self.behind.store(false, Ordering::SeqCst);
-        } else if let Some(was) = was {
-            if !put(was).await {
-                self.behind.store(true, Ordering::SeqCst);
+        let alone = both.was.is_none();
+        *lock(&self.kept) = Some(both);
+        let with = With {
+            judged,
+            trusted: true,
+            key: Some(&key),
+            work: work.as_deref(),
+        };
+        let wrote = self.store.control_write(op, with).await?;
+        if wrote.done {
+            // The key before opens nothing from here on.
+            *lock(&self.kept) = Some(Kept::only(key.clone()));
+            *lock(&self.most) = None;
+            if alone || self.put(KEY, &key).await {
+                self.behind.store(false, Ordering::SeqCst);
             }
         }
-        wrote
+        Ok(wrote)
+    }
+
+    /// Whether the codes fit, and to which key: from now on it is the only one.
+    fn judge(&self, state: &ControlState, kept: Kept) -> Option<bool> {
+        if !lock(&self.most).as_ref().is_none_or(|m| m.covers(state)) {
+            return None;
+        }
+        let Some(was) = kept.was else {
+            return fits(state, &kept.key);
+        };
+        self.behind.store(true, Ordering::SeqCst);
+        if let Some(whole) = fits(state, &kept.key) {
+            *lock(&self.kept) = Some(Kept::only(kept.key));
+            return Some(whole);
+        }
+        let whole = fits(state, &was.key).filter(|_| was.most.covers(state))?;
+        *lock(&self.kept) = Some(Kept::only(was.key));
+        lock(&self.most).get_or_insert(was.most);
+        Some(whole)
+    }
+
+    /// Remember what a change without new codes took away.
+    fn took(&self, op: &ControlOp, from: &ControlState) {
+        let mut most = lock(&self.most);
+        let now = most.take().unwrap_or_else(|| Most::of(from));
+        let clients = Most::of(from).clients;
+        let mut now = now.after(op);
+        now.clients.retain(|c| clients.contains(c));
+        *most = Some(now);
     }
 
     pub async fn open(&self) -> Result<Open<'_>> {
         let one = self.one.lock().await;
-        let state = self.store.control_state().await?;
+        let mut state = self.store.control_state().await?;
         let trust = if untouched(&state) {
             Trust::Good
         } else {
-            match self.key().await {
+            match self.kept().await {
                 Err(_) => Trust::NoKeychain,
                 Ok(None) => Trust::Changed,
-                Ok(Some(key)) => match fits(&state, &key) {
+                Ok(Some(kept)) => match self.judge(&state, kept) {
                     None => Trust::Changed,
                     Some(whole) => {
                         if !whole || self.behind.load(Ordering::SeqCst) {
                             // Its change stands without: next time then.
-                            let _ = self.write_sealed(&ControlOp::Codes).await;
+                            let healed = self.write_sealed(&ControlOp::Codes, &state).await;
+                            if let Some(now) = healed.ok().and_then(|w| w.now) {
+                                state = now;
+                            }
                         }
                         Trust::Good
                     }
@@ -235,8 +448,35 @@ impl Open<'_> {
         Allowed {
             row,
             trust: self.trust,
-            clients: self.state.clients.iter().map(|c| c.id.clone()).collect(),
+            clients: self.state.clients.clone(),
         }
+    }
+
+    /// A change as it is, without new codes: they have to come later.
+    async fn write_plain(&self, op: &ControlOp) -> Result<Wrote> {
+        let work = match op {
+            ControlOp::Rights(_, r) if r.work => self.seal.work_key().await,
+            ControlOp::Allow(_) => self.seal.work_key().await,
+            _ => None,
+        };
+        let with = With {
+            judged: &self.state,
+            trusted: self.trust == Trust::Good,
+            key: None,
+            work: work.as_deref(),
+        };
+        self.seal.store.control_write(op, with).await
+    }
+
+    /// The same for one that takes something away. The state before it must not
+    /// come back, also when the Keychain does not answer.
+    async fn write_less(&self, op: &ControlOp) -> Result<Wrote> {
+        self.seal.behind.store(true, Ordering::SeqCst);
+        let wrote = self.write_plain(op).await?;
+        if wrote.done && self.trust != Trust::Changed {
+            self.seal.took(op, &self.state);
+        }
+        Ok(wrote)
     }
 
     /// Make a change. One that allows more needs settings that are as a person
@@ -252,16 +492,18 @@ impl Open<'_> {
             }
             ControlOp::Stopped(stopped) => *stopped,
             ControlOp::Rights(id, rights) => !rights.control || may_control(id),
-            ControlOp::Remove(_) => true,
-            ControlOp::Consume(_, _, control) => !control,
+            ControlOp::Remove(..) => true,
+            ControlOp::Allow(new) => !new.rights.control,
             ControlOp::Codes | ControlOp::Anew(_) => false,
         };
         if less {
-            let wrote = self.seal.store.control_write(&op, None).await?;
+            let mut wrote = self.write_less(&op).await?;
             // With new codes at once, the state before it cannot be put back.
             if wrote.done && self.trust == Trust::Good && self.state.code.is_some() {
-                self.seal.behind.store(true, Ordering::SeqCst);
-                let _ = self.seal.write_sealed(&ControlOp::Codes).await;
+                // None when something else wrote there too: that gets no codes.
+                if let Some(now) = wrote.now.take() {
+                    let _ = self.seal.write_sealed(&ControlOp::Codes, &now).await;
+                }
             }
             return Ok(wrote);
         }
@@ -270,7 +512,11 @@ impl Open<'_> {
                 if !next.enabled && was.enabled =>
             {
                 let sealed = match self.trust {
-                    Trust::Good => self.seal.write_sealed(&ControlOp::Set(next)).await,
+                    Trust::Good => {
+                        self.seal
+                            .write_sealed(&ControlOp::Set(next), &self.state)
+                            .await
+                    }
                     _ => Err(no_keychain()),
                 };
                 if sealed.is_ok() {
@@ -281,8 +527,7 @@ impl Open<'_> {
                     enabled: false,
                     ..was
                 });
-                self.seal.behind.store(true, Ordering::SeqCst);
-                self.seal.store.control_write(&off, None).await?;
+                self.write_less(&off).await?;
                 Err(Error::Upstream(
                     "Control is off now. The other changes were not saved: Otto can't read this \
                      Mac's Keychain"
@@ -292,13 +537,10 @@ impl Open<'_> {
             (Trust::NoKeychain, _) => Err(no_keychain()),
             // Still not as a person left it, so still off.
             (Trust::Changed, ControlOp::Set(next)) if !next.enabled => {
-                self.seal
-                    .store
-                    .control_write(&ControlOp::Set(next), None)
-                    .await
+                self.write_plain(&ControlOp::Set(next)).await
             }
             (Trust::Good, op) | (Trust::Changed, op @ ControlOp::Anew(_)) => {
-                self.seal.write_sealed(&op).await
+                self.seal.write_sealed(&op, &self.state).await
             }
             (Trust::Changed, _) => Err(changed()),
         }
@@ -313,10 +555,18 @@ pub fn changed() -> Error {
     )
 }
 
+/// For a computer that ran commands before there were codes, or whose row was
+/// changed. It goes on running commands.
+pub fn pair_again(name: &str) -> Error {
+    Error::Conflict(format!(
+        "Otto can't be sure that {name} is still the Mac you allowed. On {name}, remove this Mac \
+         from the list and add it again, then tick \"Control this Mac\" here"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::SealedClient;
 
     fn state(key: &str) -> ControlState {
         let mut s = ControlState {
@@ -376,5 +626,36 @@ mod tests {
             (s.enabled, s.stopped) = (true, false);
             assert_eq!(fits(&s, "k"), None);
         }
+    }
+
+    /// Its first write takes longer than anybody waits.
+    #[derive(Default)]
+    struct SlowOnce(Mutex<Option<String>>, AtomicBool);
+
+    impl SecretStore for SlowOnce {
+        fn put(&self, _: &str, value: &str) -> Result<()> {
+            if !self.1.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(ANSWER + Duration::from_secs(1));
+            }
+            *lock(&self.0) = Some(value.into());
+            Ok(())
+        }
+        fn get(&self, _: &str) -> Result<Option<String>> {
+            Ok(lock(&self.0).clone())
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_write_does_not_undo_the_next_one() {
+        let secrets = Arc::new(SlowOnce::default());
+        let store = Store::new(otto_state::db::test_pool().await);
+        let seal = Seal::new(store, secrets.clone());
+        assert!(!seal.put(KEY, "1").await);
+        assert!(seal.put(KEY, "2").await);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(lock(&secrets.0).as_deref(), Some("2"));
     }
 }

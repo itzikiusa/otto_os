@@ -7491,8 +7491,8 @@ The git cache's size and clear are functions for the Storage settings page: `ott
 
 Run a command of a repository on another of your Macs, and view and control
 another Mac (docs/features/remote-work.md). Storage: `remote_work_host`,
-`remote_work_pairings`, `remote_work_clients`, `remote_control_clients`,
-`remote_work_jobs` (the Mac that runs work or is controlled),
+`remote_work_clients`, `remote_control_clients`, `remote_work_jobs` (the Mac
+that runs work or is controlled),
 `remote_work_computers`, `remote_work_runs` (the Mac that sends it), migrations
 `0332_remote_work` and `0333_screen_control`. Code: `crates/otto-remote-work`, behind
 `RemoteWorkCtx`. Types: `types.rs`, mirrored in
@@ -7530,7 +7530,7 @@ names (`repository`).
 | POST /remote-work/host/clean | person | one of the list, `{kind: "repository", client_id, repo_key}`, `{kind: "runs", client_id}` or `{kind: "snapshot", repo_key}`, or `{}` for every folder not in use | `HostFolder[]`, what is left. 409 while a command, a transfer or a run uses the named folder; of `runs` only ended ones go. Audited `remote_work.clean` |
 | POST /remote-work/host/pairings/{id}/approve | person, on this Mac; with `control` yes to macOS | none, or `{control?, commands?}` | `HostView`. What that Mac may do here. No body = commands only, and 409 while this Mac does not run work; both false: 400. 404 when the request has ended, 409 while this Mac is controlled. With `control` also 409 when Otto was restarted since the request came in, or the request was changed in the database: ask again from the other Mac. Audited `remote_work.pair.approve` |
 | POST /remote-work/host/pairings/{id}/deny | person, on this Mac | — | `HostView`. Audited `remote_work.pair.deny` |
-| PATCH /remote-work/host/clients/{id} | person; `can_work: true` on this Mac, `can_control: true` yes to macOS | `{can_work?, can_control?}` | `HostView`. A right that is taken ends what it allowed, at once. 400 when none would be left (remove the computer instead), 409 for a new right while this Mac is controlled, when the right was taken while this call was on its way, and for `can_control: true` while `changed_outside`. Audited `remote_work.client.rights` |
+| PATCH /remote-work/host/clients/{id} | person; `can_work: true` on this Mac, `can_control: true` yes to macOS | `{can_work?, can_control?}` | `HostView`. A right that is taken ends what it allowed, at once. 400 when none would be left (remove the computer instead), 409 for a new right while this Mac is controlled, when the right was taken while this call was on its way, and for `can_control: true` while `changed_outside`. Also 409, before macOS asks, for a computer whose row is not as its pairing wrote it, or that was paired by an Otto before `0333`: remove this Mac there, add it again and approve it with control. It goes on running commands until then. Audited `remote_work.client.rights` |
 | DELETE /remote-work/host/clients/{id} | person | — | `HostView`. Its token is dead at once, its session and commands end and its folders are deleted. Audited `remote_work.client.remove` |
 | POST /remote-work/host/control/stop | person, or a paired phone | — | `HostView`. Ends the session, also one that opens right now, and nobody controls this Mac until `control/allow`. Works without the Keychain. Audited `remote_work.control.stop` |
 | POST /remote-work/host/control/allow | yes to macOS | — | `HostView`. After a Stop. Audited `remote_work.control.allow` |
@@ -7567,9 +7567,38 @@ Otto's app has permissions of macOS that such a program does not have. So what
 allows control carries codes (HMAC-SHA256): `control_code` over the switch, the
 apps, the lock and Stop in `remote_work_host`, and `code` over id, name and token
 hash of each row of `remote_control_clients`. The key is random, in the secret
-store (item `remote-control-seal`), and new with every change, so an older state
-put back does not count either. When a code does not fit or the key is gone:
-`changed_outside`. The codes are in no answer, log or audit row.
+store (item `remote-control-seal`), and new with every change and every start, so
+an older state put back does not count either. While the codes are written the
+item has both keys, and the old one goes when they are: a stop of Otto in between
+costs nothing. When a code does not fit or the key is gone: `changed_outside`.
+Control needs a token whose hash is in a row with a valid code; the id alone is
+not enough. An open session is held against that every 2 seconds, and ends when
+its row was changed or removed. A computer that may only run commands has a
+`code` too (`remote_work_clients`, written by its pairing, with a second key that
+stays, item `remote-work-seal`): only a row that still fits it can get the right
+to control. Without a code it runs commands as before. The codes are in no
+answer, log or audit row.
+
+A request to be let in is in the memory of ottod only (`remote_work_pairings` has
+no rows any more): what the person compares and answers is what came in, and a
+restart of Otto ends it.
+
+**Where a token goes.** The controlling Mac keeps, in its secret store and by the
+computer's id, the token (`remote-work-computer-<id>`) and the SHA-256 of the key
+that computer had when it was paired (`…-key`). The token goes to whoever proves
+to have that key; `token_ref` and the pins in `remote_work_computers` decide
+nothing, and a row with another `key_pin` is `identity_changed`. A pairing of an
+older Otto has no such key: at the first start it is taken from the row, once.
+The other features of Otto get a secret store without all these items, because
+they look secrets up by a name from their own rows.
+
+**What this does not cover.** A program of the same user that can replace Otto's
+item in the Keychain, or the file of secrets where that is used, or that starts
+ottod with a secret store of its own (`OTTO_SECRETS=file`), can allow itself
+control. It can read the listener's private key (`<data dir>/tls/key.pem`) and
+answer as this Mac. And the state before a change can come back when such a
+program ends ottod in the moment between the change and the new key, or when ottod
+ends while the Keychain does not answer.
 
 ### What another Mac may ask (`/remote-work/worker/*`)
 

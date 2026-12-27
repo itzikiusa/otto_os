@@ -148,6 +148,23 @@ fn parse(zone: &str) -> Vec<Nearby> {
         .collect()
 }
 
+/// The name people know this Mac by (System Settings > General > Sharing).
+#[allow(clippy::disallowed_methods)] // one ~ms local read, memoized
+pub fn computer_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Mac".into())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

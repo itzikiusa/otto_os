@@ -265,7 +265,7 @@ async fn close_screen(
     Extension(client): Extension<ClientRow>,
     Path(session): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    ctx.remote_work().screens.close_here(&client.id, &session);
+    ctx.remote_work().screens.close_here(&client, &session);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -361,7 +361,7 @@ async fn leave(
     State(ctx): Ctx,
     Extension(client): Extension<ClientRow>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    ctx.remote_work().remove_client(&client.id).await?;
+    ctx.remote_work().leave_client(&client).await?;
     let mut e = entry(
         None,
         "remote_work.client.left",

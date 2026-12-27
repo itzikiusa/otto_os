@@ -1,5 +1,5 @@
 //! The daemon's end of `<data dir>/desktop.sock` (otto_screen_link::desktop):
-//! how otto-remote-work tells Otto's desktop app what to do with the screen of
+//! how this crate tells Otto's desktop app what to do with the screen of
 //! this Mac, and of another one.
 //!
 //! Who may connect: a program of this user, and when the daemon itself carries a
@@ -16,13 +16,14 @@ use std::time::Duration;
 
 use otto_core::auth::BoxFuture;
 use otto_core::{new_id, Error, Result};
-use otto_remote_work::screen::{AppEvent, AppEvents, DesktopApp, GrantScreen, StartScreen};
 use otto_screen_link::desktop::{Ask, FromApp, Permissions, ToApp, MAX_LINE, SOCKET};
 use otto_screen_link::PROTOCOL;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
+
+use crate::screen::{AppEvent, AppEvents, DesktopApp, GrantScreen, StartScreen};
 
 const APP_ID: &str = "com.otto.app";
 /// The first line must come within this time.

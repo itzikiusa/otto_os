@@ -88,6 +88,8 @@ impl ServerCtx {
         secrets: Arc<dyn SecretStore>,
     ) -> ServerCtx {
         let data_dir: PathBuf = data_dir.into();
+        let remote_secrets = secrets;
+        let secrets = otto_remote_work::keys::for_others(remote_secrets.clone());
         let (events, _rx) = broadcast::channel(256);
         let manager = Arc::new(
             otto_sessions::SessionManager::new(
@@ -134,6 +136,7 @@ impl ServerCtx {
         let mut ctx = ServerCtx::from_parts(CtxParts {
             pool: pool.clone(),
             secrets,
+            remote_secrets,
             events,
             version: "test".into(),
             base_url: "http://127.0.0.1:0".into(),
