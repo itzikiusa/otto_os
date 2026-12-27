@@ -29,7 +29,7 @@
   import type { RunWorkflowReq, Workflow, WorkflowRun, WorkflowValidationIssue } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
   import { registry } from '../../lib/commands.svelte';
-  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { router } from '../../lib/router.svelte';
@@ -60,11 +60,12 @@
     views: [{ id: 'workflows', label: 'Workflows' }, { id: 'runs', label: 'Runs' }],
     fallbackView: 'runs',
   } satisfies ViewCustomization;
+  const isPageActive = usePageActive();
+  const wfParts = useOwnRouteParts('workflows', () => router.parts, isPageActive);
   const pinned = $derived(pagePrefs.pinnedActions(customization.pageId, customization.defaultActions));
-  const route = $derived(parseWorkflowsRoute(router.parts, untrack(() => pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views))));
+  const route = $derived(parseWorkflowsRoute(wfParts() as string[], untrack(() => pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views))));
   const routeWorkflowId = $derived(route.view === 'runs' || route.view === 'list' ? null : route.workflowId);
 
-  const isPageActive = usePageActive();
   // The workspace's workflows: the Workflows tab, the inbox's filter, the
   // start form's picker and the agent port read the same list.
   let workflows = $state.raw<Workflow[]>([]);

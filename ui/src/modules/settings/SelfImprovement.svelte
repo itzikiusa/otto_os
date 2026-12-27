@@ -4,7 +4,7 @@
   import { announce, announceShown, focusAppContent } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   import { NO_WORKSPACE } from '../../lib/labels';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const pageActive = usePageActive();
   import { latestOnly } from '../../lib/latest';
   import { toastError } from '../../lib/toastError';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -150,7 +150,7 @@
     const id = wsId;
     if (!id) return;
     let ticks = 0;
-    const poller = pollWhileVisible(
+    const poller = pagePollWhileVisible(
       async () => {
         if (++ticks > POLL_MAX_TICKS) {
           poller.stop();
@@ -158,7 +158,7 @@
         }
         await load(id);
       },
-      { ms: POLL_INTERVAL_MS, immediate: false },
+      { ms: POLL_INTERVAL_MS, immediate: false }, pageActive,
     );
     return () => poller.stop();
   });

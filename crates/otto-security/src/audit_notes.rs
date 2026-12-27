@@ -410,7 +410,7 @@ pub(crate) fn is_test_file(path: &str) -> bool {
     let mut in_test_dir = false;
     for dir in folders {
         if dir == "testdata"
-            || (script && matches!(dir, "__tests__" | "__mocks__"))
+            || (script && matches!(dir, "__tests__" | "__mocks__" | "testing"))
             || (is_rust && dir == "tests")
         {
             in_test_dir = true;
@@ -437,7 +437,7 @@ pub(crate) fn is_test_file(path: &str) -> bool {
 /// True when 1-based `line` sits inside a `#[cfg(test)]` `mod` or `#[test]` / `#[tokio::test]`
 /// item in a Rust source file. Tracks brace depth so code after a closed `#[cfg(test)]` block
 /// is never affected.
-fn rust_in_cfg_test(lines: &[String], line: u64) -> bool {
+pub(crate) fn rust_in_cfg_test(lines: &[String], line: u64) -> bool {
     let target = line as usize;
     if target == 0 || target > lines.len() {
         return false;
@@ -783,6 +783,30 @@ fn checksum(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'static st
             && names_any(&around, &[CHECKSUM_WORDS])
             && !names_any(&around, &[SECRET_WORDS]))
         .then_some(CHECKSUM);
+    }
+    const CRYPTO_FILE_STEMS: &[&str] = &[
+        "encrypt",
+        "crypto",
+        "cipher",
+        "security",
+        "password",
+        "passwd",
+        "credential",
+        "signature",
+        "signing",
+    ];
+    const NON_SECURITY_FILE_STEMS: &[&str] = &["cache", "checksum", "etag", "uuid"];
+    let fname = f
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&f.path)
+        .to_ascii_lowercase();
+    let is_crypto_utility_file = CRYPTO_FILE_STEMS.iter().any(|s| fname.contains(s))
+        && !NON_SECURITY_FILE_STEMS.iter().any(|s| fname.contains(s));
+    const CRYPTO_BODY_WORDS: &[&str] = &["encrypt", "decrypt", "hmac", "salt"];
+    if is_crypto_utility_file || names_any(&around, &[CRYPTO_BODY_WORDS]) {
+        return None;
     }
     (!around.is_empty() && !names_any(&around, &[SECRET_WORDS])).then_some(CHECKSUM)
 }

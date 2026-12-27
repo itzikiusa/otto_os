@@ -23,6 +23,7 @@
   } from '../../../lib/api/types';
   import { drawContainBitmap } from '../live/canvasDraw';
   import { watchOnScreen } from '../live/liveHelpers';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { buildSimMoreMenuItems, isSwipeGesture, mapStageKeyToInput } from '../../../lib/simulators/simStageControls';
   import { clientToSimNormalized, simDeviceSubtitle, simStateLabel } from './simGeometry';
   import SimulatorLogsDrawer, { type SimLogEntry } from './SimulatorLogsDrawer.svelte';
@@ -48,6 +49,7 @@
   }: Props = $props();
 
   let liveDevice = $state.raw<SimDevice | null>(null);
+  const pageActive = usePageActive();
   const dev = $derived(liveDevice ?? device);
   const activeDeviceId = $derived(dev.id);
   const booted = $derived(dev.state === 'booted');
@@ -249,13 +251,16 @@
   });
 
   // Off-screen (hidden tab, scrolled away, kept-alive hidden panel): stop decoding/acking.
+  let surfaceOnScreen = $state(true);
   $effect(() => {
     const c = canvasEl;
     if (!c) return;
-    return watchOnScreen(c, (on) => {
-      paused = !on;
-      if (on && !decoding) void pump();
-    });
+    return watchOnScreen(c, (on) => { surfaceOnScreen = on; });
+  });
+  $effect(() => {
+    const visible = surfaceOnScreen && pageActive();
+    paused = !visible;
+    if (visible && !decoding) untrack(() => void pump());
   });
 
   function flushPendingLogs(): void {

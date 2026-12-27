@@ -33,8 +33,10 @@
   import Scorecard from './Scorecard.svelte';
   import { copyTextOrThrow, copyWithToast } from '../../lib/clipboard';
   import { latestOnly } from '../../lib/latest';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { appLive } from '../../lib/live';
+  const pageActive = usePageActive();
   import {
     computeRegression,
     evalStatus,
@@ -121,7 +123,7 @@
     const id = pollKey;
     const ms = pollIntervalMs;
     if (!id) return;
-    const p = pollWhileVisible(() => poll(id), { ms, immediate: false });
+    const p = pagePollWhileVisible(() => poll(id), { ms, immediate: false }, pageActive);
     return () => p.stop();
   });
 

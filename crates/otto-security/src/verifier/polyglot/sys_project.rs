@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tree_sitter::{Node, Tree};
 
@@ -34,6 +35,216 @@ const MAX_PROPAGATIONS: usize = 512;
 const MAX_BUCKET_FILES: usize = 2_000;
 /// Maximum distinct functions sharing the exact same unqualified name before requiring qualifier match.
 const MAX_AMBIGUOUS_MATCHES: usize = 4;
+
+/// AST-verified cross-file summaries for a Rust crate (never name-guessed — every entry is
+/// proven from the actual AST bodies in `loaded`, and module-qualified or unambiguous).
+#[derive(Debug, Default)]
+pub(in crate::verifier) struct RustCrateSummaries {
+    all_fn_files: HashMap<String, Vec<String>>,
+    path_confiners: HashMap<String, HashSet<String>>,
+    validated_struct_loaders: HashMap<String, HashSet<String>>,
+    literal_option_lookups: HashMap<String, HashSet<String>>,
+}
+
+impl RustCrateSummaries {
+    pub(in crate::verifier) fn is_path_confiner(
+        &self,
+        caller_rel: &str,
+        func_txt: &str,
+        mname: &str,
+    ) -> bool {
+        self.matches_set(caller_rel, func_txt, mname, &self.path_confiners)
+    }
+
+    pub(in crate::verifier) fn is_validated_struct_loader(
+        &self,
+        caller_rel: &str,
+        func_txt: &str,
+        mname: &str,
+    ) -> bool {
+        self.matches_set(caller_rel, func_txt, mname, &self.validated_struct_loaders)
+    }
+
+    pub(in crate::verifier) fn is_literal_option_lookup(
+        &self,
+        caller_rel: &str,
+        func_txt: &str,
+        mname: &str,
+    ) -> bool {
+        self.matches_set(caller_rel, func_txt, mname, &self.literal_option_lookups)
+    }
+
+    fn matches_set(
+        &self,
+        caller_rel: &str,
+        func_txt: &str,
+        mname: &str,
+        proven: &HashMap<String, HashSet<String>>,
+    ) -> bool {
+        let Some(ok_files) = proven.get(mname) else {
+            return false;
+        };
+        let Some(all_files) = self.all_fn_files.get(mname) else {
+            return false;
+        };
+        if all_files.is_empty() {
+            return false;
+        }
+        let f = func_txt.trim();
+        // `super::foo(...)` in `src/a/b.rs` resolves strictly to parent module `src/a.rs` or `src/a/mod.rs`.
+        if f.starts_with("super::") {
+            let parent = Path::new(caller_rel).parent();
+            let candidates: Vec<String> = parent
+                .map(|p| {
+                    let p_str = p.to_string_lossy().replace('\\', "/");
+                    vec![format!("{p_str}.rs"), format!("{p_str}/mod.rs")]
+                })
+                .unwrap_or_default();
+            let matched: Vec<&String> = all_files
+                .iter()
+                .filter(|rel| candidates.iter().any(|c| c == *rel))
+                .collect();
+            return !matched.is_empty() && matched.iter().all(|rel| ok_files.contains(*rel));
+        }
+        // `Self::foo(...)` in `src/plugins.rs` resolves to sibling submodule files `src/plugins/*.rs`.
+        if f.starts_with("Self::") {
+            let caller_stem_dir = caller_rel
+                .strip_suffix(".rs")
+                .map(|s| format!("{s}/"))
+                .unwrap_or_default();
+            let matched: Vec<&String> = all_files
+                .iter()
+                .filter(|rel| {
+                    *rel == caller_rel
+                        || (!caller_stem_dir.is_empty() && rel.starts_with(&caller_stem_dir))
+                })
+                .collect();
+            if !matched.is_empty() {
+                return matched.iter().all(|rel| ok_files.contains(*rel));
+            }
+        }
+        // Module-qualified call (`foo::bar(...)` or `crate::foo::bar(...)`): filter by module stem.
+        if let Some((prefix, _)) = f.rsplit_once("::") {
+            let seg = prefix
+                .rsplit("::")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if is_plain_ident(&seg) && !matches!(seg.as_str(), "crate" | "self" | "super") {
+                let matched: Vec<&String> = all_files
+                    .iter()
+                    .filter(|rel| {
+                        Path::new(rel)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|st| st.eq_ignore_ascii_case(&seg))
+                            || rel.to_ascii_lowercase().contains(&format!("/{seg}/"))
+                    })
+                    .collect();
+                if !matched.is_empty() {
+                    return matched.iter().all(|rel| ok_files.contains(*rel));
+                }
+            }
+        }
+        // Unqualified or globally unique call: EVERY definition of `mname` in the crate must be proven!
+        all_files.iter().all(|rel| ok_files.contains(rel))
+    }
+}
+
+/// Inspects every parsed Rust function body in `loaded` to discover AST-proven cross-file
+/// path confiners, validated-slug loaders, and compile-time literal `Option` lookups.
+fn collect_rust_crate_summaries(
+    loaded: &[LoadedFile],
+    all_fns: &[FnMeta],
+    by_name: &HashMap<String, Vec<usize>>,
+) -> Option<Arc<RustCrateSummaries>> {
+    if loaded.first().is_none_or(|lf| lf.lang != PolyLang::Rust) {
+        return None;
+    }
+    let mut s = RustCrateSummaries::default();
+    let mut fn_texts: Vec<(&str, &str, &str)> = Vec::with_capacity(all_fns.len());
+    for (name, idxs) in by_name {
+        for &idx in idxs {
+            let meta = &all_fns[idx];
+            let lf = &loaded[meta.file_idx];
+            s.all_fn_files
+                .entry(name.clone())
+                .or_default()
+                .push(lf.rel.clone());
+            let Some(fn_node) = find_node_at_byte(lf.tree.root_node(), meta.start_byte) else {
+                continue;
+            };
+            let txt = fn_node.utf8_text(lf.source.as_bytes()).unwrap_or("");
+            fn_texts.push((name.as_str(), lf.rel.as_str(), txt));
+            if rust_body_is_direct_path_confiner(txt) {
+                s.path_confiners
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(lf.rel.clone());
+            }
+            if rust_body_is_validated_struct_loader(txt) {
+                s.validated_struct_loaders
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(lf.rel.clone());
+            }
+            if super::super::rust_flow::is_rust_literal_option_lookup_body(txt) {
+                s.literal_option_lookups
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(lf.rel.clone());
+            }
+        }
+    }
+    // 1-hop transitive closure: a function returning `Option<PathBuf>` / `Result<PathBuf>` that
+    // delegates directly to an unambiguous proven path confiner (e.g. `resolve_confined_dotenv_path`
+    // calling `safe_join_allowed_roots`) is itself a proven path confiner.
+    let direct_confiners: Vec<String> = s
+        .path_confiners
+        .iter()
+        .filter(|(name, ok)| {
+            s.all_fn_files
+                .get(*name)
+                .is_some_and(|all| !all.is_empty() && all.iter().all(|f| ok.contains(f)))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    if !direct_confiners.is_empty() {
+        for &(name, rel, txt) in &fn_texts {
+            if (txt.contains("PathBuf") || txt.contains("Path>"))
+                && direct_confiners
+                    .iter()
+                    .any(|dc| dc != name && txt.contains(&format!("{dc}(")))
+            {
+                s.path_confiners
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(rel.to_owned());
+            }
+        }
+    }
+    Some(Arc::new(s))
+}
+
+fn rust_body_is_direct_path_confiner(txt: &str) -> bool {
+    let has_canon = txt.contains("canonicalize(") || txt.contains("canonicalize_prospective(");
+    let has_confine = (txt.contains(".starts_with(") && !txt.contains(".starts_with(\"/\")"))
+        || txt.contains(".strip_prefix(")
+        || (txt.contains("is_denied_dir(") && txt.contains("subtree_root_denial("));
+    let has_normal_components = txt.contains("Component::Normal(") && !txt.contains("ParentDir");
+    let has_hex_path_builder = txt.contains("-> PathBuf")
+        && txt.contains("hex::encode(")
+        && txt.contains(".join(")
+        && !txt.contains("PathBuf::from(");
+    (has_canon && (has_confine || has_normal_components)) || has_hex_path_builder
+}
+
+fn rust_body_is_validated_struct_loader(txt: &str) -> bool {
+    (txt.contains("serde_json::from_") || txt.contains("toml::from_"))
+        && (txt.contains("is_valid_slug(") || txt.contains("validate_slug("))
+        && txt.contains("return Err(")
+}
 
 /// A call site observed inside an evaluated function where one or more arguments carried
 /// unprotected tainted data.
@@ -189,6 +400,8 @@ fn analyze_poly_bucket(
         return;
     }
 
+    let rust_summaries = collect_rust_crate_summaries(&loaded, &all_fns, &by_name);
+
     // Seed worklist from every entrypoint function!
     // Worklist entries: (fn_meta_idx, param_taint_mask, hop_depth)
     let mut queue: VecDeque<(usize, u32, u8)> = VecDeque::new();
@@ -205,7 +418,8 @@ fn analyze_poly_bucket(
         let Some(fn_node) = find_node_at_byte(lf.tree.root_node(), meta.start_byte) else {
             continue;
         };
-        let (_analysis, calls) = eval_fn_collecting_calls(lf, fn_node, HashMap::new());
+        let (_analysis, calls) =
+            eval_fn_collecting_calls(lf, fn_node, HashMap::new(), rust_summaries.clone());
         enqueue_callees(
             meta.file_idx,
             &calls,
@@ -247,10 +461,12 @@ fn analyze_poly_bucket(
         // Compute baseline unconditional sinks for this function without tainted params so we
         // only emit findings that genuinely depend on the propagated taint (no noise on
         // unrelated unconditional crypto findings!).
-        let (analysis, calls) = eval_fn_collecting_calls(lf, fn_node, seeded);
+        let (analysis, calls) =
+            eval_fn_collecting_calls(lf, fn_node, seeded, rust_summaries.clone());
         if !analysis.detected_sinks.is_empty() {
             let baseline: HashSet<(u64, &'static str)> = if meta.has_sink_token {
-                let (base_a, _) = eval_fn_collecting_calls(lf, fn_node, HashMap::new());
+                let (base_a, _) =
+                    eval_fn_collecting_calls(lf, fn_node, HashMap::new(), rust_summaries.clone());
                 base_a
                     .detected_sinks
                     .into_iter()
@@ -392,8 +608,11 @@ fn eval_fn_collecting_calls(
     lf: &LoadedFile,
     fn_node: Node<'_>,
     seeded_params: HashMap<String, AbstractValue>,
+    rust_summaries: Option<Arc<RustCrateSummaries>>,
 ) -> (super::super::eval::MethodAnalysis, Vec<TaintCall>) {
     let mut ev = PolyEvaluator::new(lf.lang, &lf.source, 0, &lf.file_ctx);
+    ev.rust_crate_summaries = rust_summaries;
+    ev.caller_rel = &lf.rel;
     let c_fns = if c_flow::is_c(lf.lang) {
         Some(c_flow::collect_c_functions(lf.tree.root_node(), &lf.source))
     } else {
@@ -436,7 +655,7 @@ fn file_might_have_entrypoint(lang: PolyLang, src: &str) -> bool {
         .iter()
         .any(|w| src.contains(w)),
         PolyLang::Rust => [
-            "Query",
+            "Query<",
             "Path<",
             "Json<",
             "Form<",
@@ -451,8 +670,7 @@ fn file_might_have_entrypoint(lang: PolyLang, src: &str) -> bool {
             "axum::",
             "actix_web::",
             "rocket::",
-            "req.",
-            "request.",
+            "Multipart",
             "multipart",
         ]
         .iter()
@@ -797,9 +1015,7 @@ fn is_fn_entrypoint(
                 || fn_txt.contains("Form<")
                 || fn_txt.contains("HeaderMap")
                 || fn_txt.contains("HttpRequest")
-                || fn_txt.contains("req.")
-                || fn_txt.contains("request.")
-                || fn_txt.contains("multipart")
+                || fn_txt.contains("Multipart")
                 || rust_type_aliases.iter().any(|(alias, target)| {
                     fn_txt.contains(&format!("{alias}<"))
                         && super::super::frameworks::rust::is_rust_source_param(&format!(

@@ -4,6 +4,7 @@
   import { placeAnchored, type AnchorPlacement } from '../../lib/anchorPlace';
   import { createRafCoalescer } from '../../lib/rafCoalesce';
   import { awsApi } from '../../lib/api/aws';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -18,6 +19,7 @@
     value: string;
   }
   let { accountId, group, region, value = $bindable('') }: Props = $props();
+  const pageActive = usePageActive();
 
   let streams = $state.raw<AwsLogStream[]>([]);
   let nextToken = $state<string | null>(null);
@@ -118,11 +120,11 @@
   }
 
   function onWindowPointerDown(e: MouseEvent): void {
-    if (open && wrapEl && !wrapEl.contains(e.target as Node)) open = false;
+    if (pageActive() && open && wrapEl && !wrapEl.contains(e.target as Node)) open = false;
   }
 
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Escape' && open) {
+    if (pageActive() && e.key === 'Escape' && open) {
       e.stopPropagation();
       open = false;
     }

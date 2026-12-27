@@ -16,6 +16,7 @@
   import { remoteWorkApi } from '../../../lib/api/remoteWork';
   import { nativeScreen, nativeScreenAvailable, type SentShortcut } from '../../../lib/nativeScreen';
   import { router } from '../../../lib/router.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { ui } from '../../../lib/stores/ui.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import AddMac from './AddMac.svelte';
@@ -27,6 +28,7 @@
 
   /** Mounted anew for each computer. */
   let { computerId }: { computerId: string } = $props();
+  const pageActive = usePageActive();
 
   let rootEl = $state<HTMLDivElement | null>(null);
   let place = $state<ReturnType<typeof ScreenPlace> | null>(null);
@@ -46,8 +48,8 @@
   const blank = $derived(live && !!room.blank);
   const blankTitle = $derived(
     room.state?.locked ? `${name} is locked` : room.choices.length ? 'Choose an app' : `No picture from ${name}`);
-  /** Until the first picture, and while it is gone, the words here are on top. */
-  const covered = $derived(ui.overlayOpen || ctxMenu.open || blank || room.noNetwork || !live);
+  /** Until the first picture, while hidden in another sidebar tab, and while it is gone, the words here are on top. */
+  const covered = $derived(!pageActive() || ui.overlayOpen || ctxMenu.open || blank || room.noNetwork || !live);
   const tabName = $derived([...room.screens, ...room.apps].find((t) => t.id === room.tab)?.name ?? '');
   const status = $derived.by(() => {
     if (!nativeScreenAvailable || room.phase === 'closed') return '';

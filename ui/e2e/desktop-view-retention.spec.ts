@@ -29,15 +29,18 @@ async function samples(page: Page) {
   };
 }
 
-/** The shell keeps the last 12 pages mounted, hidden (shell/keepAlive). Visit
- *  that many others, so Agents and the IDE are really taken down. */
-const OTHER_PAGES = ['home', 'threads', 'workflows', 'scheduled-tasks', 'git', 'ci', 'vault', 'connections', 'api', 'usage', 'kubernetes', 'containers'];
-async function evictViews(page: Page) {
+/** Every persistent shell page stays mounted when switching across sidebar
+ *  modules (shell/keepAlive). Visiting 14+ other pages must keep Agents and
+ *  the IDE mounted without resetting them. */
+const OTHER_PAGES = ['home', 'threads', 'workflows', 'scheduled-tasks', 'git', 'ci', 'vault', 'connections', 'api', 'usage', 'kubernetes', 'containers', 'browser', 'settings'];
+async function visitOtherPages(page: Page) {
   for (const name of OTHER_PAGES) {
     await page.goto('/#/' + name);
     await expect(page.locator(`[data-page-slot="${name}"]:not(.inactive)`)).toBeVisible();
   }
-  for (const name of ['agents', 'ide']) await expect(page.locator(`[data-page-slot="${name}"]`)).toHaveCount(0);
+  for (const name of ['agents', 'ide', 'browser', 'settings']) {
+    await expect(page.locator(`[data-page-slot="${name}"]`)).toHaveCount(1);
+  }
 }
 
 type TerminalProbe = { disposed: boolean; text(): string };
@@ -108,8 +111,9 @@ test('editor draft and the running shell both survive view eviction', async ({ p
     await terminalText(page);
     await sample('editor', cycle);
     if (cycle === cycles - 2) {
-      await evictViews(page);
-      await expect(terminal).toHaveCount(0);
+      await visitOtherPages(page);
+      // Agents and IDE remain persistently mounted across all sidebar switches.
+      await expect(terminal).toBeHidden();
       // Simulate the application's invalidation signal without changing the
       // daemon identity: the parked terminal goes too, so a fresh socket must
       // attach to the same shell.
@@ -283,4 +287,90 @@ test('signing out and in as a second user never paints the previous thread or dr
   await expect(composer).toHaveCount(0);
   await taskEvidence(page, 'second-user');
   expect(await observed.evaluate(o => { o.stop(); return o.result.flashed; })).toBe(false);
+});
+
+test('browser remote HTML file preview and other pages preserve state across sidebar switches', async ({ page }) => {
+  const { ctx, base } = await apiCtx();
+  const workspace = await seedWorkspace(ctx, base, 'Persistent browser');
+  const root = tempDir('otto-browser-persist-');
+  const htmlFile = join(root, 'report.html');
+  writeFileSync(
+    htmlFile,
+    '<!doctype html><html><body><h1>Persistent HTML Report</h1><input id="note" value="initial" /></body></html>',
+  );
+  await ctx.dispose();
+  await taskTheme(page);
+  await page.addInitScript((w) => {
+    localStorage.setItem('otto_workspace', w);
+    localStorage.setItem('otto_bar_pref', 'hidden');
+    localStorage.setItem('otto_firstrun_dismissed', '1');
+  }, workspace);
+
+  await page.goto('/#/browser');
+  await expect(page.locator('[data-page-slot="browser"]:not(.inactive)')).toBeVisible({ timeout: 20_000 });
+  const address = page.getByLabel(/address|url/i).first();
+  await address.fill(htmlFile);
+  await address.press('Enter');
+
+  const frameEl = page.getByTestId('local-page');
+  await expect(frameEl).toBeVisible({ timeout: 20_000 });
+  const frame = page.frameLocator('[data-testid="local-page"]');
+  await expect(frame.getByRole('heading', { name: 'Persistent HTML Report' })).toBeVisible({ timeout: 15_000 });
+  await frame.locator('#note').fill('kept across module switches');
+
+  // Switch away to Agents, then Settings, then AWS, then back to Browser.
+  await page.goto('/#/agents');
+  await expect(page.locator('[data-page-slot="agents"]:not(.inactive)')).toBeVisible();
+  await expect(page.locator('[data-page-slot="browser"].inactive')).toHaveCount(1);
+
+  await page.goto('/#/settings/logs');
+  await expect(page.locator('[data-page-slot="settings"]:not(.inactive)')).toBeVisible();
+
+  await page.goto('/#/aws');
+  await expect(page.locator('[data-page-slot="aws"]:not(.inactive)')).toBeVisible();
+
+  await page.goto('/#/browser');
+  await expect(page.locator('[data-page-slot="browser"]:not(.inactive)')).toBeVisible();
+  // Exact same iframe and typed input state preserved without reload or reset.
+  await expect(frameEl).toBeVisible();
+  await expect(frame.locator('#note')).toHaveValue('kept across module switches');
+});
+
+test('browser remote HTML file preserves scroll position across live file refreshes', async ({ page }) => {
+  const { ctx, base } = await apiCtx();
+  const workspace = await seedWorkspace(ctx, base, 'Persistent browser scroll');
+  const root = tempDir('otto-browser-scroll-');
+  const htmlFile = join(root, 'live-report.html');
+  const makeHtml = (heading: string) =>
+    `<!doctype html><html><body style="margin:0"><h1 id="h">${heading}</h1><div style="height:4000px;background:linear-gradient(#eee,#ccc)"></div><p id="end">Bottom</p></body></html>`;
+  writeFileSync(htmlFile, makeHtml('Version 1'));
+  await ctx.dispose();
+  await taskTheme(page);
+  await page.addInitScript((w) => {
+    localStorage.setItem('otto_workspace', w);
+    localStorage.setItem('otto_bar_pref', 'hidden');
+    localStorage.setItem('otto_firstrun_dismissed', '1');
+  }, workspace);
+
+  await page.goto('/#/browser');
+  await expect(page.locator('[data-page-slot="browser"]:not(.inactive)')).toBeVisible({ timeout: 20_000 });
+  const address = page.getByLabel(/address|url/i).first();
+  await address.fill(htmlFile);
+  await address.press('Enter');
+
+  const frame = page.frameLocator('[data-testid="local-page"]');
+  await expect(frame.locator('#h')).toHaveText('Version 1', { timeout: 15_000 });
+  // Scroll deep into the remote HTML page.
+  await frame.locator('#h').evaluate(() => window.scrollTo(0, 1400));
+  await expect.poll(() => frame.locator('#h').evaluate(() => window.scrollY)).toBeGreaterThanOrEqual(1300);
+  // Wait two animation frames so the iframe's rAF-throttled scroll sync posts its snapshot.
+  await frame.locator('#h').evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  );
+
+  // Overwrite the HTML file on disk: LocalPage's 3s poll detects the new version
+  // and swaps in the refreshed frame WITHOUT jumping scroll back to 0.
+  writeFileSync(htmlFile, makeHtml('Version 2'));
+  await expect(frame.locator('#h')).toHaveText('Version 2', { timeout: 15_000 });
+  await expect.poll(() => frame.locator('#h').evaluate(() => window.scrollY)).toBeGreaterThanOrEqual(1300);
 });

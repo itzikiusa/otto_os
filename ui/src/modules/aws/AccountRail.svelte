@@ -13,7 +13,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { logsRoute } from './util';
   import type { AwsAccount, AwsService, Feature } from '../../lib/api/types';
 
@@ -32,13 +33,14 @@
     onopen: () => void;
   }
   let { activeId, activeService, onedit, ondelete, onsignin, logsActive = false, onoverview, onopen }: Props = $props();
+  const pageActive = usePageActive();
 
   // A-5: warn BEFORE the sign-in lapses instead of failing mid-action. The
   // expiry is absolute, so a 30 s client clock is enough (no polling).
   const WARN_MS = 15 * 60_000;
   let now = $state(Date.now());
   $effect(() => {
-    const p = pollWhileVisible(() => { now = Date.now(); }, { ms: 30_000, immediate: false });
+    const p = pagePollWhileVisible(() => { now = Date.now(); }, { ms: 30_000, immediate: false }, pageActive);
     return () => p.stop();
   });
   function sessionNote(a: AwsAccount): { text: string; expired: boolean } | null {

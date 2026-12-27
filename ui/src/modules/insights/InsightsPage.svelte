@@ -25,7 +25,7 @@
   import type { InsightReport } from '../../lib/api/types';
   import { failingSchedules, scheduleCopy } from './scheduleStatus';
   import { toasts } from '../../lib/toast.svelte';
-  import { router } from '../../lib/router.svelte';
+  import { router } from '../../lib/router.svelte'; import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { registry } from '../../lib/commands.svelte';
@@ -62,11 +62,12 @@
   import { useInsightsLive } from './insightsLive.svelte';
 
   // Routing
-  const tab = $derived(router.parts[1] === 'health' ? 'health' : 'reports');
+  const pageActive = usePageActive(), insightsParts = useOwnRouteParts('insights', () => router.parts, pageActive);
+  const tab = $derived(insightsParts()[1] === 'health' ? 'health' : 'reports');
 
   /** `daily:20260923_20260923` when the route names one report. */
   const routeKey = $derived.by(() => {
-    const [, r, kind, start, end] = router.parts;
+    const [, r, kind, start, end] = insightsParts();
     if (r !== 'r' || !kind || !start || !end) return null;
     return periodKey({ kind, period_start: start, period_end: end });
   });
@@ -389,9 +390,7 @@
   // ⌘K
   // ---------------------------------------------------------------------------
 
-  $effect(() => {
-    const r = selected;
-    return registry.register('insights', [
+  $effect(() => { if (!pageActive()) return; const r = selected; return registry.register('insights', [
       ...(canRun ? [
       { id: 'insights.run', title: "Run yesterday’s insights report", group: 'Insights', keywords: 'generate usage report now', run: () => void runNow('day:1') },
       { id: 'insights.run-week', title: "Run last week’s insights report", group: 'Insights', keywords: 'generate weekly usage report', run: () => void runNow('week:1') },

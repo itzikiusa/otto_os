@@ -31,8 +31,7 @@
     meterFrame, meterLatency, reduce, type ConnEvent, type ConnState } from './connection';
   import { approvalWireMeta, blockedCopy, buttonName, closedReason, driverFor, encode, parseBinaryFrame,
     parseServer, safeCursor, type ApprovalWireMeta, type ClientMsg, type FrameHeader, type LiveViewState, type ServerMsg } from './protocol';
-  import { makeSetGuardMsg } from './spaGuard';
-  import { armFrameDeadline, clampToFit, FIRST_FRAME_DEADLINE_MS, watchOnScreen } from './liveHelpers';
+  import { makeSetGuardMsg } from './spaGuard'; import { usePageActive } from '../../../lib/pageActive.svelte'; import { armFrameDeadline, clampToFit, combineOnScreen, FIRST_FRAME_DEADLINE_MS, watchOnScreen } from './liveHelpers';
 
   interface Props {
     tab: BrowserTab;
@@ -60,7 +59,7 @@
     onconsole, onnetwork, onsnapshot, oninspected,
   }: Props = $props();
 
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent); const pageActive = usePageActive();
   const MOVE_INTERVAL_MS = 33; // ≈30 moves/s — the daemon coalesces further (≥ 8 ms)
   const RESIZE_DEBOUNCE_MS = 120;
   const PASTE_CAP = 100_000; // ws.md: paste ≤ 100 000 chars
@@ -294,10 +293,8 @@
     void connect(tab);
   }
 
-  // 1 s fps/latency readout clock; pauses while tab/window is hidden.
-  $effect(() => {
-    if (connStatus !== 'live') return;
-    let tick: ReturnType<typeof setInterval> | null = null;
+  // 1 s fps/latency readout clock; pauses while tab/window or kept-alive page is hidden.
+  $effect(() => { if (connStatus !== 'live' || !pageActive()) return; let tick: ReturnType<typeof setInterval> | null = null;
     const publish = (): void => { now = Date.now(); if (meter !== meterLive) meter = meterLive; };
     const sync = (): void => {
       const hidden = typeof document !== 'undefined' && document.hidden;
@@ -514,7 +511,9 @@
   }
 
   // Off-screen (hidden tab, scrolled away, kept-alive hidden pane): stop decoding/acking and tell the daemon.
-  $effect(() => { const el = surfaceEl; if (el) return watchOnScreen(el, (on) => { paused = !on; send({ type: 'visibility', visible: on }); if (on && !decoding) void pump(); }); });
+  let surfaceOnScreen = $state(true), lastVisible = true;
+  $effect(() => { const el = surfaceEl; if (el) return watchOnScreen(el, (on) => { surfaceOnScreen = on; }); });
+  $effect(() => { lastVisible = combineOnScreen(surfaceOnScreen, pageActive(), lastVisible, (visible) => { paused = !visible; untrack(() => { send({ type: 'visibility', visible }); if (visible && !decoding) void pump(); }); }); });
   // An accepted socket that never paints gets a recoverable "stopped streaming" state.
   $effect(() => { if (!armFrameDeadline(connStatus, conn.hasFrame, paused)) return; const t = setTimeout(() => (stalled = true), FIRST_FRAME_DEADLINE_MS); return () => clearTimeout(t); });
 

@@ -13,7 +13,10 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::download::{io_error, upstream};
-use crate::engine::{fresh, read_json, write_json, BASE_EXCLUDED_DIRS};
+use crate::engine::{
+    fresh, is_base_excluded_dir, path_has_base_excluded_dir, read_json, write_json,
+    BASE_EXCLUDED_DIRS,
+};
 use crate::incremental::{exclude_globs_for_patterns, include_safe, open_file, Selection};
 use crate::report::{
     extract_cve_ids, extract_cwe_ids, relative_path, sanitize_references, text, MAX_REFERENCES,
@@ -1354,11 +1357,7 @@ fn scan_root_inventory(
         for relative in files {
             let rel = relative.trim_start_matches('/');
             let p = Path::new(rel);
-            let excluded = p.components().any(|c| {
-                c.as_os_str()
-                    .to_str()
-                    .is_some_and(|name| BASE_EXCLUDED_DIRS.contains(&name))
-            }) || excludes.is_match(p);
+            let excluded = path_has_base_excluded_dir(p) || excludes.is_match(p);
             if !excluded {
                 visit(rel);
             }
@@ -1372,9 +1371,10 @@ fn scan_root_inventory(
                 return false;
             };
             path.as_os_str().is_empty()
-                || !(BASE_EXCLUDED_DIRS
-                    .iter()
-                    .any(|name| entry.file_name() == *name)
+                || !(entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| is_base_excluded_dir(entry.path(), name))
                     || excludes.is_match(path))
         });
         for entry in walk.build().flatten() {

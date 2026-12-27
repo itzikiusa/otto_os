@@ -24,8 +24,9 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { announceShown } from '../../lib/announce.svelte';
-  import { liveQuery } from '../../lib/live';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { nowMinute } from '../../lib/stores/now.svelte';
@@ -60,7 +61,9 @@
   let repo = $state<string | null>(null);
   let mine = $state(false);
 
-  const route = $derived(factoryRoute(router.parts));
+  const pageActive = usePageActive();
+  const factoryParts = useOwnRouteParts('factory', () => router.parts, pageActive);
+  const route = $derived(factoryRoute(factoryParts() as string[]));
   const wid = $derived(ws.currentId);
   const loadedHere = $derived(factory.listWs === wid);
   const items = $derived(loadedHere ? factory.items : []);
@@ -79,7 +82,7 @@
 
   // `?new=1` is the hand-over's address; the form has its own.
   $effect(() => {
-    if (route.view === 'new' && router.parts[1] !== 'new') router.replace('factory/new');
+    if (pageActive() && route.view === 'new' && factoryParts()[1] !== 'new') router.replace('factory/new');
   });
 
   // The queue: first load, a resync refetch, and a 30 s poll only while the
@@ -87,7 +90,7 @@
   $effect(() => {
     const id = wid;
     if (!id || route.view !== 'work') return;
-    const poll = liveQuery({ run: (signal) => factory.loadList(id, signal), on: [], fallbackMs: 30_000 });
+    const poll = pageLiveQuery({ run: (signal) => factory.loadList(id, signal), on: [], fallbackMs: 30_000 }, pageActive);
     return () => poll.stop();
   });
 
@@ -138,15 +141,16 @@
   type TabId = (typeof TABS)[number]['id'];
   const tab = $derived<TabId>(route.view === 'flows' || route.view === 'settings' ? route.view : 'work');
 
-  $effect(() =>
-    registry.register('factory', [
+  $effect(() => {
+    if (!pageActive()) return;
+    return registry.register('factory', [
       ...(canEdit ? [{ id: 'factory.new', title: 'New work item…', group: 'Factory', keywords: 'factory create feature bug build agents', run: create }] : []),
       { id: 'factory.queue', title: 'Show the queue', group: 'Factory', keywords: 'factory list triage work', run: () => { setView('queue'); home(); } },
       { id: 'factory.board', title: 'Show the board', group: 'Factory', keywords: 'factory columns kanban stages', run: () => { setView('board'); home(); } },
       { id: 'factory.flows', title: 'Show flows', group: 'Factory', keywords: 'factory flow library steps models custom', run: () => router.go('factory/flows') },
       { id: 'factory.settings', title: 'Factory settings', group: 'Factory', keywords: 'factory limits parallel models defaults repositories folders', run: () => router.go('factory/settings') },
-    ]),
-  );
+    ]);
+  });
 </script>
 
 <div class="factory">

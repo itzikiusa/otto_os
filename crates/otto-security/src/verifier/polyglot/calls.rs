@@ -458,6 +458,14 @@ impl<'a> PolyEvaluator<'a> {
             if let Some(val) = self.eval_same_file_rust_call(node, func_txt, mname, &args) {
                 return val;
             }
+            if let Some(ref summaries) = self.rust_crate_summaries {
+                if summaries.is_path_confiner(self.caller_rel, func_txt, mname) {
+                    return AbstractValue::Sanitized(CWE_MASK_PATH);
+                }
+                if summaries.is_validated_struct_loader(self.caller_rel, func_txt, mname) {
+                    return super::super::js_url::lookup_value();
+                }
+            }
         }
 
         // Shell quoting from another file: its body is not seen, so its result is neither reported
@@ -586,8 +594,13 @@ impl<'a> PolyEvaluator<'a> {
                 .filter(|o| o.kind() == "identifier")
                 .is_some_and(|o| self.cs_append(self.text(o), mname, args, env));
         if let Some(o) = recv_node {
+            // Rust `Vec::push`/`String::push`/`PathBuf::push` always take 1 argument; multi-arg
+            // domain methods like `staged.push(path, sha, content)` are not container pushes.
+            let is_rust_multi_arg_push =
+                self.lang == PolyLang::Rust && mname == "push" && args.len() != 1;
             if o.kind() == "identifier"
                 && !appended
+                && !is_rust_multi_arg_push
                 && matches!(
                     mname,
                     "push"
@@ -616,8 +629,8 @@ impl<'a> PolyEvaluator<'a> {
             {
                 let rname = self.text(o);
                 let mut next = env.get_var(rname).join(&AbstractValue::Unknown);
-                if args.iter().any(AbstractValue::is_any_tainted) {
-                    next = AbstractValue::Tainted;
+                for a in args {
+                    next = next.join(a);
                 }
                 env.vars.insert(rname.to_owned(), next);
                 env.normalized_vars.remove(rname);
@@ -1404,99 +1417,22 @@ impl<'a> PolyEvaluator<'a> {
                     return true;
                 }
             }
-            // C# dynamic SQL concatenation (`ExecuteSqlRaw("SELECT ... " + id)`) and shell
-            // command concatenation (`Process.Start("cmd.exe", "/c ping " + host)`) are real
-            // injection bugs even in service/repository classes without `[ApiController]`.
+            // C# dynamic SQL concatenation (`ExecuteSqlRaw("SELECT ... " + id)`,
+            // `new SqlCommand("SELECT ... " + id, conn)`) and shell command concatenation
+            // (`Process.Start("cmd.exe", "/c ping " + host)`) are real injection bugs even in
+            // service/repository classes without `[ApiController]`.
             if self.lang == PolyLang::CSharp
-                && matches!(hit.cwe, "CWE-89" | "CWE-78")
                 && !self.cs_hit_is_harmless(hit.cwe, mname, raw_args)
+                && self.cs_has_dynamic_sql_or_cmd_concat(&hit, args, raw_args)
             {
-                let has_dynamic_concat = raw_args.iter().zip(args.iter()).any(|(raw, val)| {
-                    if val.is_provably_safe_for(hit.mask) {
-                        return false;
-                    }
-                    let has_concat = raw.contains('+') || raw.trim_start().starts_with("$\"");
-                    if !has_concat {
-                        return false;
-                    }
-                    // Skip concatenations whose dynamic expressions are strictly safe numeric/scalar
-                    // C# types (e.g. `int id`, `Guid`, `bool`), which cannot carry SQL/shell payloads.
-                    let has_non_scalar_dynamic = raw.split('+').any(|part| {
-                        let p = part.trim();
-                        if p.is_empty()
-                            || (p.starts_with('"') && p.ends_with('"'))
-                            || (p.starts_with('\'') && p.ends_with('\''))
-                            || p.chars().all(|c| c.is_ascii_digit() || c == '_')
-                        {
-                            return false;
-                        }
-                        if is_plain_ident(p) {
-                            let is_safe_scalar = self.var_types.get(p).is_some_and(|ty| {
-                                matches!(
-                                    ty.trim_end_matches('?'),
-                                    "int"
-                                        | "Int32"
-                                        | "long"
-                                        | "Int64"
-                                        | "short"
-                                        | "Int16"
-                                        | "byte"
-                                        | "sbyte"
-                                        | "uint"
-                                        | "ulong"
-                                        | "ushort"
-                                        | "bool"
-                                        | "Boolean"
-                                        | "double"
-                                        | "float"
-                                        | "decimal"
-                                        | "Guid"
-                                        | "DateTime"
-                                        | "DateTimeOffset"
-                                        | "DateOnly"
-                                        | "TimeOnly"
-                                        | "TimeSpan"
-                                )
-                            });
-                            return !is_safe_scalar;
-                        }
-                        true
-                    });
-                    if !has_non_scalar_dynamic {
-                        return false;
-                    }
-                    let lower = raw.to_ascii_lowercase();
-                    if hit.cwe == "CWE-89" {
-                        ["select ", "insert ", "update ", "delete ", " where "]
-                            .iter()
-                            .any(|kw| lower.contains(kw))
-                    } else {
-                        let is_shell_exe = raw_args.first().is_some_and(|exe| {
-                            let e = exe.to_ascii_lowercase();
-                            e.contains("cmd.exe")
-                                || e.contains("\"cmd\"")
-                                || e.contains("/sh\"")
-                                || e.contains("\"sh\"")
-                                || e.contains("bash")
-                                || e.contains("powershell")
-                                || e.contains("pwsh")
-                        });
-                        is_shell_exe
-                            && (lower.contains("/c ")
-                                || lower.contains("-c ")
-                                || lower.contains("-command "))
-                    }
+                self.record_sink_args(line, hit.mask, args);
+                self.analysis.detected_sinks.push(SinkObservation {
+                    line,
+                    cwe: hit.cwe,
+                    rule_id: hit.rule_id,
+                    message: hit.message,
                 });
-                if has_dynamic_concat {
-                    self.record_sink_args(line, hit.mask, args);
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: hit.cwe,
-                        rule_id: hit.rule_id,
-                        message: hit.message,
-                    });
-                    return true;
-                }
+                return true;
             }
             // For Rust `.arg`/`.args`, always record `line_sink_args` for refutation safety
             // (a constant git executable does not make a variable clone URL safe),
@@ -1529,5 +1465,90 @@ impl<'a> PolyEvaluator<'a> {
             return true;
         }
         false
+    }
+
+    fn cs_has_dynamic_sql_or_cmd_concat(
+        &self,
+        hit: &super::super::frameworks::FrameworkSinkHit,
+        args: &[AbstractValue],
+        raw_args: &[&str],
+    ) -> bool {
+        if !matches!(hit.cwe, "CWE-89" | "CWE-78") {
+            return false;
+        }
+        raw_args.iter().zip(args.iter()).any(|(raw, val)| {
+            if val.is_provably_safe_for(hit.mask) {
+                return false;
+            }
+            let has_concat = raw.contains('+') || raw.trim_start().starts_with("$\"");
+            if !has_concat {
+                return false;
+            }
+            let has_non_scalar_dynamic = raw.split('+').any(|part| {
+                let p = part.trim();
+                if p.is_empty()
+                    || (p.starts_with('"') && p.ends_with('"'))
+                    || (p.starts_with('\'') && p.ends_with('\''))
+                    || p.chars().all(|c| c.is_ascii_digit() || c == '_')
+                {
+                    return false;
+                }
+                if is_plain_ident(p) {
+                    let is_safe_scalar = self.var_types.get(p).is_some_and(|ty| {
+                        matches!(
+                            ty.trim_end_matches('?'),
+                            "int"
+                                | "Int32"
+                                | "long"
+                                | "Int64"
+                                | "short"
+                                | "Int16"
+                                | "byte"
+                                | "sbyte"
+                                | "uint"
+                                | "ulong"
+                                | "ushort"
+                                | "bool"
+                                | "Boolean"
+                                | "double"
+                                | "float"
+                                | "decimal"
+                                | "Guid"
+                                | "DateTime"
+                                | "DateTimeOffset"
+                                | "DateOnly"
+                                | "TimeOnly"
+                                | "TimeSpan"
+                        )
+                    });
+                    return !is_safe_scalar;
+                }
+                true
+            });
+            if !has_non_scalar_dynamic {
+                return false;
+            }
+            let lower = raw.to_ascii_lowercase();
+            if hit.cwe == "CWE-89" {
+                ["select ", "insert ", "update ", "delete ", " where "]
+                    .iter()
+                    .any(|kw| lower.contains(kw))
+            } else {
+                let is_shell_exe = raw_args.first().is_some_and(|exe| {
+                    let e = exe.to_ascii_lowercase();
+                    e.contains("cmd.exe")
+                        || e.contains("\"cmd\"")
+                        || e.contains("/sh\"")
+                        || e.contains("\"sh\"")
+                        || e.contains("bash")
+                        || e.contains("powershell")
+                        || e.contains("pwsh")
+                });
+                is_shell_exe
+                    && (lower.contains("/c ")
+                        || lower.contains("-c ")
+                        || lower.contains("-command "))
+            }
+        })
     }
 }

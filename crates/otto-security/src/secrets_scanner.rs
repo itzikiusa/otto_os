@@ -31,7 +31,7 @@ use crate::{
 };
 
 pub const ENGINE_NAME: &str = "otto-secrets";
-pub const ENGINE_VERSION: &str = "1.0.0";
+pub const ENGINE_VERSION: &str = "1.1.0";
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -254,7 +254,7 @@ fn is_uuid_like(s: &str) -> bool {
 
 fn is_url_or_path(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    lower.starts_with("http://")
+    if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("file://")
         || lower.starts_with("ws://")
@@ -267,6 +267,18 @@ fn is_url_or_path(s: &str) -> bool {
         || s.starts_with("/opt/")
         || s.starts_with("/home/")
         || s.starts_with("/Users/")
+    {
+        return true;
+    }
+    // HTTP/REST route templates & Unix/API paths like `"/bonus/:version/login/:brand_id"` or
+    // `"/api/v1/auth/tokens/{id}"`: leading `/`, at least 2 path segments, and only URL-path
+    // characters (no raw base64/token ambiguity because real keys never start with `/` + route segments).
+    s.starts_with('/')
+        && s.bytes().filter(|&b| b == b'/').count() >= 2
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b':' | b'-' | b'_' | b'.' | b'{' | b'}' | b'*')
+        })
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -316,6 +328,8 @@ enum PrefixKind {
     VaultToken,
     ShopifyToken,
     SquareToken,
+    BitbucketAppPassword,
+    AtlassianApiToken,
 }
 
 const PREFIX_PATTERNS: &[(&str, PrefixKind)] = &[
@@ -381,6 +395,8 @@ const PREFIX_PATTERNS: &[(&str, PrefixKind)] = &[
     ("shppa_", PrefixKind::ShopifyToken),
     ("sq0csp-", PrefixKind::SquareToken),
     ("sq0atp-", PrefixKind::SquareToken),
+    ("ATBB", PrefixKind::BitbucketAppPassword),
+    ("ATATT3xFfGF0", PrefixKind::AtlassianApiToken),
 ];
 
 static PREFIX_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -493,7 +509,12 @@ fn is_valid_jwt_header(segment: &str) -> bool {
 
 fn check_pem_private_key(content: &str, match_start: usize, line_no: u64) -> Option<SecretHit> {
     let bytes = content.as_bytes();
-    let (_, line_end) = line_bounds(bytes, match_start);
+    let (line_start, line_end) = line_bounds(bytes, match_start);
+    let line_prefix = &content[line_start..match_start];
+    // Skip HTML/Svelte/JSX form input placeholder attributes (`placeholder="-----BEGIN PRIVATE KEY-----..."`).
+    if line_prefix.to_ascii_lowercase().contains("placeholder") {
+        return None;
+    }
     let rest = &content[match_start..line_end];
     let upper = rest.to_ascii_uppercase();
 
@@ -517,9 +538,7 @@ fn check_pem_private_key(content: &str, match_start: usize, line_no: u64) -> Opt
         "-----BEGIN PUTTY-USER-KEY-FILE",
     ];
 
-    if !PEM_HEADERS.iter().any(|h| upper.starts_with(h)) {
-        return None;
-    }
+    let matched_hdr = PEM_HEADERS.iter().find(|h| upper.starts_with(**h))?;
 
     // Suppress explicit placeholder/redacted PEM templates on the header or immediate body line.
     if upper.contains("EXAMPLE") || upper.contains("REDACTED") || upper.contains("PLACEHOLDER") {
@@ -539,6 +558,30 @@ fn check_pem_private_key(content: &str, match_start: usize, line_no: u64) -> Opt
         {
             return None;
         }
+    }
+
+    // Require actual PEM key body material (at least 16 contiguous base64 chars either inline
+    // after `\\n` or on one of the next 4 body lines) so UI label/hint stubs like
+    // `"-----BEGIN PRIVATE KEY-----\\n...\\n-----END PRIVATE KEY-----"` never false-positive.
+    let has_base64_run = |s: &str| {
+        s.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')))
+            .any(|tok| {
+                tok.len() >= 16
+                    && !tok.eq_ignore_ascii_case("PRIVATEKEY")
+                    && tok
+                        .bytes()
+                        .any(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+    };
+    let same_line_after_hdr = &rest[matched_hdr.len()..];
+    let has_key_body = has_base64_run(same_line_after_hdr)
+        || after_header
+            .lines()
+            .take(4)
+            .take_while(|l| !l.contains("-----END "))
+            .any(has_base64_run);
+    if !has_key_body {
+        return None;
     }
 
     // Scan up to 120 lines ahead for the closing `-----END ...-----` marker to compute end_line.
@@ -593,8 +636,34 @@ fn check_db_uri(
     if pass.len() < 4 || is_placeholder_value(pass) {
         return None;
     }
-    // Suppress trivial local-dev defaults where username == password on localhost.
+    // Suppress RFC 2606 reserved example/test domains and trivial local/dummy passwords.
     let host_lower = host.to_ascii_lowercase();
+    if matches!(
+        host_lower.as_str(),
+        "example.com" | "example.org" | "example.net"
+    ) || host_lower.ends_with(".example.com")
+        || host_lower.ends_with(".example.org")
+        || host_lower.ends_with(".example.net")
+        || host_lower.ends_with(".example")
+        || host_lower.ends_with(".test")
+        || host_lower.ends_with(".invalid")
+    {
+        return None;
+    }
+    let pass_lower = pass.to_ascii_lowercase();
+    if matches!(
+        pass_lower.as_str(),
+        "hunter2"
+            | "s3cr3t"
+            | "secret123"
+            | "topsecret"
+            | "pass123"
+            | "testpass"
+            | "p%40ss"
+            | "bad%zz"
+    ) {
+        return None;
+    }
     if (host_lower == "localhost" || host_lower == "127.0.0.1") && user.eq_ignore_ascii_case(pass) {
         return None;
     }
@@ -1187,6 +1256,56 @@ fn check_registry_and_commerce_prefix(
                 fix: DEFAULT_SECRET_FIX,
             })
         }
+        PrefixKind::BitbucketAppPassword => {
+            if !has_left_boundary(bytes, match_start) {
+                return None;
+            }
+            let end = take_while(bytes, match_end, |&b| {
+                b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+            });
+            let body = &content[match_end..end];
+            if body.len() < 20
+                || !has_right_boundary(bytes, end)
+                || is_placeholder_value(body)
+                || shannon_entropy(body) < 3.2
+            {
+                return None;
+            }
+            Some(SecretHit {
+                rule: "otto-secret-bitbucket-app-password",
+                title: "Hardcoded Bitbucket App Password",
+                severity: Severity::Critical,
+                line: line_no,
+                end_line: Some(line_no),
+                cwe_ids: &["CWE-798"],
+                fix: DEFAULT_SECRET_FIX,
+            })
+        }
+        PrefixKind::AtlassianApiToken => {
+            if !has_left_boundary(bytes, match_start) {
+                return None;
+            }
+            let end = take_while(bytes, match_end, |&b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'=' | b'+')
+            });
+            let body = &content[match_end..end];
+            if body.len() < 40
+                || !has_right_boundary(bytes, end)
+                || is_placeholder_value(body)
+                || shannon_entropy(body) < 3.5
+            {
+                return None;
+            }
+            Some(SecretHit {
+                rule: "otto-secret-atlassian-api-token",
+                title: "Hardcoded Atlassian API token",
+                severity: Severity::Critical,
+                line: line_no,
+                end_line: Some(line_no),
+                cwe_ids: &["CWE-798"],
+                fix: DEFAULT_SECRET_FIX,
+            })
+        }
         _ => None,
     }
 }
@@ -1222,6 +1341,27 @@ fn check_uri_and_jwt_prefix(
                 || is_placeholder_value(sig)
                 || shannon_entropy(sig) < 3.0
                 || !is_valid_jwt_header(hdr)
+            {
+                return None;
+            }
+            // Reject synthetic test JWT signatures written as human-readable words
+            // (e.g. `"redaction-test-signature"`, `"malformed-header-signature"`).
+            let sig_lower = sig.to_ascii_lowercase();
+            let is_prose_sig =
+                sig.contains('-') && sig.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+            if is_prose_sig
+                || [
+                    "signature",
+                    "redaction",
+                    "test",
+                    "dummy",
+                    "fake",
+                    "mock",
+                    "invalid",
+                    "sample",
+                ]
+                .iter()
+                .any(|w| sig_lower.contains(w))
             {
                 return None;
             }
@@ -1274,7 +1414,9 @@ fn check_prefix_match(
         | PrefixKind::PyPiToken
         | PrefixKind::HuggingFace
         | PrefixKind::ShopifyToken
-        | PrefixKind::SquareToken => {
+        | PrefixKind::SquareToken
+        | PrefixKind::BitbucketAppPassword
+        | PrefixKind::AtlassianApiToken => {
             check_registry_and_commerce_prefix(content, kind, match_start, match_end, line_no)
         }
     }
@@ -1615,6 +1757,25 @@ fn check_contextual_line(
 
     // 3. Sensitive assignments (AWS Secret Access Key, JWT secret variable, Generic high-entropy).
     if let Some((lhs, val)) = parse_assignment_value(line, is_env_or_config) {
+        let lhs_trim = lhs.trim();
+        // Skip HTML / Angular / Vue / Svelte template property bindings (`[authToken]="fn()"`)
+        // and values that are code call expressions rather than literal secret strings.
+        let is_template_binding = lhs_trim.starts_with('[')
+            || lhs_trim.starts_with('(')
+            || lhs_trim.starts_with(':')
+            || lhs_trim.starts_with("v-bind:")
+            || lhs_trim.ends_with(']');
+        if is_template_binding || val.ends_with("()") || val.contains('(') || val.contains(')') {
+            return hits;
+        }
+        let lhs_ident = lhs_trim
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let is_self_named_const = !lhs_ident.is_empty() && val.eq_ignore_ascii_case(lhs_ident);
+        let is_screaming_key_name = val.contains('_')
+            && val.len() >= 8
+            && val.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
         let lhs_lower = lhs.to_ascii_lowercase();
 
         // 3a. AWS Secret Access Key (40-char base64-like secret).
@@ -1698,6 +1859,8 @@ fn check_contextual_line(
             let lhs_sensitive = GENERIC_LHS_KEYS.iter().any(|k| lhs_lower.contains(k));
             if lhs_sensitive
                 && (20..=256).contains(&val.len())
+                && !is_self_named_const
+                && !is_screaming_key_name
                 && !is_placeholder_value(val)
                 && !is_url_or_path(val)
                 && !is_uuid_like(val)
@@ -1816,8 +1979,43 @@ pub fn scan_content(
     }
 
     let root_str = root.to_string_lossy().into_owned();
+    let in_test = is_test_secret_path(rel_path);
+    let is_rust = path_lower.ends_with(".rs");
+    let content_lines: Vec<String> = if in_test || is_rust {
+        content.lines().map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    };
     hits.into_iter()
         .map(|hit| {
+            let in_rust_test =
+                is_rust && crate::audit_notes::rust_in_cfg_test(&content_lines, hit.line);
+            let in_test_ctx = in_test || in_rust_test;
+            // Demote low-specificity/fixture secret rules (and obviously synthetic test tokens)
+            // inside unit/e2e test fixtures or Rust `#[cfg(test)]` modules, while ALWAYS keeping
+            // real live cloud/VCS keys active even in tests.
+            let is_fixture_rule = matches!(
+                hit.rule,
+                "otto-secret-generic-high-entropy"
+                    | "otto-secret-jwt-hardcoded"
+                    | "otto-secret-jwt-token"
+                    | "otto-secret-db-uri"
+                    | "otto-secret-private-key-pem"
+            );
+            let line_str = content_lines
+                .get((hit.line as usize).saturating_sub(1))
+                .map(String::as_str)
+                .unwrap_or("");
+            let is_synthetic_test_token = in_test_ctx && is_fake_test_secret_line(line_str);
+            let (relevance, mitigation_reason) =
+                if in_test_ctx && (is_fixture_rule || is_synthetic_test_token) {
+                    (
+                        Some(crate::FindingRelevance::LowConfidence),
+                        Some("Test fixture or synthetic secret inside test code.".into()),
+                    )
+                } else {
+                    (None, None)
+                };
             // Never include secret text in fingerprint or metadata fields.
             let identity = format!(
                 "{ENGINE_NAME}\0{root_str}\0{rel_path}\0{}\0{:?}",
@@ -1848,13 +2046,81 @@ pub fn scan_content(
                 fixed_version: None,
                 references: Vec::new(),
                 original_severity: None,
-                relevance: None,
-                mitigation_reason: None,
+                relevance,
+                mitigation_reason,
                 reachability: None,
                 suppressions: Vec::new(),
             }
         })
         .collect()
+}
+
+/// Returns `true` when `rel_path` sits in a unit/integration/e2e test directory or carries a
+/// standard test-file naming convention across Go, Java, JS/TS, Python, Rust, and C#.
+pub(crate) fn is_test_secret_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let mut parts = norm.rsplit('/');
+    let fname = parts.next().unwrap_or("");
+    for dir in parts {
+        if matches!(
+            dir,
+            "test"
+                | "tests"
+                | "unit"
+                | "e2e"
+                | "testing"
+                | "testutil"
+                | "spec"
+                | "specs"
+                | "__tests__"
+                | "__mocks__"
+                | "testdata"
+                | "fixtures"
+                | "mocks"
+        ) {
+            return true;
+        }
+    }
+    fname.starts_with("test_")
+        || fname.starts_with("tests_")
+        || fname.ends_with("_test.go")
+        || fname.ends_with("_test.py")
+        || fname.ends_with("_test.rs")
+        || fname.ends_with("_tests.rs")
+        || fname.ends_with("test.java")
+        || fname.ends_with("tests.java")
+        || fname.ends_with("itcase.java")
+        || fname.ends_with("ctcase.java")
+        || fname.ends_with("vectors.json")
+        || fname.contains(".test.")
+        || fname.contains(".spec.")
+}
+
+/// Returns `true` when a line inside test code carries an obviously synthetic/fake credential
+/// (never matching genuine leaked live `AKIA...` cloud tokens).
+pub(crate) fn is_fake_test_secret_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "fakekey",
+        "fake_key",
+        "fake-key",
+        "fake_secret",
+        "fake-secret",
+        "not-real",
+        "not_real",
+        "test-token",
+        "test_token",
+        "slack-bot-token",
+        "0123456789",
+        "1234567890",
+        "000000",
+        "alice:secret",
+        "alice:pw",
+        "user:pass",
+        "dxnlcjpwyxnz",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
 }
 
 fn should_skip_file(path: &Path) -> bool {
@@ -1887,6 +2153,191 @@ pub fn scan_roots_blocking(
     scan_roots_with_index_blocking(roots, settings, None, cancel)
 }
 
+fn scan_indexed_files_parallel(
+    root: &Path,
+    files: &[crate::incremental::IndexedFile],
+    include_tests: bool,
+    cancel: &CancellationToken,
+) -> otto_core::Result<Vec<Finding>> {
+    let eligible: Vec<&crate::incremental::IndexedFile> = files
+        .iter()
+        .filter(|f| {
+            !f.gitignored
+                && f.size > 0
+                && f.size <= MAX_FILE_BYTES
+                && !should_skip_file(&f.abs_path)
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scan_one = |f: &crate::incremental::IndexedFile| -> Vec<Finding> {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+        let Ok(raw) = std::fs::read(&f.abs_path) else {
+            return Vec::new();
+        };
+        let probe_len = raw.len().min(8192);
+        if memchr::memchr(0, &raw[..probe_len]).is_some() {
+            return Vec::new();
+        }
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            return Vec::new();
+        };
+        let norm_rel = crate::consensus::normalize_path(&f.rel_path);
+        scan_content(root, &norm_rel, text, include_tests)
+    };
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(1, 8);
+    if eligible.len() < 64 || workers <= 1 {
+        let mut out = Vec::new();
+        for f in eligible {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            out.append(&mut scan_one(f));
+        }
+        return Ok(out);
+    }
+    let chunk_size = eligible.len().div_ceil(workers);
+    let buckets: Vec<Vec<Finding>> = std::thread::scope(|s| {
+        let handles: Vec<_> = eligible
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    for f in chunk {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        local.append(&mut scan_one(f));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let total: usize = buckets.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for mut b in buckets {
+        out.append(&mut b);
+    }
+    Ok(out)
+}
+
+/// Cached + parallel native secret scan across `roots`. Warm scans with unchanged file
+/// snapshots return directly from `security-extra-cache` in <10ms.
+pub(crate) async fn scan_roots_cached(
+    toolchains: &Path,
+    roots: &[PathBuf],
+    settings: &ScanSettings,
+    index: Option<&crate::incremental::WorkspaceFileIndex>,
+    cancel: &CancellationToken,
+) -> otto_core::Result<(EngineRun, Vec<Finding>)> {
+    let started = Instant::now();
+    let mut findings = Vec::new();
+    let mut any_uncached = false;
+
+    for root in roots {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let root_idx = index.and_then(|idx| idx.get(root)).cloned();
+        let effective_excludes = settings.effective_excludes_for_root(root);
+        let cache_key = if let Some(ref idx) = root_idx {
+            let idx_c = idx.clone();
+            let c = cancel.clone();
+            let fp = tokio::task::spawn_blocking(move || {
+                crate::extra_scanners::root_snapshot_fingerprint(Some(&idx_c), &c)
+            })
+            .await
+            .ok()
+            .flatten();
+            fp.and_then(|fp| {
+                crate::store::encode(&(
+                    crate::extra_scanners::EXTRA_CACHE_VERSION,
+                    ENGINE_NAME,
+                    ENGINE_VERSION,
+                    settings.include_tests,
+                    &effective_excludes,
+                    &fp,
+                ))
+                .ok()
+            })
+        } else {
+            None
+        };
+        let cache_path = crate::extra_scanners::extra_cache_path(toolchains, ENGINE_NAME, root);
+        if let Some(ref key) = cache_key {
+            if let Some(mut cached) =
+                crate::extra_scanners::read_cached_findings(&cache_path, key).await
+            {
+                findings.append(&mut cached);
+                continue;
+            }
+        }
+        any_uncached = true;
+        let root_owned = root.clone();
+        let settings_owned = settings.clone();
+        let cancel_owned = cancel.clone();
+        let mut root_findings = tokio::task::spawn_blocking(move || {
+            if let Some(idx) = root_idx {
+                scan_indexed_files_parallel(
+                    &root_owned,
+                    &idx.files,
+                    settings_owned.include_tests,
+                    &cancel_owned,
+                )
+            } else {
+                let (_, found) = scan_roots_with_index_blocking(
+                    std::slice::from_ref(&root_owned),
+                    &settings_owned,
+                    None,
+                    &cancel_owned,
+                )?;
+                Ok(found)
+            }
+        })
+        .await
+        .map_err(|_| otto_core::Error::Internal("native secret scanner worker stopped".into()))??;
+        if let Some(key) = cache_key {
+            crate::extra_scanners::write_cached_findings(&cache_path, key, &root_findings).await;
+        }
+        findings.append(&mut root_findings);
+    }
+
+    let now = crate::store::now();
+    let run = EngineRun {
+        name: ENGINE_NAME.into(),
+        version: EngineVersion {
+            version: ENGINE_VERSION.into(),
+            updated_at: now.clone(),
+            checked_at: now,
+        },
+        metrics: ScanMetrics {
+            wall_ms: started.elapsed().as_millis() as u64,
+            peak_cpu_percent: 0.0,
+            peak_rss_bytes: 0,
+        },
+        mode: if any_uncached {
+            ScanMode::Full
+        } else {
+            ScanMode::Cached
+        },
+    };
+    Ok((run, findings))
+}
+
 pub(crate) fn scan_roots_with_index_blocking(
     roots: &[PathBuf],
     settings: &ScanSettings,
@@ -1901,30 +2352,9 @@ pub(crate) fn scan_roots_with_index_blocking(
             return Err(cancelled());
         }
         if let Some(root_idx) = index.and_then(|idx| idx.get(root)) {
-            for f in &root_idx.files {
-                if cancel.is_cancelled() {
-                    return Err(cancelled());
-                }
-                if f.gitignored || f.size == 0 || f.size > MAX_FILE_BYTES {
-                    continue;
-                }
-                if should_skip_file(&f.abs_path) {
-                    continue;
-                }
-                let Ok(raw) = std::fs::read(&f.abs_path) else {
-                    continue;
-                };
-                let probe_len = raw.len().min(8192);
-                if memchr::memchr(0, &raw[..probe_len]).is_some() {
-                    continue;
-                }
-                let Ok(text) = std::str::from_utf8(&raw) else {
-                    continue;
-                };
-                let norm_rel = crate::consensus::normalize_path(&f.rel_path);
-                let mut file_findings = scan_content(root, &norm_rel, text, settings.include_tests);
-                findings.append(&mut file_findings);
-            }
+            let mut root_findings =
+                scan_indexed_files_parallel(root, &root_idx.files, settings.include_tests, cancel)?;
+            findings.append(&mut root_findings);
             continue;
         }
         let effective_excludes = settings.effective_excludes_for_root(root);
@@ -2046,7 +2476,8 @@ mod tests {
         let aws_asia = concat!("AWS_ACCESS_KEY_ID=", "ASIA", "7Z4N9V2B6C8D3F5G");
         let aws_secret = concat!(
             "AWS_SECRET_ACCESS_KEY=",
-            "k9Xm2Pq7Rt4Wv8Yz1Nb5Cd3Fg6Hj0Kl9Mn2Pq4Rs"
+            "k9Xm2Pq7Rt4Wv8Yz1Nb5",
+            "Cd3Fg6Hj0Kl9Mn2Pq4Rs"
         );
         let gh_pat = concat!(
             "token = \"",
@@ -2072,12 +2503,14 @@ mod tests {
         let openai = concat!(
             "OPENAI_API_KEY=",
             "sk-proj-",
-            "8kLm2Pq7Rt4Wv8Yz1Nb5Cd3Fg6Hj0Kl9Mn2Pq4Rs"
+            "8kLm2Pq7Rt4Wv8Yz1Nb5",
+            "Cd3Fg6Hj0Kl9Mn2Pq4Rs"
         );
         let anthropic = concat!(
             "ANTHROPIC_API_KEY=",
             "sk-ant-api03-",
-            "9xYz2Km7Pq4Rv8Wt1Nb5Cd3Fg6Hj0Kl9Mn2Pq4Rs"
+            "9xYz2Km7Pq4Rv8Wt1Nb5",
+            "Cd3Fg6Hj0Kl9Mn2Pq4Rs"
         );
         let slack = concat!(
             "SLACK_BOT_TOKEN=",

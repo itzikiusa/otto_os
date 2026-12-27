@@ -10,10 +10,11 @@ import type { Component } from 'svelte';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type KeptPageComponent = Component<any>;
 
-export const KEEP_ALIVE_CAP = 12;
+export const KEEP_ALIVE_CAP = 32;
 
-/** Hot top-level pages eligible for LRU keep-alive in the desktop/mobile shell.
- *  Keep `rooms` and `browser` out (live WebRTC / native WKWebView bounds). */
+/** Every state-holding builtin page stays mounted in the shell's keep-alive
+ *  pool so switching sidebar modules preserves open files, tabs, filters,
+ *  scroll positions, iframes, terminals, and live views without resetting. */
 export const KEEP_ALIVE_PAGES: ReadonlySet<string> = new Set(
   [...BUILTIN_PAGES].filter(([, page]) => page.keepAlive).map(([id]) => id),
 );
@@ -32,6 +33,8 @@ export class KeepAlivePool {
   slots = $state.raw<KeptSlot[]>([]);
   /** LRU recency order (oldest at index 0, most recently active at the end). */
   private order: string[] = [];
+
+  constructor(private readonly cap = KEEP_ALIVE_CAP) {}
 
   has(key: string): boolean {
     return this.slots.some((s) => s.key === key);
@@ -53,7 +56,7 @@ export class KeepAlivePool {
     }
 
     let next = [...this.slots, { key, component }];
-    while (this.order.length > KEEP_ALIVE_CAP) {
+    while (this.order.length > this.cap) {
       const evict = this.order.shift();
       if (evict && evict !== key) {
         next = next.filter((s) => s.key !== evict);

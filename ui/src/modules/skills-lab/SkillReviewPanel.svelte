@@ -15,7 +15,6 @@
   import { pageLiveQuery } from '../../lib/pagePoll.svelte';
   import { keepIfSame } from '../../lib/quietRead';
   import type { Poller } from '../../lib/poll';
-  import { liveQuery } from '../../lib/live';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -376,7 +375,7 @@
     if (poll) { poll.stop(); poll = null; }
     if (activeReview && selected) {
       const id = selected.id;
-      poll = liveQuery({ run: () => openReview(id, true), on: [], fallbackMs: 2500, safetyMs: 15_000, immediate: false });
+      poll = pageLiveQuery({ run: () => openReview(id, true), on: [], fallbackMs: 2500, safetyMs: 15_000, immediate: false }, isPageActive);
     }
   });
   onDestroy(() => { detailGeneration++; if (poll) poll.stop(); });

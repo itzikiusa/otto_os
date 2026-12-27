@@ -32,7 +32,10 @@
   import { mcpCpApi } from '../../lib/api/mcp';
   import { api, ApiError } from '../../lib/api/client';
   import { openInThreads } from '../../lib/runtimeThreadPort';
-  import { liveQuery, EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
+  import { EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const pageActive = usePageActive();
   import { toasts } from '../../lib/toast.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { rel } from '../../lib/stores/now.svelte';
@@ -312,8 +315,8 @@
     loadingMore = false;
     void showAll; // re-load when the filter flips
     void refreshKey;
-    const p = liveQuery({ run: () => load(), on: ['mcp_approval_changed'], fallbackMs: 5000, safetyMs: EVENT_COMPLETE_SAFETY_MS });
-    const onFocus = (): void => p.now();
+    const p = pageLiveQuery({ run: () => load(), on: ['mcp_approval_changed'], fallbackMs: 5000, safetyMs: EVENT_COMPLETE_SAFETY_MS }, pageActive);
+    const onFocus = (): void => { if (pageActive()) p.now(); };
     window.addEventListener('focus', onFocus);
     return () => {
       p.stop();

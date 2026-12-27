@@ -12,7 +12,8 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import { shortenHomePath } from '../../lib/homePath';
   import { guardUnsaved } from '../../lib/leaveGuard';
-  import { liveQuery } from '../../lib/live';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { router } from '../../lib/router.svelte';
   import { safeJsonClone } from '../../lib/safeJson';
@@ -31,6 +32,7 @@
   import { AUTONOMIES, DEPTHS, KINDS } from './setup/words';
 
   let { workspaceId, canEdit }: { workspaceId: string; canEdit: boolean } = $props();
+  const pageActive = usePageActive();
   const uid = $props.id();
 
   const resp = $derived(factorySettings.of(workspaceId));
@@ -45,10 +47,10 @@
   // Limits move while agents work: re-read on item changes, and on a resync.
   $effect(() => {
     const wid = workspaceId;
-    const poll = liveQuery({ run: async () => {
+    const poll = pageLiveQuery({ run: async () => {
         void factory.loadSlots(wid);
         return factorySettings.load(wid);
-      }, on: ['factory_item_updated'], fallbackMs: 30_000 });
+      }, on: ['factory_item_updated'], fallbackMs: 30_000 }, pageActive);
     return () => poll.stop();
   });
   $effect(() => void threadFlows.loadPresets(workspaceId));

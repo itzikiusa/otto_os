@@ -50,6 +50,54 @@ pub(crate) const BASE_EXCLUDED_DIRS: &[&str] = &[
     "test-results",
 ];
 
+/// Returns `true` when directory `path` (with file name `name`) is an excluded build/cache/VCS
+/// directory. Source module directories named `target` nested inside a source tree (e.g.
+/// `src/target/`) are NOT excluded unless they contain Cargo/Maven build-output markers.
+pub(crate) fn is_base_excluded_dir(path: &Path, name: &str) -> bool {
+    if !BASE_EXCLUDED_DIRS.contains(&name) {
+        return false;
+    }
+    if name == "target" {
+        let in_source_tree = path.parent().is_some_and(|parent| {
+            parent.components().any(|c| {
+                matches!(
+                    c.as_os_str().to_str(),
+                    Some("src" | "lib" | "pkg" | "internal" | "cmd" | "app")
+                )
+            })
+        });
+        if in_source_tree
+            && !path.join("CACHEDIR.TAG").exists()
+            && !path.join(".rustc_info.json").exists()
+            && !path.join("classes").is_dir()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when any ancestor directory component of `rel_path` is in `BASE_EXCLUDED_DIRS`
+/// (allowing `target` when nested under a source directory like `src/target/...`).
+pub(crate) fn path_has_base_excluded_dir(rel_path: &Path) -> bool {
+    let mut saw_source_dir = false;
+    let Some(parent) = rel_path.parent() else {
+        return false;
+    };
+    for comp in parent.components() {
+        let Some(name) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        if matches!(name, "src" | "lib" | "pkg" | "internal" | "cmd" | "app") {
+            saw_source_dir = true;
+        }
+        if BASE_EXCLUDED_DIRS.contains(&name) && !(name == "target" && saw_source_dir) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Poll up to `limit` futures concurrently without requiring `'static`, cancelling remaining
 /// futures on drop if any returns `Err`. Preserves input order in the returned `Vec<T>`.
 pub(crate) async fn try_join_bounded<T, Fut>(futures: Vec<Fut>, limit: usize) -> Result<Vec<T>>

@@ -49,6 +49,18 @@ export function watchOnScreen(
   };
 }
 
+/** Combine element viewport visibility with reactive kept-alive page activity. */
+export function combineOnScreen(
+  surfaceOn: boolean,
+  pageActive: boolean,
+  prev: boolean,
+  onChange: (visible: boolean) => void,
+): boolean {
+  const next = surfaceOn && pageActive;
+  if (next !== prev) onChange(next);
+  return next;
+}
+
 // ── first-frame deadline ──────────────────────────────────────────────────
 
 /** How long an accepted socket may stay without a painted frame before the

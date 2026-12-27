@@ -10,7 +10,10 @@
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import { loadErrorText } from '../../lib/loadError';
-  import { pollWhileVisible, type Poller } from '../../lib/poll';
+  import { type Poller } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const pageActive = usePageActive();
 
   export interface PluginLogLine {
     ts: string;
@@ -66,7 +69,7 @@
       poller = null;
       return;
     }
-    const p = pollWhileVisible((signal) => fetchLogs(signal), { ms: 4000, immediate: false });
+    const p = pagePollWhileVisible((signal) => fetchLogs(signal), { ms: 4000, immediate: false }, pageActive);
     poller = p;
     return () => {
       p.stop();

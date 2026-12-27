@@ -850,20 +850,14 @@ impl SecurityScans {
                 if !want_secrets {
                     return Ok(None);
                 }
-                let roots_owned = roots.to_vec();
-                let settings_owned = settings.clone();
-                let index_owned = index.clone();
-                let cancel_owned = scan_cancel.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::secrets_scanner::scan_roots_with_index_blocking(
-                        &roots_owned,
-                        &settings_owned,
-                        index_owned.as_deref(),
-                        &cancel_owned,
-                    )
-                })
+                crate::secrets_scanner::scan_roots_cached(
+                    &self.toolchains,
+                    roots,
+                    settings,
+                    index.as_deref(),
+                    &scan_cancel,
+                )
                 .await
-                .map_err(|_| Error::Internal("native secret scanner worker stopped".into()))?
                 .map(Some)
             };
             let gha_task = async {
@@ -940,6 +934,15 @@ impl SecurityScans {
         let mut truncated = false;
 
         if let Some((run, mut result, engine_truncated)) = trivy_res? {
+            if result.iter().any(|f| f.check == crate::Check::Secret) {
+                let mut marked = std::mem::take(&mut result);
+                result = tokio::task::spawn_blocking(move || {
+                    demote_synthetic_trivy_test_secrets(&mut marked);
+                    marked
+                })
+                .await
+                .unwrap_or_default();
+            }
             runs.push(run);
             findings.append(&mut result);
             truncated |= engine_truncated;
@@ -1279,6 +1282,48 @@ impl SecurityScans {
         // The running engine sees cancellation, kills the group and reaps it
         // before releasing its permit.
         let _ = self.queue.acquire().await;
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // Runs inside spawn_blocking on Trivy Check::Secret hits
+fn demote_synthetic_trivy_test_secrets(findings: &mut [Finding]) {
+    let mut cache: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for f in findings.iter_mut() {
+        if f.check != crate::Check::Secret
+            || f.relevance == Some(crate::FindingRelevance::LowConfidence)
+        {
+            continue;
+        }
+        let in_test_path = crate::secrets_scanner::is_test_secret_path(&f.path);
+        let is_rust = f.path.to_ascii_lowercase().ends_with(".rs");
+        if !in_test_path && !is_rust {
+            continue;
+        }
+        let Some(line) = f.line else {
+            continue;
+        };
+        let key = (f.root.clone(), f.path.clone());
+        let lines = cache.entry(key).or_insert_with(|| {
+            std::fs::read_to_string(Path::new(&f.root).join(&f.path))
+                .map(|t| t.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        });
+        let in_rust_test = is_rust && crate::audit_notes::rust_in_cfg_test(lines, line);
+        if !(in_test_path || in_rust_test) {
+            continue;
+        }
+        let line_str = lines
+            .get((line as usize).saturating_sub(1))
+            .map(String::as_str)
+            .unwrap_or("");
+        let is_fixture_rule = matches!(
+            f.rule.as_str(),
+            "jwt" | "jwt-token" | "generic-api-key" | "private-key" | "asymmetric-private-key"
+        );
+        if is_fixture_rule || crate::secrets_scanner::is_fake_test_secret_line(line_str) {
+            f.relevance = Some(crate::FindingRelevance::LowConfidence);
+            f.mitigation_reason = Some("Test fixture or synthetic secret inside test code.".into());
+        }
     }
 }
 
@@ -1980,5 +2025,67 @@ printf '%s' '{"Results":[]}' > "$OUT"
         assert!(findings_gha
             .iter()
             .any(|f| f.rule == "otto-gha-unpinned-action"));
+    }
+
+    #[test]
+    fn trivy_test_fixture_secrets_demote_jwt_in_tests_but_keep_real_cloud_keys_and_prod_jwt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/jwt.rs"),
+            concat!(
+                "pub fn prod() { let _t = \"eyJhbGciOiJIUzI1NiJ9.e30.sig\"; }\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    const VEC: &str = \"eyJhbGciOiJIUzI1NiJ9.e30.sig\";\n",
+                "    const LIVE_AWS: &str = \"AKIA",
+                "3X9K2M7P4Q8R5T1W\";\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let make = |path: &str, line: u64, rule: &str| Finding {
+            sarif_source: None,
+            fingerprint: format!("fp-{path}-{line}-{rule}"),
+            engine: "trivy".into(),
+            check: Check::Secret,
+            severity: crate::Severity::High,
+            root: root.clone(),
+            path: path.into(),
+            line: Some(line),
+            end_line: None,
+            rule: rule.into(),
+            title: rule.into(),
+            description: String::new(),
+            fix: String::new(),
+            cve_ids: Vec::new(),
+            cwe_ids: vec!["CWE-798".into()],
+            package_name: None,
+            installed_version: None,
+            fixed_version: None,
+            references: Vec::new(),
+            original_severity: None,
+            relevance: None,
+            mitigation_reason: None,
+            reachability: None,
+            suppressions: Vec::new(),
+        };
+        let mut findings = vec![
+            make("src/jwt.rs", 1, "jwt"),
+            make("src/jwt.rs", 4, "jwt"),
+            make("src/jwt.rs", 5, "aws-access-key-id"),
+        ];
+        demote_synthetic_trivy_test_secrets(&mut findings);
+        assert_eq!(findings[0].relevance, None, "prod JWT must remain active");
+        assert_eq!(
+            findings[1].relevance,
+            Some(crate::FindingRelevance::LowConfidence),
+            "test-module JWT fixture must be demoted"
+        );
+        assert_eq!(
+            findings[2].relevance, None,
+            "real cloud key inside test must remain active"
+        );
     }
 }

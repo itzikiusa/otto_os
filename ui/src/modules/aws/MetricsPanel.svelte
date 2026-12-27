@@ -1,6 +1,8 @@
 <script lang="ts">
   import { radioKey } from '../../lib/radioKey';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const pageActive = usePageActive();
   import { awsErrorText } from './util';
   import { awsLoadText } from './loadText';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
@@ -92,7 +94,7 @@
       resp = null;
       void load();
     });
-    const t = pollWhileVisible(() => untrack(() => load()), { ms: AUTO_MS, immediate: false });
+    const t = pagePollWhileVisible(() => untrack(() => load()), { ms: AUTO_MS, immediate: false }, pageActive);
     return () => {
       t.stop();
       current?.abort();

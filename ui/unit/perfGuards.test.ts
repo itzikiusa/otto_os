@@ -174,21 +174,20 @@ test('desktop Terminal resize avoids 2-stage 200+150ms deferral and PaneMountQue
   assert.equal(scheduled.length, 1, 'no further cold stagger timers scheduled');
 });
 
-test('KeepAlivePool retains >= 12 hot modules (incl. home/product/design/containers/scheduled-tasks, excl. rooms/browser) and restores ui.railOverride on blur', () => {
+test('KeepAlivePool retains all persistent modules (incl. browser/rooms/settings/aws/mcp/factory/insights) and restores ui.railOverride on blur', () => {
   const { KeepAlivePool, KEEP_ALIVE_CAP, KEEP_ALIVE_PAGES } = loadSource(
     new URL('../src/shell/keepAlive.svelte.ts', import.meta.url),
     {}, {}, { relative: true },
   );
-  assert.ok(KEEP_ALIVE_CAP >= 12, `expected KEEP_ALIVE_CAP >= 12, got ${KEEP_ALIVE_CAP}`);
+  assert.ok(KEEP_ALIVE_CAP >= KEEP_ALIVE_PAGES.size, `expected KEEP_ALIVE_CAP (${KEEP_ALIVE_CAP}) >= KEEP_ALIVE_PAGES.size (${KEEP_ALIVE_PAGES.size})`);
 
   const pool = new KeepAlivePool();
-  const hotPages = [
+  const persistentPages = [
     'home', 'agents', 'connections', 'database', 'git', 'threads',
     'usage', 'ide', 'product', 'design', 'containers', 'scheduled-tasks',
+    'browser', 'rooms', 'aws', 'mcp', 'factory', 'insights', 'settings',
   ];
-  for (const key of hotPages) assert.equal(KEEP_ALIVE_PAGES.has(key), true, `${key} must be keep-alive eligible`);
-  assert.equal(KEEP_ALIVE_PAGES.has('rooms'), false, 'rooms must stay out of keep-alive (WebRTC)');
-  assert.equal(KEEP_ALIVE_PAGES.has('browser'), false, 'browser must stay out of keep-alive (native WKWebView)');
+  for (const key of persistentPages) assert.equal(KEEP_ALIVE_PAGES.has(key), true, `${key} must be keep-alive eligible`);
 
   const comps = new Map<string, object>();
   let remountCount = 0;
@@ -204,12 +203,12 @@ test('KeepAlivePool retains >= 12 hot modules (incl. home/product/design/contain
     if (alreadyMounted && pool.slots.length !== beforeLen) remountCount++;
   };
 
-  for (const key of hotPages) visit(key);
-  assert.equal(pool.slots.length, 12, 'all 12 hot pages stay mounted');
+  for (const key of persistentPages) visit(key);
+  assert.equal(pool.slots.length, persistentPages.length, 'all persistent pages stay mounted');
 
   const slotsAfterWarm = pool.slots;
   // Revisit every page in reverse and return to agents: zero evictions, zero remounts, stable DOM order.
-  for (const key of [...hotPages].reverse()) {
+  for (const key of [...persistentPages].reverse()) {
     assert.equal(pool.has(key), true, `${key} was evicted prematurely`);
     visit(key);
   }

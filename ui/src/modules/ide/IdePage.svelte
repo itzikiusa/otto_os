@@ -14,7 +14,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { keyContext } from '../../lib/keys';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { lazyModule } from '../../lib/lazyModule';
   import { plural } from '../../lib/plural';
   import { router } from '../../lib/router.svelte';
@@ -80,8 +80,9 @@
     return (parts[0] === 'ide' && parts[1] === 'security') ||
       (!!parts[0]?.startsWith('ide?') && new URLSearchParams(parts[0].slice(4)).get('view') === 'security');
   }
-  const reviewId = $derived(router.parts[0] === 'ide' && router.parts[1] === 'security' && router.parts[2] === 'review' && router.parts.length === 4 ? router.parts[3] : '');
-  const securityOpen = $derived(!reviewId && isIdeSecurityRoute(router.parts));
+  const ideParts = useOwnRouteParts('ide', () => router.parts);
+  const reviewId = $derived(ideParts()[0] === 'ide' && ideParts()[1] === 'security' && ideParts()[2] === 'review' && ideParts().length === 4 ? ideParts()[3] : '');
+  const securityOpen = $derived(!reviewId && isIdeSecurityRoute(ideParts()));
   const onOpenSecurity = $derived(!ide.collabIsGuest && ide.activeProjectId && ide.target.kind === 'local' ? openSecurityView : undefined);
   function openSecurityView(): void { router.go('ide/security'); }
   function closeSecurityView(): void { router.go('ide'); }

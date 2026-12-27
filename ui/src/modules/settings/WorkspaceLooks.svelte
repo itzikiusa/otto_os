@@ -7,12 +7,14 @@
   import { RIGHT_TABS } from '../../lib/rightTabs';
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { radioKey } from '../../lib/radioKey';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
 
   const examples = ['Threads', 'Files', 'Git', 'Usage'] as const;
+  const pageActive = usePageActive();
   let example = $state<typeof examples[number]>('Threads');
   let phone = $state(untrack(() => viewport.isPhone));
   let dark = $state(untrack(() => ui.resolvedScheme === 'dark'));
@@ -96,7 +98,7 @@
     select(workspaceLooks[(current + n + by) % n]);
   }
   function key(e: KeyboardEvent): void {
-    if (!zoom || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
+    if (!pageActive() || !zoom || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
       e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
     e.preventDefault();
     e.stopPropagation();

@@ -829,6 +829,74 @@ fn drop_ancestor_maven_reactor_rollups(output: &mut Vec<Finding>, stats: &mut Co
     }
 }
 
+/// When a directory contains multiple competing JS/TS lockfiles (e.g. a stale `pnpm-lock.yaml`
+/// alongside an active `package-lock.json`), drop SCA findings from the shadowed lockfile(s)
+/// so the same project's dependencies are never reported twice across divergent lockfile snapshots.
+fn drop_shadowed_colocated_js_lockfiles(output: &mut Vec<Finding>, stats: &mut ConsensusStats) {
+    use crate::cve_packages::{pick_authoritative_js_lockfile, JS_LOCKFILE_NAMES};
+
+    let mut lockfiles_by_dir: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for f in output.iter() {
+        if f.check != Check::Vulnerability {
+            continue;
+        }
+        let norm = normalize_path(&f.path);
+        let fname = norm.rsplit('/').next().unwrap_or(&norm);
+        if JS_LOCKFILE_NAMES
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(fname))
+        {
+            let dir = manifest_dir_key(&norm);
+            lockfiles_by_dir
+                .entry((f.root.clone(), dir))
+                .or_default()
+                .insert(fname.to_owned());
+        }
+    }
+
+    let mut winner_by_dir: BTreeMap<(String, String), String> = BTreeMap::new();
+    for ((root, dir), fnames) in lockfiles_by_dir {
+        if fnames.len() < 2 {
+            continue;
+        }
+        let root_path = std::path::Path::new(&root);
+        let dir_on_disk = if dir.is_empty() {
+            root_path.to_path_buf()
+        } else {
+            root_path.join(&dir)
+        };
+        let list: Vec<String> = fnames.into_iter().collect();
+        let refs: Vec<&str> = list.iter().map(String::as_str).collect();
+        let chosen = pick_authoritative_js_lockfile(&dir_on_disk, &refs).to_owned();
+        winner_by_dir.insert((root, dir), chosen);
+    }
+
+    if winner_by_dir.is_empty() {
+        return;
+    }
+
+    let before = output.len();
+    output.retain(|f| {
+        if f.check != Check::Vulnerability {
+            return true;
+        }
+        let norm = normalize_path(&f.path);
+        let fname = norm.rsplit('/').next().unwrap_or(&norm);
+        if !JS_LOCKFILE_NAMES
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(fname))
+        {
+            return true;
+        }
+        let dir = manifest_dir_key(&norm);
+        winner_by_dir
+            .get(&(f.root.clone(), dir))
+            .is_none_or(|chosen| chosen.eq_ignore_ascii_case(fname))
+    });
+    let dropped = before.saturating_sub(output.len());
+    stats.findings_deduplicated += dropped;
+}
+
 fn manifest_dir_key(norm_path: &str) -> String {
     match norm_path.rsplit_once('/') {
         Some((dir, _)) => dir.to_owned(),
@@ -1184,6 +1252,12 @@ pub fn cluster_and_deduplicate(findings: &mut Vec<Finding>) -> ConsensusStats {
         stats.elapsed_us = started.elapsed().as_micros() as u64;
         return stats;
     }
+
+    // Drop shadowed co-located JS/TS lockfiles (e.g. a stale `pnpm-lock.yaml` beside an
+    // active `package-lock.json` in the same directory) BEFORE clustering so shared CVEs
+    // present in both lockfiles keep the authoritative lockfile's finding instead of losing
+    // the whole cluster after a tie-break merge.
+    drop_shadowed_colocated_js_lockfiles(findings, &mut stats);
 
     // Precompute signatures once for O(1) cluster comparisons.
     let sigs: Vec<Signature> = findings.iter().map(Signature::from_finding).collect();

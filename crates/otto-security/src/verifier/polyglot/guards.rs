@@ -368,6 +368,23 @@ impl<'a> PolyEvaluator<'a> {
             .map(|al| al.named_children(&mut al.walk()).collect())
             .unwrap_or_default();
         let Some(&first) = args.first() else { return };
+        // Rust `if x.chars().all(|c| c == '.') { return ...; }` failing proves `x` is not `.` or `..`.
+        // Combined with `ONE_SEGMENT` (no path separators), `x` cannot traverse directories.
+        if self.lang == PolyLang::Rust {
+            if let Some(recv) = func.strip_suffix(".chars().all") {
+                let target = recv.trim();
+                let arg_txt = self.text(first);
+                if is_plain_ident(target)
+                    && arg_txt.contains("== '.'")
+                    && matches!(
+                        env.get_var(target),
+                        AbstractValue::Sanitized(m) if m & super::super::url_safety::ONE_SEGMENT != 0
+                    )
+                {
+                    env.mark_checked(target, CWE_MASK_PATH);
+                }
+            }
+        }
         if self.lang == PolyLang::CSharp {
             self.note_cs_no_dot_start(func, first, env);
         }
@@ -467,6 +484,10 @@ impl<'a> PolyEvaluator<'a> {
             Self::note_cs_empty(func, first, env);
         }
         let Some(&first) = args.first() else {
+            // 0-arg Rust method guards: `x.strip_prefix(base).is_ok()`, `builtin_catalog_manifest(x).is_some()`.
+            if self.lang == PolyLang::Rust {
+                self.apply_rust_zero_arg_call_guard(call, func, env);
+            }
             return;
         };
         if func == "regexp.MatchString" {
@@ -519,6 +540,63 @@ impl<'a> PolyEvaluator<'a> {
             .is_some_and(super::super::url_safety::is_allowlist_name)
         {
             env.mark_allowlisted(self.text(first).trim_start_matches('&'));
+        } else if self.lang == PolyLang::Rust && func.ends_with(".chars().all") {
+            let target = func.trim_end_matches(".chars().all").trim();
+            if is_plain_ident(target) {
+                if let Some(mask) = super::super::rust_flow::char_allowlist_mask(self.text(first)) {
+                    env.mark_passed_check(target, mask);
+                }
+            }
+        } else if self.lang == PolyLang::Rust && func.ends_with(".components().all") {
+            let target = func.trim_end_matches(".components().all").trim();
+            let arg_txt = self.text(first);
+            if is_plain_ident(target)
+                && arg_txt.contains("Component::Normal(")
+                && !arg_txt.contains("ParentDir")
+                && !arg_txt.contains("RootDir")
+                && !arg_txt.contains("Prefix")
+            {
+                env.mark_passed_check(target, CWE_MASK_PATH);
+            }
+        } else if self.lang == PolyLang::Rust && func.ends_with(".any") {
+            if let Some(target) =
+                super::super::rust_flow::extract_rust_find_starts_with_target(self.text(call))
+            {
+                if env.normalized_vars.contains(target) {
+                    env.mark_checked(target, CWE_MASK_PATH);
+                }
+            }
+        } else if self.lang == PolyLang::Rust
+            && is_plain_ident(func)
+            && self.file_ctx.defined_fns.contains(func)
+            && self.rust_helper_is_path_confiner(call, func)
+        {
+            let target = self
+                .text(first)
+                .trim()
+                .trim_start_matches("&mut ")
+                .trim_start_matches('&')
+                .trim();
+            if env.normalized_vars.contains(target) {
+                env.mark_checked(target, CWE_MASK_PATH);
+            }
+        } else if self.lang == PolyLang::Rust
+            && func
+                .rsplit("::")
+                .next()
+                .and_then(|s| s.rsplit('.').next())
+                .is_some_and(|m| m.starts_with("is_confined") || m.starts_with("confine_"))
+        {
+            let target = self
+                .text(first)
+                .trim()
+                .trim_start_matches("&mut ")
+                .trim_start_matches('&')
+                .trim();
+            let is_norm = resolve_normalized_target(target, env).is_some_and(|(_, norm)| norm);
+            if is_norm || env.has_no_parent_step(target) {
+                env.mark_passed_check(target, CWE_MASK_PATH);
+            }
         } else if super::super::url_safety::is_inside_check(func) {
             for arg in args {
                 if self.lang == PolyLang::CSharp {
@@ -547,6 +625,61 @@ impl<'a> PolyEvaluator<'a> {
                 self.check_go_path_guard(func, self.text(first), env);
             }
             self.check_go_site_guard(func, &args, env);
+        }
+    }
+
+    /// Handles 0-argument Rust method guards like `canon.strip_prefix(base).is_ok()` and
+    /// `builtin_catalog_manifest(source).is_some()`.
+    fn apply_rust_zero_arg_call_guard(&self, call: Node<'a>, func: &str, env: &mut Env) {
+        let Some(inner_call) = call
+            .child_by_field_name("function")
+            .and_then(|f| f.child_by_field_name("value"))
+            .filter(|v| v.kind() == "call_expression")
+        else {
+            return;
+        };
+        let inner_fn = inner_call
+            .child_by_field_name("function")
+            .map_or("", |n| self.text(n).trim());
+        if func.ends_with(".is_ok") {
+            if let Some((recv, "strip_prefix")) = inner_fn.rsplit_once('.') {
+                let target = recv.trim();
+                let arg_raw = inner_call
+                    .child_by_field_name("arguments")
+                    .and_then(|al| al.named_child(0))
+                    .map_or("", |n| self.text(n).trim());
+                if is_plain_ident(target)
+                    && env.normalized_vars.contains(target)
+                    && !arg_raw.is_empty()
+                    && arg_raw != "\"/\""
+                    && arg_raw != "\"\""
+                {
+                    env.mark_checked(target, CWE_MASK_PATH);
+                }
+            }
+        } else if func.ends_with(".is_some") {
+            let mname = extract_method_name(inner_fn);
+            let is_allowlist_lookup = (is_plain_ident(inner_fn)
+                && self.file_ctx.defined_fns.contains(inner_fn)
+                && self.rust_helper_is_literal_option_lookup(inner_call, inner_fn))
+                || self
+                    .rust_crate_summaries
+                    .as_ref()
+                    .is_some_and(|s| s.is_literal_option_lookup(self.caller_rel, inner_fn, mname));
+            if is_allowlist_lookup {
+                if let Some(arg) = inner_call
+                    .child_by_field_name("arguments")
+                    .and_then(|al| al.named_child(0))
+                {
+                    let raw = self
+                        .text(arg)
+                        .trim()
+                        .trim_start_matches("&mut ")
+                        .trim_start_matches('&')
+                        .trim();
+                    env.mark_allowlisted(raw);
+                }
+            }
         }
     }
 

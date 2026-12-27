@@ -683,8 +683,11 @@ impl<'a> PolyEvaluator<'a> {
                         }
                     }
                 }
+                // In Rust, `&x` is an immutable shared borrow that cannot mutate `x`; only `&mut x` can.
                 "pointer_expression" | "reference_expression" | "unary_expression"
-                    if self.text(cur).trim_start().starts_with('&') =>
+                    if self.text(cur).trim_start().starts_with('&')
+                        && (self.lang != PolyLang::Rust
+                            || self.text(cur).trim_start().starts_with("&mut")) =>
                 {
                     if let Some(id) = cur
                         .child_by_field_name("argument")
@@ -915,6 +918,8 @@ impl<'a> PolyEvaluator<'a> {
                                 | "unwrap_or_default"
                                 | "unwrap_or"
                                 | "unwrap_or_else"
+                                | "or_else"
+                                | "or"
                                 | "ok"
                                 | "ok_or"
                                 | "ok_or_else"
@@ -964,7 +969,10 @@ impl<'a> PolyEvaluator<'a> {
                 | "realpath"
                 | "std::fs::canonicalize"
                 | "fs::canonicalize"
-        ) || (self.lang == PolyLang::Rust && ft.ends_with(".canonicalize"))
+                | "tokio::fs::canonicalize"
+                | "async_std::fs::canonicalize"
+        ) || (self.lang == PolyLang::Rust
+            && (ft.ends_with(".canonicalize") || ft.ends_with("::canonicalize_prospective")))
             || (matches!(
                 self.lang,
                 PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte
@@ -998,7 +1006,8 @@ impl<'a> PolyEvaluator<'a> {
                 PolyLang::Rust => {
                     self.in_loop_depth == self.closure_depth
                         && (is_nontrivial_rust_path_base_expr(self.text(n))
-                            || is_rust_configured_dir_expr(self.text(n)))
+                            || is_rust_configured_dir_expr(self.text(n))
+                            || is_rust_matched_root_expr(self.text(n)))
                 }
                 PolyLang::CSharp => cs_flow::ends_with_separator(self.text(n)),
                 _ => false,
@@ -1085,14 +1094,19 @@ impl<'a> PolyEvaluator<'a> {
                 .unwrap_or(AbstractValue::Unknown);
             if let Some(pat) = pat_n {
                 let raw_name = self.text(pat).trim().trim_start_matches("mut ").trim();
-                if is_plain_ident(raw_name) {
+                if raw_name == "_" {
+                    // Discard binding (`let _ = expr;`) binds no variable and never makes flow incomplete.
+                } else if is_plain_ident(raw_name) {
                     self.bind_var(env, raw_name.to_owned(), val, val_n);
                 } else {
                     self.havoc_pattern_identifiers(pat, env);
                     if self.lang == PolyLang::Rust
                         && self.in_loop_depth == self.closure_depth
                         && (!val.is_any_tainted() || is_looked_up_record(&val))
-                        && val_n.is_some_and(|n| is_rust_configured_dir_expr(self.text(n)))
+                        && val_n.is_some_and(|n| {
+                            is_rust_configured_dir_expr(self.text(n))
+                                || is_rust_matched_root_expr(self.text(n))
+                        })
                     {
                         let mut bound = Vec::new();
                         self.collect_rust_pattern_bindings(pat, &mut bound);
@@ -1368,9 +1382,26 @@ impl<'a> PolyEvaluator<'a> {
         let mut last_val = AbstractValue::Unknown;
         for (idx, ch) in children.iter().enumerate() {
             let is_last = idx + 1 == children.len();
-            if is_last && !is_statement_node(ch.kind()) && ch.kind() != "let_declaration" {
-                self.mark_line(*ch);
-                last_val = self.eval_expr(*ch, env);
+            // In tree-sitter-rust, block-ending expressions (`if`, `match`, `{ ... }`) without a
+            // trailing `;` can still be wrapped in `expression_statement` even when they are the
+            // block's tail return expression.
+            let tail_expr = if is_last
+                && ch.kind() == "expression_statement"
+                && !self.text(*ch).trim_end().ends_with(';')
+            {
+                ch.named_child(0)
+                    .filter(|n| matches!(n.kind(), "if_expression" | "match_expression" | "block"))
+            } else if is_last
+                && (matches!(ch.kind(), "if_expression" | "match_expression" | "block")
+                    || (!is_statement_node(ch.kind()) && ch.kind() != "let_declaration"))
+            {
+                Some(*ch)
+            } else {
+                None
+            };
+            if let Some(expr) = tail_expr {
+                self.mark_line(expr);
+                last_val = self.eval_expr(expr, env);
             } else {
                 let act = self.exec_stmt(*ch, env);
                 if act != FlowAction::Continue {
@@ -1379,6 +1410,34 @@ impl<'a> PolyEvaluator<'a> {
             }
         }
         last_val
+    }
+
+    /// True when a Rust `if`/`else` branch's trailing expression is an error/empty variant
+    /// (`Err(...)` / `None` / `return Err(...)` / `return None`), which never produces an `Ok`/`Some`
+    /// value when the caller unwraps with `?` or `.unwrap()`.
+    fn is_rust_err_or_none_branch(&self, node: Node<'a>) -> bool {
+        let mut cur = node;
+        if cur.kind() == "else_clause" {
+            if let Some(ch) = cur.named_child(0) {
+                cur = ch;
+            }
+        }
+        if cur.kind() == "block" {
+            let mut c = cur.walk();
+            let last = cur
+                .named_children(&mut c)
+                .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+                .last();
+            let Some(tail) = last else { return false };
+            cur = tail;
+        }
+        let raw = self.text(cur).trim().trim_end_matches(';').trim();
+        let raw = raw.strip_prefix("return ").map(str::trim).unwrap_or(raw);
+        matches!(raw, "None" | "Option::None")
+            || raw.starts_with("Err(")
+            || raw.starts_with("Err (")
+            || raw.starts_with("Result::Err(")
+            || raw.starts_with("std::result::Result::Err(")
     }
 
     /// Evaluates a Rust `if` / `if let` expression, returning the joined value of its branches.
@@ -1414,12 +1473,12 @@ impl<'a> PolyEvaluator<'a> {
             self.apply_guard_refinements(cn, true, &mut env_then, 0);
             self.apply_guard_refinements(cn, false, &mut env_else, 0);
         }
-        let v_then = node
-            .child_by_field_name("consequence")
+        let then_node = node.child_by_field_name("consequence");
+        let else_node = node.child_by_field_name("alternative");
+        let v_then = then_node
             .map(|c| self.eval_rust_block_expr(c, &mut env_then))
             .unwrap_or(AbstractValue::Unknown);
-        let v_else = node
-            .child_by_field_name("alternative")
+        let v_else = else_node
             .map(|a| {
                 let inner = if a.kind() == "else_clause" {
                     a.named_child(0).unwrap_or(a)
@@ -1434,7 +1493,15 @@ impl<'a> PolyEvaluator<'a> {
             })
             .unwrap_or(AbstractValue::Unknown);
         *env = env_then.join(&env_else);
-        v_then.join(&v_else)
+        let then_err = then_node.is_some_and(|c| self.is_rust_err_or_none_branch(c));
+        let else_err = else_node.is_some_and(|a| self.is_rust_err_or_none_branch(a));
+        if then_err && !else_err {
+            v_else
+        } else if !then_err && else_err {
+            v_then
+        } else {
+            v_then.join(&v_else)
+        }
     }
 
     /// Evaluates a Rust `match expr { pat => body, ... }` binding arm pattern identifiers to
@@ -1462,6 +1529,10 @@ impl<'a> PolyEvaluator<'a> {
                 self.collect_rust_pattern_bindings(pat, &mut arm_bound);
                 for name in &arm_bound {
                     arm_env.vars.insert(name.clone(), scrutinee.clone());
+                }
+                if let Some(guard) = pat.child_by_field_name("condition") {
+                    let _ = self.eval_expr(guard, &mut arm_env);
+                    self.apply_guard_refinements(guard, true, &mut arm_env, 0);
                 }
             }
             let (val, arm_exits) = if let Some(v) = arm.child_by_field_name("value") {
@@ -1553,4 +1624,12 @@ fn is_rust_configured_dir_expr(raw: &str) -> bool {
         ".canon_dir",
     ];
     DIR_FIELDS.iter().any(|f| t.contains(f))
+}
+
+/// True when a Rust expression selects an authorized root directory from an allowlist of roots
+/// (e.g. `allowed_roots.iter().find(|r| cand.starts_with(r))` or `allowed_roots.first()`).
+fn is_rust_matched_root_expr(raw: &str) -> bool {
+    let t = raw.trim();
+    (t.contains(".find(") && t.contains(".starts_with("))
+        || (t.contains("roots") && t.contains(".first()"))
 }

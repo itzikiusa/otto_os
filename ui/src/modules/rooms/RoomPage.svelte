@@ -26,6 +26,7 @@
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { announce } from '../../lib/announce.svelte';
   import { router } from '../../lib/router.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { applyRoomEvent, hostRequests } from './room-state';
   import { RoomClient, joinRoom, pasteRoomImage, type RoomConnection } from './room-client';
@@ -34,6 +35,7 @@
   import RoomInviteReach from './RoomInviteReach.svelte';
   import type { RoomSnapshot, RoomAction, RoomEvent, RoomInvite, RoomReach } from '../../lib/api/room-types';
   let { roomId, guest = false }: {roomId: string; guest?: boolean} = $props();
+  const pageActive = usePageActive();
   let mediaPanel: RoomMedia | undefined = $state();
   let room = $state<RoomSnapshot | null>(null), connection = $state<RoomConnection>('connecting');
   let recapPanel: RoomRecap | undefined = $state();
@@ -63,7 +65,7 @@
   }
   // Room windows run without the app shell, so its ⌘F / ⌘± / ⌘0 map is absent.
   function onKeydown(e: KeyboardEvent) {
-    if (!e.metaKey || e.ctrlKey || e.altKey || !room?.session_id || !connected) return;
+    if (!pageActive() || !e.metaKey || e.ctrlKey || e.altKey || !room?.session_id || !connected) return;
     if (view !== 'terminal' || screenOpen || inviteOpen || ui.overlayOpen) return;
     const k = e.key;
     if (k === 'f' && !e.shiftKey) termRef?.openFind();
@@ -145,6 +147,9 @@
     else { ended = guest ? 'This room credential is no longer available in this window. Ask the host for a new invitation.' : 'This room is open in the window where you started it. Switch to that window, or open it from Rooms there.'; connection = 'ended'; }
     const unguard = router.guard(async (to) => {
       if (to === `${guest ? 'room' : 'rooms'}/${roomId}` || connection === 'ended' || needsName) return true;
+      // In the shell, Rooms stays kept-alive across other sidebar modules so
+      // switching to Agents/Browser keeps the room mounted and connected.
+      if (!guest && to !== '' && to !== 'rooms' && !to.startsWith('rooms/')) return true;
       return confirmer.ask(room && !room.session_id ? 'You will disconnect from this room.' : 'You will disconnect from this room. The underlying session keeps running.', {title: 'Leave this room view?', confirmLabel: 'Leave view'});
     });
     return () => { destroyed = true; unguard(); client?.dispose(); };

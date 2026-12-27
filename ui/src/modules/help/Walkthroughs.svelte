@@ -20,6 +20,7 @@
   import { scrollBehavior } from '../../lib/motion';
   import { tick } from 'svelte';
   import { router } from '../../lib/router.svelte';
+  import { useOwnRouteParts } from '../../lib/pageActive.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -72,7 +73,8 @@
   loadTexts();
 
   // ---- selection (from the route) ----
-  const param = $derived(router.module === 'walkthroughs' ? router.parts[1] : undefined);
+  const helpParts = useOwnRouteParts('walkthroughs', () => router.parts);
+  const param = $derived(helpParts()[1]);
   const isDefault = $derived(!param);
   const selectedId = $derived(param ?? DEFAULT_GUIDE_ID);
   const selected = $derived(guideById(selectedId));
@@ -205,7 +207,7 @@
   // A link to one paragraph shows it once: reading on is not pulled back.
   let shown = '';
   $effect(() => {
-    const words = param ? router.parts[2] : undefined;
+    const words = param ? helpParts()[2] : undefined;
     const link = words ? `${param}/${words}` : '';
     if (link === shown) return;
     if (link && (!mainEl || !html || (viewport.navDrawer && !phoneOpen))) return;

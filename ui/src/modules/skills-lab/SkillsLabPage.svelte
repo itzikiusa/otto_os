@@ -9,6 +9,7 @@
   import { onTabKey } from '../../lib/tabKeys';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
+  import { useOwnRouteParts } from '../../lib/pageActive.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import SkillsBrowser from './SkillsBrowser.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -17,8 +18,9 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import Icon from '../../lib/components/Icon.svelte';
 
+  const labParts = useOwnRouteParts('skills-eval', () => router.parts);
   type Tab = 'skills' | 'review' | 'evaluator';
-  const tab = $derived<Tab>(router.parts[1] === 'review' ? 'review' : router.parts[1] === 'evaluator' ? 'evaluator' : 'skills');
+  const tab = $derived<Tab>(labParts()[1] === 'review' ? 'review' : labParts()[1] === 'evaluator' ? 'evaluator' : 'skills');
   function go(t: Tab): void {
     if (t === tab) return;
     // Leaving Skills unmounts an open editor with unsaved edits: the editor's
@@ -39,7 +41,7 @@
     { id: 'golden', label: 'Golden tasks' },
     { id: 'matrix', label: 'Matrix' },
   ];
-  const evalView = $derived<EvalView>(router.parts[2] === 'golden' ? 'golden' : router.parts[2] === 'matrix' ? 'matrix' : 'runs');
+  const evalView = $derived<EvalView>(labParts()[2] === 'golden' ? 'golden' : labParts()[2] === 'matrix' ? 'matrix' : 'runs');
   function goEval(v: EvalView): void {
     if (v === evalView) return;
     router.go(v === 'runs' ? 'skills-eval/evaluator' : `skills-eval/evaluator/${v}`);

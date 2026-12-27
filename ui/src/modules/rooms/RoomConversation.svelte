@@ -15,7 +15,10 @@
   import { openExternal } from '../../lib/external';
   import { loadErrorText } from '../../lib/loadError';
   import { announceShown } from '../../lib/announce.svelte';
-  import { pollWhileVisible, type Poller } from '../../lib/poll';
+  import { type Poller } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const pageActive = usePageActive();
   import type { RoomComposer } from './roomComposer.svelte';
   import { ChatCadence } from './chatCadence';
   import { detectBlockDirection } from '../../lib/textDirection';
@@ -239,7 +242,7 @@
   $effect(() => {
     if (!onScreen) return;
     // Untracked: the first run reads props/state that must not restart the poll.
-    const p = untrack(() => pollWhileVisible((signal) => refresh(signal), { get ms() { return cadence.ms; }, immediate: true }));
+    const p = untrack(() => pagePollWhileVisible((signal) => refresh(signal), { get ms() { return cadence.ms; }, immediate: true }, pageActive));
     poller = p;
     return () => { p.stop(); if (poller === p) poller = null; };
   });

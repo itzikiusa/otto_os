@@ -2,7 +2,9 @@
   import { isImeComposing } from '../../lib/safeNum';
   import { getNumberFormat } from '../../lib/intlCache';
   import { plural } from '../../lib/plural';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const pageActive = usePageActive();
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
   import SettingToggle from './SettingToggle.svelte';
@@ -263,7 +265,7 @@
   // while the window is hidden (one catch-up read on return).
   $effect(() => {
     if (!autoRefresh) return;
-    const p = pollWhileVisible((signal) => refreshIncremental(signal), { ms: 1500, immediate: false });
+    const p = pagePollWhileVisible((signal) => refreshIncremental(signal), { ms: 1500, immediate: false }, pageActive);
     return () => p.stop();
   });
 
