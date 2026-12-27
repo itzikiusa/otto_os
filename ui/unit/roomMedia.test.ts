@@ -1,9 +1,9 @@
 /// <reference lib="dom" />
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { RoomMediaClient, parseMediaEnvelope } from '../src/modules/rooms/room-media.ts';
+import { findRoutes, RoomMediaClient, parseMediaEnvelope } from '../src/modules/rooms/room-media.ts';
 import type { RoomMediaEnvironment } from '../src/modules/rooms/room-media.ts';
-import type { RoomAction, RoomSnapshot } from '../src/lib/api/room-types.ts';
+import type { RoomAction, RoomSnapshot, RoomSubscriptionTier } from '../src/lib/api/room-types.ts';
 
 const snapshot: RoomSnapshot = { room_id: 'r', member_id: 'host', admission: 'admitted', host_member_id: 'host',
   members: [{ id: 'host', name: 'Host', role: 'host', admission: 'admitted', connected: true, generation: 1,
@@ -370,6 +370,25 @@ test('local preview demand never subscribes to the publisher through the server'
   assert.deepEqual(actions.filter(action => action.type === 'subscribe'), [{type: 'subscribe', source_id: 'remote', source_generation: 1, tier: 'grid'}]);
 });
 
+test('a screen that gets smaller is never hidden in between, and shrinks before another grows', async t => {
+  const fixture = mediaPeerFixture(), actions: RoomAction[] = [];
+  const client = new RoomMediaClient({memberId: 'host', send: action => actions.push(action), environment: fixture.environment});
+  t.after(() => client.dispose());
+  const source = {id: 'one', member_id: 'guest', title: 'One', generation: 1, width: 640, height: 360, clear_epoch: 1};
+  client.update({...snapshot, members: [...snapshot.members!, guestMember], presentations: [source, {...source, id: 'two'}]});
+  const ask = (one: RoomSubscriptionTier, two: RoomSubscriptionTier) => {
+    actions.length = 0;
+    client.setSubscriptions([{sourceId: 'one', generation: 1, tier: one}, {sourceId: 'two', generation: 1, tier: two}]);
+    return actions.flatMap(action => action.type === 'subscribe' ? [`${action.source_id} ${action.tier}`] : []);
+  };
+  assert.deepEqual(ask('preview', 'full'), ['one preview', 'two full']);
+  assert.deepEqual(ask('full', 'preview'), ['two preview', 'one full']);
+  assert.deepEqual(ask('grid', 'grid'), ['one grid', 'two grid']);
+  actions.length = 0;
+  client.setSubscriptions([{sourceId: 'one', generation: 1, tier: 'full'}]);
+  assert.deepEqual(actions.flatMap(action => action.type === 'subscribe' ? [`${action.source_id} ${action.tier}`] : []), ['two hidden', 'one full']);
+});
+
 test('a snapshot that changes nothing the mix reads (a chat line) does not rebuild the host audio graph', async t => {
   const fixture = mediaPeerFixture();
   let sources = 0;
@@ -395,4 +414,70 @@ test('a snapshot that changes nothing the mix reads (a chat line) does not rebui
   client.update({...room, members: [room.members![0], {...guestMember, room_muted: true}]});
   client.update({...room, members: [room.members![0], guestMember]});
   assert.ok(sources > built, 'a change the mix reads still rebuilds it');
+});
+
+test('a viewer has the relayed limits until its path is known, and follows it when it changes', async t => {
+  t.mock.timers.enable({apis: ['setInterval']});
+  const fixture = mediaPeerFixture(), applied: RTCRtpSendParameters[] = [], rates: number[] = [];
+  const captured = fakeStream('video');
+  Object.assign(captured.track, {applyConstraints: async (c: {frameRate: {max: number}}) => { rates.push(c.frameRate.max); }});
+  const addTrack = fixture.pc.addTrack.bind(fixture.pc);
+  fixture.pc.addTrack = track => {
+    const sender = addTrack(track);
+    let parameters = {encodings: [{}], codecs: [{}]} as unknown as RTCRtpSendParameters;
+    return Object.assign(sender, {getParameters: () => structuredClone(parameters), setParameters: async (next: RTCRtpSendParameters) => {
+      parameters = next; if (sender.track?.kind === 'video') applied.push(next);
+    }});
+  };
+  let end = 'host', reads = 0;
+  Object.assign(fixture.pc, {getStats: async () => { reads++; return new Map(Object.entries({
+    t: {id: 't', type: 'transport', selectedCandidatePairId: 'p'}, p: {id: 'p', type: 'candidate-pair', localCandidateId: 'l', remoteCandidateId: 'r'},
+    l: {id: 'l', type: 'local-candidate', candidateType: 'host'}, r: {id: 'r', type: 'remote-candidate', candidateType: end},
+  })); }});
+  const client = new RoomMediaClient({memberId: 'host', send: () => {}, environment: {...fixture.environment, getDisplayMedia: async () => captured.stream}});
+  t.after(() => client.dispose());
+  let room: RoomSnapshot = {...snapshot, members: [snapshot.members![0], guestMember]};
+  client.update(room); await client.startPresentation();
+  const source = {id: 'screen', member_id: 'host', title: 'Screen', generation: 1, width: 1280, height: 720, clear_epoch: 1};
+  room = {...room, presentations: [source]}; client.update(room);
+  client.handleEvent({type: 'subscription', member_id: 'guest', source_id: source.id, source_generation: 1, tier: 'full'});
+  await flushMedia();
+  const now = () => { const p = applied.at(-1)!; return [p.encodings[0].maxFramerate, p.encodings[0].maxBitrate, p.degradationPreference, rates.at(-1)]; };
+  assert.deepEqual(now(), [15, 2_000_000, 'maintain-resolution', 15]);
+  (fixture.pc as unknown as {onconnectionstatechange(): void}).onconnectionstatechange();
+  await flushMedia();
+  assert.deepEqual(now(), [60, 12_000_000, 'maintain-framerate', 60]);
+  end = 'relay'; t.mock.timers.tick(5000); await flushMedia();
+  assert.deepEqual(now(), [15, 2_000_000, 'maintain-resolution', 15]);
+  client.dispose();
+  const before = reads; t.mock.timers.tick(20_000); await flushMedia();
+  assert.equal(reads, before, 'nothing asks for statistics after the last connection closed');
+});
+
+function routePeer(types: (string | null)[], refuse = false) {
+  const pc = {
+    closed: false, onicecandidate: null as ((event: {candidate: {type: string; candidate: string} | null}) => void) | null,
+    createDataChannel(): void {}, close(): void { pc.closed = true; },
+    async setLocalDescription(): Promise<void> {
+      if (refuse) throw new Error('refused');
+      for (const type of types) pc.onicecandidate?.({candidate: type === null ? null : {type, candidate: ''}});
+    },
+  };
+  return pc;
+}
+const lookFor = (pc: ReturnType<typeof routePeer>, urls: string[], ms = 8000) =>
+  findRoutes({iceServers: [{urls}]}, ms, () => pc as unknown as RTCPeerConnection);
+
+test('a connection check reports which ways out the servers give, and leaves no connection open', async () => {
+  const relay = routePeer(['host', 'srflx', 'relay']);
+  assert.deepEqual(await lookFor(relay, ['turns:relay.test']), {outside: true, relay: true});
+  assert.equal(relay.closed, true);
+  // Without a relay to wait for, the outside address answers the question.
+  assert.deepEqual(await lookFor(routePeer(['host', 'srflx']), ['stun:look.test']), {outside: true, relay: false});
+  assert.deepEqual(await lookFor(routePeer(['host', null]), ['stun:look.test']), {outside: false, relay: false});
+  // A relay that never answers ends with the time limit, not with a hang.
+  assert.deepEqual(await lookFor(routePeer(['host', 'srflx']), ['turn:relay.test'], 5), {outside: true, relay: false});
+  const refused = routePeer([], true);
+  await assert.rejects(lookFor(refused, []), /refused/);
+  assert.equal(refused.closed, true);
 });

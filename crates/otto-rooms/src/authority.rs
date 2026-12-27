@@ -3,7 +3,7 @@
 //! otto-server calls these under the room lock.
 use crate::{
     actions::Effect,
-    registry::{Room, SharedRoom, GRACE},
+    registry::{no_session, Room, SharedRoom, GRACE},
     RoomAudit, RoomsCtx,
 };
 use otto_core::{api::*, Error, Result};
@@ -48,12 +48,14 @@ pub fn audit_action(action: &RoomAction) -> Option<(&'static str, Option<String>
     })
 }
 /// Copy the manager's driver and grant epoch into the room. Fails when the
-/// session's authority no longer belongs to this room.
+/// session's authority no longer belongs to this room. A room without a
+/// session holds no authority: nobody but the host is ever its driver.
 pub async fn sync_authority(ctx: &dyn RoomsCtx, room: &mut Room) -> Result<()> {
-    let authority = ctx
-        .authority(&room.session)
-        .await
-        .ok_or(Error::Unauthorized)?;
+    let Some(session) = room.session.clone() else {
+        room.driver = room.host.clone();
+        return Ok(());
+    };
+    let authority = ctx.authority(&session).await.ok_or(Error::Unauthorized)?;
     if authority.room_id != room.id {
         return Err(Error::Unauthorized);
     }
@@ -61,8 +63,21 @@ pub async fn sync_authority(ctx: &dyn RoomsCtx, room: &mut Room) -> Result<()> {
     room.grant_epoch = authority.epoch;
     Ok(())
 }
+/// Give the terminal to `member` (`None` = back to the host) and return the
+/// room's grant epoch. Without a session there is nothing to take back, and
+/// nothing that could be given. (`&mut`: a shared `&Room` cannot be held
+/// across an await, `Room` is `Send` only.)
+async fn set_driver(ctx: &dyn RoomsCtx, room: &mut Room, member: Option<&str>) -> Result<u64> {
+    match room.session.clone() {
+        Some(session) => ctx.set_driver(&session, &room.id, member).await,
+        None if member.is_none() => Ok(room.grant_epoch),
+        None => Err(no_session()),
+    }
+}
 pub async fn end_room(ctx: &dyn RoomsCtx, room: &mut Room, reason: &str) {
-    ctx.end_authority(&room.session, &room.id).await;
+    if let Some(session) = &room.session {
+        ctx.end_authority(session, &room.id).await;
+    }
     room.end(reason);
     audit(ctx, &room.id, None, None, "closed").await;
 }
@@ -75,7 +90,9 @@ async fn end_room_and_unlock(
     reason: &str,
 ) {
     let room_id = room.id.clone();
-    ctx.end_authority(&room.session, &room_id).await;
+    if let Some(session) = &room.session {
+        ctx.end_authority(session, &room_id).await;
+    }
     room.end(reason);
     drop(room);
     audit(ctx, &room_id, None, None, "closed").await;
@@ -85,9 +102,7 @@ pub async fn effect(ctx: &dyn RoomsCtx, room: &mut Room, effect: Effect) -> Resu
     match effect {
         Effect::None => {}
         Effect::Driver(member) => {
-            room.grant_epoch = ctx
-                .set_driver(&room.session, &room.id, member.as_deref())
-                .await?;
+            room.grant_epoch = set_driver(ctx, room, member.as_deref()).await?;
         }
         Effect::End => {
             end_room(ctx, room, "The host ended the room").await;
@@ -104,9 +119,7 @@ pub async fn disconnect(ctx: &dyn RoomsCtx, shared: &SharedRoom, member: &str, g
     if room.ended {
         return;
     }
-    if room.disconnect(member, generation)
-        && ctx.set_driver(&room.session, &room.id, None).await.is_err()
-    {
+    if room.disconnect(member, generation) && set_driver(ctx, &mut room, None).await.is_err() {
         end_room_and_unlock(ctx, room, "Terminal control ended").await;
         return;
     }
@@ -119,12 +132,14 @@ pub async fn disconnect(ctx: &dyn RoomsCtx, shared: &SharedRoom, member: &str, g
 /// `None` ends (or refuses) the connection.
 pub async fn connect(ctx: &dyn RoomsCtx, room: &mut Room, member: &str) -> Option<u64> {
     let generation = room.connect(member).ok()?;
-    if ctx
-        .fence_connection(&room.session, &room.id, member)
-        .await
-        .is_err()
-        || sync_authority(ctx, room).await.is_err()
-    {
+    let fenced = match &room.session {
+        Some(session) => ctx
+            .fence_connection(session, &room.id, member)
+            .await
+            .is_ok(),
+        None => true,
+    };
+    if !fenced || sync_authority(ctx, room).await.is_err() {
         end_room(ctx, room, "Terminal control ended").await;
         return None;
     }
@@ -153,28 +168,28 @@ pub(crate) fn maintain_erased(ctx: Arc<dyn RoomsCtx>, shared: SharedRoom) {
                 tell(&owner, "room");
                 break;
             }
-            let live = ctx
-                .live_handle(&room.session)
-                .is_some_and(|h| !h.has_exited() && h.spawn_seq() == room.spawn_seq);
+            // A room without a session lives until its host leaves or its time is up.
+            let live = room.session.as_ref().is_none_or(|session| {
+                ctx.live_handle(session)
+                    .is_some_and(|h| !h.has_exited() && h.spawn_seq() == room.spawn_seq)
+            });
             let host_expired = room
                 .members
                 .get(&room.host)
                 .is_none_or(|m| m.disconnected.is_some_and(|t| t.elapsed() >= GRACE));
             if !live || room.live().is_err() || host_expired {
-                end_room_and_unlock(
-                    ctx.as_ref(),
-                    room,
-                    if host_expired {
-                        "Host disconnected"
-                    } else {
-                        "Session sharing ended"
-                    },
-                )
-                .await;
+                let reason = if host_expired {
+                    "Host disconnected"
+                } else if room.session.is_none() {
+                    "Room time limit reached"
+                } else {
+                    "Session sharing ended"
+                };
+                end_room_and_unlock(ctx.as_ref(), room, reason).await;
                 continue;
             }
             let (mut changed, reclaim) = room.sweep(Instant::now());
-            if reclaim && ctx.set_driver(&room.session, &room.id, None).await.is_err() {
+            if reclaim && set_driver(ctx.as_ref(), &mut room, None).await.is_err() {
                 end_room_and_unlock(ctx.as_ref(), room, "Terminal control ended").await;
                 continue;
             }

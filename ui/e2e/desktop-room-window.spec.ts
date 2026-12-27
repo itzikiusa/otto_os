@@ -73,11 +73,14 @@ async function nativeFixture(page: Page, host = false) {
 async function roomCalls(page: Page, command: string) {
   return page.evaluate(cmd => (window as unknown as {__roomNative: Fixture}).__roomNative.calls.filter(c => c.command === cmd), command);
 }
-async function startSheet(page: Page) {
-  await page.evaluate(async () => {
+const invitation = { invite: 'invite_1234567890', url: 'http://127.0.0.1:7700/#/room/fixture-room/invite_1234567890', expires_at: '2099-01-01T00:00:00Z', reach: 'this_mac' };
+/** An empty session id is a room without a session. */
+async function startSheet(page: Page, sessionId = 'fixture-session') {
+  await page.route('**/api/v1/rooms/fixture-room/invites', route => route.fulfill({json: invitation}));
+  await page.evaluate(async (id) => {
     const path = '/e2e/fixtures/start-room.ts';
-    (await import(path)).showStartRoom();
-  });
+    (await import(path)).showStartRoom(id);
+  }, sessionId);
   await page.getByLabel('Your display name').fill('Maya');
 }
 
@@ -95,6 +98,7 @@ test('starting and reopening a hosted room keeps the original workspace mounted'
   await expect(page).toHaveURL(/#\/agents$/);
   expect(await page.evaluate(() => (window as Window & {originalShell?: Element}).originalShell === document.querySelector('.shell-main'))).toBe(true);
   expect((await roomCalls(page, 'open_host_room_window'))[0].args.credential).toEqual(credential);
+  await page.getByRole('dialog', {name: 'Your room is open'}).getByRole('button', {name: 'Done', exact: true}).click();
   await page.locator('.navigator [data-nav-id="rooms"]').click();
   await page.getByRole('button', {name: 'Open room', exact: true}).click();
   await expect.poll(() => roomCalls(page, 'open_host_room_window')).toHaveLength(2);
@@ -119,6 +123,28 @@ test('retrying a failed room window does not create another room or navigate awa
   await page.getByRole('button', {name: 'Open room', exact: true}).click();
   await expect.poll(() => roomCalls(page, 'open_host_room_window')).toHaveLength(2);
   expect(creates).toBe(1);
+});
+
+test('a room without a session starts with its invitation and says who can open it', async ({ page }) => {
+  await nativeFixture(page);
+  const bodies: unknown[] = [];
+  await page.route('**/api/v1/rooms', route => {
+    if (route.request().method() !== 'POST') return route.fulfill({json: []});
+    bodies.push(route.request().postDataJSON());
+    return route.fulfill({json: credential});
+  });
+  await page.goto('/#/agents');
+  await expect(page.locator('.shell-main')).toBeVisible({timeout: 30_000});
+  await startSheet(page, '');
+  await page.getByRole('button', {name: 'Start room', exact: true}).click();
+  const sheet = page.getByRole('dialog', {name: 'Your room is open'});
+  await expect(sheet.getByLabel('Invitation link')).toHaveValue(invitation.url);
+  await expect(sheet.getByText('Only this Mac can open this link.', {exact: true})).toBeVisible();
+  expect(bodies).toEqual([{name: 'Maya'}]);
+  expect(await roomCalls(page, 'open_host_room_window')).toHaveLength(1);
+  await sheet.getByRole('button', {name: 'Make it reachable…'}).click();
+  await expect(page).toHaveURL(/#\/settings\/daemon$/);
+  await expect(sheet).toHaveCount(0);
 });
 
 for (const scheme of ['light', 'dark'] as const) {
@@ -147,6 +173,27 @@ for (const scheme of ['light', 'dark'] as const) {
     await page.screenshot({path: info.outputPath(`host-room-${scheme}.png`)});
   });
 }
+
+test('the people of a room without a session are offered no control', async ({ page }) => {
+  await nativeFixture(page, true);
+  const person = {connected: true, generation: 1, audio_joined: false, muted: true, room_muted: false, presenter_requested: false, presenter_allowed: false};
+  const sent: {type: string; role?: string}[] = [];
+  await page.routeWebSocket('**/ws/rooms/fixture-room', socket => {
+    socket.onMessage(raw => { sent.push(JSON.parse(String(raw))); });
+    socket.send(JSON.stringify({type: 'snapshot', room: {room_id: 'fixture-room', member_id: 'host-member', host_member_id: 'host-member', admission: 'admitted', session_title: 'Design talk', messages: [], members: [
+      {...person, id: 'host-member', name: 'Maya', role: 'host', admission: 'admitted', control_requested: false},
+      {...person, id: 'in', name: 'Alex', role: 'editor', admission: 'admitted', control_requested: true},
+      {...person, id: 'waiting', name: 'Sam', role: 'editor', admission: 'pending', control_requested: false},
+    ]}}));
+  });
+  await page.goto('/#/room-host/fixture-room');
+  const people = page.getByTestId('room-people').getByRole('region', {name: 'Participants'});
+  await expect(people.getByText('Guest · Connected')).toBeVisible();
+  await expect(people).not.toContainText(/control|terminal|view only/i);
+  await expect(people.getByRole('combobox')).toHaveCount(0);
+  await people.getByRole('button', {name: 'Admit', exact: true}).click();
+  await expect.poll(() => sent.find(a => a.type === 'admit')).toMatchObject({member_id: 'waiting', role: 'viewer'});
+});
 
 // Browser (no Rune): a hosted room opens in its own tab and receives the
 // credential from the tab that opened it by postMessage. The credential is

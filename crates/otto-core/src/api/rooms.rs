@@ -42,6 +42,16 @@ pub struct RoomInvite {
     pub invite: String,
     pub url: String,
     pub expires_at: String,
+    pub reach: RoomReach,
+}
+/// Who can open an invitation link, judged from its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomReach {
+    Public,
+    Tailscale,
+    Network,
+    ThisMac,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomMember {

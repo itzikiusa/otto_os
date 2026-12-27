@@ -276,7 +276,9 @@ test('real daemon media connects separate pages and survives concurrent screen r
     let negotiatedLines: number[] | undefined;
     for (let cycle = 0; cycle < 5; cycle++) {
       await Promise.all(pages.map(target => target.getByRole('button', {name: 'Share screen…', exact: true}).click()));
-      await Promise.all(pages.map(target => expect(target.getByRole('region', {name: 'Shared screens'}).locator('video')).toHaveCount(2)));
+      await Promise.all(pages.map(target => expect(target.getByRole('tab', {name: /screen$/})).toHaveCount(2)));
+      await Promise.all(pages.map(target => target.getByRole('tab', {name: /^Media (host|guest)’s screen$/}).click()));
+      await Promise.all(pages.map(target => expect(target.getByRole('tabpanel').locator('video')).toHaveCount(1)));
       await connected();
       const before = await observations();
       await expect.poll(async () => (await observations()).every((value, index) => active(value)[0].frames > active(before[index])[0].frames && active(value)[0].videoBytes > active(before[index])[0].videoBytes), {timeout: 10000, message: `Both remote screen streams advance on cycle ${cycle + 1}`}).toBeTruthy();
@@ -286,7 +288,7 @@ test('real daemon media connects separate pages and survives concurrent screen r
       expect(lines).toEqual(negotiatedLines);
       expect(lines.every(count => count > 0 && count <= 4)).toBeTruthy();
       await Promise.all(pages.map(target => target.getByRole('button', {name: 'Stop sharing screen', exact: true}).click()));
-      await Promise.all(pages.map(target => expect(target.getByRole('region', {name: 'Shared screens'})).toHaveCount(0)));
+      await Promise.all(pages.map(target => expect(target.getByRole('tab', {name: /screen$/})).toHaveCount(0)));
       await expect.poll(async () => (await observations()).every(value => active(value)[0].sendingVideo === 0)).toBeTruthy();
     }
     const beforeAudio = await observations();

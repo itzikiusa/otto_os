@@ -33,13 +33,14 @@ pub fn protected_routes() -> Router<ServerCtx> {
         )
         .route("/room-recap-capabilities", get(recap::capabilities))
         .route("/sessions/{id}/room", post(http::create))
-        .route("/rooms", get(http::list))
+        .route("/rooms", get(http::list).post(http::create_open))
         .route("/rooms/{id}", delete(http::end))
         .route("/rooms/{id}/invites", post(http::invite))
         .route(
             "/room-settings",
             get(ice::get_settings).put(ice::put_settings),
         )
+        .route("/room-settings/check", get(ice::check))
         .into_router()
 }
 pub fn public_routes() -> Router<ServerCtx> {

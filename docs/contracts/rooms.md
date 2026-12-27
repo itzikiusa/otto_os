@@ -7,21 +7,35 @@ RFC3339. State is ephemeral; daemon restart ends every room.
 ## HTTP
 
 Owner bearer authentication, `Agents:Edit`, session ownership and workspace
-editor permission are required for management (`POST /sessions/{id}/room`,
-`DELETE /rooms/{id}`, `POST /rooms/{id}/invites`). Listing your own rooms
+editor permission are required to open a room on a session
+(`POST /sessions/{id}/room`). `POST /rooms` opens a room without a session and
+needs the same owner authentication and `Agents:Edit`. Room ownership is
+required for the rest (`DELETE /rooms/{id}`, `POST /rooms/{id}/invites`). Listing your own rooms
 (`GET /rooms`) needs only `Agents:View` — the level the Rooms module is shown at —
 because the handler returns rooms whose owner is the caller and nothing else. Scoped, MCP,
 managed-agent and impersonation credentials cannot manage rooms. Root does not
 bypass ownership. Only an already-live, local agent/shell session is eligible.
 No room route starts or resumes a process.
 
+A **room without a session** has people, chat, voice, shared screens,
+annotations and recaps, under the same admission, roles, limits and lifetime.
+It has no terminal. `session_id`, `provider`, `driver_member_id` and
+`grant_epoch` are absent from its snapshots; `session_title` is the room's
+title ("Maya’s room"). `request_control`, `grant_control`, `release_control`,
+the terminal socket, `/room-transcript/…`, `/room-prompt/…` and
+`/room-paste/…` answer `conflict` (409) for every member, the host included.
+Its recaps carry an empty `session_id` and no terminal events. One owner may
+have several.
+
 | Method/path (under `/api/v1`) | Request | Response |
 | --- | --- | --- |
 | POST `/sessions/{id}/room` | `{name}` | `{room_id,member_id,token}` |
+| POST `/rooms` | `{name}` | `{room_id,member_id,token}`, a room without a session |
 | GET `/rooms` | — | admitted host `RoomSnapshot[]`, owned rooms only |
 | DELETE `/rooms/{id}` | — | 204 |
-| POST `/rooms/{id}/invites` | `{role:"viewer"\|"editor"}` | `{invite,url,expires_at}` |
+| POST `/rooms/{id}/invites` | `{role:"viewer"\|"editor"}` | `{invite,url,reach,expires_at}` |
 | POST `/room-join` | `{room_id,invite,name}` | `{room_id,member_id,token}` |
+| GET `/room-settings/check` | — | root only, see [below](#reachability-relay-setup-and-audio-moderation) |
 
 Join authenticates with a single-use invitation rather than an owner token.
 Maximums: 32 rooms per daemon, one per session, four admitted participants
@@ -33,8 +47,17 @@ Credentials contain 256 random bits; only SHA256 hashes stay in the registry.
 They are never stored in AuthRepo and cannot authenticate ordinary Otto APIs.
 
 Invitation URLs use an explicit origin and a fragment containing room ID and
-invitation. The default daemon loopback origin works only on the same computer;
-a user must provide a configured reachable HTTPS origin for remote access.
+invitation. The origin is the first of these that exists:
+
+1. the configured `public_origin`, unless it is a loopback address;
+2. the network listener's Tailscale address, while Tailscale is connected;
+3. the network listener's local network address;
+4. this daemon's loopback address.
+
+The network listener counts only while it is really serving. No route turns it
+on. `reach` says who can open the link, judged from the address itself:
+`public`, `tailscale` (a Tailscale address or `*.ts.net`), `network` (a
+private, link-local or `.local` address) or `this_mac` (loopback).
 Invites are copied, never automatically sent. Normal errors use `{code,message}`.
 
 ## WebSockets
@@ -97,6 +120,8 @@ Source IDs are unique across stop/restart. Each source carries its generation,
 dimensions and `clear_epoch`. Owner or host may stop an individual source.
 Subscriptions carry source ID/generation and `hidden|preview|grid|full` tier;
 they are private events to the trusted host coordinator, never room snapshots.
+`full` is the one screen a viewer looks at, `grid` each of two side by side,
+`preview` one behind another tab (see [Video limits](#video-limits)).
 
 Annotations use normalized finite [0,1] points, source generation and clear
 epoch. Presenter approval is required for another member; host revocation
@@ -114,9 +139,37 @@ Root-only `PUT /api/v1/room-settings` accepts
 Omitting the secret retains it; an empty string removes it. The shared secret
 is stored in Keychain under `otto:rooms:turn-shared-secret`, and never returned
 or stored in settings JSON. Settings contain only the opaque key reference.
-Origin must be HTTPS or loopback HTTP, with no credentials/path/query/fragment;
+An empty `public_origin` means the address is chosen automatically (see HTTP
+above); a saved loopback address reads back as empty. Any other origin must be
+HTTPS or loopback HTTP, with no credentials/path/query/fragment;
 `tauri.localhost` is not a remote room origin. Invitation links have the exact
-format `https://host/#/room/<room_id>/<invite>`.
+format `https://host/#/room/<room_id>/<invite>`, followed by
+`/<sha256 of the certificate>` when they point at the network listener.
+
+Root-only `GET /api/v1/room-settings/check` returns
+`{origin,reach,ice_servers,relay_configured,relay_only}`: where invitations
+point now, and the same ten-minute servers a member receives. It takes no
+parameters and reads the saved settings only, and the daemon itself contacts
+none of these addresses. The settings page tries them from the owner's own
+window. It is only as strong as that: it proves that the servers answer this
+computer, not that a guest's network allows them.
+
+### Video limits
+
+The open screen (`full`) of a viewer with a **direct** connection is sent at up to
+2560×1440, 60 frames per second and 12 Mbit/s, and keeps its motion before its
+sharpness. A connection through a relay, or one whose path is not known yet,
+keeps 1920×1080, 15 frames per second and 2 Mbit/s, and its sharpness. With
+three direct viewers, each gets 1920×1080, 60 frames per second and 8 Mbit/s.
+
+Two screens side by side (`grid`, at most two per viewer) share the limit of one:
+each has half the rate, at 1920×1080 on a direct connection, and at 1280×720
+through a relay or with three direct viewers. Every other screen is a `preview`
+(320×180, 2 frames per second, 100 kbit/s) or `hidden`, which sends nothing.
+
+All relayed viewers together stay within 8 Mbit/s, all direct ones within
+25 Mbit/s. These are limits: the browser sends less when the connection or the
+computer cannot keep up.
 
 An admitted member sends `{type:"request_ice"}` on the membership socket and
 receives `{type:"ice",ice_servers:[{urls:string[],username?,credential?}],
@@ -191,6 +244,6 @@ geometry change increments the existing source's generation and clear epoch,
 clears its marks, and invalidates other members' annotation approvals. Host
 blocks remain in force. The presenter's default self grant receives a new epoch.
 An encoding quality tier change that preserves content geometry should not send
-this action. The source ID, and therefore the viewer's personal pin, is retained.
+this action. The source ID, and therefore the viewer's open tab, is retained.
 
 Recap capture and durable owner archives: [room-recaps.md](room-recaps.md).

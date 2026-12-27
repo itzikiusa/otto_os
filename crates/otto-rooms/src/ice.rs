@@ -63,18 +63,85 @@ fn valid_urls(items: &[String], turn: bool) -> Result<()> {
     }
     Ok(())
 }
-/// The public origin invites point at: the configured `room_public_origin`,
-/// else the LAN TLS listener's address when it is serving, else this daemon's
-/// (loopback) base URL — validated either way.
-pub async fn public_origin(ctx: &dyn RoomsCtx) -> Result<String> {
-    let configured = ctx.setting("room_public_origin").await?;
-    if let Some(origin) = configured.as_ref().and_then(|v| v.as_str()) {
-        return valid_origin(origin);
+/// Who can open an address, judged from the address alone: with a Tailscale
+/// exit node the "LAN" lookup can answer with a tailnet address, so which
+/// lookup found it says nothing.
+pub fn reach(origin: &str) -> RoomReach {
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return RoomReach::ThisMac;
+    };
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                let first = v6.segments()[0];
+                (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+            }
+        };
+        return if ip.is_loopback() || ip.is_unspecified() {
+            RoomReach::ThisMac
+        } else if otto_core::peer::is_tailnet_ip(ip) {
+            RoomReach::Tailscale
+        } else if private {
+            RoomReach::Network
+        } else {
+            RoomReach::Public
+        };
     }
-    match ctx.lan_origin() {
-        Some(lan) => valid_origin(&format!("{lan}/")),
-        None => valid_origin(ctx.base_url()),
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
+        RoomReach::ThisMac
+    } else if host.ends_with(".ts.net") {
+        RoomReach::Tailscale
+    } else if host.ends_with(".local") || !host.contains('.') {
+        RoomReach::Network
+    } else {
+        RoomReach::Public
     }
+}
+/// Where an invitation sends a guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteAddress {
+    pub origin: String,
+    /// SHA-256 of the network listener's self-signed certificate, for the
+    /// invite to carry (`…/<code>/<sha256>`); `None` for any other address.
+    pub pin: Option<String>,
+    pub reach: RoomReach,
+}
+/// The configured `room_public_origin`. A loopback one is no configuration:
+/// older settings pages saved the default back, and it would hide every
+/// address another computer can really open.
+async fn configured_origin(ctx: &dyn RoomsCtx) -> Result<Option<String>> {
+    let saved = ctx.setting("room_public_origin").await?;
+    let Some(origin) = saved.as_ref().and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let origin = valid_origin(origin)?;
+    Ok((reach(&origin) != RoomReach::ThisMac).then_some(origin))
+}
+/// The address invites point at, best first: the configured one, the network
+/// listener's Tailscale address, its local network address, this Mac only.
+pub async fn invite_address(ctx: &dyn RoomsCtx) -> Result<InviteAddress> {
+    let (origin, listener) = match configured_origin(ctx).await? {
+        Some(origin) => (origin, false),
+        None => match ctx.tailnet_origin().or_else(|| ctx.lan_origin()) {
+            Some(origin) => (valid_origin(&format!("{origin}/"))?, true),
+            None => (valid_origin(ctx.base_url())?, false),
+        },
+    };
+    let pin = listener
+        .then(|| ctx.lan_certificate_sha256())
+        .flatten()
+        .filter(|fp| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit()));
+    Ok(InviteAddress {
+        reach: reach(&origin),
+        origin,
+        pin,
+    })
 }
 /// Lowercase-hex SHA-256 of the first certificate (DER) in a PEM file — the
 /// network listener's self-signed leaf, pinned by LAN invites.
@@ -97,31 +164,48 @@ pub fn pem_sha256(pem: &str) -> Option<String> {
             .collect(),
     )
 }
-/// [`public_origin`] plus, when it is the LAN listener (self-signed), that
-/// certificate's SHA-256 for the invite to carry (`…/<code>/<sha256>`).
-pub async fn invite_origin(ctx: &dyn RoomsCtx) -> Result<(String, Option<String>)> {
-    let configured = ctx.setting("room_public_origin").await?;
-    if configured.as_ref().and_then(|v| v.as_str()).is_none() {
-        if let Some(lan) = ctx.lan_origin() {
-            return Ok((
-                valid_origin(&format!("{lan}/"))?,
-                ctx.lan_certificate_sha256()
-                    .filter(|fp| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit())),
-            ));
-        }
-    }
-    Ok((public_origin(ctx).await?, None))
+/// What **Check connection** needs: where invitations point now, and the same
+/// short-lived servers a member would get, so the owner's own window can try
+/// them. Root-only, like the settings (the handler checks).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConnectionCheck {
+    pub origin: String,
+    pub reach: RoomReach,
+    pub ice_servers: Vec<RoomIceServer>,
+    pub relay_configured: bool,
+    pub relay_only: bool,
 }
-/// The operator's room settings (root-only routes; the handler checks).
+pub async fn check(ctx: &dyn RoomsCtx) -> Result<ConnectionCheck> {
+    let address = invite_address(ctx).await?;
+    let RoomEvent::Ice {
+        ice_servers,
+        relay_configured,
+        relay_only,
+        ..
+    } = configuration(ctx, "check").await?
+    else {
+        return Err(Error::Internal("unexpected ICE answer".into()));
+    };
+    Ok(ConnectionCheck {
+        origin: address.origin,
+        reach: address.reach,
+        ice_servers,
+        relay_configured,
+        relay_only,
+    })
+}
+/// The operator's room settings (root-only routes; the handler checks). An
+/// empty `public_origin` means Otto picks the address ([`invite_address`]).
 pub async fn settings(ctx: &dyn RoomsCtx) -> Result<RoomSettings> {
     let ice = ctx.setting("room_ice").await?.unwrap_or_default();
-    let origin = ctx
-        .setting("room_public_origin")
-        .await?
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| ctx.base_url().to_owned());
     Ok(RoomSettings {
-        public_origin: origin,
+        // An address saved by hand that no longer parses is shown as empty:
+        // the page must open for it to be corrected.
+        public_origin: configured_origin(ctx)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
         stun_urls: urls(ice.get("stun_urls")),
         turn_urls: urls(ice.get("turn_urls")),
         relay_only: ice
@@ -134,7 +218,10 @@ pub async fn settings(ctx: &dyn RoomsCtx) -> Result<RoomSettings> {
     })
 }
 pub async fn put_settings(ctx: &dyn RoomsCtx, req: RoomSettingsReq) -> Result<RoomSettings> {
-    let origin = valid_origin(&req.public_origin)?;
+    let origin = match req.public_origin.trim() {
+        "" => serde_json::Value::Null,
+        origin => serde_json::json!(valid_origin(origin)?),
+    };
     valid_urls(&req.stun_urls, false)?;
     valid_urls(&req.turn_urls, true)?;
     if let Some(secret) = &req.turn_secret {
@@ -147,8 +234,7 @@ pub async fn put_settings(ctx: &dyn RoomsCtx, req: RoomSettingsReq) -> Result<Ro
             otto_core::secrets::put_async(ctx.secrets(), SECRET_KEY, secret).await?;
         }
     }
-    ctx.put_setting("room_public_origin", &serde_json::json!(origin))
-        .await?;
+    ctx.put_setting("room_public_origin", &origin).await?;
     ctx.put_setting("room_ice",&serde_json::json!({"stun_urls":req.stun_urls,"turn_urls":req.turn_urls,"relay_only":req.relay_only,"turn_secret_key":SECRET_KEY})).await?;
     settings(ctx).await
 }
@@ -216,6 +302,28 @@ mod tests {
             "file:///tmp/room",
         ] {
             assert!(valid_origin(url).is_err(), "{url}");
+        }
+    }
+    #[test]
+    fn reach_is_judged_from_the_address() {
+        for (origin, expected) in [
+            ("http://127.0.0.1:7700", RoomReach::ThisMac),
+            ("http://localhost:7700", RoomReach::ThisMac),
+            ("http://[::1]:7700", RoomReach::ThisMac),
+            ("https://100.101.102.103:7701", RoomReach::Tailscale),
+            ("https://[fd7a:115c:a1e0::1]:7701", RoomReach::Tailscale),
+            ("https://mac.tail1234.ts.net", RoomReach::Tailscale),
+            ("https://192.168.1.20:7701", RoomReach::Network),
+            ("https://10.0.0.5:7701", RoomReach::Network),
+            ("https://169.254.1.1:7701", RoomReach::Network),
+            ("https://[fd00::1]:7701", RoomReach::Network),
+            ("https://otto.local:7701", RoomReach::Network),
+            // Next to Tailscale's 100.64.0.0/10, but on the internet.
+            ("https://100.128.0.1:7701", RoomReach::Public),
+            ("https://8.8.8.8", RoomReach::Public),
+            ("https://rooms.example.test", RoomReach::Public),
+        ] {
+            assert_eq!(reach(origin), expected, "{origin}");
         }
     }
     #[test]

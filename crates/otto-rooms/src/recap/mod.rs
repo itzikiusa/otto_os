@@ -29,7 +29,9 @@ pub struct Capture {
     control: tokio::sync::watch::Sender<Option<RecapCapture>>,
     queue: mpsc::Sender<(u64, RecapEventData, Option<ImageJob>)>,
     room: Weak<Mutex<Room>>,
-    handle: Arc<otto_pty::PtyHandle>,
+    /// The shared process; `None` in a room without a session, whose recap has
+    /// everything but a terminal.
+    handle: Option<Arc<otto_pty::PtyHandle>>,
     terminal: Option<tokio::task::JoinHandle<()>>,
     pub started: Option<Instant>,
     pub sequences: HashMap<String, (u64, u64)>,
@@ -138,7 +140,7 @@ impl Capture {
     fn new(
         archive: Arc<Archive>,
         room: &SharedRoom,
-        handle: Arc<otto_pty::PtyHandle>,
+        handle: Option<Arc<otto_pty::PtyHandle>>,
         required: BTreeSet<String>,
     ) -> Self {
         let (queue, mut rx) = mpsc::channel::<(u64, RecapEventData, Option<ImageJob>)>(128);
@@ -344,7 +346,10 @@ impl Capture {
         })
     }
     fn start_terminal(&mut self) {
-        let mut output = self.handle.subscribe();
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        let mut output = handle.subscribe();
         let room = self.room.clone();
         let epoch = self.view.epoch;
         let archive_id = self.view.id.clone();
@@ -558,6 +563,55 @@ impl Room {
 #[cfg(test)]
 mod finalization_tests {
     use super::*;
+    #[tokio::test]
+    async fn a_room_without_a_session_records_everything_but_a_terminal() {
+        let registry = crate::RoomRegistry::new();
+        let host = registry
+            .create_without_session("owner", "Host", "Host’s room")
+            .await
+            .unwrap();
+        let shared = registry.get(&host.room_id).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let archive = Store::open(dir.path().join("archives"))
+            .unwrap()
+            .create(RecapMetadata {
+                id: uuid::Uuid::new_v4().to_string(),
+                owner_id: "owner".into(),
+                room_id: host.room_id.clone(),
+                session_id: String::new(),
+                session_title: "Host’s room".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                status: RecapState::AwaitingConsent,
+                capture_epoch: 1,
+                bytes_used: 0,
+                quota_bytes: archive::QUOTA,
+                last_seq: 0,
+                speech_available: true,
+                speech_error: None,
+                summary_status: RecapSummaryStatus::Idle,
+                summary_error: None,
+                summary_through_seq: None,
+            })
+            .unwrap();
+        let mut room = shared.lock().await;
+        room.connect(&host.member_id).unwrap();
+        room.recap = Some(Capture::new(archive, &shared, None, room.recap_required()));
+        room.recap_action(
+            &host.member_id,
+            RoomAction::RecapConsent {
+                epoch: 1,
+                allow: true,
+            },
+        )
+        .unwrap();
+        room.recap_action(&host.member_id, RoomAction::RecapStart { epoch: 1 })
+            .unwrap();
+        let capture = room.recap.as_ref().unwrap();
+        assert_eq!(capture.view.state, RecapState::Capturing);
+        assert!(capture.terminal.is_none());
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn finish_waits_for_actual_archive_write_after_recognition_finishes() {
         let registry = crate::RoomRegistry::new();
@@ -605,7 +659,7 @@ mod finalization_tests {
             r.recap = Some(Capture::new(
                 archive.clone(),
                 &shared,
-                handle,
+                Some(handle),
                 r.recap_required(),
             ));
         }

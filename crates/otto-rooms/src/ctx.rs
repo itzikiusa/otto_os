@@ -37,18 +37,25 @@ pub trait RoomsCtx: Send + Sync + 'static {
     fn rooms(&self) -> &RoomRegistry;
     /// The daemon data directory; recap archives live under `room-recaps/`.
     fn data_dir(&self) -> &Path;
-    /// This daemon's loopback base URL: the invite origin when no public
-    /// room origin is configured.
+    /// This daemon's loopback base URL: the invite origin when nothing else
+    /// reaches this Mac.
     fn base_url(&self) -> &str;
     /// `https://<lan-ip>:<port>` of the TLS network listener when it is
-    /// actually serving — the invite origin when no public origin is set, so
-    /// a second computer on the same network can reach the room (a loopback
+    /// actually serving — the invite origin when no public origin is set and
+    /// Tailscale is off, so a second computer on the same network can reach the room (a loopback
     /// invite only ever points the guest at their OWN daemon).
     fn lan_origin(&self) -> Option<String> {
         None
     }
+    /// `https://<tailnet-ip>:<port>` of the same listener while Tailscale is
+    /// connected on this Mac: tried before the LAN address, because it also
+    /// works when the other computer is on another network.
+    fn tailnet_origin(&self) -> Option<String> {
+        None
+    }
     /// Lowercase-hex SHA-256 of the network listener's (self-signed) leaf
-    /// certificate. Rides LAN invites so the joining Otto app can pin it.
+    /// certificate. Rides Tailscale and LAN invites so the joining Otto app
+    /// can pin it.
     fn lan_certificate_sha256(&self) -> Option<String> {
         None
     }
@@ -114,6 +121,9 @@ impl RoomsCtx for Arc<dyn RoomsCtx> {
     }
     fn lan_origin(&self) -> Option<String> {
         self.as_ref().lan_origin()
+    }
+    fn tailnet_origin(&self) -> Option<String> {
+        self.as_ref().tailnet_origin()
     }
     fn lan_certificate_sha256(&self) -> Option<String> {
         self.as_ref().lan_certificate_sha256()

@@ -951,3 +951,224 @@ async fn recap_revision_http_is_owner_scoped_and_observes_external_draft_changes
     assert_eq!(removed["events_revision"], initial["events_revision"]);
     assert!(json_body(get(&app, &detail_url, &token).await).await["draft"].is_null());
 }
+
+/// `POST /rooms`: people, chat and screens without any session. The same
+/// credentials are refused as for a session's room, and nothing that belongs
+/// to a terminal answers, for the host either.
+#[tokio::test]
+async fn a_room_without_a_session_has_people_and_chat_but_no_terminal() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = mem_pool().await;
+    let ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    let users = otto_state::UsersRepo::new(pool.clone());
+    let owner = users.create("owner", "unused", "Host", true).await.unwrap();
+    let other = users
+        .create("other", "unused", "Other", true)
+        .await
+        .unwrap();
+    let auth = otto_rbac::AuthRepo::new(pool.clone());
+    let owner_token = auth.issue(&owner.id).await.unwrap();
+    let other_token = auth.issue(&other.id).await.unwrap();
+    let mcp_token = auth.issue_mcp_token(&owner.id, None).await.unwrap();
+    let impersonation = auth
+        .issue_impersonation_token(&other.id, &owner.id, chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    let app: Router = otto_server::build_router(ctx.clone(), vec![], vec![]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let rooms = format!("{origin}/api/v1/rooms");
+    let start = |token: Option<&str>| {
+        let mut request = client.post(&rooms).json(&json!({"name":"Maya"}));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send()
+    };
+    assert_eq!(start(None).await.unwrap().status(), 401);
+    for token in [&mcp_token, &impersonation] {
+        assert_eq!(start(Some(token)).await.unwrap().status(), 403);
+    }
+    let response = start(Some(&owner_token)).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let host: otto_core::api::RoomCredential = response.json().await.unwrap();
+
+    let listed = |token: String| {
+        let request = client.get(&rooms).bearer_auth(token).send();
+        async move { request.await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let mine = listed(owner_token.clone()).await;
+    assert_eq!(mine[0]["room_id"], host.room_id);
+    assert_eq!(mine[0]["session_title"], "Maya’s room");
+    assert!(mine[0].get("session_id").is_none());
+    assert_eq!(listed(other_token.clone()).await, json!([]));
+
+    let invites = format!("{rooms}/{}/invites", host.room_id);
+    let invite = |token: String| {
+        client
+            .post(&invites)
+            .bearer_auth(token)
+            .json(&json!({"role":"editor"}))
+            .send()
+    };
+    assert_eq!(invite(other_token.clone()).await.unwrap().status(), 403);
+    let invite: Value = invite(owner_token.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // No network listener in this test: the link is honest about that.
+    assert_eq!(invite["reach"], "this_mac");
+    let guest: otto_core::api::RoomCredential = client
+        .post(format!("{origin}/api/v1/room-join"))
+        .json(&json!({"room_id":host.room_id,"invite":invite["invite"],"name":"Alex"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let room_path = format!("/ws/rooms/{}", host.room_id);
+    let mut host_ws = connect(&origin, &room_path, &host.token).await.unwrap();
+    until(&mut host_ws, |v| v["type"] == "snapshot").await;
+    let mut guest_ws = connect(&origin, &room_path, &guest.token).await.unwrap();
+    let pending = until(&mut guest_ws, |v| v["type"] == "snapshot").await;
+    assert_eq!(pending["room"].as_object().unwrap().len(), 3);
+    send(
+        &mut host_ws,
+        json!({"type":"admit","member_id":guest.member_id,"role":"editor"}),
+    )
+    .await;
+    let admitted = until(&mut guest_ws, |v| {
+        v["type"] == "snapshot" && v["room"]["admission"] == "admitted"
+    })
+    .await;
+    assert!(admitted["room"].get("driver_member_id").is_none());
+    send(
+        &mut guest_ws,
+        json!({"type":"chat","text":"Hello","nonce":"n1"}),
+    )
+    .await;
+    let chat = until(&mut host_ws, |v| {
+        v["type"] == "snapshot" && v["room"]["messages"][0]["text"] == "Hello"
+    })
+    .await;
+    assert_eq!(chat["room"]["messages"][0]["name"], "Alex");
+
+    send(&mut guest_ws, json!({"type":"request_control"})).await;
+    let refused = until(&mut guest_ws, |v| v["type"] == "error").await;
+    assert_eq!(refused["code"], "conflict");
+    for token in [&host.token, &guest.token] {
+        assert!(connect(&origin, &format!("{room_path}/terminal"), token)
+            .await
+            .is_err());
+        let capability = |request: reqwest::RequestBuilder| {
+            request
+                .header("x-otto-room-token", token)
+                .header("x-otto-grant-epoch", "0")
+                .send()
+        };
+        let api = format!("{origin}/api/v1");
+        for request in [
+            client.get(format!("{api}/room-transcript/{}", host.room_id)),
+            client
+                .post(format!("{api}/room-prompt/{}", host.room_id))
+                .json(&json!({"text":"ls","submit":true})),
+            client
+                .post(format!("{api}/room-paste/{}", host.room_id))
+                .body(vec![1u8]),
+        ] {
+            assert_eq!(capability(request).await.unwrap().status(), 409);
+        }
+    }
+
+    let end = |token: String| {
+        client
+            .delete(format!("{rooms}/{}", host.room_id))
+            .bearer_auth(token)
+            .send()
+    };
+    assert_eq!(end(other_token).await.unwrap().status(), 403);
+    assert_eq!(end(owner_token.clone()).await.unwrap().status(), 204);
+    until(&mut guest_ws, |v| v["type"] == "ended").await;
+    assert_eq!(listed(owner_token).await, json!([]));
+    server.abort();
+}
+
+/// The check answers from the saved settings alone, to the same callers as the
+/// settings: nothing a caller adds can name another server or address.
+#[tokio::test]
+async fn the_connection_check_is_root_only_and_uses_the_saved_settings_alone() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = mem_pool().await;
+    let ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    let users = otto_state::UsersRepo::new(pool.clone());
+    let root = users.create("root", "unused", "Root", true).await.unwrap();
+    let plain = users
+        .create("plain", "unused", "Plain", false)
+        .await
+        .unwrap();
+    let auth = otto_rbac::AuthRepo::new(pool.clone());
+    let root_token = auth.issue(&root.id).await.unwrap();
+    let plain_token = auth.issue(&plain.id).await.unwrap();
+    let mcp_token = auth.issue_mcp_token(&root.id, None).await.unwrap();
+    let impersonation = auth
+        .issue_impersonation_token(&plain.id, &root.id, chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    let app: Router = otto_server::build_router(ctx.clone(), vec![], vec![]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let settings = format!("{origin}/api/v1/room-settings");
+    let check = format!("{settings}/check");
+    for url in [&settings, &check] {
+        assert_eq!(client.get(url).send().await.unwrap().status(), 401, "{url}");
+        for token in [&plain_token, &mcp_token, &impersonation] {
+            let response = client.get(url).bearer_auth(token).send().await.unwrap();
+            assert_eq!(response.status(), 403, "{url}");
+        }
+    }
+    let saved = client
+        .put(&settings)
+        .bearer_auth(&root_token)
+        .json(&json!({"public_origin":"https://rooms.example.test","stun_urls":["stun:relay.example.test:3478"],"turn_urls":["turn:relay.example.test:3478"],"relay_only":true,"turn_secret":"fixture-shared-secret"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+
+    let other = "public_origin=https://other.example.test&origin=https://other.example.test&stun_urls=stun:other.example.test:3478&turn_urls=turn:other.example.test:3478";
+    for url in [check.clone(), format!("{check}?{other}")] {
+        let response = client
+            .get(&url)
+            .bearer_auth(&root_token)
+            .json(&json!({"public_origin":"https://other.example.test","stun_urls":["stun:other.example.test:3478"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{url}");
+        let answer: Value = response.json().await.unwrap();
+        assert_eq!(answer["origin"], "https://rooms.example.test");
+        assert_eq!(answer["reach"], "public");
+        assert_eq!(answer["relay_configured"], true);
+        assert_eq!(answer["relay_only"], true);
+        let servers = answer["ice_servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0]["urls"], json!(["stun:relay.example.test:3478"]));
+        assert_eq!(servers[1]["urls"], json!(["turn:relay.example.test:3478"]));
+        assert!(servers[1]["credential"].is_string());
+        // A short-lived password, never the secret it is made from.
+        assert!(!answer.to_string().contains("fixture-shared-secret"));
+        assert!(!answer.to_string().contains("other.example.test"));
+    }
+    // There is nothing to write here.
+    let post = client.post(&check).bearer_auth(&root_token);
+    assert!(!post.send().await.unwrap().status().is_success());
+    server.abort();
+}
