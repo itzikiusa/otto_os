@@ -5151,6 +5151,7 @@ dependencies = [
  "axum-server",
  "base64 0.23.1",
  "chrono",
+ "core-foundation",
  "futures-util",
  "hex",
  "libc",
@@ -5158,6 +5159,7 @@ dependencies = [
  "otto-git-cmd",
  "otto-rbac",
  "otto-sandbox",
+ "otto-screen-link",
  "otto-state",
  "rand 0.10.5",
  "rcgen",
@@ -5232,6 +5234,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "otto-screen-link"
+version = "0.7.0"
+dependencies = [
+ "base64 0.23.1",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "otto-security"
 version = "0.7.0"
 dependencies = [
@@ -5284,11 +5296,13 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "chrono-tz",
+ "core-foundation",
  "dirs 7.0.0",
  "flate2",
  "futures-util",
  "hex",
  "http-body-util",
+ "libc",
  "mime_guess",
  "otto-agent-protocol",
  "otto-agent-run",
@@ -5334,6 +5348,7 @@ dependencies = [
  "otto-review",
  "otto-rooms",
  "otto-sandbox",
+ "otto-screen-link",
  "otto-security",
  "otto-sessions",
  "otto-signin",
@@ -5352,9 +5367,11 @@ dependencies = [
  "reqwest",
  "reqwest_cookie_store",
  "rustix",
+ "security-framework",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
