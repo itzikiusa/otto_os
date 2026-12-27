@@ -983,3 +983,233 @@ pub fn read_std_helper(p: &StdPath) {
 "#;
     assert_eq!(hits(PolyLang::Rust, rs_aliased, "CWE-22"), vec![7]);
 }
+
+#[test]
+fn rust_path_confinement_helpers_hex_find_and_short_circuit_zero_fps_and_real_tp_survives() {
+    let rs_http = r#"
+use axum::Json;
+use std::path::{Path, PathBuf};
+
+pub async fn safe_find_and_borrow(Json(req): Json<Req>, canon_root: PathBuf, extra_roots: Vec<PathBuf>) -> Result<(), String> {
+    let candidate = canon_root.join(&req.path);
+    let resolved_path = std::fs::canonicalize(&candidate)
+        .ok()
+        .or_else(|| crate::paths::canonicalize_prospective(&candidate))
+        .ok_or_else(|| "bad".to_string())?;
+    let _matched_root = std::iter::once(&canon_root)
+        .chain(extra_roots.iter())
+        .find(|r| resolved_path.starts_with(r))
+        .ok_or_else(|| "forbidden".to_string())?;
+    if resolved_path.is_dir() {
+        let _ = inspect(&resolved_path);
+    }
+    let _ = std::fs::read(&resolved_path);
+    Ok(())
+}
+
+fn inspect(_p: &Path) {}
+
+async fn generate_config(data_dir: &Path, alias: &str, id: &str) -> Result<PathBuf, String> {
+    let path = data_dir.join(format!("{id}.yaml"));
+    let res = async {
+        let _ = alias;
+        Ok::<(), String>(())
+    }.await;
+    if let Err(e) = res {
+        return Err(e);
+    }
+    Ok(path)
+}
+
+pub async fn safe_async_helper(Json(req): Json<Req>, data_dir: PathBuf) -> Result<(), String> {
+    let id = new_id();
+    let path = generate_config(&data_dir, &req.alias, &id).await?;
+    let _ = tokio::fs::remove_file(&path).await;
+    Ok(())
+}
+
+pub async fn safe_short_circuit_same_file(Json(req): Json<Req>) -> Result<(), String> {
+    let source = req.source.trim();
+    if local_builtin_manifest(source).is_some()
+        && !tokio::fs::try_exists(Path::new(source)).await.unwrap_or(false)
+    {
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn local_builtin_manifest(slug: &str) -> Option<&'static str> {
+    let raw = match slug {
+        "alpha" => "{}",
+        "beta" => "{}",
+        _ => return None,
+    };
+    Some(raw)
+}
+
+pub async fn safe_short_circuit_cross_file(Json(req): Json<Req>) -> Result<(), String> {
+    crate::plugins::install_plugin_checked(&req.source).await
+}
+
+pub async fn safe_profile_call(Json(req): Json<Req>, data_dir: PathBuf) -> Result<(), String> {
+    let dir = crate::pprof::profile_dir(&data_dir, &req.target);
+    crate::pprof::delete_profile(&dir, &req.id)?;
+    Ok(())
+}
+
+pub async fn safe_super_resolve_call(Json(req): Json<Req>, root: PathBuf) -> Result<(), String> {
+    crate::scratches::mockups::open_mockup(&root, &req.path)?;
+    Ok(())
+}
+
+pub async fn unsafe_real_traversal(Json(req): Json<Req>) -> Result<(), String> {
+    let p = Path::new("/srv/uploads").join(&req.file);
+    let _ = std::fs::read_to_string(&p);
+    Ok(())
+}
+"#;
+
+    let rs_catalog = r#"
+pub fn builtin_manifest(slug: &str) -> Option<&'static str> {
+    let raw = match slug {
+        "alpha" => "{}",
+        "beta" => "{}",
+        _ => return None,
+    };
+    Some(raw)
+}
+"#;
+
+    let rs_pprof = r#"
+use std::path::{Path, PathBuf};
+
+pub fn profile_dir(data_dir: &Path, target: &str) -> PathBuf {
+    let key = hex::encode(Sha256::digest(target.as_bytes()));
+    data_dir.join("profiles").join(&key[..16])
+}
+
+fn valid_id(id: &str) -> Result<&str, String> {
+    if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Ok(id)
+    } else {
+        Err("bad".into())
+    }
+}
+
+pub fn delete_profile(dir: &Path, id: &str) -> Result<(), String> {
+    let id = valid_id(id)?;
+    let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+    Ok(())
+}
+"#;
+
+    let rs_scratches = r#"
+use std::path::{Component, Path, PathBuf};
+
+pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel.trim());
+    if rel.trim().is_empty() || !rel_path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err("bad".into());
+    }
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let full = crate::paths::canonicalize_prospective(&canon_root.join(rel_path))
+        .filter(|p| p.starts_with(&canon_root) && p != &canon_root)
+        .ok_or_else(|| "escape".to_string())?;
+    Ok(full)
+}
+"#;
+
+    let rs_mockups = r#"
+use std::path::Path;
+
+pub fn open_mockup(root: &Path, path: &str) -> Result<(), String> {
+    let full = super::resolve(root, path)?;
+    let _ = std::fs::File::open(full);
+    Ok(())
+}
+"#;
+
+    let rs_plugins = r#"
+use std::path::Path;
+
+pub async fn install_plugin_checked(raw_source: &str) -> Result<(), String> {
+    let source = raw_source.trim();
+    if crate::catalog::builtin_manifest(source).is_some()
+        && !tokio::fs::try_exists(Path::new(source)).await.unwrap_or(false)
+    {
+        return Ok(());
+    }
+    Ok(())
+}
+"#;
+
+    // Single-file check: ONLY the genuinely vulnerable `unsafe_real_traversal` fires (line 79).
+    assert_eq!(hits(PolyLang::Rust, rs_http, "CWE-22"), vec![79]);
+    // Cross-file check: ZERO FPs across catalog, plugins, pprof, scratches/mockups.
+    let x = cross_hits(&[
+        ("src/http.rs", rs_http),
+        ("src/catalog.rs", rs_catalog),
+        ("src/plugins.rs", rs_plugins),
+        ("src/pprof.rs", rs_pprof),
+        ("src/scratches.rs", rs_scratches),
+        ("src/scratches/mockups.rs", rs_mockups),
+    ]);
+    assert_eq!(x, vec![]);
+}
+
+#[test]
+fn rust_match_guard_does_not_poison_safe_path_and_src_target_module_not_excluded() {
+    let rs_match_guard = r#"
+use std::path::PathBuf;
+struct Req { path: String, content: Option<String> }
+
+pub async fn safe_snapshot(Json(req): Json<Req>, canon_root: PathBuf, extra_roots: Vec<PathBuf>) -> Result<Vec<u8>, String> {
+    let target = canon_root.join(req.path.trim());
+    let resolved_path = std::fs::canonicalize(&target)
+        .ok()
+        .or_else(|| canonicalize_prospective(&target))
+        .ok_or_else(|| "invalid".to_string())?;
+    let _matched = std::iter::once(&canon_root)
+        .chain(extra_roots.iter())
+        .find(|r| resolved_path.starts_with(r))
+        .ok_or_else(|| "escape".to_string())?;
+    let bytes = match req.content {
+        Some(buf) => buf.into_bytes(),
+        None if resolved_path.is_file() => std::fs::read(&resolved_path).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(bytes)
+}
+
+pub async fn unsafe_snapshot(Json(req): Json<Req>, canon_root: PathBuf) -> Result<Vec<u8>, String> {
+    let unguarded_path = canon_root.join(req.path.trim());
+    let bytes = match req.content {
+        Some(buf) => buf.into_bytes(),
+        None if unguarded_path.is_file() => std::fs::read(&unguarded_path).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(bytes)
+}
+"#;
+    // Only `unsafe_snapshot` (line 27) fires; `safe_snapshot` (line 17) is clean despite the match guard!
+    assert_eq!(hits(PolyLang::Rust, rs_match_guard, "CWE-22"), vec![27]);
+
+    // `src/target/` source modules must NOT be excluded, while top-level/crate build `target/` dirs stay excluded.
+    let tmp = tempfile::tempdir().unwrap();
+    let src_target = tmp.path().join("src").join("target");
+    std::fs::create_dir_all(&src_target).unwrap();
+    assert!(!crate::engine::is_base_excluded_dir(&src_target, "target"));
+    assert!(!crate::engine::path_has_base_excluded_dir(
+        std::path::Path::new("src/target/path_resolve.rs")
+    ));
+
+    let build_target = tmp.path().join("target");
+    std::fs::create_dir_all(&build_target).unwrap();
+    assert!(crate::engine::is_base_excluded_dir(&build_target, "target"));
+    assert!(crate::engine::path_has_base_excluded_dir(
+        std::path::Path::new("target/debug/main.rs")
+    ));
+    assert!(crate::engine::path_has_base_excluded_dir(
+        std::path::Path::new("crates/foo/target/debug/main.rs")
+    ));
+}

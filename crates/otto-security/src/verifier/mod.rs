@@ -49,7 +49,7 @@ use globset::GlobSet;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::BASE_EXCLUDED_DIRS;
+use crate::engine::{is_base_excluded_dir, path_has_base_excluded_dir};
 use crate::incremental::EXTRA_PRUNED_BUILD_DIRS;
 use crate::{Check, Finding, FindingRelevance, ReachState, ReachStep, Reachability, Severity};
 
@@ -61,7 +61,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-44";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-49";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG configuration findings (CWE-326/327/328/330) are never refuted by dataflow
@@ -1292,7 +1292,7 @@ fn build_project_index(
             entry
                 .file_name()
                 .to_str()
-                .is_none_or(|name| !BASE_EXCLUDED_DIRS.contains(&name))
+                .is_none_or(|name| !is_base_excluded_dir(entry.path(), name))
         });
 
     for entry in builder.build().flatten() {
@@ -1359,11 +1359,13 @@ fn collect_target_files(
                 continue;
             }
             let rel_path = Path::new(&rel_str);
-            if rel_path.components().any(|c| {
-                c.as_os_str().to_str().is_some_and(|name| {
-                    BASE_EXCLUDED_DIRS.contains(&name) || EXTRA_PRUNED_BUILD_DIRS.contains(&name)
+            if path_has_base_excluded_dir(rel_path)
+                || rel_path.components().any(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .is_some_and(|name| EXTRA_PRUNED_BUILD_DIRS.contains(&name))
                 })
-            }) {
+            {
                 continue;
             }
             if exclude_set.is_some_and(|set| set.is_match(rel_path)) {
@@ -1388,7 +1390,8 @@ fn collect_target_files(
         .git_exclude(false)
         .filter_entry(|entry| {
             entry.file_name().to_str().is_none_or(|name| {
-                !BASE_EXCLUDED_DIRS.contains(&name) && !EXTRA_PRUNED_BUILD_DIRS.contains(&name)
+                !is_base_excluded_dir(entry.path(), name)
+                    && !EXTRA_PRUNED_BUILD_DIRS.contains(&name)
             })
         });
     for entry in builder.build().flatten() {

@@ -110,7 +110,7 @@ impl<'a> MethodEvaluator<'a> {
         if !self.reports {
             return;
         }
-        self.check_config_constructor(line, ctor_ty, args);
+        self.check_config_constructor(line, ctor_ty, arg_list, args);
         self.check_fixed_key(line, ctor_ty, arg_list, env);
         self.check_password_constructor(line, ctor_ty, arg_list, args);
         if matches!(

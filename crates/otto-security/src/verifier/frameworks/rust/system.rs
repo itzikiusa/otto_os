@@ -274,13 +274,14 @@ fn match_rust_process_fs_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> 
             "Tainted Utf8Path reaches camino filesystem API.",
         ));
     }
-    // zip & tar archive extraction / entry lookup (`archive.unpack`, `archive.extract`, `by_name`).
+    // zip & tar archive extraction (`archive.unpack`, `archive.unpack_in`, `archive.extract`).
+    // `ZipArchive::by_name` only reads an in-memory archive member and never writes to disk.
     let is_archive_recv = lower_recv == "tar"
         || lower_recv.starts_with("tar_")
         || lower_recv.ends_with("_tar")
         || lower_recv.contains("tar::")
         || contains_any(&lower_recv, &["archive", "zip", "entry"]);
-    if matches!(mname, "unpack" | "unpack_in" | "extract" | "by_name") && is_archive_recv {
+    if matches!(mname, "unpack" | "unpack_in" | "extract") && is_archive_recv {
         return Some(path(
             Index(0),
             "Tainted path reaches zip/tar archive extraction.",

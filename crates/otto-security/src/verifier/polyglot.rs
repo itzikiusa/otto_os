@@ -97,6 +97,7 @@ impl PolyLang {
             Self::JavaScript | Self::TypeScript | Self::Tsx => {
                 frameworks::js_ts::might_contain_jsts_sink(src)
                     || super::js_tls::mentions(src)
+                    || super::js_ciphers::mentions(src)
                     || (src_hints_svelte(src) && frameworks::svelte::might_contain_svelte_sink(src))
             }
             Self::Svelte => {
@@ -819,7 +820,7 @@ pub(super) struct PolyEvaluator<'a> {
     eval_depth: u16,
     in_loop_depth: u8,
     steps: u32,
-    budget_exhausted: bool,
+    pub(super) budget_exhausted: bool,
     pub(super) analysis: MethodAnalysis,
     /// Tracks C# local `XmlDocument` variables configured with an active `XmlResolver` (XXE).
     unsafe_xml_docs: HashSet<String>,
@@ -862,6 +863,10 @@ pub(super) struct PolyEvaluator<'a> {
     pub(super) tool_input: bool,
     /// When `Some`, records calls whose arguments carry unprotected taint for cross-file propagation.
     taint_calls: Option<Vec<sys_project::TaintCall>>,
+    /// AST-verified cross-file Rust summaries for the active crate (when run via `sys_project`).
+    pub(super) rust_crate_summaries: Option<std::sync::Arc<sys_project::RustCrateSummaries>>,
+    /// Root-relative path of the file being evaluated (used to resolve `super::` Rust calls).
+    pub(super) caller_rel: &'a str,
 }
 
 impl<'a> PolyEvaluator<'a> {
@@ -903,6 +908,8 @@ impl<'a> PolyEvaluator<'a> {
             tool_input: false,
             probing: false,
             taint_calls: None,
+            rust_crate_summaries: None,
+            caller_rel: "",
         }
     }
 
@@ -1218,6 +1225,21 @@ impl<'a> PolyEvaluator<'a> {
                         stack.push(ch);
                     }
                 }
+                "match_pattern" => {
+                    // Never descend into a match arm's `if <guard>` condition — identifiers read
+                    // by the guard (e.g. `None if resolved_path.is_file()`) are NOT pattern bindings!
+                    let cond_id = cur.child_by_field_name("condition").map(|n| n.id());
+                    let mut c = cur.walk();
+                    let children: Vec<Node<'a>> = cur
+                        .named_children(&mut c)
+                        .filter(|ch| Some(ch.id()) != cond_id)
+                        .collect();
+                    for ch in children.into_iter().rev() {
+                        stack.push(ch);
+                    }
+                }
+                "call_expression" | "field_expression" | "scoped_identifier"
+                | "binary_expression" | "unary_expression" | "macro_invocation" => {}
                 "field_pattern" => {
                     if let Some(p) = cur.child_by_field_name("pattern") {
                         stack.push(p);
@@ -1677,44 +1699,14 @@ impl<'a> PolyEvaluator<'a> {
             | "member_access_expression"
             | "field_expression" => self.eval_member_access(node, env),
             "subscript_expression" if self.is_c() => self.c_subscript(node, env),
+            "char_literal" if self.lang == PolyLang::Rust => self.eval_rust_char_literal(node),
+            "unit_expression" if self.lang == PolyLang::Rust => AbstractValue::Clean,
             "concatenated_string" | "sizeof_expression" | "char_literal" if self.is_c() => {
                 self.analysis.incomplete = true;
                 AbstractValue::Clean
             }
             "subscript_expression" | "index_expression" | "element_access_expression" => {
-                let base = node
-                    .named_child(0)
-                    .map(|n| self.eval_expr(n, env))
-                    .unwrap_or(AbstractValue::Unknown);
-                // Evaluate index expression(s) so side effects like `buf[n++]` havoc `n`.
-                let mut ic = node.walk();
-                for ch in node.named_children(&mut ic).skip(1) {
-                    let _ = self.eval_expr(ch, env);
-                }
-                if self.lang == PolyLang::Go && super::go_safety::is_identity_claim(&base) {
-                    return base;
-                }
-                // Reading one entry of `mux.Vars(r)` adds no `..` to it.
-                let marker = super::url_safety::NO_PARENT_STEP;
-                if matches!(base, AbstractValue::Sanitized(m) if m & marker != 0) {
-                    return AbstractValue::Tainted.with_sanitized(marker);
-                }
-                let txt = self.text(node);
-                let input = self.is_member_source(txt) || base.is_any_tainted();
-                let part = self.js_matched_part(node, env);
-                if let Some(part) = part.filter(|_| input) {
-                    return part;
-                }
-                if input {
-                    return AbstractValue::Tainted;
-                }
-                if self.lang == PolyLang::Go {
-                    if let Some(entry) = env.vars.get(txt).filter(|v| v.is_any_tainted()) {
-                        return entry.clone();
-                    }
-                }
-                // Indexing into an unmodeled container (`d["q"]`) is Unknown, NEVER Clean!
-                AbstractValue::Unknown
+                self.eval_subscript_expr(node, env)
             }
             "unary_expression" | "prefix_unary_expression" => self.eval_unary(node, env),
             "update_expression" | "postfix_unary_expression" => {
@@ -1862,6 +1854,10 @@ impl<'a> PolyEvaluator<'a> {
                 self.eval_rust_block_expr(inner, env)
             }
             "block" if self.lang == PolyLang::Rust => self.eval_rust_block_expr(node, env),
+            "async_block" if self.lang == PolyLang::Rust => {
+                let inner = node.named_child(0).unwrap_or(node);
+                self.eval_rust_block_expr(inner, env)
+            }
             "if_expression" if self.lang == PolyLang::Rust => self.eval_rust_if_expr(node, env),
             "match_expression" if self.lang == PolyLang::Rust => {
                 self.eval_rust_match_expr(node, env)
@@ -2106,6 +2102,66 @@ impl<'a> PolyEvaluator<'a> {
         super::go_safety::appended(&AbstractValue::Unknown, &items)
     }
 
+    fn eval_rust_char_literal(&self, node: Node<'a>) -> AbstractValue {
+        let raw = self.text(node).trim();
+        let inner = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''));
+        match inner {
+            Some("\\\\") => AbstractValue::ConstStr("\\".into()),
+            Some("\\0") => AbstractValue::ConstStr("\0".into()),
+            Some("\\'") => AbstractValue::ConstStr("'".into()),
+            Some(ch) if ch.chars().count() == 1 => AbstractValue::ConstStr(ch.to_owned()),
+            _ => AbstractValue::Clean,
+        }
+    }
+
+    fn eval_subscript_expr(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
+        let base = node
+            .named_child(0)
+            .map(|n| self.eval_expr(n, env))
+            .unwrap_or(AbstractValue::Unknown);
+        // Evaluate index expression(s) so side effects like `buf[n++]` havoc `n`.
+        let mut ic = node.walk();
+        for ch in node.named_children(&mut ic).skip(1) {
+            let _ = self.eval_expr(ch, env);
+        }
+        if self.lang == PolyLang::Rust
+            && node
+                .named_child(1)
+                .is_some_and(|i| i.kind() == "range_expression")
+            && matches!(
+                base,
+                AbstractValue::Sanitized(m)
+                    if m & CWE_MASK_ALL_INJECTION == CWE_MASK_ALL_INJECTION
+            )
+        {
+            return base;
+        }
+        if self.lang == PolyLang::Go && super::go_safety::is_identity_claim(&base) {
+            return base;
+        }
+        // Reading one entry of `mux.Vars(r)` adds no `..` to it.
+        let marker = super::url_safety::NO_PARENT_STEP;
+        if matches!(base, AbstractValue::Sanitized(m) if m & marker != 0) {
+            return AbstractValue::Tainted.with_sanitized(marker);
+        }
+        let txt = self.text(node);
+        let input = self.is_member_source(txt) || base.is_any_tainted();
+        let part = self.js_matched_part(node, env);
+        if let Some(part) = part.filter(|_| input) {
+            return part;
+        }
+        if input {
+            return AbstractValue::Tainted;
+        }
+        if self.lang == PolyLang::Go {
+            if let Some(entry) = env.vars.get(txt).filter(|v| v.is_any_tainted()) {
+                return entry.clone();
+            }
+        }
+        // Indexing into an unmodeled container (`d["q"]`) is Unknown, NEVER Clean!
+        AbstractValue::Unknown
+    }
+
     fn eval_binary_expr(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
         let Some(l) = node.child_by_field_name("left") else {
             return AbstractValue::Unknown;
@@ -2123,10 +2179,16 @@ impl<'a> PolyEvaluator<'a> {
             let rv = self.eval_expr(r, env);
             return eval_binary(op, &lv, &rv).with_sanitized(super::eval::CWE_MASK_REDIRECT);
         }
-        // Short-circuit operators (`&&`, `||`, `??`): evaluate RHS on a cloned env and JOIN so
-        // conditional assignments (`c && (cmd = "ls")`) never strong-update the caller's env.
+        // Short-circuit operators (`&&`, `||`, `??`): evaluate RHS on a cloned env refined by the
+        // LHS guard (`A && B` only evaluates `B` when `A` holds; `A || B` only when `A` is false)
+        // and JOIN so conditional assignments never strong-update the caller's env.
         if matches!(op, "&&" | "||" | "??") {
             let mut rhs_env = env.clone();
+            if op == "&&" {
+                self.apply_guard_refinements(l, true, &mut rhs_env, 0);
+            } else if op == "||" {
+                self.apply_guard_refinements(l, false, &mut rhs_env, 0);
+            }
             let rv = self.eval_expr(r, &mut rhs_env);
             *env = env.join(&rhs_env);
             let folded = eval_binary(op, &lv, &rv);

@@ -29,6 +29,7 @@ const DERIVES: &[&str] = &[
 
 pub(super) fn mentions(source: &str) -> bool {
     source.contains("createCipheriv")
+        || (source.contains("postMessage(") && (source.contains("'*'") || source.contains("\"*\"")))
 }
 
 fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
@@ -234,6 +235,109 @@ impl<'t, 's> File<'t, 's> {
     }
 }
 
+/// Detect wrapper methods/functions that default `targetOrigin = '*'` and pass it to a
+/// cross-window `postMessage(msg, targetOrigin)` call (e.g. `window.top.postMessage` /
+/// `window.parent.postMessage` / `opener.postMessage`) with a non-literal message payload.
+fn check_default_wildcard_postmessage(
+    root: Node<'_>,
+    source: &str,
+    found: &mut Vec<SinkObservation>,
+) {
+    if !source.contains("postMessage(") || (!source.contains("'*'") && !source.contains("\"*\"")) {
+        return;
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if is_function_node(node.kind()) {
+            let wildcard_params = default_wildcard_params(node, source);
+            if !wildcard_params.is_empty() {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut inner = vec![body];
+                    while let Some(cur) = inner.pop() {
+                        if cur.id() != node.id() && is_function_node(cur.kind()) {
+                            continue;
+                        }
+                        if cur.kind() == "call_expression" {
+                            if let (Some(callee), Some(args)) = (
+                                cur.child_by_field_name("function"),
+                                cur.child_by_field_name("arguments"),
+                            ) {
+                                let callee_txt = text(callee, source).trim();
+                                let is_post_msg = callee_txt.ends_with(".postMessage");
+                                let target_obj = callee_txt
+                                    .strip_suffix(".postMessage")
+                                    .unwrap_or("")
+                                    .trim_end_matches('?');
+                                // Cross-window targets (`parent`, `top`, `opener`, `window.top`,
+                                // `this.window.top`, etc.); skip own `window.postMessage` and
+                                // owned `contentWindow.postMessage`.
+                                let cross_window = ["top", "parent", "opener"].iter().any(|w| {
+                                    target_obj == *w || target_obj.ends_with(&format!(".{w}"))
+                                }) && !target_obj.ends_with("contentWindow");
+                                if is_post_msg && cross_window {
+                                    if let (Some(msg_arg), Some(origin_arg)) =
+                                        (args.named_child(0), args.named_child(1))
+                                    {
+                                        let origin_is_wildcard = origin_arg.kind() == "identifier"
+                                            && wildcard_params
+                                                .contains(text(origin_arg, source).trim());
+                                        let msg_is_literal = matches!(
+                                            msg_arg.kind(),
+                                            "string" | "number" | "true" | "false" | "null"
+                                        );
+                                        if origin_is_wildcard && !msg_is_literal {
+                                            found.push(SinkObservation {
+                                                line: line_of(cur),
+                                                cwe: "CWE-345",
+                                                rule_id: "otto.verifier.js.wildcard-postmessage",
+                                                message: "Cross-window postMessage() defaults targetOrigin to '*', allowing any embedding origin to receive the message.",
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        inner.extend(cur.named_children(&mut cur.walk()));
+                    }
+                }
+            }
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+}
+
+/// Extract parameter names whose default value is literal `'*'` or `"*"`.
+fn default_wildcard_params<'s>(fn_node: Node<'_>, source: &'s str) -> HashSet<&'s str> {
+    let mut out = HashSet::new();
+    let Some(params) = fn_node.child_by_field_name("parameters") else {
+        return out;
+    };
+    let mut cursor = params.walk();
+    for p in params.named_children(&mut cursor) {
+        let (lhs, rhs) = match p.kind() {
+            "assignment_pattern" => (
+                p.child_by_field_name("left"),
+                p.child_by_field_name("right"),
+            ),
+            "required_parameter" | "optional_parameter" => (
+                p.child_by_field_name("pattern"),
+                p.child_by_field_name("value"),
+            ),
+            _ => (None, None),
+        };
+        if let (Some(l), Some(r)) = (lhs, rhs) {
+            let val = text(r, source).trim();
+            if val == "'*'" || val == "\"*\"" {
+                let name = text(l, source).trim();
+                if !name.is_empty() {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The empty bytes get their content later.
 fn is_filled(around: &str) -> bool {
     [
@@ -302,6 +406,7 @@ pub(super) fn check(root: Node<'_>, source: &str) -> Option<((u64, u64), MethodA
             }
         }
     }
+    check_default_wildcard_postmessage(root, source, &mut found);
     if found.is_empty() {
         return None;
     }

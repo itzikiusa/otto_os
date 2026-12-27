@@ -134,6 +134,13 @@ pub(super) fn moved_value(
             if let Some(mask) = raw_args.first().and_then(|r| char_allowlist_mask(r)) {
                 return Some(recv.with_sanitized(mask));
             }
+            if callee.contains("canonicalize")
+                && raw_args
+                    .first()
+                    .is_some_and(|r| rust_filter_checks_prefix(r))
+            {
+                return Some(recv.with_sanitized(CWE_MASK_PATH));
+            }
         }
         // `base.join(user_path)`, `slice.join("/")`, `tpl.replace("{x}", user)`, `["a", b].concat()`
         if matches!(method, "join" | "replace" | "replacen" | "concat") {
@@ -173,10 +180,19 @@ pub(super) fn moved_value(
     )
 }
 
-/// Checks a Rust `.chars().filter(|c| ...)` closure that strictly allowlists safe filename
-/// characters (alphanumeric + `-`, `_`, optional `.`), guaranteeing no `/` or `\`.
-fn char_allowlist_mask(raw: &str) -> Option<u32> {
+/// Checks a Rust `.chars().filter(|c| ...)` or `.chars().all(|c| ...)` closure that strictly
+/// allowlists safe filename characters (alphanumeric + `-`, `_`, optional `.`), or strips both
+/// path separators (`'/'` and `'\\'`), guaranteeing no directory separators (`ONE_SEGMENT`).
+pub(super) fn char_allowlist_mask(raw: &str) -> Option<u32> {
     let body = raw.trim().split_once('|')?.1.split_once('|')?.1.trim();
+    // Explicit separator-stripping filter: `!matches!(c, '/' | '\\' | ...)` removes both `/` and `\`
+    // (`ONE_SEGMENT` only — caller must still rule out `.` / `..` before clearing `CWE_MASK_PATH`).
+    if body.contains("!matches!(")
+        && body.contains("'/'")
+        && (body.contains("'\\\\'") || body.contains("'\\'"))
+    {
+        return Some(ONE_SEGMENT);
+    }
     // Reject negations (denylist filters can miss separators or control chars) and separators.
     if body.contains('!') && !body.contains("matches!(") {
         return None;
@@ -187,7 +203,8 @@ fn char_allowlist_mask(raw: &str) -> Option<u32> {
     let has_alnum = body.contains("is_ascii_alphanumeric")
         || body.contains("is_alphanumeric")
         || body.contains("is_ascii_alphabetic")
-        || body.contains("is_ascii_digit");
+        || body.contains("is_ascii_digit")
+        || body.contains("is_ascii_hexdigit");
     if !has_alnum {
         return None;
     }
@@ -201,6 +218,32 @@ fn char_allowlist_mask(raw: &str) -> Option<u32> {
     } else {
         Some(CWE_MASK_PATH | ONE_SEGMENT)
     }
+}
+
+/// True when a `.filter(|p| ...)` closure chained on `canonicalize(...)` verifies `p.starts_with(base)`
+/// against a non-trivial base directory (never `"/"` or `""`).
+fn rust_filter_checks_prefix(raw: &str) -> bool {
+    let Some((params, body)) = raw
+        .trim()
+        .split_once('|')
+        .and_then(|(_, rest)| rest.split_once('|'))
+    else {
+        return false;
+    };
+    let param = params
+        .trim()
+        .trim_start_matches("mut ")
+        .trim_start_matches('&')
+        .trim();
+    if !is_plain_ident(param) {
+        return false;
+    }
+    let needle = format!("{param}.starts_with(");
+    let Some((_, after)) = body.split_once(&needle) else {
+        return false;
+    };
+    let arg = after.split(')').next().unwrap_or("").trim();
+    !arg.is_empty() && arg != "\"/\"" && arg != "\"\"" && arg != "\"\\\\\""
 }
 
 /// Value of `format!(...)`. `args` holds the format string, then its arguments.
@@ -504,6 +547,13 @@ impl<'a> PolyEvaluator<'a> {
     ///    non-path ID variable as `LOOKED_UP` so verified DB keys do not trigger CWE-22 FPs.
     pub(super) fn note_rust_try_guards(&self, try_node: Node<'a>, env: &mut Env) {
         self.note_rust_err_exit_guards(try_node, env);
+        // Rust iterator prefix confinement under `?`:
+        // `roots.iter().find(|r| resolved_path.starts_with(r)).ok_or_else(...)?`
+        if let Some(var) = extract_rust_find_starts_with_target(self.text(try_node)) {
+            if env.normalized_vars.contains(var) {
+                env.mark_checked(var, CWE_MASK_PATH);
+            }
+        }
         let Some(call) = unwrap_rust_guarded_call(try_node, self.source) else {
             return;
         };
@@ -600,22 +650,85 @@ impl<'a> PolyEvaluator<'a> {
         sub.fn_name = mname;
         sub.fn_text = self.text(fn_node);
         sub.closure_depth = self.closure_depth + 1;
+        sub.rust_crate_summaries = self.rust_crate_summaries.clone();
+        sub.caller_rel = self.caller_rel;
         let tail = sub.eval_rust_block_expr(body, &mut sub_env);
         let ret = sub.rust_explicit_return(&body, &mut sub_env, tail);
-        if ret.is_any_tainted() || ret.is_always_safe() {
+        if ret.is_any_tainted()
+            || ret.is_always_safe()
+            || !sub.analysis.incomplete
+            || (!sub.budget_exhausted
+                && rust_body_returns_local_ident(body, self.source.as_bytes(), &sub_env))
+        {
             Some(ret)
         } else {
             None
         }
     }
 
+    /// Joins any non-error explicit `return <expr>;` statements inside `body` (skipping nested
+    /// closures/inner functions and `return Err(...)` / `return None`) into `tail` so same-file
+    /// Rust helpers never silently drop an early tainted return.
     fn rust_explicit_return(
         &mut self,
-        _body: &Node<'a>,
-        _env: &mut Env,
-        tail: AbstractValue,
+        body: &Node<'a>,
+        env: &mut Env,
+        mut acc: AbstractValue,
     ) -> AbstractValue {
-        tail
+        let mut stack = vec![*body];
+        while let Some(n) = stack.pop() {
+            if n.id() != body.id() && matches!(n.kind(), "closure_expression" | "function_item") {
+                continue;
+            }
+            if n.kind() == "return_expression" {
+                if let Some(expr) = n.named_child(0) {
+                    let raw = self.text(expr).trim();
+                    if raw == "None" || raw.starts_with("Err(") || raw.starts_with("Err (") {
+                        continue;
+                    }
+                    let v = self.eval_expr(expr, env);
+                    acc = if matches!(acc, AbstractValue::Unknown) {
+                        v
+                    } else {
+                        acc.join(&v)
+                    };
+                }
+                continue;
+            }
+            let mut c = n.walk();
+            for ch in n.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        acc
+    }
+
+    /// True when a same-file Rust predicate `name(&canon, ...)` inspects `strip_prefix` /
+    /// `starts_with` against a non-trivial base directory (e.g. `dest_dir_allowed(&canon, &home)`).
+    pub(super) fn rust_helper_is_path_confiner(&self, from: Node<'a>, name: &str) -> bool {
+        let mut root = from;
+        while let Some(p) = root.parent() {
+            root = p;
+        }
+        let Some(fn_node) = find_same_file_rust_fn(root, name, self.source.as_bytes()) else {
+            return false;
+        };
+        let txt = self.text(fn_node);
+        (txt.contains(".strip_prefix(") || txt.contains(".starts_with("))
+            && !txt.contains(".starts_with(\"/\")")
+    }
+
+    /// True when a same-file Rust function `name(x) -> Option<...>` matches `x` against literal
+    /// strings and returns `None` for `_` (compile-time allowlist lookup).
+    pub(super) fn rust_helper_is_literal_option_lookup(&self, from: Node<'a>, name: &str) -> bool {
+        let mut root = from;
+        while let Some(p) = root.parent() {
+            root = p;
+        }
+        let Some(fn_node) = find_same_file_rust_fn(root, name, self.source.as_bytes()) else {
+            return false;
+        };
+        is_rust_literal_option_lookup_body(self.text(fn_node))
     }
 
     /// Evaluates the body of a Rust `.and_then(|x| ...)` / `.map(|x| ...)` closure argument,
@@ -861,6 +974,50 @@ impl<'a> PolyEvaluator<'a> {
         }
         false
     }
+}
+
+/// Extracts `<var>` from Rust `.find(|r| <var>.starts_with(r))` / `.any(|r| <var>.starts_with(r))`.
+pub(super) fn extract_rust_find_starts_with_target(expr: &str) -> Option<&str> {
+    let pos = expr.find(".find(").or_else(|| expr.find(".any("))?;
+    let rest = &expr[pos..];
+    let after_pipe = rest.split_once('|')?.1.split_once('|')?.1;
+    let before_sw = after_pipe.split_once(".starts_with(")?.0.trim();
+    let ident = before_sw
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    is_plain_ident(ident).then_some(ident)
+}
+
+/// True when a Rust function body matches its argument against string literals and returns
+/// `Some(...)` / `None` (a compile-time allowlist lookup such as `builtin_catalog_manifest`).
+pub(super) fn is_rust_literal_option_lookup_body(fn_txt: &str) -> bool {
+    fn_txt.contains("-> Option<")
+        && fn_txt.contains("match ")
+        && (fn_txt.contains("_ => None") || fn_txt.contains("_ => return None"))
+        && (fn_txt.contains("=> Some(") || fn_txt.contains("\" =>"))
+}
+
+/// True when a Rust function body's tail expression is `ident`, `Ok(ident)`, or `Some(ident)`
+/// where `ident` is bound in `env` to a non-tainted value (so an unrelated closure/unmodeled
+/// expression elsewhere in the body does not falsely force-taint the return value).
+fn rust_body_returns_local_ident(body: Node<'_>, bytes: &[u8], env: &Env) -> bool {
+    let mut last = None;
+    let mut c = body.walk();
+    for ch in body.named_children(&mut c) {
+        if !matches!(ch.kind(), "line_comment" | "block_comment") {
+            last = Some(ch);
+        }
+    }
+    let Some(tail) = last else { return false };
+    let txt = tail.utf8_text(bytes).unwrap_or("").trim();
+    let ident = txt
+        .strip_prefix("Ok(")
+        .or_else(|| txt.strip_prefix("Some("))
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(txt)
+        .trim();
+    is_plain_ident(ident) && env.vars.get(ident).is_some_and(|v| !v.is_any_tainted())
 }
 
 fn is_safe_rust_handler_param_type(ty: &str) -> bool {

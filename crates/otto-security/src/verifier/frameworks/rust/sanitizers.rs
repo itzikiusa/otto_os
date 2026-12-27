@@ -68,9 +68,12 @@ pub(crate) fn rust_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u32> {
     if f == "ldap3::ldap_escape" {
         return Some(CWE_MASK_LDAPI);
     }
-    // Typed numeric / bool / UUID parsing yields a value safe for every injection class.
-    if matches!(f.as_str(), "Uuid::parse_str" | "uuid::Uuid::parse_str")
-        || is_numeric_parse(raw, mname)
+    // Typed numeric / bool / UUID parsing and lowercase/uppercase hex encoding yield values
+    // restricted to ASCII digits/hex/hyphens — safe for every injection & path class.
+    if matches!(
+        f.as_str(),
+        "Uuid::parse_str" | "uuid::Uuid::parse_str" | "hex::encode" | "hex::encode_upper"
+    ) || is_numeric_parse(raw, mname)
     {
         return Some(CWE_MASK_ALL_INJECTION);
     }

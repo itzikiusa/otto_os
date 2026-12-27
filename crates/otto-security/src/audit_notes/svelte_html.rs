@@ -1586,6 +1586,18 @@ impl<'a, 's> EvalCtx<'a, 's> {
         if low.contains("unsanitized") || low.contains("unescape") {
             return false;
         }
+        let leaf = low.rsplit('.').next().unwrap_or(&low);
+        if matches!(
+            leaf,
+            "sanitizehtml"
+                | "sanitizetrustedhtml"
+                | "sanitizerichtext"
+                | "sanitizerichtexttrusted"
+                | "sanitizemarkup"
+                | "sanitizesvg"
+        ) {
+            return true;
+        }
         [
             "dompurify.sanitize",
             "purify.sanitize",

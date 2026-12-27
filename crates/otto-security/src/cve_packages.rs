@@ -430,7 +430,225 @@ pub(crate) fn lockfiles(root: &Path, settings: &ScanSettings) -> Vec<(String, Lo
             fallbacks.push((norm, kind));
         }
     }
-    combine_lockfiles_and_fallbacks(primary, fallbacks)
+    let mut combined = combine_lockfiles_and_fallbacks(primary, fallbacks);
+    dedup_colocated_js_lockfiles(root, &mut combined);
+    combined
+}
+
+/// Canonical filename list for JavaScript/TypeScript lockfiles that govern the same
+/// `package.json` / `node_modules` directory.
+pub(crate) const JS_LOCKFILE_NAMES: &[&str] = &[
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "bun.lock",
+];
+
+/// Choose the single authoritative JS/TS lockfile when a directory contains multiple
+/// competing lockfiles (for example a stale `pnpm-lock.yaml` alongside an active
+/// `package-lock.json`).
+///
+/// Precedence:
+/// 1. `package.json` `"packageManager"` field (`pnpm@...`, `yarn@...`, `npm@...`, `bun@...`).
+/// 2. Installed `node_modules` marker (`.pnpm`, `.package-lock.json`, `.yarn-integrity`).
+/// 3. `pnpm-workspace.yaml` sibling (selects `pnpm-lock.yaml`).
+/// 4. `package.json` `"engines"` field naming a single JS package manager.
+/// 5. Newest file mtime on disk when strictly distinguishable; otherwise deterministic
+///    priority (`pnpm-lock.yaml > yarn.lock > package-lock.json > npm-shrinkwrap.json > bun.lock`).
+#[allow(clippy::disallowed_methods)] // Runs inside spawn_blocking / sync consolidation
+pub(crate) fn pick_authoritative_js_lockfile<'a>(
+    dir_on_disk: &Path,
+    candidates: &[&'a str],
+) -> &'a str {
+    debug_assert!(!candidates.is_empty());
+    let find = |target: &str| {
+        candidates
+            .iter()
+            .copied()
+            .find(|c| c.eq_ignore_ascii_case(target))
+    };
+
+    let pkg_json: Option<serde_json::Value> =
+        std::fs::read_to_string(dir_on_disk.join("package.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+    // 1. Installed node_modules markers in this directory reflect what is actually installed.
+    let nm = dir_on_disk.join("node_modules");
+    if nm.is_dir() {
+        let has_pnpm = nm.join(".pnpm").exists();
+        let has_npm = nm.join(".package-lock.json").exists();
+        let has_yarn = nm.join(".yarn-integrity").exists();
+        let count = usize::from(has_pnpm) + usize::from(has_npm) + usize::from(has_yarn);
+        if count == 1 {
+            if has_pnpm {
+                if let Some(hit) = find("pnpm-lock.yaml") {
+                    return hit;
+                }
+            } else if has_npm {
+                if let Some(hit) = find("package-lock.json").or_else(|| find("npm-shrinkwrap.json"))
+                {
+                    return hit;
+                }
+            } else if has_yarn {
+                if let Some(hit) = find("yarn.lock") {
+                    return hit;
+                }
+            }
+        }
+    }
+
+    // 2. Explicit `packageManager` field in package.json (authoritative on fresh checkouts).
+    if let Some(pm) = pkg_json
+        .as_ref()
+        .and_then(|v| v.get("packageManager"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let pm_l = pm.to_ascii_lowercase();
+        if pm_l.starts_with("pnpm") {
+            if let Some(hit) = find("pnpm-lock.yaml") {
+                return hit;
+            }
+        } else if pm_l.starts_with("yarn") {
+            if let Some(hit) = find("yarn.lock") {
+                return hit;
+            }
+        } else if pm_l.starts_with("npm") {
+            if let Some(hit) = find("package-lock.json").or_else(|| find("npm-shrinkwrap.json")) {
+                return hit;
+            }
+        } else if pm_l.starts_with("bun") {
+            if let Some(hit) = find("bun.lock") {
+                return hit;
+            }
+        }
+    }
+
+    // 3. pnpm-workspace.yaml sibling.
+    if dir_on_disk.join("pnpm-workspace.yaml").is_file() {
+        if let Some(hit) = find("pnpm-lock.yaml") {
+            return hit;
+        }
+    }
+
+    // 4. package.json `engines` naming a single JS package manager.
+    if let Some(engines) = pkg_json
+        .as_ref()
+        .and_then(|v| v.get("engines"))
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut matched: Vec<&'a str> = Vec::new();
+        if engines.contains_key("pnpm") {
+            if let Some(hit) = find("pnpm-lock.yaml") {
+                matched.push(hit);
+            }
+        }
+        if engines.contains_key("yarn") {
+            if let Some(hit) = find("yarn.lock") {
+                matched.push(hit);
+            }
+        }
+        if engines.contains_key("npm") {
+            if let Some(hit) = find("package-lock.json").or_else(|| find("npm-shrinkwrap.json")) {
+                matched.push(hit);
+            }
+        }
+        if engines.contains_key("bun") {
+            if let Some(hit) = find("bun.lock") {
+                matched.push(hit);
+            }
+        }
+        if matched.len() == 1 {
+            return matched[0];
+        }
+    }
+
+    // 5. Strict newest mtime if files exist on disk with distinct modification times.
+    let mtimes: Vec<(&'a str, Option<std::time::SystemTime>)> = candidates
+        .iter()
+        .map(|&name| {
+            let mt = std::fs::metadata(dir_on_disk.join(name))
+                .and_then(|m| m.modified())
+                .ok();
+            (name, mt)
+        })
+        .collect();
+    if let Some((_, Some(max_t))) = mtimes
+        .iter()
+        .filter(|(_, mt)| mt.is_some())
+        .max_by_key(|(_, mt)| *mt)
+    {
+        let newest: Vec<&'a str> = mtimes
+            .iter()
+            .filter(|(_, mt)| mt.as_ref() == Some(max_t))
+            .map(|(n, _)| *n)
+            .collect();
+        if newest.len() == 1 {
+            return newest[0];
+        }
+    }
+
+    // Deterministic tie-break.
+    for &preferred in JS_LOCKFILE_NAMES {
+        if let Some(hit) = find(preferred) {
+            return hit;
+        }
+    }
+    candidates[0]
+}
+
+fn dedup_colocated_js_lockfiles(root: &Path, items: &mut Vec<(String, LockfileEcosystem)>) {
+    let mut by_dir: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (rel, kind) in items.iter() {
+        if *kind != LockfileEcosystem::Npm {
+            continue;
+        }
+        let fname = rel.rsplit('/').next().unwrap_or(rel);
+        if JS_LOCKFILE_NAMES
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(fname))
+        {
+            by_dir
+                .entry(parent_dir(rel).to_owned())
+                .or_default()
+                .push(fname.to_owned());
+        }
+    }
+    let mut keep_for_dir: HashMap<String, String> = HashMap::new();
+    for (dir, fnames) in by_dir {
+        if fnames.len() < 2 {
+            continue;
+        }
+        let dir_on_disk = if dir.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&dir)
+        };
+        let refs: Vec<&str> = fnames.iter().map(String::as_str).collect();
+        let chosen = pick_authoritative_js_lockfile(&dir_on_disk, &refs).to_owned();
+        keep_for_dir.insert(dir, chosen);
+    }
+    if keep_for_dir.is_empty() {
+        return;
+    }
+    items.retain(|(rel, kind)| {
+        if *kind != LockfileEcosystem::Npm {
+            return true;
+        }
+        let fname = rel.rsplit('/').next().unwrap_or(rel);
+        if !JS_LOCKFILE_NAMES
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(fname))
+        {
+            return true;
+        }
+        let dir = parent_dir(rel);
+        keep_for_dir
+            .get(dir)
+            .is_none_or(|chosen| chosen.eq_ignore_ascii_case(fname))
+    });
 }
 
 /// Filter manifest fallbacks so a manifest (`package.json`, `build.gradle`, `*.csproj`,

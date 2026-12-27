@@ -223,9 +223,11 @@ pub(super) fn cross_file_sinks(
         parsed_files.push((rel.clone(), source, imports, tree));
     }
 
-    // Pass 1b: Pre-index all function/method keys & unique package methods (for interface dispatch).
+    // Pass 1b: Pre-index all function/method keys, unique package methods (for interface dispatch),
+    // and same-package boolean path-validator helpers (e.g. `validRunID(id)` checking regex + `..`).
     let mut all_fn_keys: HashSet<(String, String)> = HashSet::new();
     let mut pkg_unique_methods: HashMap<(String, String), Option<String>> = HashMap::new();
+    let mut safe_path_validators: HashSet<(String, String)> = HashSet::new();
     for (rel, source, _imports, tree) in &parsed_files {
         let pkg = pkg_dir_of(rel);
         let root_node = tree.root_node();
@@ -237,6 +239,9 @@ pub(super) fn cross_file_sinks(
             let Some((fn_key, _)) = go_fn_key(node, source) else {
                 continue;
             };
+            if is_go_safe_path_validator_fn(node, source) {
+                safe_path_validators.insert((pkg.clone(), fn_key.clone()));
+            }
             if let Some((_, mname)) = fn_key.split_once('.') {
                 pkg_unique_methods
                     .entry((pkg.clone(), mname.to_owned()))
@@ -285,6 +290,7 @@ pub(super) fn cross_file_sinks(
                 &all_fn_keys,
                 &pkg_unique_methods,
                 &global_unique_methods,
+                &safe_path_validators,
                 &fn_returns,
             );
             let key = (pkg.clone(), fn_key);
@@ -365,6 +371,7 @@ pub(super) fn cross_file_sinks(
                     &all_fn_keys,
                     &pkg_unique_methods,
                     &global_unique_methods,
+                    &safe_path_validators,
                     &fn_returns,
                 );
                 let prev_ret = fn_returns
@@ -530,6 +537,31 @@ pub(super) fn cross_file_sinks(
     }
 
     result
+}
+
+fn is_go_safe_path_validator_fn(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "function_declaration" {
+        return false;
+    }
+    let result = node
+        .child_by_field_name("result")
+        .and_then(|n| source.get(n.byte_range()))
+        .map(str::trim)
+        .unwrap_or("");
+    if result != "bool" {
+        return false;
+    }
+    let body = node
+        .child_by_field_name("body")
+        .and_then(|n| source.get(n.byte_range()))
+        .unwrap_or("");
+    let checks_local = body.contains("filepath.IsLocal(");
+    let checks_parent = body.contains("\"..\"")
+        && (body.contains("strings.Contains(") || body.contains("strings.HasPrefix("));
+    let checks_allowlist = body.contains(".MatchString(")
+        || body.contains("strings.ContainsAny(")
+        || (body.contains("\"/\"") && body.contains("strings.Contains("));
+    checks_local || (checks_parent && checks_allowlist)
 }
 
 fn is_go_program_file(rel: &str) -> bool {
@@ -860,6 +892,7 @@ struct GoFnAnalyzer<'a> {
     all_fn_keys: &'a HashSet<(String, String)>,
     pkg_unique_methods: &'a HashMap<(String, String), Option<String>>,
     global_unique_methods: &'a HashMap<String, Option<(String, String)>>,
+    safe_path_validators: &'a HashSet<(String, String)>,
     fn_returns: &'a FnReturnMap,
     receiver: Option<(String, String)>,
     vars: HashMap<String, GoFlowVal>,
@@ -888,6 +921,7 @@ fn summarize_go_fn(
     all_fn_keys: &HashSet<(String, String)>,
     pkg_unique_methods: &HashMap<(String, String), Option<String>>,
     global_unique_methods: &HashMap<String, Option<(String, String)>>,
+    safe_path_validators: &HashSet<(String, String)>,
     fn_returns: &FnReturnMap,
 ) -> GoFnSummary {
     let mut analyzer = GoFnAnalyzer {
@@ -900,6 +934,7 @@ fn summarize_go_fn(
         all_fn_keys,
         pkg_unique_methods,
         global_unique_methods,
+        safe_path_validators,
         fn_returns,
         receiver,
         vars: HashMap::new(),
@@ -1174,6 +1209,29 @@ impl<'a> GoFnAnalyzer<'a> {
                         if val.bits != 0 {
                             *val = val.with_sanitized(CWE_MASK_PATH);
                         }
+                    }
+                    return;
+                }
+            }
+        }
+        // `filepath.IsLocal(p)` or same-package/imported boolean path validator (`validRunID(id)`)
+        if let Some((callee, rest)) = expr.split_once('(') {
+            if let Some(arg) = rest.strip_suffix(')').map(str::trim) {
+                let callee = callee.trim();
+                let is_local = callee == "filepath.IsLocal";
+                let is_validated = is_local
+                    || self
+                        .safe_path_validators
+                        .contains(&(self.pkg.to_owned(), callee.to_owned()))
+                    || callee
+                        .split_once('.')
+                        .and_then(|(alias, f)| {
+                            self.imports.get(alias).map(|d| (d.clone(), f.to_owned()))
+                        })
+                        .is_some_and(|k| self.safe_path_validators.contains(&k));
+                if is_validated && is_plain_ident(arg) {
+                    if let Some(v) = self.vars.get_mut(arg) {
+                        *v = v.with_sanitized(CWE_MASK_PATH);
                     }
                     return;
                 }

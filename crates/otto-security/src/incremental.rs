@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{read_json, write_json, EngineKind, BASE_EXCLUDED_DIRS};
+use crate::engine::{is_base_excluded_dir, read_json, write_json, EngineKind};
 use crate::{Finding, ScanMode, ScanSettings};
 
 type Snapshot = BTreeMap<String, String>;
@@ -190,9 +190,10 @@ fn build_root_index(
             if path.as_os_str().is_empty() {
                 return true;
             }
-            if BASE_EXCLUDED_DIRS
-                .iter()
-                .any(|name| entry.file_name() == *name)
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| is_base_excluded_dir(entry.path(), name))
             {
                 return false;
             }
@@ -645,9 +646,10 @@ async fn verify_snapshot_unchanged(
                 if path.as_os_str().is_empty() {
                     return true;
                 }
-                if BASE_EXCLUDED_DIRS
-                    .iter()
-                    .any(|name| entry.file_name() == *name)
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| is_base_excluded_dir(entry.path(), name))
                 {
                     return false;
                 }
@@ -984,9 +986,10 @@ fn collect_with_stamps(
             if path.as_os_str().is_empty() {
                 return true;
             }
-            if BASE_EXCLUDED_DIRS
-                .iter()
-                .any(|name| entry.file_name() == *name)
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| is_base_excluded_dir(entry.path(), name))
             {
                 return false;
             }

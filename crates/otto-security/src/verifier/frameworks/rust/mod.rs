@@ -200,7 +200,6 @@ const RUST_SINK_TOKENS: &[&str] = &[
     ".unpack(",
     ".unpack_in(",
     ".extract(",
-    ".by_name(",
     "read_dir_utf8",
     ".metadata(",
     "symlink_metadata",

@@ -772,7 +772,6 @@ fn std_process_fs_and_archives() {
         "tempfile::tempdir_in",
         "archive.unpack",
         "zip_archive.extract",
-        "zip_archive.by_name",
     ] {
         assert_eq!(
             sink(f, &["p"]),
@@ -780,6 +779,8 @@ fn std_process_fs_and_archives() {
             "{f}"
         );
     }
+    // `ZipArchive::by_name` only reads an archive member in memory (never extracts to disk).
+    assert!(sink("zip_archive.by_name", &["p"]).is_none());
     assert_eq!(
         sink("utf8_path.read_dir_utf8", &[]),
         Some(("CWE-22", SinkArgScope::Receiver))

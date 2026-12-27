@@ -233,10 +233,7 @@ impl<'a> MethodEvaluator<'a> {
                 .find(|c| c.kind() == "array_initializer"),
             _ => return false,
         };
-        if literal.is_some_and(|l| {
-            !l.named_children(&mut l.walk())
-                .all(|b| b.kind().ends_with("literal") || b.kind() == "unary_expression")
-        }) {
+        if literal.is_some_and(|l| !l.named_children(&mut l.walk()).all(is_fixed_array_element)) {
             return false;
         }
         let is_field = bytes.kind() == "identifier" && self.nearest_value(bytes).is_none();
@@ -530,6 +527,7 @@ impl<'a> MethodEvaluator<'a> {
         &mut self,
         line: u64,
         class: &str,
+        arg_list: Option<Node<'a>>,
         args: &[AbstractValue],
     ) {
         let short = match (class, args.first()) {
@@ -544,6 +542,42 @@ impl<'a> MethodEvaluator<'a> {
         };
         if short {
             self.report_short_key(line);
+        }
+        if matches!(class, "PBEKeySpec" | "PBEParameterSpec") {
+            let nodes = arg_list.map(statements).unwrap_or_default();
+            let (salt_idx, iter_idx) = if class == "PBEKeySpec" {
+                (1usize, 2usize)
+            } else {
+                (0usize, 1usize)
+            };
+            if let Some(&salt_node) = nodes.get(salt_idx) {
+                if self.is_fixed_bytes(salt_node) {
+                    self.report(
+                        line,
+                        "CWE-759",
+                        "otto.verifier.java.static-pbe-salt",
+                        "Password-based encryption uses a hardcoded salt. Generate a unique random salt with SecureRandom.",
+                    );
+                }
+            }
+            let iters = match args.get(iter_idx) {
+                Some(AbstractValue::ConstInt(n)) => Some(*n),
+                _ => nodes.get(iter_idx).and_then(|&n| {
+                    self.text(self.given_value(n))
+                        .trim()
+                        .replace('_', "")
+                        .parse::<i64>()
+                        .ok()
+                }),
+            };
+            if iters.is_some_and(|n| n > 0 && n < 10_000) {
+                self.report(
+                    line,
+                    "CWE-916",
+                    "otto.verifier.java.weak-pbe-iterations",
+                    "Password-based key derivation uses fewer than 10,000 iterations. Use at least 100,000 iterations.",
+                );
+            }
         }
         if class == "Random" && is_security_random_context(&self.method_name) {
             self.analysis.detected_sinks.push(SinkObservation {
@@ -563,6 +597,20 @@ impl<'a> MethodEvaluator<'a> {
             "otto.verifier.java.short-key",
             "The key is too short to resist attack. Use RSA 2048, EC 256 or AES 128 bits or more.",
         );
+    }
+}
+
+/// Element of a fixed Java byte/int array initializer, including `(byte) 0xA9` casts.
+fn is_fixed_array_element(node: Node<'_>) -> bool {
+    match node.kind() {
+        k if k.ends_with("literal") => true,
+        "unary_expression" | "parenthesized_expression" => {
+            node.named_child(0).is_some_and(is_fixed_array_element)
+        }
+        "cast_expression" => node
+            .child_by_field_name("value")
+            .is_some_and(is_fixed_array_element),
+        _ => false,
     }
 }
 
