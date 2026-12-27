@@ -29,7 +29,7 @@ use crate::pair::pins_of;
 use crate::remote::{Fail, Remote};
 use crate::screen::{AppEvent, AppEvents, DesktopApp, GrantScreen, StartScreen};
 use crate::send::tests::repo;
-use crate::store::{ControlRow, HostRow, PairingRow, Rights};
+use crate::store::{ControlOp, ControlRow, HostRow, PairingRow, Rights};
 use crate::types::{
     ComputerState, ControlState, FolderKind, NetPath, Run, RunState, ScreenAsk, ScreenOpened,
     StartRun, StatusAnswer, SubmitJob,
@@ -37,14 +37,29 @@ use crate::types::{
 use crate::{proc, Host, Listener, Load, RemoteWork, RemoteWorkCtx};
 
 #[derive(Default)]
-struct MemSecrets(Mutex<HashMap<String, String>>);
+struct MemSecrets(Mutex<HashMap<String, String>>, AtomicBool);
+
+impl MemSecrets {
+    /// A locked Keychain.
+    fn answers(&self, yes: bool) {
+        self.1.store(!yes, Ordering::SeqCst);
+    }
+    fn check(&self) -> otto_core::Result<()> {
+        match self.1.load(Ordering::SeqCst) {
+            true => Err(otto_core::Error::Internal("locked".into())),
+            false => Ok(()),
+        }
+    }
+}
 
 impl SecretStore for MemSecrets {
     fn put(&self, key: &str, value: &str) -> otto_core::Result<()> {
+        self.check()?;
         self.0.lock().unwrap().insert(key.into(), value.into());
         Ok(())
     }
     fn get(&self, key: &str) -> otto_core::Result<Option<String>> {
+        self.check()?;
         Ok(self.0.lock().unwrap().get(key).cloned())
     }
     fn delete(&self, key: &str) -> otto_core::Result<()> {
@@ -60,6 +75,9 @@ struct FakeHost {
     /// No listener, so nothing is announced on the real network.
     quiet: AtomicBool,
     network: AtomicBool,
+    /// What it tells the others.
+    addresses: Mutex<Vec<String>>,
+    macs: Mutex<Vec<(String, IpAddr)>>,
     asked: Mutex<Vec<String>>,
     audit: Mutex<Vec<NewAuditEntry>>,
 }
@@ -75,6 +93,10 @@ impl Host for FakeHost {
     }
     fn computer_name(&self) -> String {
         self.name.into()
+    }
+    fn own_addresses(&self) -> BoxFuture<'_, Vec<String>> {
+        let all = self.addresses.lock().unwrap().clone();
+        Box::pin(async { all })
     }
     fn home(&self) -> PathBuf {
         self.home.clone()
@@ -108,6 +130,10 @@ impl Host for FakeHost {
         self.network.store(true, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
+    fn tailnet_macs(&self) -> BoxFuture<'_, Vec<(String, IpAddr)>> {
+        let macs = self.macs.lock().unwrap().clone();
+        Box::pin(async { macs })
+    }
     fn tailnet_direct(&self, _ip: IpAddr) -> BoxFuture<'_, Option<bool>> {
         Box::pin(async { Some(false) })
     }
@@ -127,6 +153,8 @@ struct FakeApp {
     yes: AtomicBool,
     /// They take their time.
     thinking: AtomicBool,
+    /// It takes its time to listen.
+    slow: AtomicBool,
     /// Everything it was told, in order; no keys.
     did: Mutex<Vec<String>>,
     started: Mutex<Vec<StartScreen>>,
@@ -184,10 +212,16 @@ impl DesktopApp for FakeApp {
     fn start(&self, s: StartScreen) -> BoxFuture<'_, otto_core::Result<u16>> {
         self.note(format!("start {}", s.client));
         self.started.lock().unwrap().push(s);
-        Box::pin(async { Ok(4711) })
+        Box::pin(async {
+            while self.slow.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(4711)
+        })
     }
-    fn stop(&self, session: &str, why: &str) {
-        self.note(format!("stop {session} {why}"));
+    fn stop(&self, session: &str, why: &str, code: Option<&str>) {
+        let code = code.map(|c| format!(" [{c}]")).unwrap_or_default();
+        self.note(format!("stop {session} {why}{code}"));
     }
     fn confirm(&self, reason: &str) -> BoxFuture<'_, otto_core::Result<()>> {
         self.note(format!("confirm {reason}"));
@@ -211,8 +245,9 @@ impl DesktopApp for FakeApp {
         self.granted.lock().unwrap().push(g);
         Ok(())
     }
-    fn revoke(&self, session: &str) {
-        self.note(format!("revoke {session}"));
+    fn revoke(&self, session: &str, code: Option<&str>) {
+        let code = code.map(|c| format!(" [{c}]")).unwrap_or_default();
+        self.note(format!("revoke {session}{code}"));
     }
     fn wake(&self) -> BoxFuture<'_, bool> {
         self.note("wake".into());
@@ -276,6 +311,8 @@ async fn otto(name: &'static str) -> Otto {
         }),
         quiet: AtomicBool::new(false),
         network: AtomicBool::new(false),
+        addresses: Mutex::default(),
+        macs: Mutex::default(),
         asked: Mutex::default(),
         audit: Mutex::default(),
     });
@@ -354,12 +391,8 @@ async fn pair_for(a: &Otto, b: &Otto, address: &str, rights: Rights) -> String {
     let pending = view.pending.last().expect("a request to answer").clone();
     assert_eq!(pending.code, asking.code, "both screens show the same code");
     assert_eq!(pending.name, a.host.name);
-    assert!(b
-        .rw
-        .store
-        .approve_pairing(&pending.id, rights)
-        .await
-        .unwrap());
+    let row = b.rw.store.pairing(&pending.id).await.unwrap().unwrap();
+    assert!(b.rw.asked.approve(&row, rights).await.unwrap());
     a.rw.asker.answer(&asking.id, true).unwrap();
     for _ in 0..100 {
         if let Some(id) = a.rw.asking(&asking.id).unwrap().computer_id {
@@ -479,7 +512,7 @@ async fn cable(to: &Otto) -> Cable {
 async fn a_mac_that_did_not_opt_in_answers_no_one() {
     let (a, b) = (otto("Laptop").await, otto("Studio").await);
     let err = a.rw.ask(&b.address, None, None, "u1").await.unwrap_err();
-    assert!(err.to_string().contains("does not run work"), "{err}");
+    assert!(err.to_string().contains("On Studio, open Rooms"), "{err}");
     assert!(b.host.asked.lock().unwrap().is_empty());
     assert!(
         !b.rw.host_view(true).await.unwrap().enabled,
@@ -763,7 +796,7 @@ async fn only_a_worker_token_opens_the_worker() {
         })
         .await
         .unwrap();
-    assert!(matches!(good.status().await, Err(Fail::Said(403, _))));
+    assert_eq!(good.status().await.unwrap().0.work.max_jobs, 0);
     assert!(matches!(
         good.head(&"a".repeat(64)).await,
         Err(Fail::Said(403, _))
@@ -1346,12 +1379,19 @@ async fn commands_of_one_folder_wait_for_each_other_and_off_ends_them() {
     }
     // Sentences, without the words an API answer has in front.
     let detail = || async { a.rw.control.computers().await.unwrap()[0].detail.clone() };
-    assert_eq!(
-        detail().await.unwrap(),
-        "Studio refuses this Mac: this Mac does not run work for other computers"
-    );
+    assert_eq!(detail().await, None, "it is there, and runs nothing");
     let three = finish(&a, &start("echo three").await.unwrap().id).await;
-    assert_eq!(three.error, detail().await);
+    let why = three.error.unwrap();
+    assert!(why.starts_with("none of your other Macs lets"), "{why}");
+    let named = StartRun {
+        computer: Some("Studio".into()),
+        ..ask_for(&folder, "echo four", &[])
+    };
+    let four = a.rw.control.start("u1", named).await.unwrap();
+    assert_eq!(
+        finish(&a, &four.id).await.error.as_deref(),
+        Some("Studio refuses this Mac: this Mac does not run work for other computers")
+    );
     let client = b.rw.store.clients().await.unwrap().remove(0);
     b.rw.remove_client(&client.id).await.unwrap();
     let gone = detail().await.unwrap();
@@ -1557,7 +1597,7 @@ async fn nothing_starts_once_the_right_is_gone() {
     assert!(!store.add_job(&row()).await.unwrap(), "off");
     assert!(!store.claim_job(&waits.id).await.unwrap(), "off");
     store.set_host(ON).await.unwrap();
-    store.remove_client(&client).await.unwrap();
+    change(&b, ControlOp::Remove(client.clone())).await;
     assert!(!store.add_job(&row()).await.unwrap(), "removed");
     assert!(!store.claim_job(&waits.id).await.unwrap(), "removed");
     // What a crash left waiting ends at the next start.
@@ -2027,7 +2067,7 @@ async fn every_right_is_given_to_the_right_person_only() {
                 })
                 .await
                 .unwrap();
-            o.rw.store.set_control(&NO_CONTROL).await.unwrap();
+            change(&o, ControlOp::Set(NO_CONTROL)).await;
             let (status, text) = call(&o, who, method, path, body).await;
             let through = allowed.contains(&who);
             assert_eq!(
@@ -2049,6 +2089,20 @@ const NO_CONTROL: ControlRow = ControlRow {
     stopped: false,
 };
 
+/// As Otto writes it after the person's yes.
+async fn change(o: &Otto, op: ControlOp) {
+    let done =
+        o.rw.seal
+            .open()
+            .await
+            .unwrap()
+            .write(op)
+            .await
+            .unwrap()
+            .done;
+    assert!(done);
+}
+
 /// Its owner let others control it, and macOS lets Otto do so. Not through
 /// `set_control`, which would announce it on the real network.
 async fn let_control(o: &Otto) {
@@ -2056,7 +2110,7 @@ async fn let_control(o: &Otto) {
         enabled: true,
         ..NO_CONTROL
     };
-    o.rw.store.set_control(&on).await.unwrap();
+    change(o, ControlOp::Set(on)).await;
     o.app.allow(all_allowed());
 }
 
@@ -2289,9 +2343,194 @@ async fn one_controls_at_a_time_and_another_can_take_over() {
     let laptop = row.iter().find(|r| r.name == "Laptop").unwrap();
     b.rw.screens.close_here(&laptop.id, &second);
     assert_eq!(b.app.did(&format!("stop {second}")), 0);
-    // Its own session is replaced without a question: the room was reopened.
-    c.rw.screens.open_there(&other, false, "u1").await.unwrap();
-    assert_eq!(b.app.did(&format!("stop {second}")), 1);
+}
+
+/// Two windows of one Mac: the first must learn that it was replaced, on both
+/// Macs, or each opens it again and ends the other.
+#[tokio::test]
+async fn a_session_replaced_by_the_same_mac_says_so() {
+    let (a, b, computer) = two().await;
+    let open = || a.rw.screens.open_there(&computer, false, "u1");
+    let here = open().await.unwrap().session;
+    let (first, _) = b.app.last();
+    let next = open().await.unwrap().session;
+    let (second, _) = b.app.last();
+
+    let ended = format!("stop {first} Opened in another window. [replaced]");
+    assert_eq!(b.app.did(&ended), 1);
+    assert_eq!(a.app.did(&format!("revoke {here} [replaced]")), 1);
+    {
+        let started = b.app.started.lock().unwrap();
+        assert_eq!(started[0].client_id, started[1].client_id);
+        assert!(!started[0].client_id.is_empty());
+    }
+    // Every other end has no code, so its page may offer to connect again.
+    a.rw.screens.close_there(&computer, &next);
+    assert_eq!(a.app.did(&format!("revoke {next}")), 1);
+    assert_eq!(a.app.did(&format!("revoke {next} [")), 0);
+    let stopped = format!("stop {second}");
+    soon("the other Mac learns it", || b.app.did(&stopped) == 1).await;
+    assert_eq!(b.app.did(&format!("{stopped} Closed on the other Mac.")), 1);
+    assert!(b
+        .app
+        .did
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|d| !(d.starts_with(&stopped) && d.contains('['))));
+}
+
+// ---- several addresses --------------------------------------------------------------
+
+/// Known to `a` as at `given`, and at `others`. The tests' addresses are of this
+/// Mac itself, which no computer may tell, so they are put there.
+async fn known_at(a: &Otto, computer: &str, given: &str, others: &[&str]) {
+    a.rw.store
+        .set_computer(computer, "Studio", given)
+        .await
+        .unwrap();
+    let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
+    a.rw.store.set_addresses(computer, &others).await.unwrap();
+}
+
+/// An address where nobody answers, not even with a no: what another network
+/// looks like. It counts who knocked.
+async fn silent() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("https://{}", listener.local_addr().unwrap());
+    let knocks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = knocks.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+    (address, knocks)
+}
+
+/// The address it was found at is one of another network now.
+#[tokio::test]
+async fn a_mac_is_reached_at_another_of_its_addresses() {
+    let (a, b, computer) = two().await;
+    let (dead, knocks) = silent().await;
+    known_at(&a, &computer, &dead, &[&b.address]).await;
+    let began = std::time::Instant::now();
+    let open =
+        a.rw.screens
+            .open_there(&computer, false, "u1")
+            .await
+            .unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(b.app.did("start"), 1, "asked once, not at each address");
+    assert_eq!(a.app.granted.lock().unwrap()[0].address, "127.0.0.1");
+    assert!(knocks.load(Ordering::SeqCst) > 0);
+
+    // Remembered, also by the next start: nobody asks at the dead one again.
+    let row = a.rw.store.computer(&computer).await.unwrap().unwrap();
+    assert_eq!(row.last_address.as_deref(), Some(b.address.as_str()));
+    assert_eq!(row.address, dead, "what the person gave stays");
+    let before = knocks.load(Ordering::SeqCst);
+    let listed = a.rw.control.computers().await.unwrap().remove(0);
+    assert_eq!(listed.state, ComputerState::Online);
+    assert_eq!(listed.path, Some(NetPath::Local));
+    assert_eq!(listed.addresses, [dead.clone(), b.address.clone()]);
+    a.rw.screens.close_there(&computer, &open.session);
+    soon("closed there", || b.app.did("stop") == 1).await;
+    assert_eq!(knocks.load(Ordering::SeqCst), before);
+
+    // Another address from the person is where it is looked for first.
+    a.rw.store
+        .set_computer(&computer, "Studio", &b.address)
+        .await
+        .unwrap();
+    let row = a.rw.store.computer(&computer).await.unwrap().unwrap();
+    assert_eq!(row.last_address, None);
+}
+
+/// At one of the addresses it told, there may be another computer in this
+/// network. That says nothing about the paired one.
+#[tokio::test]
+async fn another_computer_at_an_extra_address_is_passed_over() {
+    let (a, b, c) = (
+        otto("Laptop").await,
+        otto("Studio").await,
+        otto("Studio").await,
+    );
+    turn_on(&b).await;
+    turn_on(&c).await;
+    let computer = pair(&a, &b, &b.address).await;
+    let gone = {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("https://{}", socket.local_addr().unwrap())
+    };
+    let state = || async { a.rw.control.computers().await.unwrap().remove(0) };
+    known_at(&a, &computer, &gone, &[&c.address, &b.address]).await;
+    assert_eq!(state().await.state, ComputerState::Online);
+    let row = a.rw.store.computer(&computer).await.unwrap().unwrap();
+    assert_eq!(row.last_address.as_deref(), Some(b.address.as_str()));
+
+    // Only the other one answers: the paired Mac is just not there.
+    known_at(&a, &computer, &gone, &[&c.address]).await;
+    assert_eq!(state().await.state, ComputerState::Offline);
+
+    // It is at the person's own address, and the paired one is elsewhere.
+    known_at(&a, &computer, &c.address, &[&b.address]).await;
+    assert_eq!(state().await.state, ComputerState::Online);
+    known_at(&a, &computer, &c.address, &[&gone]).await;
+    let changed = state().await;
+    assert_eq!(changed.state, ComputerState::IdentityChanged);
+    assert!(changed.detail.unwrap().contains("Nothing was sent"));
+}
+
+#[tokio::test]
+async fn a_mac_tells_its_addresses_and_they_are_kept_up_to_date() {
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    turn_on(&b).await;
+    let tell = |all: &[&str]| {
+        *b.host.addresses.lock().unwrap() = all.iter().map(|x| x.to_string()).collect();
+    };
+    const NAME: &str = "https://studio.tail1.ts.net:7701";
+    const TAILNET: &str = "https://100.64.0.2:7701";
+    const BONJOUR: &str = "https://studio.local:7701";
+    tell(&[
+        NAME,
+        TAILNET,
+        BONJOUR,
+        "https://example.com:7701",
+        "https://127.0.0.1:1",
+    ]);
+    let computer = pair(&a, &b, &b.address).await;
+    let row = || async { a.rw.store.computer(&computer).await.unwrap().unwrap() };
+    assert_eq!(row().await.others(), [NAME, TAILNET, BONJOUR]);
+    let listed = || async { a.rw.control.computers().await.unwrap().remove(0) };
+    assert_eq!(listed().await.addresses[0], b.address);
+
+    // It moved, and Tailscale is off there for a moment.
+    tell(&["https://10.0.0.7:7701"]);
+    assert_eq!(listed().await.state, ComputerState::Online);
+    assert_eq!(
+        row().await.others(),
+        ["https://10.0.0.7:7701", NAME, TAILNET]
+    );
+    tell(&["https://new.tail1.ts.net:7701", "https://10.0.0.7:7701"]);
+    listed().await;
+    let now = ["https://new.tail1.ts.net:7701", "https://10.0.0.7:7701"];
+    assert_eq!(row().await.others(), now);
+    assert_eq!(row().await.last_address, None, "the first still works");
+
+    // Paired again at another address: one entry, which knows them all.
+    let c = cable(&b).await;
+    let again = pair(&a, &b, &c.address).await;
+    let all = a.rw.store.computers().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!((&all[0].id, &all[0].address), (&again, &c.address));
+    assert_eq!(all[0].others(), [now[0], now[1], &b.address]);
 }
 
 #[tokio::test]
@@ -2373,7 +2612,7 @@ async fn a_session_ends_with_the_right_to_it() {
                     work: true,
                     control: true,
                 };
-                assert!(b.rw.store.set_client_rights(&client, both).await.unwrap());
+                change(&b, ControlOp::Rights(client.clone(), both)).await;
                 call(&b, As::Person, "PATCH", &to, r#"{"can_control":false}"#).await
             }
             _ => {
@@ -2432,9 +2671,12 @@ async fn more_control_needs_a_yes_to_macos_itself() {
     assert_eq!(asked(), 2);
     assert_eq!(put(r#"{"control_apps":["com.a","com.b"]}"#).await, 200);
     assert_eq!(put(r#"{"control_apps":["com.b"]}"#).await, 200);
-    assert_eq!(put(r#"{"control_relock":false}"#).await, 200);
+    assert_eq!(put(r#"{"control_relock":true}"#).await, 200);
     assert_eq!(put(r#"{"control_apps":[]}"#).await, 400);
     assert_eq!(asked(), 2, "less, or the same, asks nobody");
+    assert_eq!(put(r#"{"control_relock":false}"#).await, 200);
+    assert_eq!(asked(), 3, "a Mac left unlocked is more");
+    assert_eq!(b.app.did("ask Network"), 1, "asked with the first yes");
     let row = b.rw.store.control().await;
     assert_eq!(
         (row.apps, row.relock),
@@ -2443,7 +2685,7 @@ async fn more_control_needs_a_yes_to_macos_itself() {
     b.app.yes.store(false, Ordering::SeqCst);
     assert_eq!(put(r#"{"control_apps":["com.a"]}"#).await, 403);
     assert_eq!(put(r#"{"control_apps":null}"#).await, 403);
-    assert_eq!(asked(), 4);
+    assert_eq!(asked(), 5);
     assert_eq!(
         b.rw.store.control().await.apps,
         Some(vec!["com.b".to_string()])
@@ -2474,7 +2716,7 @@ async fn nothing_more_is_allowed_while_the_mac_is_controlled() {
         apps: Some(vec!["com.a".into()]),
         ..NO_CONTROL
     };
-    b.rw.store.set_control(&some).await.unwrap();
+    change(&b, ControlOp::Set(some.clone())).await;
     let client = b.rw.store.clients().await.unwrap().remove(0).id;
     a.rw.screens
         .open_there(&computer, false, "u1")
@@ -2737,11 +2979,17 @@ async fn an_older_otto_there_is_named_as_the_reason() {
         token_ref: "ref".into(),
         created_at: crate::store::now(),
         last_seen_at: None,
+        addresses: None,
+        last_address: None,
     };
     a.rw.store.add_computer(&row, "u1").await.unwrap();
     let listed = a.rw.control.computers().await.unwrap().remove(0);
     assert_eq!(listed.state, ComputerState::Online);
     assert!(listed.control.is_none());
+    // Nor does it tell its addresses: the one given is all there is.
+    assert_eq!(listed.addresses, std::slice::from_ref(&listed.address));
+    let row = a.rw.store.computer("m1").await.unwrap().unwrap();
+    assert_eq!((row.addresses, row.last_address), (None, None));
     let err =
         a.rw.screens
             .open_there("m1", false, "u1")
@@ -2802,4 +3050,420 @@ async fn an_agent_reads_and_cancels_only_what_an_agent_started() {
     assert_eq!(cancel("agent", r#"{"give_up":true}"#).await, 403);
     let last = o.ctx.audit.lock().unwrap().last().map(|e| e.action.clone());
     assert_eq!(last.as_deref(), Some("remote_work.run.cancel"));
+}
+
+// ---- what a person allowed, and nobody else --------------------------------------------
+
+async fn sql(o: &Otto, sql: &'static str) {
+    sqlx::query(sql).execute(&o.pool).await.unwrap();
+}
+
+async fn control_view(o: &Otto) -> crate::types::ControlView {
+    o.rw.host_view(true).await.unwrap().control
+}
+
+/// The same Otto after a restart: only the database and the Keychain are left.
+fn restarted(o: &Otto) -> Arc<RemoteWork> {
+    RemoteWork::new(
+        o.pool.clone(),
+        o.data.clone(),
+        o.secrets.clone(),
+        o.host.clone(),
+        o.app.clone(),
+    )
+}
+
+/// A change decides by what it read whether macOS has to ask. When a person
+/// allows less before it is written, it must not give that back.
+#[tokio::test]
+async fn a_change_on_its_way_does_not_undo_an_off() {
+    let both = Rights {
+        work: true,
+        control: true,
+    };
+    let some = ControlRow {
+        enabled: true,
+        apps: Some(vec!["com.a".into()]),
+        ..NO_CONTROL
+    };
+    for (body, less) in [
+        (r#"{"control_enabled":true}"#, "off"),
+        (r#"{"control_apps":null}"#, "apps"),
+        (r#"{"control_relock":false}"#, "relock"),
+        (r#"{"can_control":true}"#, "right"),
+    ] {
+        let (_a, b, _) = two().await;
+        b.host.quiet.store(true, Ordering::SeqCst);
+        let client = b.rw.store.clients().await.unwrap().remove(0).id;
+        change(&b, ControlOp::Rights(client.clone(), both)).await;
+        if less == "relock" {
+            let open = ControlRow {
+                relock: false,
+                ..some.clone()
+            };
+            change(&b, ControlOp::Set(open)).await;
+        }
+        let waits = b.rw.screens.pause.lock().await;
+        let (method, path) = match less {
+            "right" => ("PATCH", format!("/remote-work/host/clients/{client}")),
+            _ => ("PUT", "/remote-work/host".to_string()),
+        };
+        let person = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let op = match less {
+                "off" => ControlOp::Set(NO_CONTROL),
+                "right" => ControlOp::Rights(
+                    client.clone(),
+                    Rights {
+                        control: false,
+                        ..both
+                    },
+                ),
+                _ => ControlOp::Set(some.clone()),
+            };
+            change(&b, op).await;
+            drop(waits);
+        };
+        let ((status, text), ()) = tokio::join!(call(&b, As::Person, method, &path, body), person);
+        assert_eq!(status, 409, "{less}: {text}");
+        assert_eq!(
+            b.app.did("confirm"),
+            0,
+            "{less}: it was no question at first"
+        );
+        let row = b.rw.store.control().await;
+        match less {
+            "off" => assert_eq!(row, NO_CONTROL),
+            "right" => assert_eq!(count(&b, CONTROLLERS).await, 0),
+            _ => assert_eq!(row, some, "{less}"),
+        }
+    }
+}
+
+/// The person says yes to one thing; what they allowed less of meanwhile stays.
+#[tokio::test]
+async fn a_yes_is_for_what_was_asked() {
+    let (_a, b, _) = two().await;
+    b.host.quiet.store(true, Ordering::SeqCst);
+    b.app.yes.store(true, Ordering::SeqCst);
+    let some = |app: &str| ControlRow {
+        enabled: true,
+        apps: Some(vec![app.into()]),
+        ..NO_CONTROL
+    };
+    let off = ControlRow {
+        enabled: false,
+        ..some("com.a")
+    };
+    change(&b, ControlOp::Set(some("com.a"))).await;
+    b.app.thinking.store(true, Ordering::SeqCst);
+    let host = "/remote-work/host";
+    let ask = call(
+        &b,
+        As::Person,
+        "PUT",
+        host,
+        r#"{"control_apps":["com.a","com.b"]}"#,
+    );
+    let meanwhile = async {
+        soon("the question", || b.app.did("confirm") == 1).await;
+        change(&b, ControlOp::Set(off.clone())).await;
+        b.app.thinking.store(false, Ordering::SeqCst);
+    };
+    let ((status, text), ()) = tokio::join!(ask, meanwhile);
+    assert_eq!(status, 409, "{text}");
+    assert_eq!(b.rw.store.control().await, off);
+
+    // Stop, pressed while macOS asks whether to end the last one.
+    change(&b, ControlOp::Set(some("com.a"))).await;
+    b.rw.screens.stop().await.unwrap();
+    b.app.thinking.store(true, Ordering::SeqCst);
+    let allow = call(
+        &b,
+        As::Person,
+        "POST",
+        "/remote-work/host/control/allow",
+        "",
+    );
+    let meanwhile = async {
+        soon("the question", || b.app.did("confirm") == 2).await;
+        b.rw.screens.stop().await.unwrap();
+        b.app.thinking.store(false, Ordering::SeqCst);
+    };
+    let ((status, text), ()) = tokio::join!(allow, meanwhile);
+    assert_eq!(status, 409, "{text}");
+    assert!(control_view(&b).await.stopped);
+}
+
+/// Any program of this person can write to the database. It gets no control that
+/// way, and the person learns of it.
+#[tokio::test]
+async fn settings_written_by_another_program_turn_control_off() {
+    let some = ControlRow {
+        enabled: true,
+        apps: Some(vec!["com.a".into()]),
+        ..NO_CONTROL
+    };
+    for (what, tamper) in [
+        (
+            "everything",
+            "UPDATE remote_work_host SET control_apps = NULL",
+        ),
+        ("unlocked", "UPDATE remote_work_host SET control_relock = 0"),
+        ("no code", "UPDATE remote_work_host SET control_code = NULL"),
+        (
+            "a computer",
+            "INSERT OR IGNORE INTO remote_control_clients (id, name, token_hash, created_at, last_seen_at, \
+             code) SELECT 'x', name, 'x', created_at, last_seen_at, code \
+             FROM remote_control_clients",
+        ),
+        (
+            "a token",
+            "UPDATE remote_control_clients SET token_hash = 'x'",
+        ),
+    ] {
+        let (a, b, computer) = two().await;
+        b.host.quiet.store(true, Ordering::SeqCst);
+        change(&b, ControlOp::Set(some.clone())).await;
+        assert!(!control_view(&b).await.changed_outside, "{what}");
+        sql(&b, tamper).await;
+        let view = control_view(&b).await;
+        assert_eq!(
+            (view.enabled, view.changed_outside),
+            (false, true),
+            "{what}"
+        );
+        assert!(a
+            .rw
+            .screens
+            .open_there(&computer, true, "u1")
+            .await
+            .is_err());
+        assert_eq!(b.app.did("start"), 0, "{what}");
+        // Nor does a change bless it that needs no yes.
+        b.rw.screens.stop().await.unwrap();
+        let host = "/remote-work/host";
+        assert!(control_view(&b).await.changed_outside, "{what}");
+        let less = r#"{"control_apps":["com.a"]}"#;
+        assert_eq!(call(&b, As::Person, "PUT", host, less).await.0, 200);
+        assert!(!control_view(&b).await.enabled, "{what}");
+        assert!(a
+            .rw
+            .screens
+            .open_there(&computer, true, "u1")
+            .await
+            .is_err());
+        sql(&b, tamper).await;
+        assert!(control_view(&b).await.changed_outside, "{what}");
+
+        // Turned on again: with the yes, and without the computers.
+        let on = r#"{"control_enabled":true}"#;
+        assert_eq!(call(&b, As::Person, "PUT", host, on).await.0, 403);
+        assert!(control_view(&b).await.changed_outside, "{what}");
+        b.app.yes.store(true, Ordering::SeqCst);
+        let (status, text) = call(&b, As::Person, "PUT", host, on).await;
+        assert_eq!(status, 200, "{what}: {text}");
+        let view = control_view(&b).await;
+        assert_eq!(
+            (view.enabled, view.changed_outside),
+            (true, false),
+            "{what}"
+        );
+        assert_eq!(count(&b, CONTROLLERS).await, 0, "{what}");
+        assert!(!restarted(&b).seal.look().await.clients.iter().any(|_| true));
+    }
+}
+
+/// Codes and all: what was once allowed does not come back with a copy of it.
+#[tokio::test]
+async fn an_older_state_put_back_counts_no_more() {
+    for how in ["off", "stop", "removed"] {
+        let (a, b, computer) = two().await;
+        b.host.quiet.store(true, Ordering::SeqCst);
+        sql(&b, "CREATE TABLE h AS SELECT * FROM remote_work_host").await;
+        sql(&b, "CREATE TABLE c AS SELECT * FROM remote_control_clients").await;
+        let client = b.rw.store.clients().await.unwrap().remove(0).id;
+        match how {
+            "off" => change(&b, ControlOp::Set(NO_CONTROL)).await,
+            "stop" => b.rw.screens.stop().await.unwrap(),
+            _ => drop(b.rw.remove_client(&client).await.unwrap()),
+        }
+        sql(&b, "DELETE FROM remote_work_host").await;
+        sql(&b, "INSERT INTO remote_work_host SELECT * FROM h").await;
+        sql(&b, "DELETE FROM remote_control_clients").await;
+        sql(&b, "INSERT INTO remote_control_clients SELECT * FROM c").await;
+        for rw in [b.rw.clone(), restarted(&b)] {
+            let now = rw.seal.look().await;
+            assert_eq!(now.trust, crate::seal::Trust::Changed, "{how}");
+            assert!(!now.row.enabled, "{how}");
+        }
+        assert!(a
+            .rw
+            .screens
+            .open_there(&computer, true, "u1")
+            .await
+            .is_err());
+    }
+}
+
+/// The person gives a right to the request they see, not to what is written in
+/// its place.
+#[tokio::test]
+async fn a_request_changed_in_the_database_gets_no_control() {
+    for tamper in [
+        "UPDATE remote_work_pairings SET rights = 'control'",
+        "UPDATE remote_work_pairings SET rights = 'both'",
+    ] {
+        let (a, b) = (otto("Laptop").await, otto("Studio").await);
+        turn_on(&b).await;
+        let_control(&b).await;
+        a.rw.ask(&b.address, None, None, "u1").await.unwrap();
+        let id = b.rw.store.open_pairings().await.unwrap().remove(0).id;
+        let row = b.rw.store.pairing(&id).await.unwrap().unwrap();
+        assert!(b.rw.asked.approve(&row, COMMANDS).await.unwrap());
+        sql(&b, tamper).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(count(&b, CONTROLLERS).await, 0, "{tamper}");
+        assert!(!control_view(&b).await.changed_outside);
+    }
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    let_control(&b).await;
+    b.app.yes.store(true, Ordering::SeqCst);
+    a.rw.ask(&b.address, None, None, "u1").await.unwrap();
+    // Whoever knows the secret behind this hash would get the token.
+    sql(&b, "UPDATE remote_work_pairings SET poll_secret_hash = 'x'").await;
+    let id = b.rw.store.open_pairings().await.unwrap().remove(0).id;
+    let path = format!("/remote-work/host/pairings/{id}/approve");
+    let (status, text) = call(&b, As::Person, "POST", &path, r#"{"control":true}"#).await;
+    assert_eq!(status, 409, "{text}");
+    assert_eq!(b.app.did("confirm"), 0);
+}
+
+#[tokio::test]
+async fn less_control_needs_no_keychain() {
+    let (a, b, computer) = two().await;
+    b.host.quiet.store(true, Ordering::SeqCst);
+    b.app.yes.store(true, Ordering::SeqCst);
+    let open = || a.rw.screens.open_there(&computer, false, "u1");
+    open().await.unwrap();
+    b.secrets.answers(false);
+    b.rw.screens.stop().await.unwrap();
+    let (last, _) = b.app.last();
+    assert_eq!(b.app.did(&format!("stop {last}")), 1);
+    assert!(b.rw.store.control().await.stopped);
+    let err = open().await.unwrap_err();
+    assert!(err.to_string().contains("pressed Stop"), "{err}");
+    // More needs it.
+    let allow = "/remote-work/host/control/allow";
+    let (status, text) = call(&b, As::Person, "POST", allow, "").await;
+    assert!(
+        status == 502 && text.contains("Keychain"),
+        "{status} {text}"
+    );
+    assert!(control_view(&b).await.stopped);
+
+    // A daemon that starts now cannot tell, so nobody gets in. Off works.
+    let next = restarted(&b);
+    let now = next.seal.look().await;
+    assert_eq!(now.trust, crate::seal::Trust::NoKeychain);
+    let view = next.screens.view().await;
+    assert!(view.no_keychain && view.enabled && view.stopped && !view.changed_outside);
+    let off = crate::screen::ControlChange {
+        enabled: Some(false),
+        ..Default::default()
+    };
+    assert!(!next.screens.set(off, "u1").await.unwrap().enabled);
+    assert!(!b.rw.store.control().await.enabled);
+
+    // It answers again: nothing looks changed, and it is all as the person left it.
+    b.secrets.answers(true);
+    let after = restarted(&b).seal.look().await;
+    assert_eq!(after.trust, crate::seal::Trust::Good);
+    assert!(!after.row.enabled && after.row.stopped);
+    assert_eq!(after.clients.len(), 1);
+}
+
+/// The app names the session it showed. The one that opens at that moment is
+/// another, and must not go on.
+#[tokio::test]
+async fn a_stop_ends_the_session_that_is_just_opening() {
+    for how in ["app", "otto"] {
+        let (a, b, computer) = two().await;
+        b.app.slow.store(true, Ordering::SeqCst);
+        let open = a.rw.screens.open_there(&computer, false, "u1");
+        let stop = async {
+            soon("the start", || b.app.did("start") == 1).await;
+            match how {
+                "app" => {
+                    let session = "an older one".into();
+                    b.app.say(AppEvent::Stopped { session }).await;
+                    let (id, _) = b.app.last();
+                    let stop = format!("stop {id}");
+                    soon("the end of it", || b.app.did(&stop) == 1).await;
+                }
+                _ => b.rw.screens.stop().await.unwrap(),
+            }
+            b.app.slow.store(false, Ordering::SeqCst);
+        };
+        let (opened, ()) = tokio::join!(open, stop);
+        assert!(opened.is_err(), "{how}");
+        // Again once it listens: the first word may have come too early.
+        let (id, _) = b.app.last();
+        assert_eq!(b.app.did(&format!("stop {id}")), 2, "{how}");
+        assert!(control_view(&b).await.session.is_none());
+        assert_eq!(a.app.did("grant"), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_mac_that_is_turned_off_is_not_one_that_forgot_this_one() {
+    let (a, b, _) = two().await;
+    let listed = || async { a.rw.control.computers().await.unwrap().remove(0) };
+    change(&b, ControlOp::Set(NO_CONTROL)).await;
+    let off = listed().await;
+    assert_eq!(off.state, ComputerState::Online);
+    assert_eq!(off.status.unwrap().max_jobs, 0);
+    let control = off.control.unwrap();
+    assert_eq!((control.allowed, control.state), (true, ControlState::Off));
+    let client = b.rw.store.clients().await.unwrap().remove(0).id;
+    b.rw.remove_client(&client).await.unwrap();
+    assert_eq!(listed().await.state, ComputerState::Refused);
+}
+
+#[tokio::test]
+async fn a_mac_in_the_tailnet_is_found_by_its_certificate() {
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    let port = b.host.listener.as_ref().unwrap().port;
+    *a.host.macs.lock().unwrap() = vec![
+        ("studio".into(), "127.0.0.1".parse().unwrap()),
+        // Nobody has this address.
+        ("gone".into(), "192.0.2.1".parse().unwrap()),
+    ];
+    let began = std::time::Instant::now();
+    let found = a.rw.in_tailnet(port).await;
+    assert!(began.elapsed() < Duration::from_secs(2));
+    let pins = Pins::of_pem(&b.host.listener().unwrap().certificate_pem).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].fingerprint.as_ref(), Some(&pins.cert));
+    assert_eq!(found[0].addresses, std::slice::from_ref(&b.address));
+
+    // Found on this network as well: one row, that way first. Another Mac of
+    // the same name stays another Mac.
+    let near = crate::types::Nearby {
+        address: "https://studio.local:7701".into(),
+        addresses: vec!["https://studio.local:7701".into()],
+        name: "Studio".into(),
+        ..found[0].clone()
+    };
+    let other = crate::types::Nearby {
+        fingerprint: None,
+        ..near.clone()
+    };
+    let all = crate::one_each(vec![near, other, found[0].clone()]);
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        (all[0].name.as_str(), &all[0].address),
+        ("Studio", &all[0].addresses[0])
+    );
+    assert_eq!(all[0].addresses, ["https://studio.local:7701", &b.address]);
 }

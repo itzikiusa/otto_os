@@ -87,9 +87,12 @@ pub enum HostMsg {
     Clipboard {
         text: String,
     },
-    /// The session is over, and why, as a sentence.
+    /// The session is over, and why, as a sentence. `code` is for programs
+    /// (`desktop::REPLACED`).
     Bye {
         why: String,
+        #[serde(default)]
+        code: Option<String>,
     },
     #[serde(other)]
     Unknown,

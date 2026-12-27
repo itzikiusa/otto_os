@@ -116,6 +116,9 @@ pub struct StatusAnswer {
     pub work: WorkerStatus,
     #[serde(default)]
     pub control: Option<ComputerControl>,
+    /// Every address it has, for when this one stops working. None: older Otto.
+    #[serde(default)]
+    pub addresses: Option<Vec<String>>,
 }
 
 /// How a computer is reached.
@@ -136,7 +139,7 @@ pub enum ComputerState {
     Offline,
     /// It answered with another certificate: nothing was sent.
     IdentityChanged,
-    /// It answered, and refuses this Mac (removed there, or turned off).
+    /// It answered, and does not know this Mac any more (removed there).
     Refused,
 }
 
@@ -145,7 +148,10 @@ pub enum ComputerState {
 pub struct Computer {
     pub id: Id,
     pub name: String,
+    /// The one the person gave.
     pub address: String,
+    /// All that it is known by, that one first.
+    pub addresses: Vec<String>,
     pub fingerprint: String,
     pub created_at: String,
     pub last_seen_at: Option<String>,
@@ -159,11 +165,15 @@ pub struct Computer {
     pub path: Option<NetPath>,
 }
 
-/// A Mac on this network that runs work or may be controlled (Bonjour).
+/// A Mac on this network that runs work or may be controlled (Bonjour), or one in
+/// the tailnet whose Otto answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Nearby {
     pub name: String,
+    /// The best one now.
     pub address: String,
+    /// All it was found at, that one first.
+    pub addresses: Vec<String>,
     pub fingerprint: Option<String>,
     pub paired: bool,
 }
@@ -237,6 +247,11 @@ pub struct ControlView {
     pub apps: Option<Vec<String>>,
     /// Lock this Mac again after a session that unlocked it.
     pub relock: bool,
+    /// Something else than Otto wrote these settings: `enabled` is off until a
+    /// person here turns it on again.
+    pub changed_outside: bool,
+    /// The Keychain does not answer, so nobody can tell: nobody gets in.
+    pub no_keychain: bool,
     pub app_running: bool,
     pub permissions: Option<Permissions>,
     /// The network listener serves: others can reach this Mac.
@@ -475,6 +490,9 @@ pub struct PairPolled {
     pub status: String,
     /// Once, with `approved`.
     pub token: Option<String>,
+    /// With the token: every address of the Mac that answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addresses: Option<Vec<String>>,
 }
 
 /// `POST /remote-work/worker/screen`.

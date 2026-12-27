@@ -29,6 +29,7 @@ pub mod proc;
 pub mod remote;
 pub mod routes;
 pub mod screen;
+pub mod seal;
 pub mod send;
 pub mod store;
 pub mod types;
@@ -38,8 +39,8 @@ pub mod worker;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashSet};
-use std::net::IpAddr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,11 +55,14 @@ pub use wire::public_router;
 
 use crate::pair::{Asked, Asker};
 use crate::screen::{ControlChange, DesktopApp, Screens};
-use crate::store::{ClientRow, ControlRow, HostRow, Rights, Store};
+use crate::store::{ClientRow, ControlOp, ControlRow, HostRow, Rights, Store};
 use crate::types::{
     AllowedClient, Asking, FolderKind, HostFolder, HostJob, HostView, Load, Nearby, Outline,
     PendingClient,
 };
+
+/// Macs of a tailnet that are asked for their certificate at once.
+const MAX_LOOKS: usize = 100;
 
 /// How this daemon is reached from the network.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +97,9 @@ pub trait Host: Send + Sync + 'static {
     /// its children have open when the job starts is added to these.
     fn own_ports(&self) -> Vec<u16>;
     fn computer_name(&self) -> String;
+    /// Every address another Mac may find this one at, here or from afar, as
+    /// `https://host:port`. None while the listener is off.
+    fn own_addresses(&self) -> BoxFuture<'_, Vec<String>>;
     fn home(&self) -> PathBuf;
     fn load(&self) -> BoxFuture<'_, Load>;
     /// The person's login shell environment (jobs get a listed part of it).
@@ -107,6 +114,8 @@ pub trait Host: Send + Sync + 'static {
     fn network_on(&self) -> BoxFuture<'_, bool>;
     /// Turn it on, for `user`.
     fn turn_network_on(&self, user: &str) -> BoxFuture<'_, Result<()>>;
+    /// The other Macs in the tailnet that are online: name and address.
+    fn tailnet_macs(&self) -> BoxFuture<'_, Vec<(String, IpAddr)>>;
     /// Whether Tailscale reaches `ip` without a relay; None when it cannot tell.
     fn tailnet_direct(&self, ip: IpAddr) -> BoxFuture<'_, Option<bool>>;
     /// For what happens outside a request: the end of a session.
@@ -124,6 +133,7 @@ pub struct RemoteWork {
     pub(crate) store: Store,
     pub(crate) host: Arc<dyn Host>,
     secrets: Arc<dyn SecretStore>,
+    pub(crate) seal: Arc<seal::Seal>,
     pub(crate) worker: Arc<worker::Worker>,
     pub(crate) control: Arc<control::Control>,
     pub(crate) asked: Asked,
@@ -144,13 +154,21 @@ impl RemoteWork {
         let store = Store::new(pool);
         let worker = worker::Worker::new(store.clone(), data_dir.clone(), host.clone());
         let control = control::Control::new(store.clone(), data_dir, secrets.clone(), host.clone());
+        let seal = seal::Seal::new(store.clone(), secrets.clone());
         Arc::new(Self {
-            screens: Screens::new(store.clone(), host.clone(), control.clone(), app),
+            screens: Screens::new(
+                store.clone(),
+                seal.clone(),
+                host.clone(),
+                control.clone(),
+                app,
+            ),
             worker,
             control,
-            asked: Asked::new(store.clone(), host.clone()),
+            asked: Asked::new(store.clone(), seal.clone(), host.clone()),
             asker: Asker::new(store.clone(), host.clone(), secrets.clone()),
             announced: Mutex::default(),
+            seal,
             store,
             host,
             secrets,
@@ -199,7 +217,7 @@ impl RemoteWork {
     /// Be findable while this Mac runs work or may be controlled, and only then.
     async fn announce(&self) {
         let on = (self.store.host().await.enabled && proc::supported())
-            || self.store.control().await.enabled;
+            || self.seal.look().await.row.enabled;
         let want = self.host.listener().filter(|_| on);
         let mut now = self.announced.lock().unwrap_or_else(|e| e.into_inner());
         if now.as_ref().map(|(l, _)| l) == want.as_ref() {
@@ -300,7 +318,7 @@ impl RemoteWork {
 
     /// Nobody can be let in any more: whoever waits gets a "no".
     async fn deny_unless_open(&self) -> Result<()> {
-        if self.store.host().await.enabled || self.store.control().await.enabled {
+        if self.store.host().await.enabled || self.seal.look().await.row.enabled {
             return Ok(());
         }
         self.store.deny_open_pairings().await
@@ -339,10 +357,10 @@ impl RemoteWork {
     /// Take every right of a computer here, and end what it does.
     pub async fn remove_client(&self, id: &str) -> Result<String> {
         // The token first: from here on nothing new comes in.
-        let name = self
-            .store
-            .remove_client(id)
-            .await?
+        let gone = ControlOp::Remove(id.to_string());
+        let gone = self.seal.open().await?.write(gone).await?;
+        let name = gone
+            .name
             .ok_or_else(|| Error::NotFound("this computer is not in the list".into()))?;
         self.screens
             .end_client(id, "This computer was removed on that Mac.");
@@ -410,24 +428,52 @@ impl RemoteWork {
         self.asker.ask(address, fingerprint, name, by).await
     }
 
-    /// Macs on this network that run work or may be controlled, without this one.
+    /// Macs on this network that run work or may be controlled, and those in the
+    /// tailnet whose Otto answers, without this one. One entry for each Mac.
     pub async fn nearby(&self) -> Result<Vec<Nearby>> {
         let own = self.host.listener().map(|l| l.fingerprint);
         let own = own.and_then(|f| ident::clean_fingerprint(&f).ok());
-        let paired: HashSet<String> = self
-            .store
-            .computers()
-            .await?
-            .into_iter()
-            .flat_map(|c| [c.cert_pin, c.address])
-            .collect();
-        let mut found = bonjour::browse(Duration::from_millis(2500)).await;
-        found.retain(|n| n.fingerprint.is_none() || n.fingerprint != own);
-        for n in &mut found {
-            n.paired = paired.contains(&n.address)
-                || n.fingerprint.as_ref().is_some_and(|f| paired.contains(f));
+        let known = self.store.computers().await?;
+        let (mut found, far) = tokio::join!(
+            bonjour::browse(Duration::from_millis(2500)),
+            self.in_tailnet(ident::DEFAULT_PORT)
+        );
+        // This network first: that way is the shorter one.
+        found.extend(far);
+        let mut out = one_each(found);
+        out.retain(|n| n.fingerprint.is_none() || n.fingerprint != own);
+        for n in &mut out {
+            n.paired = known.iter().any(|c| {
+                let others = c.others();
+                n.fingerprint.as_ref() == Some(&c.cert_pin)
+                    || n.addresses
+                        .iter()
+                        .any(|a| *a == c.address || others.contains(a))
+            });
         }
-        Ok(found)
+        Ok(out)
+    }
+
+    /// The Macs of the tailnet that answer at `port`, and whose certificate that is.
+    async fn in_tailnet(&self, port: u16) -> Vec<Nearby> {
+        let macs = self.host.tailnet_macs().await;
+        let looks = macs
+            .into_iter()
+            .take(MAX_LOOKS)
+            .map(|(name, ip)| async move {
+                let at = SocketAddr::new(ip, port);
+                let pins = ident::look(at, Duration::from_secs(1)).await?;
+                let address = format!("https://{at}");
+                Some(Nearby {
+                    name: worker::clean_name(&name),
+                    addresses: vec![address.clone()],
+                    address,
+                    fingerprint: Some(pins.cert),
+                    paired: false,
+                })
+            });
+        let found = futures_util::future::join_all(looks).await;
+        found.into_iter().flatten().collect()
     }
 
     pub fn asking(&self, id: &str) -> Result<Asking> {
@@ -446,4 +492,26 @@ impl RemoteWork {
             runs.into_iter().map(|r| r.repo_name).collect(),
         )
     }
+}
+
+/// One entry for each certificate, with every address it was found at. The first
+/// one names it. A name proves nothing, so it joins nothing.
+fn one_each(found: Vec<Nearby>) -> Vec<Nearby> {
+    let mut out: Vec<Nearby> = Vec::new();
+    for n in found {
+        let same = out
+            .iter_mut()
+            .find(|o| o.fingerprint.is_some() && o.fingerprint == n.fingerprint);
+        match same {
+            Some(o) => {
+                for a in n.addresses {
+                    if !o.addresses.contains(&a) {
+                        o.addresses.push(a);
+                    }
+                }
+            }
+            None => out.push(n),
+        }
+    }
+    out
 }

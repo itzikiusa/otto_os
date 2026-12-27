@@ -5,6 +5,9 @@
 use serde::{Deserialize, Serialize};
 
 pub const SOCKET: &str = "desktop.sock";
+/// The `code` of a session that ended because the same computer opened another:
+/// the page there must not open its own again.
+pub const REPLACED: &str = "replaced";
 /// Longest line either side accepts.
 pub const MAX_LINE: usize = 64 * 1024;
 
@@ -26,6 +29,9 @@ pub struct Permissions {
     pub screens: u32,
     /// macOS 14 or later, with a hardware encoder.
     pub supported: bool,
+    /// Local Network, by the last real attempt of the app; none = not known yet.
+    /// A way over Tailscale does not need it.
+    pub network: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +40,7 @@ pub enum Ask {
     Capture,
     Control,
     StayAwake,
+    Network,
 }
 
 /// App to daemon.
@@ -89,6 +96,9 @@ pub enum ToApp {
         session: String,
         key: String,
         client: String,
+        /// Which computer that is: names can be the same.
+        #[serde(default)]
+        client_id: String,
         /// Bundle ids; none = every screen and app.
         apps: Option<Vec<String>>,
         relock: bool,
@@ -96,6 +106,9 @@ pub enum ToApp {
     Stop {
         session: String,
         why: String,
+        /// For programs: `REPLACED`, or none.
+        #[serde(default)]
+        code: Option<String>,
     },
     Confirm {
         id: String,
@@ -115,6 +128,9 @@ pub enum ToApp {
     },
     Revoke {
         session: String,
+        /// For programs: `REPLACED`, or none.
+        #[serde(default)]
+        code: Option<String>,
     },
     #[serde(other)]
     Unknown,
@@ -129,7 +145,7 @@ impl std::fmt::Debug for ToApp {
             Self::Confirm { id, .. } => ("Confirm", id.as_str()),
             Self::Ask { .. } => ("Ask", ""),
             Self::Grant { session, .. } => ("Grant", session.as_str()),
-            Self::Revoke { session } => ("Revoke", session.as_str()),
+            Self::Revoke { session, .. } => ("Revoke", session.as_str()),
             Self::Unknown => ("Unknown", ""),
         };
         write!(f, "ToApp::{kind}({session})")

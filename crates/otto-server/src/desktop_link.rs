@@ -375,6 +375,7 @@ impl DesktopApp for DesktopLink {
                 session: s.session,
                 key: s.key,
                 client: s.client,
+                client_id: s.client_id,
                 apps: s.apps,
                 relock: s.relock,
             };
@@ -387,10 +388,11 @@ impl DesktopApp for DesktopLink {
         })
     }
 
-    fn stop(&self, session: &str, why: &str) {
+    fn stop(&self, session: &str, why: &str, code: Option<&str>) {
         let order = ToApp::Stop {
             session: session.into(),
             why: why.into(),
+            code: code.map(Into::into),
         };
         let _ = self.tell(order, |_| {});
     }
@@ -430,9 +432,10 @@ impl DesktopApp for DesktopLink {
         self.tell(order, |_| {})
     }
 
-    fn revoke(&self, session: &str) {
+    fn revoke(&self, session: &str, code: Option<&str>) {
         let order = ToApp::Revoke {
             session: session.into(),
+            code: code.map(Into::into),
         };
         let _ = self.tell(order, |_| {});
     }
@@ -716,6 +719,7 @@ mod tests {
             session: id.into(),
             key: "the-key".into(),
             client: "Laptop".into(),
+            client_id: "laptop".into(),
             apps: None,
             relock: true,
         }
@@ -774,8 +778,12 @@ mod tests {
         let err = refused.await.unwrap().unwrap_err();
         assert!(err.to_string().contains("No screen."), "{err}");
 
-        b.link.stop("s1", "Closed.");
-        assert!(matches!(app.next().await, Some(ToApp::Stop { session, .. }) if session == "s1"));
+        b.link.stop("s1", "Closed.", Some("replaced"));
+        let Some(ToApp::Stop { session, why, code }) = app.next().await else {
+            panic!("no Stop");
+        };
+        assert_eq!((session.as_str(), why.as_str()), ("s1", "Closed."));
+        assert_eq!(code.as_deref(), Some("replaced"));
         app.say(&FromApp::Ended {
             session: "s1".into(),
             why: "Closed.".into(),
@@ -852,8 +860,11 @@ mod tests {
         );
         assert_eq!(b.event().await, AppEvent::Changed);
         assert!(old.next().await.is_none(), "closed");
-        b.link.revoke("s1");
-        assert!(matches!(new.next().await, Some(ToApp::Revoke { .. })));
+        b.link.revoke("s1", Some("replaced"));
+        assert!(matches!(
+            new.next().await,
+            Some(ToApp::Revoke { code: Some(code), .. }) if code == "replaced"
+        ));
         assert!(b.link.state().is_some());
     }
 
@@ -918,6 +929,7 @@ mod tests {
             session: "s1".into(),
             key: "the-key".into(),
             client: "Laptop".into(),
+            client_id: "laptop".into(),
             apps: None,
             relock: true,
         };

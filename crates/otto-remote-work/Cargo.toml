@@ -19,6 +19,7 @@ serde_json = { workspace = true }
 sqlx = { workspace = true }
 chrono = { workspace = true }
 sha2 = { workspace = true }
+hmac = "0.13.0"
 hex = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
@@ -28,6 +29,8 @@ tracing = { workspace = true }
 rustix = { workspace = true, features = ["process", "fs"] }
 # The pinned client: the same rustls and provider as the listener it talks to.
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs"] }
+# One handshake, to see whose certificate answers.
+tokio-rustls = { version = "0.26.6", default-features = false }
 x509-parser = "0.18.1"
 libc = "0.2.191"
 

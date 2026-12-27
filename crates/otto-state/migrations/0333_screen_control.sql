@@ -7,9 +7,18 @@ ALTER TABLE remote_work_host ADD COLUMN control_apps TEXT;
 ALTER TABLE remote_work_host ADD COLUMN control_relock INTEGER NOT NULL DEFAULT 1;
 -- A person here pressed Stop: nobody controls this Mac until one allows it.
 ALTER TABLE remote_work_host ADD COLUMN control_stopped INTEGER NOT NULL DEFAULT 0;
+-- An authentication code over the four columns above, with a key from the
+-- Keychain: any program of this person can write to this file.
+ALTER TABLE remote_work_host ADD COLUMN control_code TEXT;
 
 -- What the person allowed: 'work', 'control' or 'both'.
 ALTER TABLE remote_work_pairings ADD COLUMN rights TEXT NOT NULL DEFAULT 'work';
+
+-- A Mac has several addresses, and which one reaches it depends on where both are:
+-- the others it told, as a JSON list, and the one that worked last. The pinned key
+-- must answer at any of them.
+ALTER TABLE remote_work_computers ADD COLUMN addresses TEXT;
+ALTER TABLE remote_work_computers ADD COLUMN last_address TEXT;
 
 -- Computers allowed to control this Mac. One that may do only this has a row
 -- only here: the previous build, which would let every computer of
@@ -21,7 +30,9 @@ CREATE TABLE remote_control_clients (
     token_hash    TEXT NOT NULL UNIQUE,
     created_at    TEXT NOT NULL,
     last_seen_at  TEXT NOT NULL,
-    last_ip       TEXT
+    last_ip       TEXT,
+    -- The same over id, name and token_hash.
+    code          TEXT
 );
 
 -- "Remove" pressed in the previous build deletes the row it knows. The right to

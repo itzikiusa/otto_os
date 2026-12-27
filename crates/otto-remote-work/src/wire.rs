@@ -38,7 +38,6 @@ use crate::types::{
     JobOutput, JobView, PairPoll, PairPolled, PairReveal, PairRevealed, PairStart, PairStarted,
     RepoHead, ScreenAsk, ScreenOpened, StatusAnswer, SubmitJob, WorkerStatus,
 };
-use crate::worker::off;
 use crate::RemoteWorkCtx;
 
 type Ctx = State<Arc<dyn RemoteWorkCtx>>;
@@ -227,8 +226,9 @@ async fn status(
     let rw = ctx.remote_work();
     let work = if client.can_work && rw.store.host().await.enabled {
         rw.worker.status().await?
-    } else if client.can_control || rw.store.control().await.enabled {
-        // No commands for this one: `max_jobs` 0 says so.
+    } else {
+        // No commands for this one: `max_jobs` 0 says so. Also when everything is
+        // turned off here: a "no" would read as if this Mac was removed.
         WorkerStatus {
             name: rw.host.computer_name(),
             os: std::env::consts::OS.into(),
@@ -236,12 +236,11 @@ async fn status(
             load: rw.host.load().await,
             ..WorkerStatus::default()
         }
-    } else {
-        return Err(off().into());
     };
     Ok(Json(StatusAnswer {
         work,
         control: Some(rw.screens.control_for(&client).await),
+        addresses: Some(rw.host.own_addresses().await),
     }))
 }
 

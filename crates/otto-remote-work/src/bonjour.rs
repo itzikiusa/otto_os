@@ -136,9 +136,11 @@ fn parse(zone: &str) -> Vec<Nearby> {
     found
         .into_iter()
         .filter_map(|(label, address, fingerprint)| {
+            let address = address?;
             Some(Nearby {
                 name: crate::worker::clean_name(&unescape(&label)),
-                address: address?,
+                addresses: vec![address.clone()],
+                address,
                 fingerprint,
                 paired: false,
             })
@@ -168,6 +170,7 @@ mod tests {
             [Nearby {
                 name: "My Studio (2)".into(),
                 address: "https://studio.local:7701".into(),
+                addresses: vec!["https://studio.local:7701".into()],
                 fingerprint: Some(fp),
                 paired: false,
             }]

@@ -82,7 +82,10 @@ export interface ScreenSession {
 export interface RemoteComputer {
   id: string;
   name: string;
+  /** The one the person gave. */
   address: string;
+  /** All it is known by, that one first: `https://host:port`. */
+  addresses: string[];
   fingerprint: string;
   created_at: string;
   last_seen_at: string | null;
@@ -97,10 +100,14 @@ export interface RemoteComputer {
   path: RemotePath | null;
 }
 
-/** A Mac on this network that runs work or may be controlled (Bonjour). */
+/** A Mac on this network that runs work or may be controlled (Bonjour), or one in
+ *  Tailscale whose Otto answers. One entry for each Mac. */
 export interface RemoteNearby {
   name: string;
+  /** The best one now. */
   address: string;
+  /** All it was found at, that one first. */
+  addresses: string[];
   fingerprint: string | null;
   paired: boolean;
 }
@@ -161,6 +168,8 @@ export interface RemoteControlPermissions {
   /** Where macOS keeps the second one: `accessibility` or `override`. */
   control_place: string;
   stays_awake: boolean;
+  /** Local Network. Null: macOS did not say yet. Tailscale works without it. */
+  network: boolean | null;
   locked: boolean;
   screens: number;
   /** False on a Mac that cannot be controlled: before macOS 14, or without a
@@ -175,6 +184,11 @@ export interface RemoteControlView {
   apps: string[] | null;
   /** Lock this Mac again after a session that unlocked it. */
   relock: boolean;
+  /** Something else than Otto wrote these settings: `enabled` is false until a
+   *  person here turns control on again, and allows the other Macs again. */
+  changed_outside: boolean;
+  /** The Keychain does not answer: nobody gets in, and `enabled` stays. */
+  no_keychain: boolean;
   app_running: boolean;
   /** Null while the app does not run. */
   permissions: RemoteControlPermissions | null;

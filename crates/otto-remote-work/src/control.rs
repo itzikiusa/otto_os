@@ -20,7 +20,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::confine;
-use crate::pair::pins_of;
+use crate::ident::merge_addresses;
 use crate::remote::{Answer, Fail, Remote};
 use crate::screen::path_to;
 use crate::send;
@@ -200,7 +200,7 @@ impl Control {
                     c.name
                 ))
             })?;
-        Remote::new(&c.address, pins_of(c), token)
+        Remote::of(c, &self.store, token)
     }
 
     async fn ask_status(&self, c: &ComputerRow) -> Answer<(StatusAnswer, Option<NetPath>)> {
@@ -210,11 +210,29 @@ impl Control {
             .map_err(|e| Fail::Said(401, said(&e)))?;
         let (status, from) = remote.status().await?;
         self.store.computer_seen(&c.id).await;
+        if let Some(told) = &status.addresses {
+            self.keep_addresses(&c.id, told).await;
+        }
         let path = match from {
             Some(at) => path_to(self.host.as_ref(), at.ip()).await,
             None => None,
         };
         Ok((status, path))
+    }
+
+    /// It moves, and this Mac does too: know all its addresses before that.
+    async fn keep_addresses(&self, id: &str, told: &[String]) {
+        // Read again: the answer took a while, and used one of them.
+        let Ok(Some(c)) = self.store.computer(id).await else {
+            return;
+        };
+        let had = c.others();
+        let next = merge_addresses(&c.address, c.last_address.as_deref(), &had, told);
+        if next != had {
+            if let Err(e) = self.store.set_addresses(id, &next).await {
+                tracing::warn!(error = %e, "remote work: could not keep the addresses");
+            }
+        }
     }
 
     /// The paired computers, each asked now.
@@ -234,7 +252,10 @@ impl Control {
                 };
                 let (status, path) = answer.ok().unzip();
                 let (work, control) = status.map(|s| (s.work, s.control)).unzip();
+                let mut addresses = c.others();
+                addresses.insert(0, c.address.clone());
                 Computer {
+                    addresses,
                     id: c.id,
                     name: c.name,
                     address: c.address,

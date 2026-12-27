@@ -27,7 +27,7 @@ static OWN_MDNS_NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::n
 /// This Mac's own mDNS names (`otto.local` + Bonjour `LocalHostName`). Warmed
 /// asynchronously off the boot/request path; never queried for loopback or IPs.
 #[allow(clippy::disallowed_methods)] // one-shot ~ms probe, memoized; warmed via spawn_blocking at boot
-fn own_mdns_names() -> &'static [String] {
+pub(crate) fn own_mdns_names() -> &'static [String] {
     OWN_MDNS_NAMES.get_or_init(|| {
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut names = vec!["otto.local".to_string()];

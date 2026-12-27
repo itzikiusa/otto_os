@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,7 @@ use otto_core::keyed_lock::KeyedLocks;
 use otto_core::peer::is_tailnet_ip;
 use otto_core::supervise::spawn_boxed;
 use otto_core::{new_id, Error, Id, Result};
-use otto_screen_link::desktop::{Ask, Permissions};
+use otto_screen_link::desktop::{Ask, Permissions, REPLACED};
 use otto_screen_link::{key_from_text, key_to_text, new_key, PROTOCOL};
 use otto_state::NewAuditEntry;
 use serde_json::json;
@@ -28,7 +27,8 @@ use serde_json::json;
 use crate::control::Control;
 use crate::remote::{Fail, Remote};
 use crate::routes::entry;
-use crate::store::{now, ClientRow, ControlRow, Rights, Store};
+use crate::seal::{changed, no_keychain, Seal, Trust};
+use crate::store::{now, ClientRow, ControlOp, ControlRow, Rights, Store};
 use crate::types::{
     ComputerControl, ControlSession, ControlState, ControlView, NetPath, ScreenAsk, ScreenOpened,
     ScreenSession,
@@ -39,6 +39,9 @@ use crate::Host;
 const START: Duration = Duration::from_secs(20);
 /// How long to wait for what the app says at the end of a session, for the audit.
 const LAST_WORD: Duration = Duration::from_secs(5);
+/// Why a session ends when the same Mac opens another one.
+const AGAIN: &str = "Opened in another window.";
+const STOPPED: &str = "Stopped by the person at that Mac.";
 /// Bundle ids in the list of apps, and characters of one.
 const MAX_APPS: usize = 200;
 const MAX_APP_ID: usize = 200;
@@ -48,6 +51,8 @@ pub struct StartScreen {
     pub session: Id,
     pub key: String,
     pub client: String,
+    /// Names can be the same.
+    pub client_id: Id,
     pub apps: Option<Vec<String>>,
     pub relock: bool,
 }
@@ -90,13 +95,14 @@ pub trait DesktopApp: Send + Sync + 'static {
     fn state(&self) -> Option<Permissions>;
     /// Listen for one computer. The port it does so on.
     fn start(&self, s: StartScreen) -> BoxFuture<'_, Result<u16>>;
-    fn stop(&self, session: &str, why: &str);
+    /// `code` tells a program what `why` tells a person: `REPLACED`, or none.
+    fn stop(&self, session: &str, why: &str, code: Option<&str>);
     /// macOS asks the person at this Mac; an error unless they said yes.
     /// `reason` ends the sentence "Otto is trying to …".
     fn confirm(&self, reason: &str) -> BoxFuture<'_, Result<()>>;
     fn ask(&self, what: Ask) -> Result<()>;
     fn grant(&self, g: GrantScreen) -> Result<()>;
-    fn revoke(&self, session: &str);
+    fn revoke(&self, session: &str, code: Option<&str>);
     /// Open the app in the background and wait for it. `false`: it did not come.
     fn wake(&self) -> BoxFuture<'_, bool>;
 }
@@ -181,29 +187,60 @@ impl ControlChange {
         more_apps || (self.enabled == Some(true) && !was.enabled)
     }
 
-    /// Whether only someone at this Mac may ask for it.
-    pub fn needs_this_mac(&self, was: &ControlRow) -> bool {
-        self.widens(was) || (self.relock == Some(false) && was.relock)
+    /// What macOS asks the person before it is done ("Otto is trying to …");
+    /// None: it allows nothing more than before. Whoever asks for it must be at
+    /// this Mac.
+    pub fn question(&self, was: &ControlRow) -> Option<&'static str> {
+        if self.enabled == Some(true) && !was.enabled {
+            Some("let your other Macs control this one")
+        } else if self.widens(was) {
+            Some("show more of this Mac to your other Macs")
+        } else if self.relock == Some(false) && was.relock {
+            Some("leave this Mac unlocked after your other Macs controlled it")
+        } else {
+            None
+        }
     }
+
+    fn applied(&self, was: &ControlRow, stopped: bool) -> ControlRow {
+        let enabled = self.enabled.unwrap_or(was.enabled);
+        ControlRow {
+            enabled,
+            apps: self.apps.clone().unwrap_or_else(|| was.apps.clone()),
+            relock: self.relock.unwrap_or(was.relock),
+            // Turning it on is a yes to all of it.
+            stopped: stopped && !(enabled && !was.enabled),
+        }
+    }
+}
+
+/// Whether the person here pressed Stop, and how often: a yes that was asked
+/// for before the last one does not end it.
+#[derive(Default)]
+struct Pressed {
+    on: bool,
+    times: u64,
 }
 
 /// Both sides of controlling a Mac.
 pub struct Screens {
     store: Store,
+    seal: Arc<Seal>,
     host: Arc<dyn Host>,
     control: Arc<Control>,
     app: Arc<dyn DesktopApp>,
     state: Arc<Mutex<State>>,
     /// The person here pressed Stop. In memory too: it counts from the moment it
     /// was pressed, also when the database cannot take it.
-    stopped: AtomicBool,
+    stopped: Mutex<Pressed>,
     /// One session on this Mac is opened at a time, and one of each other Mac.
     gate: tokio::sync::Mutex<()>,
     opening: KeyedLocks<Id>,
     /// One question of macOS at a time.
     asking: tokio::sync::Mutex<()>,
-    /// Settings are read and written under it.
-    saving: tokio::sync::Mutex<()>,
+    /// Held by a test between the question and the change.
+    #[cfg(test)]
+    pub(crate) pause: tokio::sync::Mutex<()>,
 }
 
 /// Ends a session that did not get as far as it should, also when the request
@@ -213,8 +250,12 @@ struct Unfinished<'a>(&'a Screens, Option<Id>);
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.1.take() {
-            self.0
-                .end_if(|h| h.id == id, "It was not opened on the other Mac.");
+            let why = "It was not opened on the other Mac.";
+            // Ended by someone else: that word may have reached the app before it
+            // had started this one.
+            if !self.0.end_if(|h| h.id == id, why, None) {
+                self.0.app.stop(&id, why, None);
+            }
         }
     }
 }
@@ -222,21 +263,24 @@ impl Drop for Unfinished<'_> {
 impl Screens {
     pub fn new(
         store: Store,
+        seal: Arc<Seal>,
         host: Arc<dyn Host>,
         control: Arc<Control>,
         app: Arc<dyn DesktopApp>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            seal,
             host,
             control,
             app,
             state: Arc::default(),
-            stopped: AtomicBool::new(false),
+            stopped: Mutex::default(),
             gate: tokio::sync::Mutex::default(),
             opening: KeyedLocks::new(),
             asking: tokio::sync::Mutex::default(),
-            saving: tokio::sync::Mutex::default(),
+            #[cfg(test)]
+            pause: tokio::sync::Mutex::default(),
         })
     }
 
@@ -281,15 +325,24 @@ impl Screens {
                     self.leave_there(&session, v, &why);
                 }
             }
-            AppEvent::Stopped { .. } => {
+            AppEvent::Stopped { session } => {
                 // From now on, whatever happens to the database.
-                self.stopped.store(true, Ordering::SeqCst);
+                self.press_stop();
                 let hosted = self.state().hosted.take();
+                // The app ended the session it knew. One that opens right now
+                // has to be ended too.
+                let other = hosted
+                    .as_ref()
+                    .map(|h| h.id.clone())
+                    .filter(|id| *id != session);
                 if let Some(h) = hosted {
-                    self.await_last_word(h, "Stopped by the person at that Mac.".into());
+                    self.await_last_word(h, STOPPED.into());
                 }
                 let me = self.clone();
                 spawn_boxed(async move {
+                    if let Some(id) = other {
+                        me.app.stop(&id, STOPPED, None);
+                    }
                     if let Err(e) = me.save_stopped().await {
                         tracing::error!(error = %e, "remote control: could not keep the Stop");
                     }
@@ -328,21 +381,31 @@ impl Screens {
 
     // ---- this Mac, controlled by others ---------------------------------------
 
-    fn is_stopped(&self, row: &ControlRow) -> bool {
-        row.stopped || self.stopped.load(Ordering::SeqCst)
+    fn pressed(&self) -> MutexGuard<'_, Pressed> {
+        self.stopped.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Write down what is in memory. Two writes at once cannot leave the older
-    /// answer behind.
+    fn press_stop(&self) {
+        let mut p = self.pressed();
+        (p.on, p.times) = (true, p.times + 1);
+    }
+
+    fn is_stopped(&self, row: &ControlRow) -> bool {
+        row.stopped || self.pressed().on
+    }
+
+    /// Write down that Stop was pressed, unless a person allowed it again since.
     async fn save_stopped(&self) -> Result<()> {
-        let _one = self.saving.lock().await;
-        self.store
-            .set_stopped(self.stopped.load(Ordering::SeqCst))
-            .await
+        let open = self.seal.open().await?;
+        if self.pressed().on {
+            open.write(ControlOp::Stopped(true)).await?;
+        }
+        Ok(())
     }
 
     pub async fn view(&self) -> ControlView {
-        let row = self.store.control().await;
+        let now = self.seal.look().await;
+        let row = now.row;
         let reachable = self.host.listener().is_some();
         let permissions = self.app.state();
         ControlView {
@@ -350,6 +413,8 @@ impl Screens {
             stopped: self.is_stopped(&row),
             apps: row.apps,
             relock: row.relock,
+            changed_outside: now.trust == Trust::Changed,
+            no_keychain: now.trust == Trust::NoKeychain,
             app_running: permissions.is_some(),
             permissions,
             reachable,
@@ -364,7 +429,8 @@ impl Screens {
 
     /// What `client` can do with this Mac's screen now.
     pub async fn control_for(&self, client: &ClientRow) -> ComputerControl {
-        let row = self.store.control().await;
+        let now = self.seal.look().await;
+        let row = now.row;
         let mut out = ComputerControl {
             allowed: client.can_control,
             state: ControlState::Off,
@@ -372,7 +438,7 @@ impl Screens {
             view_only: false,
             screens: 0,
         };
-        if !row.enabled {
+        if !row.enabled || now.trust != Trust::Good {
             return out;
         }
         out.state = ControlState::Ready;
@@ -408,9 +474,10 @@ impl Screens {
     /// Whether `client` may control this Mac at this moment. The settings that
     /// allow it, or why not.
     async fn check(&self, client: &str) -> Result<ControlRow> {
-        let row = self.store.control().await;
+        let now = self.seal.look().await;
+        let row = now.row;
         let me = self.me();
-        if !self.store.may_control(client).await? {
+        if !now.clients.iter().any(|c| c == client) {
             return Err(Error::Forbidden(format!(
                 "{me} does not let this Mac control it. Allow it there, in Rooms"
             )));
@@ -418,6 +485,12 @@ impl Screens {
         if !row.enabled {
             return Err(Error::Forbidden(format!(
                 "Control is turned off on {me}. Turn it on there, in Rooms"
+            )));
+        }
+        if now.trust == Trust::NoKeychain {
+            return Err(Error::Upstream(format!(
+                "{me} lets nobody in now: Otto can't read its Keychain. Unlock it there, then \
+                 try again"
             )));
         }
         if self.is_stopped(&row) {
@@ -489,7 +562,9 @@ impl Screens {
         let key = new_key()
             .map(|k| key_to_text(&k))
             .ok_or_else(|| Error::Internal("no random numbers for a key".into()))?;
-        self.end_client(&client.id, &format!("{} connected again.", client.name));
+        // Two windows of one Mac would open it in turn, without end, if the one
+        // that lost it did not learn why.
+        self.end_if(|h| h.client == client.id, AGAIN, Some(REPLACED));
         self.end_all(&format!("{} took over.", client.name));
         let id = new_id();
         {
@@ -510,6 +585,7 @@ impl Screens {
             session: id.clone(),
             key: key.clone(),
             client: client.name.clone(),
+            client_id: client.id.clone(),
             apps: row.apps.clone(),
             relock: row.relock,
         });
@@ -564,13 +640,13 @@ impl Screens {
     }
 
     /// End the session on this Mac when it is one of these. Whether it was.
-    fn end_if(&self, which: impl FnOnce(&Hosted) -> bool, why: &str) -> bool {
+    fn end_if(&self, which: impl FnOnce(&Hosted) -> bool, why: &str, code: Option<&str>) -> bool {
         let hosted = self.state().hosted.take_if(|h| which(h));
         let Some(h) = hosted else { return false };
         let id = h.id.clone();
         // Before the app hears of it: its last word can come at once.
         self.await_last_word(h, why.to_string());
-        self.app.stop(&id, why);
+        self.app.stop(&id, why, code);
         self.host.changed();
         true
     }
@@ -580,15 +656,16 @@ impl Screens {
         self.end_if(
             |h| h.client == client && h.id == session,
             "Closed on the other Mac.",
+            None,
         );
     }
 
     pub fn end_client(&self, client: &str, why: &str) {
-        self.end_if(|h| h.client == client, why);
+        self.end_if(|h| h.client == client, why, None);
     }
 
     pub fn end_all(&self, why: &str) {
-        self.end_if(|_| true, why);
+        self.end_if(|_| true, why, None);
     }
 
     /// A session is over here. The app says what it showed; when it does not,
@@ -656,8 +733,15 @@ impl Screens {
     /// are now. `user` is who asked, for the audit of what follows from it.
     pub async fn set(&self, change: ControlChange, user: &str) -> Result<ControlRow> {
         let change = change.cleaned()?;
-        let was = self.store.control().await;
-        if change.widens(&was) {
+        let now = self.seal.look().await;
+        let was = now.row;
+        let before = self.pressed().times;
+        // What the person said yes to.
+        let mut agreed = None;
+        if let Some(question) = change.question(&was) {
+            if now.trust == Trust::NoKeychain {
+                return Err(no_keychain());
+            }
             let on = change.enabled == Some(true) && !was.enabled;
             if on && !self.app_here().await?.supported {
                 return Err(Error::Conflict(
@@ -666,55 +750,103 @@ impl Screens {
                         .into(),
                 ));
             }
-            self.yes_here(if on {
-                "let your other Macs control this one"
-            } else {
-                "show more of this Mac to your other Macs"
-            })
-            .await?;
+            self.yes_here(question).await?;
             // Without it nobody reaches this Mac.
             if on && !self.host.network_on().await {
                 self.host.turn_network_on(user).await?;
             }
-        } else if change.needs_this_mac(&was) {
-            self.not_controlled()?;
+            agreed = Some(change.applied(&was, false));
         }
-        let _one = self.saving.lock().await;
-        // Read again: the person may have taken a while to answer.
-        let was = self.store.control().await;
-        let next = ControlRow {
-            enabled: change.enabled.unwrap_or(was.enabled),
-            apps: change.apps.unwrap_or_else(|| was.apps.clone()),
-            relock: change.relock.unwrap_or(was.relock),
-            stopped: was.stopped,
-        };
-        self.store.set_control(&next).await?;
+        #[cfg(test)]
+        drop(self.pause.lock().await);
+        let done = self.save(&change, agreed, before).await;
+        match &done {
+            // Also when the rest of it could not be saved.
+            _ if change.enabled == Some(false) => {
+                self.end_all(&format!("Control was turned off on {}.", self.me()));
+            }
+            Ok((next, was)) if next.apps != was.apps => {
+                self.end_all(&format!("{} now shows other apps.", self.me()));
+            }
+            _ => {}
+        }
+        let (next, was) = done?;
         if next.enabled && !was.enabled {
-            // Turning it on is a yes to all of it.
-            self.stopped.store(false, Ordering::SeqCst);
-            self.store.set_stopped(false).await?;
-        }
-        if !next.enabled {
-            self.end_all(&format!("Control was turned off on {}.", self.me()));
-        } else if next.apps != was.apps {
-            self.end_all(&format!("{} now shows other apps.", self.me()));
+            // macOS asks once whether Otto may talk to the Macs around it.
+            let known = self.app.state().and_then(|p| p.network);
+            if known != Some(true) {
+                let _ = self.app.ask(Ask::Network);
+            }
         }
         Ok(next)
     }
 
+    /// The settings as they are now, and as they were. They are read again here:
+    /// a person may have turned something off since, and the yes to one change is
+    /// none to another.
+    async fn save(
+        &self,
+        change: &ControlChange,
+        agreed: Option<ControlRow>,
+        before: u64,
+    ) -> Result<(ControlRow, ControlRow)> {
+        let open = self.seal.open().await?;
+        let now = open.allowed();
+        let was = now.row;
+        let next = change.applied(&was, self.is_stopped(&was));
+        if change.question(&was).is_some() {
+            let same = agreed.is_some_and(|a| {
+                (a.enabled, &a.apps, a.relock) == (next.enabled, &next.apps, next.relock)
+            });
+            if !same || self.pressed().times != before {
+                return Err(Error::Conflict(
+                    "these settings were changed meanwhile. Try again".into(),
+                ));
+            }
+        }
+        let on = next.enabled && !was.enabled;
+        // Nobody knows who wrote the list of computers: they are allowed again.
+        open.write(if on && now.trust == Trust::Changed {
+            ControlOp::Anew(next.clone())
+        } else {
+            ControlOp::Set(next.clone())
+        })
+        .await?;
+        if on {
+            self.allow_again(before);
+        }
+        Ok((next, was))
+    }
+
+    /// The end of a Stop, unless it was pressed again.
+    fn allow_again(&self, before: u64) {
+        let mut p = self.pressed();
+        if p.times == before {
+            p.on = false;
+        }
+    }
+
     /// Stop: end the session, and let nobody in until a person here allows it.
     pub async fn stop(&self) -> Result<()> {
-        self.stopped.store(true, Ordering::SeqCst);
-        self.end_all("Stopped by the person at that Mac.");
+        self.press_stop();
+        self.end_all(STOPPED);
         self.save_stopped().await
     }
 
     /// After a Stop.
     pub async fn allow(&self) -> Result<()> {
+        let before = self.pressed().times;
         self.yes_here("let your other Macs control this one again")
             .await?;
-        self.stopped.store(false, Ordering::SeqCst);
-        self.save_stopped().await
+        let open = self.seal.open().await?;
+        if self.pressed().times != before {
+            return Err(Error::Conflict(
+                "Stop was pressed meanwhile. Try again".into(),
+            ));
+        }
+        open.write(ControlOp::Stopped(false)).await?;
+        self.allow_again(before);
+        Ok(())
     }
 
     /// Open the place where macOS keeps a permission, or keep this Mac awake.
@@ -743,25 +875,37 @@ impl Screens {
         };
         let was = find().await?;
         let want = next(&was);
+        let gives = |was: &ClientRow, want: Rights| want.control && !was.can_control;
         if !want.work && !want.control {
             return Err(Error::Invalid(
                 "a computer that may do nothing here is removed instead".into(),
             ));
         }
-        if want.control && !was.can_control {
+        let asked = gives(&was, want);
+        if asked {
+            // Before the person is asked for nothing.
+            if self.seal.look().await.trust == Trust::Changed {
+                return Err(changed());
+            }
             self.yes_here(&format!("let {} control this Mac", was.name))
                 .await?;
         } else if want.work && !was.can_work {
             self.not_controlled()?;
         }
-        let _one = self.saving.lock().await;
-        // As it is after the answer. Only what was asked for changes.
+        #[cfg(test)]
+        drop(self.pause.lock().await);
+        let open = self.seal.open().await?;
+        // As it is after the answer. Only what was asked for changes, and a right
+        // taken meanwhile is not given back without a yes.
         let was = find().await?;
         let want = next(&was);
-        if (!want.work && !want.control) || !self.store.set_client_rights(id, want).await? {
-            return Err(Error::Conflict(
-                "this computer was changed meanwhile. Try again".into(),
-            ));
+        let changed = || Error::Conflict("this computer was changed meanwhile. Try again".into());
+        if (!want.work && !want.control) || (gives(&was, want) && !asked) {
+            return Err(changed());
+        }
+        let op = ControlOp::Rights(id.to_string(), want);
+        if !open.write(op).await?.done {
+            return Err(changed());
         }
         if !want.control {
             self.end_client(id, &format!("{} took the right back.", self.me()));
@@ -810,8 +954,8 @@ impl Screens {
         let id = new_id();
         let old = self.take_viewed(|v| v.computer == row.id);
         for (old, v) in old {
-            self.app.revoke(&old);
-            self.note(viewed(&v, &old, "Opened again."));
+            self.app.revoke(&old, Some(REPLACED));
+            self.note(viewed(&v, &old, AGAIN));
         }
         self.state().viewed.insert(
             id.clone(),
@@ -875,7 +1019,7 @@ impl Screens {
             }
         };
         if let Some(v) = v {
-            self.app.revoke(session);
+            self.app.revoke(session, None);
             self.leave_there(session, v, "Closed.");
         }
     }
@@ -883,7 +1027,7 @@ impl Screens {
     /// Close every room of a computer that is removed here.
     pub fn close_all_there(&self, computer: &str) {
         for (id, v) in self.take_viewed(|v| v.computer == computer) {
-            self.app.revoke(&id);
+            self.app.revoke(&id, None);
             self.leave_there(&id, v, "The computer was removed.");
         }
     }
@@ -1034,12 +1178,14 @@ mod tests {
         assert!(on(true).widens(&row(false, None)));
         assert!(!on(true).widens(&row(true, None)), "it is on");
         assert!(!on(false).widens(&row(true, None)));
-        // Not locking again is no wider view, and still not decided from afar.
-        let open = ControlChange {
-            relock: Some(false),
+        // Not locking again is no wider view, and still needs the yes.
+        let open = |relock| ControlChange {
+            relock: Some(relock),
             ..ControlChange::default()
         };
-        assert!(!open.widens(&row(true, None)) && open.needs_this_mac(&row(true, None)));
+        assert!(!open(false).widens(&row(true, None)));
+        assert!(open(false).question(&row(true, None)).is_some());
+        assert!(open(true).question(&row(true, None)).is_none());
     }
 
     #[test]

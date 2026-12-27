@@ -37,6 +37,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::ident::clean_address;
 use crate::screen::ControlChange;
+use crate::seal::{changed, no_keychain, Trust};
 use crate::store::{now, HostRow, Rights};
 use crate::types::{
     Asking, Computer, FolderKind, HostApp, HostFolder, HostView, Nearby, OutputPiece, ResultFile,
@@ -282,7 +283,7 @@ async fn set_host(
     // Off is always allowed for the owner; on needs someone at this Mac.
     let user = if starts {
         at_this_mac(&auth)?
-    } else if change.needs_this_mac(&rw.store.control().await) {
+    } else if change.question(&rw.seal.look().await.row).is_some() {
         at_this_screen(&auth)?
     } else {
         not_on_a_phone(&auth)?
@@ -416,13 +417,21 @@ async fn approve(
         .filter(|p| p.status == "waiting" && p.expires_at > now())
         .ok_or_else(request_ended)?;
     if rights.control {
+        rw.asked.genuine(&waits)?;
+        let trust = rw.seal.look().await.trust;
+        if trust == Trust::Changed {
+            return Err(changed().into());
+        }
+        if trust == Trust::NoKeychain {
+            return Err(no_keychain().into());
+        }
         rw.screens
             .yes_here(&format!("let {} control this Mac", waits.client_name))
             .await?;
     } else {
         rw.screens.not_controlled()?;
     }
-    if !rw.store.approve_pairing(&id, rights).await? {
+    if !rw.asked.approve(&waits, rights).await? {
         return Err(request_ended().into());
     }
     ctx.audit(entry(

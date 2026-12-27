@@ -16,7 +16,8 @@ use tokio::sync::watch;
 
 use crate::ident::{self, clean_address, clean_fingerprint, sha256_hex, Pins, Trust};
 use crate::remote::{self, Fail, Remote};
-use crate::store::{after, now, ComputerRow, PairingRow, Store};
+use crate::seal::Seal;
+use crate::store::{after, now, ComputerRow, ControlOp, PairingRow, Rights, Store};
 use crate::types::{
     Asking, PairPoll, PairPolled, PairReveal, PairRevealed, PairStart, PairStarted,
 };
@@ -62,27 +63,54 @@ pub fn too_many() -> Error {
     Error::Conflict("too many attempts: wait a minute and try again".into())
 }
 
-fn closed() -> Error {
-    Error::Forbidden(
-        "this Mac does not run work for other computers, and does not let them control it. Turn \
-         one of the two on there"
-            .into(),
-    )
+/// The other Mac shows it: it says where to go on this one.
+fn closed(me: &str) -> Error {
+    Error::Forbidden(format!(
+        "{me} lets no other Mac in yet. On {me}, open Rooms and turn on \"Let my other Macs \
+         control this one\". To run commands there, turn on \"Let this Mac run work\" in \
+         Settings > Remote computers"
+    ))
+}
+
+/// A request as it came in, kept beside the database, which other programs of
+/// this person can write to.
+struct Request {
+    row: PairingRow,
+    /// The person here gave it the right to control.
+    control: bool,
+}
+
+impl Request {
+    fn is(&self, p: &PairingRow) -> bool {
+        let known = |p: &PairingRow| {
+            (
+                p.client_name.clone(),
+                p.code.clone(),
+                p.poll_secret_hash.clone(),
+                p.expires_at.clone(),
+            )
+        };
+        known(&self.row) == known(p)
+    }
 }
 
 /// The asked side: this Mac may run commands for someone, or be controlled.
 pub struct Asked {
     store: Store,
+    seal: Arc<Seal>,
     host: Arc<dyn Host>,
+    requests: Mutex<HashMap<Id, Request>>,
     starts: Counter,
     wrong: Counter,
 }
 
 impl Asked {
-    pub fn new(store: Store, host: Arc<dyn Host>) -> Self {
+    pub fn new(store: Store, seal: Arc<Seal>, host: Arc<dyn Host>) -> Self {
         Self {
             store,
+            seal,
             host,
+            requests: Mutex::default(),
             starts: Counter::default(),
             wrong: Counter::default(),
         }
@@ -102,12 +130,39 @@ impl Asked {
 
     /// Whether a person here lets others do anything at all.
     async fn open(&self) -> bool {
-        self.store.host().await.enabled || self.store.control().await.enabled
+        self.store.host().await.enabled || self.seal.look().await.row.enabled
+    }
+
+    fn requests(&self) -> std::sync::MutexGuard<'_, HashMap<Id, Request>> {
+        self.requests.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether this is what the other Mac sent, to this daemon.
+    pub fn genuine(&self, p: &PairingRow) -> Result<()> {
+        match self.requests().get(&p.id) {
+            Some(r) if r.is(p) => Ok(()),
+            _ => Err(Error::Conflict(
+                "Otto was restarted, or this request was changed. Refuse it, and ask again from \
+                 the other Mac"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Yes, with these rights; only while the request waits for an answer.
+    pub async fn approve(&self, p: &PairingRow, rights: Rights) -> Result<bool> {
+        if rights.control {
+            self.genuine(p)?;
+        }
+        if let Some(r) = self.requests().get_mut(&p.id) {
+            r.control = rights.control;
+        }
+        self.store.approve_pairing(&p.id, rights).await
     }
 
     pub async fn start(&self, req: PairStart, ip: IpAddr) -> Result<PairStarted> {
         if !self.open().await {
-            return Err(closed());
+            return Err(closed(&self.host.computer_name()));
         }
         if self.starts.recent(ip, true) > STARTS_PER_MINUTE {
             return Err(too_many());
@@ -156,7 +211,7 @@ impl Asked {
     pub async fn reveal(&self, req: PairReveal, ip: IpAddr) -> Result<PairRevealed> {
         self.check_wrong(ip)?;
         if !self.open().await {
-            return Err(closed());
+            return Err(closed(&self.host.computer_name()));
         }
         let gone = || Error::NotFound("this pairing has ended: start again".into());
         let row = self
@@ -187,8 +242,27 @@ impl Asked {
         {
             return Err(gone());
         }
+        {
+            let mut requests = self.requests();
+            // Nothing is open for longer than a few minutes.
+            let at = now();
+            requests.retain(|_, r| r.row.expires_at > at);
+            let row = PairingRow {
+                code: Some(code),
+                poll_secret_hash: Some(hash),
+                expires_at: expires_at.clone(),
+                ..row.clone()
+            };
+            requests.insert(
+                row.id.clone(),
+                Request {
+                    row,
+                    control: false,
+                },
+            );
+        }
         self.host.changed();
-        let control = self.store.control().await.enabled;
+        let control = self.seal.look().await.row.enabled;
         self.host.asked(&row.client_name, control).await;
         Ok(PairRevealed {
             poll_secret,
@@ -214,6 +288,7 @@ impl Asked {
         let answer = |status: &str| PairPolled {
             status: status.into(),
             token: None,
+            addresses: None,
         };
         if row.status != "denied" && row.expires_at <= now() {
             return Ok(answer("expired"));
@@ -224,18 +299,24 @@ impl Asked {
         if !self.open().await {
             return Ok(answer("denied"));
         }
+        // Before the token is given, once: finding them can take a while.
+        let addresses = self.host.own_addresses().await;
         let token = ident::new_token();
-        if !self
-            .store
-            .consume_pairing(&row, &sha256_hex(token.as_bytes()))
-            .await?
-        {
+        let control = self
+            .requests()
+            .get(&row.id)
+            .is_some_and(|r| r.control && r.is(&row));
+        let allow =
+            ControlOp::Consume(Box::new(row.clone()), sha256_hex(token.as_bytes()), control);
+        if !self.seal.open().await?.write(allow).await?.done {
             return Ok(answer("expired"));
         }
+        self.requests().remove(&row.id);
         self.host.changed();
         Ok(PairPolled {
             status: "approved".into(),
             token: Some(token),
+            addresses: Some(addresses),
         })
     }
 }
@@ -444,7 +525,8 @@ impl Asker {
                             }
                             return ("expired".into(), None, None);
                         }
-                        return match self.keep(&view, pins, token, by).await {
+                        let told = p.addresses.unwrap_or_default();
+                        return match self.keep(&view, pins, token, &told, by).await {
                             Ok(id) => ("approved".into(), None, Some(id)),
                             Err(e) => failed(crate::said(&e)),
                         };
@@ -479,12 +561,32 @@ impl Asker {
     }
 
     /// Keep the new computer: both persons said yes. One with the same key takes
-    /// the place of the old entry.
-    async fn keep(&self, view: &Asking, pins: Pins, token: String, by: &str) -> Result<Id> {
+    /// the place of the old entry, and keeps the addresses of that.
+    async fn keep(
+        &self,
+        view: &Asking,
+        pins: Pins,
+        token: String,
+        told: &[String],
+        by: &str,
+    ) -> Result<Id> {
         let id = new_id();
         let token_ref = token_ref(&id);
         put_async(&self.secrets, &token_ref, &token).await?;
-        let old = self.store.computers().await?;
+        let mut old = self.store.computers().await?;
+        old.retain(|c| c.key_pin == pins.key);
+        let mut others = ident::told_addresses(told);
+        for a in old.iter().flat_map(|c| {
+            let mut all = c.others();
+            all.insert(0, c.address.clone());
+            all
+        }) {
+            if !others.contains(&a) {
+                others.push(a);
+            }
+        }
+        others.retain(|a| *a != view.address);
+        others.truncate(ident::MAX_ADDRESSES);
         let added = self
             .store
             .add_computer(
@@ -493,10 +595,12 @@ impl Asker {
                     name: view.name.clone(),
                     address: view.address.clone(),
                     cert_pin: pins.cert,
-                    key_pin: pins.key.clone(),
+                    key_pin: pins.key,
                     token_ref: token_ref.clone(),
                     created_at: now(),
                     last_seen_at: None,
+                    addresses: Some(serde_json::to_string(&others)?),
+                    last_address: None,
                 },
                 by,
             )
@@ -505,9 +609,9 @@ impl Asker {
             let _ = delete_async(&self.secrets, &token_ref).await;
             return Err(e);
         }
-        for c in old.iter().filter(|c| c.key_pin == pins.key) {
+        for c in &old {
             if let Ok(Some(t)) = otto_core::secrets::get_async(&self.secrets, &c.token_ref).await {
-                if let Ok(r) = Remote::new(&c.address, pins_of(c), t) {
+                if let Ok(r) = Remote::of(c, &self.store, t) {
                     let _ = r.leave().await;
                 }
             }
