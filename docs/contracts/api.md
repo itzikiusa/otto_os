@@ -106,7 +106,7 @@ connection library unusable for every non-root account.)
 | 30d | POST /api/v1/connections/unsaved/test | ws editor (on `workspace_id`) + active root | TestUnsavedConnectionReq `{workspace_id, kind:"ssh", params}` | TestConnectionResp + `detail?` (as #30) — SSH test-before-save (form "Test"): `ssh -o BatchMode=yes … exit` against the form's values; nothing persisted, no Keychain read. Params are validated like a save (option-like host/user/jump → 400). Non-SSH kinds → 400 (DB kinds use `/connections/unsaved/db/test`) |
 | 30a | GET /api/v1/workspaces/{id}/connections/import/sources | ws editor | — | `SourceStatus[]` — detects MySQL Workbench / DBeaver / DataGrip / NoSQLBooster at their default macOS config paths (the daemon runs locally and reads the files itself) |
 | 30b | POST /api/v1/workspaces/{id}/connections/import/scan | ws editor | `{source?: ImportSource, content?: string}` | ImportScanResult — with `source`: locates + reads + parses that tool's default config; with `content` (a picked file, ≤ 8 MiB, format detected): parses it. Either way into `ParsedConnection[]` (ready-to-create Otto params; unsupported engines listed with `supported:false`) |
-| 30c | POST /api/v1/workspaces/{id}/connections/import/create | ws editor | ImportCreateReq | ImportCreateResult `{created: Connection[], updated: Connection[], skipped: string[], failed: {name,error}[]}` — best-effort batch create through the normal create path; a created row's secret comes only from its `saved_password` (otherwise `null`; the user adds it later via edit) |
+| 30c | POST /api/v1/workspaces/{id}/connections/import/create | ws editor | ImportCreateReq | ImportCreateResult `{created: Connection[], updated: Connection[], skipped: string[], failed: {name,error}[], created_clusters?: BrokerCluster[], updated_clusters?: BrokerCluster[]}` — best-effort batch create/update through the normal create path (including Kafka clusters for `kind: "kafka"`); a created row's secret comes only from its `saved_password` / `saved_sr_password` (otherwise `null`; the user adds it later via edit) |
 | 31 | GET /api/v1/git/accounts | member | — | `GitAccount[]` (own accounts only; token never present) |
 | 32 | POST /api/v1/git/accounts | member | CreateGitAccountReq | GitAccount — `api_base_url` (here, on PATCH when changed, and on `/git/accounts/test`) must be an `https` URL with no credentials, query or fragment, whose host is not loopback / link-local (cloud metadata) / unspecified, literally or by DNS — `400` otherwise. Private ranges are allowed (self-hosted forges); plain `http` only when the daemon runs with `OTTO_GIT_ALLOW_HTTP_API=1` |
 | 33 | DELETE /api/v1/git/accounts/{id} | member (owner) | — | 204 |
@@ -1494,10 +1494,11 @@ Endpoints: see rows 30a–30c in the main table.
   `sources` lists only the four tools).
 - `SourceStatus` = `{source: ImportSource, label, present: bool, path?: string, count?: number}` —
   `present`/`count` reflect a stat + cheap parse of the default config path.
-- `ParsedConnection` = `{source, name, kind?: ConnectionKind, params, supported: bool,
-  needs_password: bool, note?: string, saved_password?: string, folder?: string, environment?: Environment,
+- `ImportConnectionKind` (string enum): `ConnectionKind | "kafka"` (`"ssh" | "mysql" | "postgres" | "redis" | "mongodb" | "clickhouse" | "custom" | "kafka"`).
+- `ParsedConnection` = `{source, name, kind?: ImportConnectionKind, params, supported: bool,
+  needs_password: bool, note?: string, saved_password?: string, saved_sr_password?: string, folder?: string, environment?: Environment,
   read_only?: bool}`. `folder` is the source's folder path (`"Prod/EU"`, DBeaver and DataGrip);
-  `environment`/`read_only` come from an Otto export. `note` also flags caveats on supported rows
+  `environment`/`read_only` come from an Otto export. For `kind: "kafka"` (from an Otto JSON/CSV export), `params` holds `{bootstrap_servers, security_protocol, sasl_mechanism?, sasl_username?, tls_skip_verify?, schema_registry_url?, schema_registry_username?, metrics_url?, color?, ssh?}`, `saved_password` carries the Navicat-AES-encrypted SASL password, and `saved_sr_password` carries the encrypted Schema Registry password. `note` also flags caveats on supported rows
   (TLS on but certificate not verified, an SSH tunnel not imported or signing in with a password, a
   saved password that could not be read). Redis `db` is a string. For a supported engine, `params` is the ready-to-create
   Otto shape (mysql/clickhouse `{host,port,user,db}`, redis `{host,port,db?}`, mongodb
@@ -1516,8 +1517,8 @@ Endpoints: see rows 30a–30c in the main table.
   supported by Otto") — still listed so the user sees why it wasn't importable.
 - `ImportScanResult` = `{source, path?: string, connections: ParsedConnection[], warnings: string[]}`.
 - `ImportCreateReq` = `{connections: ImportCreateItem[], section_id?: id}` where
-  `ImportCreateItem` = `{name, kind: ConnectionKind, params, environment?, read_only?, action?: "create"|"update"|"skip", target_id?: id, saved_password?: string, section_id?: id}`. Action defaults to create; update requires an explicit same-kind target. Root and configure authority are checked. Updates preserve the existing name, secret, advanced parameters absent from import, command, folder (unless a section is given) and omitted environment/read-only fields. An item's `section_id` overrides the request's. A `saved_password` that does not decrypt fails that row. Skip has no side effect.
-- `ImportCreateResult` = `{created: Connection[], updated: Connection[], skipped: string[], failed: {name, error}[]}` — best-effort; one
+  `ImportCreateItem` = `{name, kind: ImportConnectionKind, params, environment?, read_only?, action?: "create"|"update"|"skip", target_id?: id, saved_password?: string, saved_sr_password?: string, section_id?: id}`. Action defaults to create; update requires an explicit same-kind target. Root and configure authority are checked. Updates preserve the existing name, secret, advanced parameters absent from import, command, folder (unless a section is given) and omitted environment/read-only fields. An item's `section_id` overrides the request's. A `saved_password` / `saved_sr_password` that does not decrypt fails that row. Skip has no side effect.
+- `ImportCreateResult` = `{created: Connection[], updated: Connection[], skipped: string[], failed: {name, error}[], created_clusters?: BrokerCluster[], updated_clusters?: BrokerCluster[]}` — best-effort; one
   failure never aborts the batch.
 
 Default macOS config paths probed (all under `~/Library`):
@@ -8120,10 +8121,11 @@ Response (`Cache-Control: no-store`, `Pragma: no-cache`):
 manual password entry. `skipped` entries are `{id,name,kind,reason}` for profiles
 that the selected native target cannot represent. Required transport/TLS settings
 are never silently dropped. `contains_passwords` describes the generated files,
-not merely the requested option. Generic JSON/CSV retain all supported kinds and
+not merely the requested option. Generic JSON/CSV retain all supported kinds (including saved Kafka clusters as `"kind":"kafka"`) and
 advanced parameters; opaque Keychain references are never exported. JSON has
 `{format:"otto-connections",version:1,connections:[...]}`; each optional `password`
-contains the stored credential. CSV uses `id,name,kind,workspace_id,record_json`;
+contains the stored credential (SASL password for Kafka), and Kafka records also
+carry an optional `schema_registry_password` when `include_passwords: true`. CSV uses `id,name,kind,workspace_id,record_json`;
 summary values are JSON literals and `record_json` is the complete equivalent
 JSON profile, preserving commas, line breaks and passwords exactly.
 

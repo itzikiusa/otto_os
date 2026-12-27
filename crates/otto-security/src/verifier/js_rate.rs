@@ -224,7 +224,7 @@ pub(super) fn missing_limits(
     }
     let everything = opts
         .selected_files
-        .map(|_| super::collect_target_files(root, None, excludes, opts.cancel));
+        .map(|_| super::collect_target_files(root, None, None, excludes, opts.cancel));
     let scripts: Vec<&(String, PathBuf)> = everything
         .as_deref()
         .unwrap_or(files)

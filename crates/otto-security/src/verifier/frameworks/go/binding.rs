@@ -102,9 +102,31 @@ pub(crate) fn conventional_receiver(ty: &str) -> Option<&'static str> {
 }
 
 /// True for a type whose values cannot carry an injection payload.
+/// Also accepts slices of numeric/boolean/time/UUID scalars (`[]int`, `[]int64`, `[]uuid.UUID`),
+/// while intentionally excluding `[]byte`, `[]uint8`, `[]int8`, and `[]rune` text buffers.
 pub(crate) fn is_go_scalar_type(ty: &str) -> bool {
+    let clean = ty.trim();
+    if let Some(elem) = clean.strip_prefix("[]") {
+        return matches!(
+            elem.trim_start_matches('*'),
+            "int"
+                | "int16"
+                | "int32"
+                | "int64"
+                | "uint"
+                | "uint16"
+                | "uint32"
+                | "uint64"
+                | "float32"
+                | "float64"
+                | "bool"
+                | "time.Time"
+                | "time.Duration"
+                | "uuid.UUID"
+        );
+    }
     matches!(
-        ty.trim().trim_start_matches('*'),
+        clean.trim_start_matches('*'),
         "int"
             | "int8"
             | "int16"

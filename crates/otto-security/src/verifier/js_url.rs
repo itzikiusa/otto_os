@@ -21,7 +21,7 @@ const OWN_ADDRESS: u32 = 1 << 27;
 /// change the host any more, but nothing proves where the address points.
 const BUILT_ADDRESS: u32 = 1 << 28;
 /// Set on what another object found by a name: `icons.pathOf(req.params.id)`.
-const LOOKED_UP: u32 = 1 << 29;
+pub(super) const LOOKED_UP: u32 = 1 << 29;
 
 /// `text` without the object a browser keeps its address in.
 fn page_part(text: &str) -> &str {
@@ -117,21 +117,31 @@ pub(super) fn is_unproven_address(value: &AbstractValue) -> bool {
 }
 
 /// `fileName`, `file.path`, `folder`
-fn names_a_path(expr: &str) -> bool {
-    expr.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|word| {
-            let word = word.to_ascii_lowercase();
-            ["filename", "file", "path", "folder", "dir", "directory"]
-                .iter()
-                .any(|end| word.ends_with(end))
-        })
+pub(super) fn names_a_path(expr: &str) -> bool {
+    expr.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        let word = word.to_ascii_lowercase();
+        ["filename", "file", "path", "folder", "dir", "directory"]
+            .iter()
+            .any(|end| word.ends_with(end))
+    })
+}
+
+/// True when `value` came from a repository/store lookup by key (not directly from request path).
+pub(super) fn is_lookup(value: &AbstractValue) -> bool {
+    matches!(value, AbstractValue::Sanitized(m) if m & LOOKED_UP != 0 && is_guess(value))
+}
+
+/// Abstract value representing a record or validated key returned by a store/repository lookup.
+pub(super) fn lookup_value() -> AbstractValue {
+    AbstractValue::Sanitized(GUESSED | LOOKED_UP)
 }
 
 /// What a call that nobody read gives back for input. Another object may find a file by its name,
 /// but it may also build the path from the name of a file.
 pub(super) fn unread_answer(callee: &str, raw: &[&str]) -> AbstractValue {
-    let looks_up =
-        callee.contains('.') && !names_a_path(callee) && !raw.iter().any(|a| names_a_path(a));
+    let looks_up = (callee.contains('.') || callee.contains("::"))
+        && !names_a_path(callee)
+        && !raw.iter().any(|a| names_a_path(a));
     AbstractValue::Sanitized(if looks_up {
         GUESSED | LOOKED_UP
     } else {

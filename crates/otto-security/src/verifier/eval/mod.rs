@@ -51,12 +51,12 @@ mod java_wicket;
 pub(crate) use guess::*;
 use helpers::*;
 pub(crate) use helpers::{
-    is_nontrivial_base_prefix, is_weak_hash_algorithm, parse_java_int, parse_java_string,
-    simple_type_name,
+    eval_binary, is_nontrivial_base_prefix, is_weak_hash_algorithm, parse_java_int,
+    parse_java_string, simple_type_name,
 };
 
 const MAX_LIST_SLOTS: usize = 64;
-const MAX_CALL_DEPTH: u8 = 4;
+const MAX_CALL_DEPTH: u8 = 6;
 const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
 const MAX_EVAL_DEPTH: u16 = 160;
 const MAX_GUARD_DEPTH: u8 = 64;
@@ -239,10 +239,11 @@ impl AbstractValue {
                 Self::Sanitized(*m)
             }
             // What an unread function made of the input is still input next to other text.
+            // Keep any extra marker bits (such as `LOOKED_UP` for a database/store record).
             (Self::Unknown, Self::Sanitized(m)) | (Self::Sanitized(m), Self::Unknown)
                 if m & (CWE_MASK_ALL_INJECTION | CWE_MASK_SSRF) == GUESSED =>
             {
-                Self::Sanitized(GUESSED)
+                Self::Sanitized(*m)
             }
             (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
             // Unknown text that only carries marker bits is still unknown text.
@@ -265,6 +266,13 @@ impl AbstractValue {
                 let mut both = a & b;
                 // Next to escaped text a guess stays a guess, never a proof.
                 let guess = |m: &u32| m & (CWE_MASK_ALL_INJECTION | CWE_MASK_SSRF) == GUESSED;
+                // A DB/store-looked-up record joined with a path-confined value is path-safe on both arms.
+                let looked_up = |m: &u32| guess(m) && (*m & super::js_url::LOOKED_UP != 0);
+                if (looked_up(a) && (b & CWE_MASK_PATH != 0))
+                    || (looked_up(b) && (a & CWE_MASK_PATH != 0))
+                {
+                    both |= CWE_MASK_PATH;
+                }
                 if (guess(a) || guess(b)) && both & GUESSED != 0 {
                     return Self::Sanitized(both | GUESSED);
                 }
@@ -776,6 +784,8 @@ pub(crate) struct MethodEvaluator<'a> {
     /// Tracks OWASP-sound XXE hardening state for `DocumentBuilderFactory` / `SAXParserFactory` /
     /// `XMLInputFactory` and derived parsers.
     xxe_factories: helpers::JavaXxeFactoryState,
+    /// Simple name of the currently analyzed method (for security-context checks like `generateSalt`).
+    method_name: String,
 }
 
 impl<'a> MethodEvaluator<'a> {
@@ -804,6 +814,7 @@ impl<'a> MethodEvaluator<'a> {
             return_val: None,
             return_concrete_class: None,
             xxe_factories: helpers::JavaXxeFactoryState::default(),
+            method_name: String::new(),
         }
     }
 
@@ -840,6 +851,10 @@ impl<'a> MethodEvaluator<'a> {
         method_node: Node<'a>,
         initial_env: Env,
     ) -> (MethodAnalysis, Option<AbstractValue>, Option<String>) {
+        self.method_name = method_node
+            .child_by_field_name("name")
+            .map(|n| self.text(n).to_owned())
+            .unwrap_or_default();
         let mut env = initial_env;
         self.seed_enclosing_class_fields(method_node, &mut env);
         if let Some(params) = method_node.child_by_field_name("parameters") {
@@ -987,8 +1002,37 @@ impl<'a> MethodEvaluator<'a> {
         let Some(class_body) = method_node.parent() else {
             return;
         };
-        if class_body.kind() != "class_body" {
+        if !matches!(class_body.kind(), "class_body" | "record_body") {
             return;
+        }
+        // Java 16+ record components: `record UserController(UserService userService) { ... }`
+        if let Some(owner) = class_body
+            .parent()
+            .filter(|p| p.kind() == "record_declaration")
+        {
+            if let Some(params) = owner.child_by_field_name("parameters") {
+                let mut pc = params.walk();
+                for param in params.named_children(&mut pc) {
+                    if param.kind() == "formal_parameter" {
+                        let raw_ty = param
+                            .child_by_field_name("type")
+                            .map(|n| self.text(n).to_owned())
+                            .unwrap_or_default();
+                        let name = param
+                            .child_by_field_name("name")
+                            .map(|n| self.text(n).to_owned())
+                            .unwrap_or_default();
+                        if !raw_ty.is_empty() && !name.is_empty() {
+                            let simple = simple_type_name(&raw_ty);
+                            env.var_types.entry(name.clone()).or_insert(simple);
+                            if let Some(p) = super::frameworks::java::extract_type_package(&raw_ty)
+                            {
+                                env.var_pkgs.entry(name).or_insert(p);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut cursor = class_body.walk();
         for ch in class_body.named_children(&mut cursor) {
@@ -1760,6 +1804,7 @@ impl<'a> MethodEvaluator<'a> {
                         &cls,
                         explicit_pkg.as_deref(),
                         self.text(mname),
+                        &[],
                         &[],
                         false,
                         exact,
@@ -2931,11 +2976,13 @@ impl<'a> MethodEvaluator<'a> {
                 });
                 let explicit_pkg = obj_node.and_then(|o| self.explicit_receiver_package(o, env));
                 // Next check concrete class in ProjectIndex (strictly respecting imports & overrides).
+                let arg_types = self.collect_arg_types(node.child_by_field_name("arguments"), env);
                 if let Some((ret, _)) = self.invoke_project_method(
                     &cls,
                     explicit_pkg.as_deref(),
                     mname,
                     &args,
+                    &arg_types,
                     has_req,
                     is_exact_concrete,
                 ) {
@@ -3034,6 +3081,20 @@ impl<'a> MethodEvaluator<'a> {
                     };
                 }
                 "field_access" => {
+                    if obj
+                        .child_by_field_name("object")
+                        .is_some_and(|o| self.text(o) == "this")
+                    {
+                        if let Some(field) = obj.child_by_field_name("field").map(|f| self.text(f))
+                        {
+                            if let Some(c) = env.obj_concrete.get(field) {
+                                return Some(c.clone());
+                            }
+                            if let Some(t) = env.var_types.get(field) {
+                                return Some(t.clone());
+                            }
+                        }
+                    }
                     let txt = self.text(obj);
                     return Some(simple_type_name(txt));
                 }
@@ -3072,17 +3133,26 @@ impl<'a> MethodEvaluator<'a> {
             return hit.clone();
         }
         let root = self.file_tree.root_node();
+        let arg_types = self.collect_arg_types(arg_list, caller_env);
         let target = match (inner_class, arg_list) {
-            (Some(cls), _) => find_method_in_tree(
+            (Some(cls), _) => find_method_in_tree_matching(
                 find_class_in_tree(root, self.source, cls)?,
                 self.source,
                 method_name,
-                args.len(),
+                args,
+                &arg_types,
             ),
-            (None, Some(call)) => {
-                java_rules::find_called_method(call, root, self.source, method_name, args.len())
+            (None, Some(call)) => java_rules::find_called_method(
+                call,
+                root,
+                self.source,
+                method_name,
+                args,
+                &arg_types,
+            ),
+            (None, None) => {
+                find_method_in_tree_matching(root, self.source, method_name, args, &arg_types)
             }
-            (None, None) => find_method_in_tree(root, self.source, method_name, args.len()),
         };
         let Some(target) = target else {
             self.same_file_cache.insert(cache_key, None);
@@ -3144,24 +3214,59 @@ impl<'a> MethodEvaluator<'a> {
         super::frameworks::java::extract_type_package(self.text(obj))
     }
 
+    fn collect_arg_types(&self, arg_list: Option<Node<'a>>, env: &Env) -> Vec<Option<String>> {
+        arg_list
+            .map(|al| {
+                let mut c = al.walk();
+                al.named_children(&mut c)
+                    .map(|arg_n| match arg_n.kind() {
+                        "string_literal" => Some("String".to_owned()),
+                        "decimal_integer_literal" | "hex_integer_literal" => Some("int".to_owned()),
+                        "true" | "false" => Some("boolean".to_owned()),
+                        "identifier" => {
+                            let name = self.text(arg_n);
+                            env.obj_concrete
+                                .get(name)
+                                .or_else(|| env.var_types.get(name))
+                                .cloned()
+                        }
+                        "object_creation_expression" => arg_n
+                            .child_by_field_name("type")
+                            .map(|t| simple_type_name(self.text(t))),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn invoke_project_method(
         &mut self,
         class_name: &str,
         explicit_pkg: Option<&str>,
         method_name: &str,
         args: &[AbstractValue],
+        arg_types: &[Option<String>],
         instance_has_request: bool,
         is_exact_concrete: bool,
     ) -> Option<(AbstractValue, Option<String>)> {
         let parsed = self.project.load_class(class_name)?;
-        if imports_conflict_with_class(self.source, class_name, explicit_pkg, &parsed.source) {
+        let wildcard_only =
+            imports_conflict_with_class(self.source, class_name, explicit_pkg, &parsed.source);
+        if wildcard_only
+            && (explicit_pkg.is_some()
+                || !args.iter().any(AbstractValue::is_any_tainted)
+                || !has_matching_wildcard_import(self.source, &parsed.source))
+        {
             return None;
         }
-        let target = find_method_in_tree(
+        let target = find_method_in_tree_matching(
             parsed.tree.root_node(),
             &parsed.source,
             method_name,
-            args.len(),
+            args,
+            arg_types,
         )?;
         target.child_by_field_name("body")?;
         if !is_exact_concrete && self.may_be_overridden(target, &parsed.source) {
@@ -3175,6 +3280,7 @@ impl<'a> MethodEvaluator<'a> {
                 explicit_pkg,
                 method_name,
                 args,
+                arg_types,
                 instance_has_request,
                 true,
             );
@@ -3867,129 +3973,6 @@ impl<'a> MethodEvaluator<'a> {
         }
         env.vars.insert(var.to_owned(), cur.with_sanitized(mask));
     }
-}
-
-fn switch_values_equal(a: &AbstractValue, b: &AbstractValue) -> bool {
-    match (a, b) {
-        (AbstractValue::ConstChar(x), AbstractValue::ConstChar(y)) => x == y,
-        (AbstractValue::ConstInt(x), AbstractValue::ConstInt(y)) => x == y,
-        (AbstractValue::ConstChar(x), AbstractValue::ConstInt(y))
-        | (AbstractValue::ConstInt(y), AbstractValue::ConstChar(x)) => (*x as i64) == *y,
-        (AbstractValue::ConstStr(x), AbstractValue::ConstStr(y)) => x == y,
-        _ => false,
-    }
-}
-
-pub(crate) fn eval_binary(op: &str, left: &AbstractValue, right: &AbstractValue) -> AbstractValue {
-    let op = match op {
-        "===" => "==",
-        "!==" => "!=",
-        other => other,
-    };
-    if op == "+"
-        && (matches!(left, AbstractValue::ConstStr(_))
-            || matches!(right, AbstractValue::ConstStr(_)))
-    {
-        return eval_string_concat(left, right);
-    }
-    match (op, left.as_const_int(), right.as_const_int()) {
-        ("+", Some(a), Some(b)) => return checked_int32_fold(a, b, i32::checked_add),
-        ("-", Some(a), Some(b)) => return checked_int32_fold(a, b, i32::checked_sub),
-        ("*", Some(a), Some(b)) => return checked_int32_fold(a, b, i32::checked_mul),
-        ("/", Some(a), Some(b)) if b != 0 => return checked_int32_fold(a, b, i32::checked_div),
-        // Avoid folding `%` on negative operands because Java/C use truncated remainder while
-        // Python uses floor modulo.
-        ("%", Some(a), Some(b)) if a >= 0 && b > 0 => {
-            return checked_int32_fold(a, b, i32::checked_rem);
-        }
-        ("%", Some(_), Some(b)) if b != 0 => return AbstractValue::Clean,
-        ("<<", Some(a), Some(b)) if (0..32).contains(&b) => {
-            if let Ok(a32) = i32::try_from(a) {
-                return AbstractValue::ConstInt(i64::from(a32.wrapping_shl(b as u32)));
-            }
-            return AbstractValue::Clean;
-        }
-        (">>", Some(a), Some(b)) if (0..32).contains(&b) => {
-            if let Ok(a32) = i32::try_from(a) {
-                return AbstractValue::ConstInt(i64::from(a32.wrapping_shr(b as u32)));
-            }
-            return AbstractValue::Clean;
-        }
-        ("&", Some(a), Some(b)) => return AbstractValue::ConstInt(a & b),
-        ("|", Some(a), Some(b)) => return AbstractValue::ConstInt(a | b),
-        ("^", Some(a), Some(b)) => return AbstractValue::ConstInt(a ^ b),
-        ("==", Some(a), Some(b)) => return AbstractValue::ConstBool(a == b),
-        ("!=", Some(a), Some(b)) => return AbstractValue::ConstBool(a != b),
-        ("<", Some(a), Some(b)) => return AbstractValue::ConstBool(a < b),
-        ("<=", Some(a), Some(b)) => return AbstractValue::ConstBool(a <= b),
-        (">", Some(a), Some(b)) => return AbstractValue::ConstBool(a > b),
-        (">=", Some(a), Some(b)) => return AbstractValue::ConstBool(a >= b),
-        _ => {}
-    }
-    match (op, left, right) {
-        ("&&", AbstractValue::ConstBool(false), _) | ("&&", _, AbstractValue::ConstBool(false)) => {
-            AbstractValue::ConstBool(false)
-        }
-        ("&&", AbstractValue::ConstBool(true), r) => r.clone(),
-        ("&&", l, AbstractValue::ConstBool(true)) => l.clone(),
-        ("||", AbstractValue::ConstBool(true), _) | ("||", _, AbstractValue::ConstBool(true)) => {
-            AbstractValue::ConstBool(true)
-        }
-        ("||", AbstractValue::ConstBool(false), r) => r.clone(),
-        ("||", l, AbstractValue::ConstBool(false)) => l.clone(),
-        ("==", AbstractValue::ConstBool(a), AbstractValue::ConstBool(b)) => {
-            AbstractValue::ConstBool(a == b)
-        }
-        ("!=", AbstractValue::ConstBool(a), AbstractValue::ConstBool(b)) => {
-            AbstractValue::ConstBool(a != b)
-        }
-        ("+", _, _) => eval_string_concat(left, right),
-        ("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||", _, _) => AbstractValue::Unknown,
-        _ => left.join(right),
-    }
-}
-
-fn eval_string_concat(left: &AbstractValue, right: &AbstractValue) -> AbstractValue {
-    if let (Some(a), Some(b)) = (left.as_const_str(), right.as_const_str()) {
-        return AbstractValue::ConstStr(format!("{a}{b}"));
-    }
-    super::url_safety::concat_origin(left, right, left.join(right))
-}
-
-fn checked_int32_fold(a: i64, b: i64, op: fn(i32, i32) -> Option<i32>) -> AbstractValue {
-    match (i32::try_from(a), i32::try_from(b)) {
-        (Ok(x), Ok(y)) => op(x, y)
-            .map(|r| AbstractValue::ConstInt(i64::from(r)))
-            .unwrap_or(AbstractValue::Clean),
-        _ => AbstractValue::Clean,
-    }
-}
-
-/// A number or boolean holds no text an attacker could shape into code.
-fn is_numeric_type(ty: &str) -> bool {
-    matches!(
-        ty.trim().strip_prefix("java.lang.").unwrap_or(ty.trim()),
-        "int"
-            | "long"
-            | "short"
-            | "byte"
-            | "double"
-            | "float"
-            | "boolean"
-            | "Integer"
-            | "Long"
-            | "Short"
-            | "Byte"
-            | "Double"
-            | "Float"
-            | "Boolean"
-    )
-}
-
-/// `SecureDocumentBuilderFactory.newInstance()` and its siblings return hardened factories.
-fn is_secure_xml_factory(expr: &str) -> bool {
-    let class = expr.trim().split(['.', '(']).next().unwrap_or("");
-    class.starts_with("Secure") && class.ends_with("Factory") && expr.contains(".new")
 }
 
 #[cfg(test)]

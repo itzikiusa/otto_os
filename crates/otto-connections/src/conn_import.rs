@@ -71,6 +71,69 @@ pub struct SourceStatus {
     pub count: Option<usize>,
 }
 
+/// Connection kind recognized by the portable import/export pipeline: all
+/// regular `ConnectionKind` variants plus `Kafka` (broker clusters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportConnectionKind {
+    Ssh,
+    Mysql,
+    Redis,
+    Mongodb,
+    Clickhouse,
+    Postgres,
+    Custom,
+    Kafka,
+}
+
+impl From<ConnectionKind> for ImportConnectionKind {
+    fn from(k: ConnectionKind) -> Self {
+        match k {
+            ConnectionKind::Ssh => Self::Ssh,
+            ConnectionKind::Mysql => Self::Mysql,
+            ConnectionKind::Redis => Self::Redis,
+            ConnectionKind::Mongodb => Self::Mongodb,
+            ConnectionKind::Clickhouse => Self::Clickhouse,
+            ConnectionKind::Postgres => Self::Postgres,
+            ConnectionKind::Custom => Self::Custom,
+        }
+    }
+}
+
+impl ImportConnectionKind {
+    pub fn try_as_connection_kind(self) -> Option<ConnectionKind> {
+        match self {
+            Self::Ssh => Some(ConnectionKind::Ssh),
+            Self::Mysql => Some(ConnectionKind::Mysql),
+            Self::Redis => Some(ConnectionKind::Redis),
+            Self::Mongodb => Some(ConnectionKind::Mongodb),
+            Self::Clickhouse => Some(ConnectionKind::Clickhouse),
+            Self::Postgres => Some(ConnectionKind::Postgres),
+            Self::Custom => Some(ConnectionKind::Custom),
+            Self::Kafka => None,
+        }
+    }
+}
+
+impl PartialEq<ConnectionKind> for ImportConnectionKind {
+    fn eq(&self, other: &ConnectionKind) -> bool {
+        *self == Self::from(*other)
+    }
+}
+
+/// Decrypted Kafka cluster import payload passed from `otto-connections` to
+/// `KafkaImporter` (implemented over `otto-brokers` in `otto-server`).
+/// Deliberately no `Debug` because it can hold decrypted passwords.
+pub struct KafkaImportItem {
+    pub name: String,
+    pub params: Value,
+    pub environment: Option<Environment>,
+    pub read_only: Option<bool>,
+    pub section_id: Option<otto_core::Id>,
+    pub sasl_password: Option<String>,
+    pub schema_registry_password: Option<String>,
+}
+
 /// A single connection parsed from a tool's config, ready (when `supported`)
 /// to feed back into Otto's create path.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -79,7 +142,7 @@ pub struct ParsedConnection {
     pub name: String,
     /// `None` for an unsupported engine (still listed so the user sees why it
     /// was skipped).
-    pub kind: Option<ConnectionKind>,
+    pub kind: Option<ImportConnectionKind>,
     /// Ready-to-create Otto params for a supported kind; `{}` otherwise.
     pub params: Value,
     /// False for an engine Otto doesn't support.
@@ -94,6 +157,9 @@ pub struct ParsedConnection {
     /// back on create, where the daemon decrypts it into the secret store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_password: Option<String>,
+    /// Secondary saved password (Kafka Schema Registry) as Navicat-AES hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_sr_password: Option<String>,
     /// The source tool's folder path ("Prod/EU"), when it keeps folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
@@ -132,7 +198,7 @@ pub struct ImportCreateItem {
     #[serde(default)]
     pub target_id: Option<otto_core::Id>,
     pub name: String,
-    pub kind: ConnectionKind,
+    pub kind: ImportConnectionKind,
     pub params: Value,
     #[serde(default)]
     pub environment: Option<otto_core::domain::Environment>,
@@ -141,6 +207,9 @@ pub struct ImportCreateItem {
     /// `ParsedConnection::saved_password`, echoed back; stored on create only.
     #[serde(default)]
     pub saved_password: Option<String>,
+    /// `ParsedConnection::saved_sr_password` (Kafka Schema Registry), stored on create only.
+    #[serde(default)]
+    pub saved_sr_password: Option<String>,
     /// Section for this row, overriding the request's `section_id`.
     #[serde(default)]
     pub section_id: Option<otto_core::Id>,
@@ -155,10 +224,14 @@ pub fn import_upsert(
     existing: Option<&Connection>,
 ) -> otto_core::Result<otto_core::api::UpsertConnectionReq> {
     use otto_core::Error;
+    let kind = item
+        .kind
+        .try_as_connection_kind()
+        .ok_or_else(|| Error::Invalid("kafka profiles use the broker import path".into()))?;
     let section_id = item.section_id.or(section_id);
     let mut req = otto_core::api::UpsertConnectionReq {
         name: item.name,
-        kind: item.kind,
+        kind,
         params: item.params,
         secret: None,
         first_command: None,
@@ -189,6 +262,45 @@ pub fn import_upsert(
         }
     }
     Ok(req)
+}
+
+/// Build the decrypted Kafka import payload. Passwords are decrypted ONLY on
+/// create; updates preserve existing Keychain credentials.
+pub fn build_kafka_import_item(
+    item: ImportCreateItem,
+    section_id: Option<otto_core::Id>,
+    is_update: bool,
+) -> otto_core::Result<KafkaImportItem> {
+    use otto_core::Error;
+    let (sasl_password, schema_registry_password) = if is_update {
+        (None, None)
+    } else {
+        let sasl = match item.saved_password.as_deref() {
+            Some(tok) => Some(navicat_decrypt(tok).ok_or_else(|| {
+                Error::Invalid("the saved password could not be read; set it after import".into())
+            })?),
+            None => None,
+        };
+        let sr = match item.saved_sr_password.as_deref() {
+            Some(tok) => Some(navicat_decrypt(tok).ok_or_else(|| {
+                Error::Invalid(
+                    "the saved schema registry password could not be read; set it after import"
+                        .into(),
+                )
+            })?),
+            None => None,
+        };
+        (sasl, sr)
+    };
+    Ok(KafkaImportItem {
+        name: item.name,
+        params: item.params,
+        environment: item.environment,
+        read_only: item.read_only,
+        section_id: item.section_id.or(section_id),
+        sasl_password,
+        schema_registry_password,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -241,6 +353,12 @@ pub struct ImportCreateResult {
     pub skipped: Vec<String>,
     pub created: Vec<otto_core::domain::Connection>,
     pub failed: Vec<ImportFailure>,
+    /// Created Kafka cluster profiles (`BrokerCluster` JSON objects).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_clusters: Vec<Value>,
+    /// Updated Kafka cluster profiles (`BrokerCluster` JSON objects).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated_clusters: Vec<Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -538,7 +656,7 @@ pub fn parse_mysql_workbench(content: &str) -> (Vec<ParsedConnection>, Vec<Strin
         out.push(ParsedConnection {
             source: ImportSource::MysqlWorkbench,
             name,
-            kind: Some(ConnectionKind::Mysql),
+            kind: Some(ImportConnectionKind::Mysql),
             note: tls_note(&params),
             params,
             supported: true,
@@ -661,7 +779,7 @@ pub fn parse_dbeaver(content: &str) -> (Vec<ParsedConnection>, Vec<String>) {
         out.push(ParsedConnection {
             source: ImportSource::Dbeaver,
             name,
-            kind: Some(kind),
+            kind: Some(kind.into()),
             note: tls_note(&params),
             params,
             supported: true,
@@ -886,7 +1004,7 @@ pub fn parse_datagrip(
         out.push(ParsedConnection {
             source: ImportSource::Datagrip,
             name,
-            kind: Some(kind),
+            kind: Some(kind.into()),
             params,
             supported: true,
             needs_password: user.is_some(),
@@ -936,7 +1054,7 @@ pub fn parse_nosqlbooster(content: &str) -> (Vec<ParsedConnection>, Vec<String>)
                     out.push(ParsedConnection {
                         source: ImportSource::Nosqlbooster,
                         name,
-                        kind: Some(ConnectionKind::Mongodb),
+                        kind: Some(ImportConnectionKind::Mongodb),
                         params: json!({ "conn_string": raw }),
                         supported: true,
                         needs_password: raw.contains('@'),
@@ -1006,7 +1124,7 @@ pub fn parse_nosqlbooster(content: &str) -> (Vec<ParsedConnection>, Vec<String>)
         out.push(ParsedConnection {
             source: ImportSource::Nosqlbooster,
             name,
-            kind: Some(ConnectionKind::Mongodb),
+            kind: Some(ImportConnectionKind::Mongodb),
             params: json!({ "conn_string": conn_string }),
             supported: true,
             needs_password: username.map(|u| !u.is_empty()).unwrap_or(false),
@@ -1083,7 +1201,8 @@ fn otto_csv_records(text: &str) -> Option<(Vec<Value>, Vec<String>)> {
     Some((records, warnings))
 }
 
-/// Otto's own export records (JSON or CSV `record_json`); every kind imports.
+/// Otto's own export records (JSON or CSV `record_json`); every kind imports,
+/// including Kafka clusters (`kind: "kafka"`).
 pub fn parse_otto_export(records: &[Value]) -> Vec<ParsedConnection> {
     records
         .iter()
@@ -1093,7 +1212,7 @@ pub fn parse_otto_export(records: &[Value]) -> Vec<ParsedConnection> {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("Unnamed")
                 .to_string();
-            let Ok(kind) = serde_json::from_value::<ConnectionKind>(r["kind"].clone()) else {
+            let Ok(kind) = serde_json::from_value::<ImportConnectionKind>(r["kind"].clone()) else {
                 return unsupported(
                     ImportSource::Otto,
                     name,
@@ -1106,18 +1225,40 @@ pub fn parse_otto_export(records: &[Value]) -> Vec<ParsedConnection> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let password = r["password"].as_str().filter(|p| !p.is_empty());
-            let wants_secret = params["user"].as_str().is_some_and(|u| !u.is_empty())
-                || params["conn_string"]
+            let (needs_password, saved_sr_password) = if kind == ImportConnectionKind::Kafka {
+                let sr_pw = r["schema_registry_password"]
                     .as_str()
-                    .is_some_and(|s| s.contains("{secret}"));
+                    .filter(|p| !p.is_empty());
+                let wants_sasl = params["sasl_username"]
+                    .as_str()
+                    .is_some_and(|u| !u.is_empty())
+                    || matches!(
+                        params["security_protocol"].as_str(),
+                        Some("sasl_plaintext" | "sasl_ssl")
+                    );
+                let wants_sr = params["schema_registry_username"]
+                    .as_str()
+                    .is_some_and(|u| !u.is_empty());
+                (
+                    (password.is_none() && wants_sasl) || (sr_pw.is_none() && wants_sr),
+                    sr_pw.map(navicat_encrypt),
+                )
+            } else {
+                let wants_secret = params["user"].as_str().is_some_and(|u| !u.is_empty())
+                    || params["conn_string"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("{secret}"));
+                (password.is_none() && wants_secret, None)
+            };
             ParsedConnection {
                 source: ImportSource::Otto,
                 name,
                 kind: Some(kind),
                 params,
                 supported: true,
-                needs_password: password.is_none() && wants_secret,
+                needs_password,
                 saved_password: password.map(navicat_encrypt),
+                saved_sr_password,
                 environment: serde_json::from_value(r["environment"].clone()).ok(),
                 read_only: r["read_only"].as_bool(),
                 ..Default::default()
@@ -1168,7 +1309,7 @@ pub fn parse_redisinsight(items: &[Value]) -> Vec<ParsedConnection> {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(host)
                     .to_string(),
-                kind: Some(ConnectionKind::Redis),
+                kind: Some(ImportConnectionKind::Redis),
                 note: tls_note(&params),
                 params,
                 supported: true,
@@ -1360,7 +1501,7 @@ pub fn parse_navicat_ncx(content: &str) -> (Vec<ParsedConnection>, Vec<String>) 
         out.push(ParsedConnection {
             source: ImportSource::Navicat,
             name,
-            kind: Some(kind),
+            kind: Some(kind.into()),
             params,
             supported: true,
             needs_password,

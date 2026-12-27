@@ -17,4 +17,4 @@ pub mod service;
 pub mod types;
 
 pub use http::{api_router, BrokersCtx};
-pub use service::BrokersService;
+pub use service::{BrokerExportRecord, BrokersService, PortableKafkaImport};

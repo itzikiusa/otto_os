@@ -18,12 +18,14 @@ mod flows;
 mod folder_checks;
 pub(crate) mod frameworks;
 mod go_calls;
+mod go_cross;
 mod go_project;
 mod go_safety;
 mod js_checks;
 mod js_ciphers;
 mod js_errors;
 mod js_flow;
+mod js_project;
 pub(crate) mod js_proof;
 mod js_rate;
 mod js_tls;
@@ -49,7 +51,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::BASE_EXCLUDED_DIRS;
 use crate::incremental::EXTRA_PRUNED_BUILD_DIRS;
-use crate::{Check, Finding, FindingRelevance, Severity};
+use crate::{Check, Finding, FindingRelevance, ReachState, ReachStep, Reachability, Severity};
 
 use self::eval::{cwe_to_mask, parse_java, Env, MethodAnalysis, MethodEvaluator, ProjectIndex};
 use self::polyglot::PolyLang;
@@ -59,7 +61,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-21";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-44";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG configuration findings (CWE-326/327/328/330) are never refuted by dataflow
@@ -136,6 +138,17 @@ pub fn verify_sast_findings_with_options(
     findings: &mut Vec<Finding>,
     opts: &VerifyOptions<'_>,
 ) -> VerificationStats {
+    verify_sast_findings_with_files(root, findings, opts, None)
+}
+
+/// Runs the deterministic Stage-2 static verifier, optionally reusing a pre-collected list of
+/// root-relative workspace files from a shared single-pass filesystem walk.
+pub fn verify_sast_findings_with_files(
+    root: &Path,
+    findings: &mut Vec<Finding>,
+    opts: &VerifyOptions<'_>,
+    precollected_files: Option<&[String]>,
+) -> VerificationStats {
     let started = std::time::Instant::now();
     let mut stats = VerificationStats::default();
     if is_cancelled(opts.cancel) {
@@ -148,7 +161,13 @@ pub fn verify_sast_findings_with_options(
     // Collect supported files once when augmenting, honoring `.gitignore`, user excludes,
     // `include_tests`, and incremental `selected_files`.
     let all_supported_files = if opts.augment {
-        collect_target_files(root, opts.selected_files, exclude_set.as_ref(), opts.cancel)
+        collect_target_files(
+            root,
+            opts.selected_files,
+            precollected_files,
+            exclude_set.as_ref(),
+            opts.cancel,
+        )
     } else {
         Vec::new()
     };
@@ -192,10 +211,11 @@ pub fn verify_sast_findings_with_options(
         Some(&flagged_lines_by_file)
     };
     let go = go_calls::GoProject::on_disk(root);
+    let py_called = python::PyCalledSinks::default();
     let part_a_results = analyze_files_parallel(
         root,
         &flagged_files,
-        (&project, &go),
+        (&project, &go, Some(&py_called)),
         false,
         lines_filter,
         opts.cancel,
@@ -214,6 +234,16 @@ pub fn verify_sast_findings_with_options(
     let mut kept = Vec::with_capacity(findings.len());
     let mut sources: HashMap<String, String> = HashMap::new();
     for finding in findings.drain(..) {
+        if finding.check == Check::Sast && finding.engine == "opengrep" {
+            if let Some(line) = finding.line {
+                if let Some(reason) = refute_static_opengrep_fp(&finding, line, root, &mut sources)
+                {
+                    stats.refuted_safe_args += 1;
+                    stats.refuted.push(refuted(finding, reason));
+                    continue;
+                }
+            }
+        }
         if !is_refutable_finding(&finding) {
             kept.push(finding);
             continue;
@@ -327,8 +357,14 @@ pub fn verify_sast_findings_with_options(
             .filter(|(rel, _)| !file_analyses.contains_key(rel))
             .map(|(rel, _)| rel.clone())
             .collect();
-        let part_b_results =
-            analyze_files_parallel(root, &unanalyzed, (&project, &go), true, None, opts.cancel);
+        let part_b_results = analyze_files_parallel(
+            root,
+            &unanalyzed,
+            (&project, &go, Some(&py_called)),
+            true,
+            None,
+            opts.cancel,
+        );
         if is_cancelled(opts.cancel) {
             stats.wall_ms = started.elapsed().as_millis() as u64;
             return stats;
@@ -350,132 +386,210 @@ pub fn verify_sast_findings_with_options(
             }
         }
         let root_str = root.to_string_lossy().into_owned();
-        // Pre-index existing non-LowConfidence findings by `(path, cwe)` so
-        // Stage-2 sink deduplication is O(F + S) instead of O(S * F).
-        let mut existing_by_path_cwe: HashMap<(String, String), HashSet<u64>> =
-            HashMap::with_capacity(findings.len());
+        // Deduplicate `otto-verifier` findings against itself by `(path, cwe, line)` while
+        // STILL emitting alongside Stage-1 (`opengrep`) findings so `consensus` can corroborate
+        // and upgrade findings even if `audit_notes` demotes a low-confidence Opengrep rule.
+        let mut emitted_by_verifier: HashMap<(String, String), HashSet<u64>> = HashMap::new();
         for existing in findings.iter() {
-            if existing.relevance == Some(FindingRelevance::LowConfidence) {
-                continue;
-            }
-            // Other engines' Go redirects count only when this check reports them too.
-            if existing.path.ends_with(".go") && existing.cwe_ids.iter().any(|c| c == "CWE-601") {
+            if existing.engine != "otto-verifier"
+                || existing.relevance == Some(FindingRelevance::LowConfidence)
+            {
                 continue;
             }
             let Some(l) = existing.line else {
                 continue;
             };
             for cwe in &existing.cwe_ids {
-                existing_by_path_cwe
+                emitted_by_verifier
                     .entry((existing.path.clone(), cwe.clone()))
                     .or_default()
                     .insert(l);
             }
         }
-        // Java sinks that a call from another file hands untrusted data to.
-        let mut called: HashMap<String, Vec<eval::SinkObservation>> = project
-            .take_called_sinks()
-            .into_iter()
-            .filter_map(|(path, sinks)| {
-                let rel = path.strip_prefix(root).ok()?.to_string_lossy().into_owned();
-                Some((rel, sinks))
-            })
-            .collect();
-        for (rel, sinks) in
-            js_rate::missing_limits(root, &all_supported_files, opts, exclude_set.as_ref())
-        {
-            called.entry(rel).or_default().extend(sinks);
-        }
-        for (rel, sinks) in go_project::answers(
+        let mut called = collect_cross_file_sinks(
             root,
+            &project,
+            &py_called,
             &all_supported_files,
             &file_analyses,
             opts,
             exclude_set.as_ref(),
-        ) {
-            // The project shows what another engine could only guess from the same line.
-            for sink in &sinks {
-                let key = (rel.clone(), sink.cwe.to_owned());
-                if let Some(lines) = existing_by_path_cwe.get_mut(&key) {
-                    lines.remove(&sink.line);
-                }
-            }
-            called.entry(rel).or_default().extend(sinks);
-        }
+            &mut stats.quiet_lines,
+            &mut stats.guessed_lines,
+        );
         for (rel_path, _) in all_supported_files {
-            let called = called.remove(&rel_path).unwrap_or_default();
+            let called_for_file = called.remove(&rel_path).unwrap_or_default();
             let methods = file_analyses.get(&rel_path);
-            if methods.is_none() && called.is_empty() {
+            if methods.is_none() && called_for_file.is_empty() {
                 continue;
             }
             let own = methods
                 .into_iter()
                 .flatten()
-                .map(|(_, analysis)| &analysis.detected_sinks);
-            for sinks in own.chain(std::iter::once(&called)) {
-                for sink in sinks {
-                    // Only a finding on the same line + CWE is the same bug: one Stage-1 hit must
-                    // not hide the other sinks of its method. Consensus merges overlapping spans.
-                    let key = (rel_path.clone(), sink.cwe.to_string());
-                    if !existing_by_path_cwe
-                        .entry(key)
-                        .or_default()
-                        .insert(sink.line)
-                    {
-                        continue;
-                    }
-                    let identity = format!(
-                        "otto-verifier\0{root_str}\0{rel_path}\0{}\0{}",
-                        sink.rule_id, sink.line
-                    );
-                    let mut cwe_ids = vec![sink.cwe.to_owned()];
-                    if (sink.rule_id.contains("template-injection")
-                        || sink.rule_id.contains("ssti"))
-                        && !cwe_ids.iter().any(|c| c == "CWE-1336")
-                    {
-                        cwe_ids.push("CWE-1336".into());
-                    } else if sink.rule_id == "otto.verifier.js.active-url" {
-                        // The same link can run `javascript:` or leave the site.
-                        cwe_ids.push("CWE-601".into());
-                    } else if sink.rule_id.contains("unsafe-transmute")
-                        && !cwe_ids.iter().any(|c| c == "CWE-787")
-                    {
-                        cwe_ids.push("CWE-787".into());
-                    }
-                    findings.push(Finding {
-                        fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
-                        engine: "otto-verifier".into(),
-                        check: Check::Sast,
-                        severity: severity_for_cwe(sink.cwe),
-                        root: root_str.clone(),
-                        path: rel_path.clone(),
-                        line: Some(sink.line),
-                        end_line: Some(sink.line),
-                        sarif_source: None,
-                        rule: sink.rule_id.into(),
-                        title: sink.message.into(),
-                        description: sink.message.into(),
-                        fix: fix_for_cwe(sink.cwe).into(),
-                        cve_ids: Vec::new(),
-                        cwe_ids,
-                        package_name: None,
-                        installed_version: None,
-                        fixed_version: None,
-                        references: Vec::new(),
-                        original_severity: None,
-                        relevance: None,
-                        mitigation_reason: None,
-                        reachability: None,
-                        suppressions: Vec::new(),
-                    });
-                    stats.augmented_findings += 1;
+                .flat_map(|(_, analysis)| analysis.detected_sinks.iter().map(|s| (s, None)));
+            let cross = called_for_file.iter().map(|(s, r)| (s, r.clone()));
+            // Emit cross-file findings first so they carry FlowReported reachability even if
+            // a same-line single-file sink also exists.
+            for (sink, reachability) in cross.chain(own) {
+                let key = (rel_path.clone(), sink.cwe.to_string());
+                if !emitted_by_verifier
+                    .entry(key)
+                    .or_default()
+                    .insert(sink.line)
+                {
+                    continue;
                 }
+                let identity = format!(
+                    "otto-verifier\0{root_str}\0{rel_path}\0{}\0{}",
+                    sink.rule_id, sink.line
+                );
+                let mut cwe_ids = vec![sink.cwe.to_owned()];
+                if (sink.rule_id.contains("template-injection") || sink.rule_id.contains("ssti"))
+                    && !cwe_ids.iter().any(|c| c == "CWE-1336")
+                {
+                    cwe_ids.push("CWE-1336".into());
+                } else if sink.rule_id == "otto.verifier.js.active-url" {
+                    // The same link can run `javascript:` or leave the site.
+                    cwe_ids.push("CWE-601".into());
+                } else if sink.rule_id.contains("unsafe-transmute")
+                    && !cwe_ids.iter().any(|c| c == "CWE-787")
+                {
+                    cwe_ids.push("CWE-787".into());
+                }
+                findings.push(Finding {
+                    fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
+                    engine: "otto-verifier".into(),
+                    check: Check::Sast,
+                    severity: severity_for_cwe(sink.cwe),
+                    root: root_str.clone(),
+                    path: rel_path.clone(),
+                    line: Some(sink.line),
+                    end_line: Some(sink.line),
+                    sarif_source: None,
+                    rule: sink.rule_id.into(),
+                    title: sink.message.into(),
+                    description: sink.message.into(),
+                    fix: fix_for_cwe(sink.cwe).into(),
+                    cve_ids: Vec::new(),
+                    cwe_ids,
+                    package_name: None,
+                    installed_version: None,
+                    fixed_version: None,
+                    references: Vec::new(),
+                    original_severity: None,
+                    relevance: None,
+                    mitigation_reason: None,
+                    reachability,
+                    suppressions: Vec::new(),
+                });
+                stats.augmented_findings += 1;
             }
         }
     }
 
     stats.wall_ms = started.elapsed().as_millis() as u64;
     stats
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_cross_file_sinks(
+    root: &Path,
+    project: &ProjectIndex,
+    py_called: &python::PyCalledSinks,
+    all_supported_files: &[(String, PathBuf)],
+    file_analyses: &HashMap<String, FileMethodAnalyses>,
+    opts: &VerifyOptions<'_>,
+    exclude_set: Option<&globset::GlobSet>,
+    quiet_lines: &mut HashSet<(String, u64)>,
+    guessed_lines: &mut HashSet<(String, u64)>,
+) -> HashMap<String, Vec<(eval::SinkObservation, Option<Reachability>)>> {
+    let mut called: HashMap<String, Vec<(eval::SinkObservation, Option<Reachability>)>> =
+        HashMap::new();
+    let make_flow_reach = |target_rel: &str,
+                           target_line: u64,
+                           caller_rel: Option<String>,
+                           caller_line: Option<u64>|
+     -> Reachability {
+        let mut steps = Vec::new();
+        if let Some(c_rel) = caller_rel {
+            steps.push(ReachStep {
+                root_index: None,
+                symbol: Some("entry".into()),
+                path: Some(c_rel),
+                line: caller_line,
+            });
+        }
+        steps.push(ReachStep {
+            root_index: None,
+            symbol: Some("sink".into()),
+            path: Some(target_rel.to_owned()),
+            line: Some(target_line),
+        });
+        Reachability {
+            state: ReachState::FlowReported,
+            steps,
+            truncated: false,
+        }
+    };
+    let mut record_cross_sinks =
+        |rel: String,
+         hits: Vec<(eval::SinkObservation, Option<String>, Option<u64>)>,
+         quiet: &mut HashSet<(String, u64)>,
+         guessed: &mut HashSet<(String, u64)>| {
+            for (sink, caller_rel, caller_line) in hits {
+                quiet.remove(&(rel.clone(), sink.line));
+                guessed.remove(&(rel.clone(), sink.line));
+                let reach = make_flow_reach(&rel, sink.line, caller_rel, caller_line);
+                called
+                    .entry(rel.clone())
+                    .or_default()
+                    .push((sink, Some(reach)));
+            }
+        };
+    // 1. Java cross-file sinks (ProjectIndex)
+    for (path, sinks) in project.take_called_sinks() {
+        if let Ok(rel_path) = path.strip_prefix(root) {
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            let hits = sinks.into_iter().map(|s| (s, None, None)).collect();
+            record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
+        }
+    }
+    // 2. Python cross-file sinks (PyCalledSinks)
+    for (path, hits) in py_called.take_called_sinks() {
+        if let Ok(rel_path) = path.strip_prefix(root) {
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
+        }
+    }
+    // 3. JS/TS/TSX/Angular/Svelte cross-file sinks
+    for (rel, hits) in js_project::cross_file_sinks(root, all_supported_files, opts, exclude_set) {
+        record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
+    }
+    // 4. Go project-wide config & template-text checks (before go_cross so the specific
+    //    `template-injection` rule_id is preferred over generic `code-injection` on the same line)
+    for (rel, sinks) in
+        go_project::answers(root, all_supported_files, file_analyses, opts, exclude_set)
+    {
+        let hits = sinks.into_iter().map(|s| (s, None, None)).collect();
+        record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
+    }
+    // 4b. Go cross-file & cross-package sinks
+    for (rel, hits) in go_cross::cross_file_sinks(root, all_supported_files, opts, exclude_set) {
+        record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
+    }
+    // 4c. Systems languages cross-file sinks (C#, Rust, C, C++, Zig)
+    for (rel, sinks) in polyglot::sys_cross_file_sinks(root, all_supported_files, opts) {
+        let hits = sinks.into_iter().map(|s| (s, None, None)).collect();
+        record_cross_sinks(rel, hits, quiet_lines, guessed_lines);
+    }
+    // 5. JS rate-limiting checks
+    for (rel, sinks) in js_rate::missing_limits(root, all_supported_files, opts, exclude_set) {
+        called
+            .entry(rel)
+            .or_default()
+            .extend(sinks.into_iter().map(|s| (s, None)));
+    }
+    called
 }
 
 fn is_supported_source_path(path: &str) -> bool {
@@ -752,6 +866,67 @@ fn all_statements_safe(
     checked
 }
 
+fn refute_static_opengrep_fp(
+    finding: &Finding,
+    line: u64,
+    root: &Path,
+    sources: &mut HashMap<String, String>,
+) -> Option<&'static str> {
+    let is_timer_eval = finding.rule.contains("detect-eval-with-expression");
+    let is_py_chmod =
+        finding.path.ends_with(".py") && finding.rule.contains("insecure-file-permissions");
+    if !is_timer_eval && !is_py_chmod {
+        return None;
+    }
+    let source = sources
+        .entry(finding.path.clone())
+        .or_insert_with(|| std::fs::read_to_string(root.join(&finding.path)).unwrap_or_default());
+    let text = source.lines().nth(line.saturating_sub(1) as usize)?.trim();
+    if is_timer_eval {
+        if text.contains("eval(") || text.contains("Function(") {
+            return None;
+        }
+        for needle in ["setTimeout(", "setInterval("] {
+            if let Some(pos) = text.find(needle) {
+                let after = text[pos + needle.len()..].trim_start();
+                let is_fn_literal = after.starts_with("function")
+                    || after.starts_with("async ")
+                    || after.starts_with("async(")
+                    || (after.starts_with('(')
+                        && after
+                            .find("=>")
+                            .is_some_and(|arrow| !after[..arrow].contains(['"', '\'', '`'])));
+                if is_fn_literal {
+                    return Some(
+                        "Otto's code check: timer receives a function callback, not evaluated code.",
+                    );
+                }
+            }
+        }
+        return None;
+    }
+    if is_py_chmod {
+        let pos = text.find("chmod(")?;
+        let args = text[pos + "chmod(".len()..].split(')').next()?;
+        let mode_str = args.split(',').nth(1)?.trim();
+        let mode = if let Some(oct) = mode_str
+            .strip_prefix("0o")
+            .or_else(|| mode_str.strip_prefix("0O"))
+        {
+            u32::from_str_radix(oct, 8).ok()?
+        } else {
+            mode_str.parse::<u32>().ok()?
+        };
+        // Owner-only permissions (`0o700`, `0o600`, `0o500`, `0o400`, etc.) grant zero group/world access.
+        if (mode & 0o077) == 0 {
+            return Some(
+                "Otto's code check: file mode restricts access to owner only (no group or world bits).",
+            );
+        }
+    }
+    None
+}
+
 fn is_refutable_finding(f: &Finding) -> bool {
     f.check == Check::Sast
         && f.engine == "opengrep"
@@ -901,6 +1076,34 @@ fn might_contain_target_sink(src: &str) -> bool {
         || src.contains("getQueryString")
 }
 
+fn might_contain_java_entrypoint(src: &str) -> bool {
+    const TOKENS: &[&str] = &[
+        "@RestController",
+        "@Controller",
+        "@GetMapping",
+        "@PostMapping",
+        "@PutMapping",
+        "@DeleteMapping",
+        "@PatchMapping",
+        "@RequestMapping",
+        "@RequestParam",
+        "@PathVariable",
+        "@RequestBody",
+        "@RequestHeader",
+        "@QueryParam",
+        "@PathParam",
+        "@FormParam",
+        "@HeaderParam",
+        "@Path(",
+        "@GET",
+        "@POST",
+        "HttpServletRequest",
+        "ServerRequest",
+        "RoutingContext",
+    ];
+    TOKENS.iter().any(|t| src.contains(t))
+}
+
 fn is_cancelled(cancel: Option<&CancellationToken>) -> bool {
     cancel.is_some_and(CancellationToken::is_cancelled)
 }
@@ -908,7 +1111,11 @@ fn is_cancelled(cancel: Option<&CancellationToken>) -> bool {
 fn analyze_chunk(
     root: &Path,
     chunk: &[String],
-    (project, go): (&ProjectIndex, &Arc<go_calls::GoProject>),
+    (project, go, py_called): (
+        &ProjectIndex,
+        &Arc<go_calls::GoProject>,
+        Option<&python::PyCalledSinks>,
+    ),
     prefilter: bool,
     flagged_lines: Option<&HashMap<String, HashSet<u64>>>,
     cancel: Option<&CancellationToken>,
@@ -930,16 +1137,18 @@ fn analyze_chunk(
         };
         let only_lines = flagged_lines.and_then(|m| m.get(rel));
         let methods_opt = if rel.ends_with(".java") {
-            if prefilter && !might_contain_target_sink(&src) {
+            let allow_cross = project.classes.len() > 1 && might_contain_java_entrypoint(&src);
+            if prefilter && !might_contain_target_sink(&src) && !allow_cross {
                 None
             } else {
                 analyze_java_source(&src, project, only_lines)
             }
         } else if rel.ends_with(".py") {
-            if prefilter && !python::might_contain_py_sink(&src) {
+            let allow_cross = py_called.is_some() && python::might_contain_py_entrypoint(&src);
+            if prefilter && !python::might_contain_py_sink(&src) && !allow_cross {
                 None
             } else {
-                python::analyze_python_source(&src, root, only_lines, prefilter)
+                python::analyze_python_source_in(&src, root, rel, only_lines, prefilter, py_called)
             }
         } else if let Some(lang) = PolyLang::from_path(rel) {
             if prefilter && !lang.might_contain_sink(&src) {
@@ -961,7 +1170,11 @@ fn analyze_chunk(
 fn analyze_files_parallel(
     root: &Path,
     rel_paths: &[String],
-    project: (&ProjectIndex, &Arc<go_calls::GoProject>),
+    project: (
+        &ProjectIndex,
+        &Arc<go_calls::GoProject>,
+        Option<&python::PyCalledSinks>,
+    ),
     prefilter: bool,
     flagged_lines: Option<&HashMap<String, HashSet<u64>>>,
     cancel: Option<&CancellationToken>,
@@ -1128,17 +1341,21 @@ fn build_project_index(
 fn collect_target_files(
     root: &Path,
     selected_files: Option<&[String]>,
+    precollected_files: Option<&[String]>,
     exclude_set: Option<&GlobSet>,
     cancel: Option<&CancellationToken>,
 ) -> Vec<(String, PathBuf)> {
-    if let Some(selected) = selected_files {
+    if let Some(candidate_list) = selected_files.or(precollected_files) {
         let mut files = Vec::new();
-        for raw in selected {
+        for raw in candidate_list {
             if is_cancelled(cancel) {
                 break;
             }
             let rel_str = raw.trim_start_matches('/').replace('\\', "/");
-            if !is_supported_source_path(&rel_str) {
+            if !is_supported_source_path(&rel_str)
+                || crate::audit_notes::is_test_file(&rel_str)
+                || rel_str.ends_with("_test.go")
+            {
                 continue;
             }
             let rel_path = Path::new(&rel_str);
@@ -1187,7 +1404,10 @@ fn collect_target_files(
                 continue;
             }
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if is_supported_source_path(&rel_str) {
+            if is_supported_source_path(&rel_str)
+                && !crate::audit_notes::is_test_file(&rel_str)
+                && !rel_str.ends_with("_test.go")
+            {
                 files.push((rel_str, path.to_path_buf()));
             }
         }

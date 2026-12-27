@@ -11,11 +11,12 @@ use std::time::Instant;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::audit_notes;
 use crate::consensus::{canonical_cwe, cluster_and_deduplicate};
 use crate::gha_scanner;
 use crate::secrets_scanner;
-use crate::verifier::verify_sast_findings;
-use crate::{Finding, ScanSettings};
+use crate::verifier::{verify_sast_findings, verify_sast_findings_with_options, VerifyOptions};
+use crate::{Finding, FindingRelevance, ScanSettings};
 
 struct ExpectedTp {
     label: &'static str,
@@ -828,4 +829,821 @@ jobs:
             .contains("gh_prod_deploy_token_7a8b9c0d1e2f3a"));
         assert!(!f.fingerprint.contains("S3cur3Pr0dPass99!"));
     }
+}
+
+fn is_default_visible(f: &Finding) -> bool {
+    !matches!(
+        f.relevance,
+        Some(
+            FindingRelevance::LowConfidence
+                | FindingRelevance::Unreachable
+                | FindingRelevance::RuntimeMitigated
+        )
+    )
+}
+
+fn run_native_visible_sast(root: &std::path::Path) -> Vec<Finding> {
+    let mut findings: Vec<Finding> = Vec::new();
+    let stats = verify_sast_findings_with_options(
+        root,
+        &mut findings,
+        &VerifyOptions {
+            excludes: &[],
+            selected_files: None,
+            augment: true,
+            cancel: None,
+        },
+    );
+    let empty_cfg = serde_json::json!({ "rules": [] });
+    audit_notes::mark_sast(
+        root,
+        &mut findings,
+        &empty_cfg,
+        &stats.quiet_lines,
+        &stats.guessed_lines,
+    );
+    audit_notes::record::mark(&mut findings);
+    let _ = cluster_and_deduplicate(&mut findings);
+    findings.into_iter().filter(is_default_visible).collect()
+}
+
+fn write_fixture(root: &std::path::Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+}
+
+#[test]
+fn ten_language_snyk_parity_corpus_with_cross_file_flows_and_zero_fps() {
+    struct SuiteCase<'a> {
+        lang: &'a str,
+        files: &'a [(&'a str, &'a str)],
+        expected_tps: &'a [(&'a str, &'a str, &'a str)], // (label, rel_path, canonical_cwe)
+        tn_files: &'a [&'a str],
+    }
+
+    let suites: &[SuiteCase<'_>] = &[
+        // 1. JS / TS / Angular + cross-file SQLi & SSRF
+        SuiteCase {
+            lang: "js_ts",
+            files: &[
+                (
+                    "src/routes/accountController.ts",
+                    r#"import express from "express";
+import { lookupAccount } from "../services/accountService";
+const router = express.Router();
+router.get("/accounts", async (req: any, res: any) => {
+    res.json(await lookupAccount(req.query.email));
+});
+"#,
+                ),
+                (
+                    "src/services/accountService.ts",
+                    r#"import { queryAccount } from "../dao/accountDao";
+export async function lookupAccount(email: string) {
+    return queryAccount(email.trim());
+}
+"#,
+                ),
+                (
+                    "src/dao/accountDao.ts",
+                    r#"import { Pool } from "pg";
+const pool = new Pool();
+export async function queryAccount(email: string) {
+    return pool.query("SELECT id FROM accounts WHERE email = '" + email + "'");
+}
+"#,
+                ),
+                (
+                    "src/routes/webhookController.ts",
+                    r#"import express from "express";
+import { postHook } from "../services/httpClient";
+const router = express.Router();
+router.post("/hook", async (req: any, res: any) => {
+    res.json(await postHook(req.body.url));
+});
+"#,
+                ),
+                (
+                    "src/services/httpClient.ts",
+                    r#"import axios from "axios";
+export async function postHook(target: string) {
+    return axios.post(target, { ok: true });
+}
+"#,
+                ),
+                (
+                    "src/angular_comp.ts",
+                    r#"import { Component, Input } from "@angular/core";
+import { DomSanitizer, SafeHtml } from "@angular/platform-browser";
+@Component({ selector: "app-banner", template: "" })
+export class BannerComponent {
+    @Input() rawBanner = "";
+    trusted: SafeHtml = "";
+    constructor(private sanitizer: DomSanitizer) {}
+    ngOnInit() {
+        this.trusted = this.sanitizer.bypassSecurityTrustHtml(this.rawBanner);
+    }
+}
+"#,
+                ),
+                (
+                    "src/safe_endpoints.ts",
+                    r#"import express from "express";
+import fs from "fs";
+import path from "path";
+import { Pool } from "pg";
+const router = express.Router();
+const pool = new Pool();
+const BASE = "/var/uploads";
+router.get("/safe", async (req: any, res: any) => {
+    const id = String(req.query.id || "");
+    const rows = await pool.query("SELECT id FROM users WHERE id = $1", [id]);
+    const resolved = path.resolve(BASE, String(req.query.f || ""));
+    if (!resolved.startsWith(BASE + path.sep)) return res.status(403).end();
+    res.json({ rows: rows.rows, body: fs.readFileSync(resolved, "utf8") });
+});
+"#,
+                ),
+            ],
+            expected_tps: &[
+                ("js xfile SQLi", "src/dao/accountDao.ts", "CWE-89"),
+                ("js xfile SSRF", "src/services/httpClient.ts", "CWE-918"),
+                ("angular @Input XSS", "src/angular_comp.ts", "CWE-79"),
+            ],
+            tn_files: &["src/safe_endpoints.ts"],
+        },
+        // 2. Svelte / SvelteKit + cross-file SQLi + reactive DOMPurify & cross-file sanitizer TN
+        SuiteCase {
+            lang: "svelte",
+            files: &[
+                (
+                    "src/routes/search/+page.svelte",
+                    r#"<script lang="ts">export let data: { query: string };</script>
+<div>{@html data.query}</div>
+"#,
+                ),
+                (
+                    "src/routes/orders/+page.server.ts",
+                    r#"import { findOrder } from "../../lib/server/orderRepo";
+export const load = async ({ url }: any) => {
+    return { order: await findOrder(url.searchParams.get("code") || "") };
+};
+"#,
+                ),
+                (
+                    "src/lib/server/orderRepo.ts",
+                    r#"import { Pool } from "pg";
+const pool = new Pool();
+export async function findOrder(code: string) {
+    return pool.query("SELECT * FROM orders WHERE code = '" + code + "'");
+}
+"#,
+                ),
+                (
+                    "src/lib/md.ts",
+                    r#"import DOMPurify from "dompurify";
+export function renderSafeMd(input: string): string {
+    return DOMPurify.sanitize(input);
+}
+"#,
+                ),
+                (
+                    "src/routes/safe/+page.svelte",
+                    r#"<script lang="ts">
+import DOMPurify from "dompurify";
+import { renderSafeMd } from "../../lib/md";
+export let data: { bio: string; notes: string };
+$: cleanBio = DOMPurify.sanitize(data.bio);
+</script>
+<div>{@html cleanBio}</div>
+<div>{@html renderSafeMd(data.notes)}</div>
+"#,
+                ),
+            ],
+            expected_tps: &[
+                (
+                    "svelte @html XSS",
+                    "src/routes/search/+page.svelte",
+                    "CWE-79",
+                ),
+                ("svelte xfile SQLi", "src/lib/server/orderRepo.ts", "CWE-89"),
+            ],
+            tn_files: &["src/routes/safe/+page.svelte"],
+        },
+        // 3. Python + cross-file FastAPI -> service -> repo SQLi + safe subprocess TN
+        SuiteCase {
+            lang: "python",
+            files: &[
+                (
+                    "app/api/users_view.py",
+                    r#"from fastapi import FastAPI, Query
+from app.services.user_service import find_user
+api = FastAPI()
+@api.get("/users")
+def endpoint(username: str = Query(...)):
+    return find_user(username)
+"#,
+                ),
+                (
+                    "app/services/user_service.py",
+                    r#"from app.repos.user_repo import query_user
+def find_user(username: str):
+    return query_user(username.strip())
+"#,
+                ),
+                (
+                    "app/repos/user_repo.py",
+                    r#"import sqlite3
+def query_user(username: str):
+    cur = sqlite3.connect("app.db").cursor()
+    cur.execute("SELECT id FROM users WHERE name = '" + username + "'")
+    return cur.fetchall()
+"#,
+                ),
+                (
+                    "app/safe_views.py",
+                    r#"import sqlite3, subprocess
+from flask import Flask, request
+app = Flask(__name__)
+@app.route("/safe")
+def safe_view():
+    name = request.args.get("name", "")
+    cur = sqlite3.connect("app.db").cursor()
+    cur.execute("SELECT id FROM users WHERE name = ?", (name,))
+    subprocess.run(["/bin/ls", "-la", name], shell=False)
+    return {"ok": True}
+"#,
+                ),
+            ],
+            expected_tps: &[("python xfile SQLi", "app/repos/user_repo.py", "CWE-89")],
+            tn_files: &["app/safe_views.py"],
+        },
+        // 4. Go + cross-file Gin -> service -> store SQLi + Echo -> client SSRF + math/rand secret
+        SuiteCase {
+            lang: "go",
+            files: &[
+                ("go.mod", "module bench.local/goapp\n\ngo 1.22\n"),
+                (
+                    "handlers/order_handler.go",
+                    r#"package handlers
+import (
+    "database/sql"
+    "fmt"
+    "math/rand"
+    "net/http"
+    "bench.local/goapp/client"
+    "bench.local/goapp/service"
+    "github.com/gin-gonic/gin"
+    "github.com/labstack/echo/v4"
+)
+func GetOrder(db *sql.DB) gin.HandlerFunc {
+    svc := service.NewOrderService(db)
+    return func(c *gin.Context) {
+        _, _ = svc.Fetch(c.Query("id"))
+    }
+}
+func Proxy(c echo.Context) error {
+    _, err := client.FetchURL(c.QueryParam("url"))
+    return err
+}
+func WeakCookie(w http.ResponseWriter) {
+    http.SetCookie(w, &http.Cookie{Name: "session_id", Value: fmt.Sprintf("%d", rand.Int63())})
+}
+"#,
+                ),
+                (
+                    "service/order_service.go",
+                    r#"package service
+import (
+    "database/sql"
+    "bench.local/goapp/store"
+)
+type OrderService struct { repo *store.OrderStore }
+func NewOrderService(db *sql.DB) *OrderService { return &OrderService{repo: store.NewOrderStore(db)} }
+func (s *OrderService) Fetch(id string) (string, error) { return s.repo.FindByID(id) }
+"#,
+                ),
+                (
+                    "store/order_store.go",
+                    r#"package store
+import "database/sql"
+type OrderStore struct { db *sql.DB }
+func NewOrderStore(db *sql.DB) *OrderStore { return &OrderStore{db: db} }
+func (s *OrderStore) FindByID(id string) (string, error) {
+    var st string
+    err := s.db.QueryRow("SELECT status FROM orders WHERE id = '" + id + "'").Scan(&st)
+    return st, err
+}
+"#,
+                ),
+                (
+                    "client/fetcher.go",
+                    r#"package client
+import "net/http"
+func FetchURL(target string) (string, error) {
+    resp, err := http.Get(target)
+    if err != nil { return "", err }
+    resp.Body.Close()
+    return "ok", nil
+}
+"#,
+                ),
+                (
+                    "handlers/safe_handlers.go",
+                    r#"package handlers
+import (
+    "database/sql"
+    "net/http"
+    "os/exec"
+)
+func SafeEndpoint(db *sql.DB, w http.ResponseWriter, r *http.Request) {
+    id := r.URL.Query().Get("id")
+    _, _ = db.Query("SELECT id FROM orders WHERE id = $1", id)
+    _, _ = exec.Command("/bin/ls", "-la", id).Output()
+}
+"#,
+                ),
+            ],
+            expected_tps: &[
+                ("go xfile SQLi", "store/order_store.go", "CWE-89"),
+                ("go xfile SSRF", "client/fetcher.go", "CWE-918"),
+                (
+                    "go weak math/rand secret",
+                    "handlers/order_handler.go",
+                    "CWE-330",
+                ),
+            ],
+            tn_files: &["handlers/safe_handlers.go"],
+        },
+        // 5. Java + cross-file Spring Controller -> Service -> Repository SQLi + safe @RestController TN
+        SuiteCase {
+            lang: "java",
+            files: &[
+                (
+                    "src/CustomerController.java",
+                    r#"package com.bench;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class CustomerController {
+    private final CustomerService service;
+    public CustomerController(CustomerService s) { this.service = s; }
+    @GetMapping("/customers")
+    public String lookup(@RequestParam String email) throws Exception {
+        return service.findByEmail(email);
+    }
+}
+"#,
+                ),
+                (
+                    "src/CustomerService.java",
+                    r#"package com.bench;
+public class CustomerService {
+    private final CustomerRepository repo;
+    public CustomerService(CustomerRepository r) { this.repo = r; }
+    public String findByEmail(String email) throws Exception {
+        return repo.queryRaw(email.trim());
+    }
+}
+"#,
+                ),
+                (
+                    "src/CustomerRepository.java",
+                    r#"package com.bench;
+import java.sql.*;
+public class CustomerRepository {
+    private Connection conn;
+    public String queryRaw(String email) throws Exception {
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("SELECT id FROM customers WHERE email = '" + email + "'");
+        return rs.next() ? rs.getString(1) : "";
+    }
+}
+"#,
+                ),
+                (
+                    "src/SafeController.java",
+                    r#"package com.bench;
+import java.sql.*;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class SafeController {
+    private Connection conn;
+    @GetMapping("/safe")
+    public String safeSql(@RequestParam String name) throws Exception {
+        PreparedStatement ps = conn.prepareStatement("SELECT id FROM users WHERE name = ?");
+        ps.setString(1, name);
+        ResultSet rs = ps.executeQuery();
+        return rs.next() ? rs.getString(1) : "";
+    }
+}
+"#,
+                ),
+            ],
+            expected_tps: &[("java xfile SQLi", "src/CustomerRepository.java", "CWE-89")],
+            tn_files: &["src/SafeController.java"],
+        },
+        // 6. C# / .NET Minimal API + cross-file Controller -> Service -> Repo SQLi + Weak PRNG + safe TN
+        SuiteCase {
+            lang: "csharp",
+            files: &[
+                (
+                    "Controllers/InvoiceController.cs",
+                    r#"using BenchApp.Services;
+using Microsoft.AspNetCore.Mvc;
+namespace BenchApp.Controllers;
+[ApiController]
+public class InvoiceController : ControllerBase {
+    private readonly InvoiceService _service;
+    public InvoiceController(InvoiceService service) => _service = service;
+    [HttpGet]
+    public object Lookup([FromQuery] string no) => _service.GetInvoice(no);
+}
+"#,
+                ),
+                (
+                    "Services/InvoiceService.cs",
+                    r#"using BenchApp.Repositories;
+namespace BenchApp.Services;
+public class InvoiceService {
+    private readonly InvoiceRepository _repo;
+    public InvoiceService(InvoiceRepository repo) => _repo = repo;
+    public object GetInvoice(string no) => _repo.QueryInvoice(no.Trim());
+}
+"#,
+                ),
+                (
+                    "Repositories/InvoiceRepository.cs",
+                    r#"using System;
+using System.Data.SqlClient;
+using System.Security.Cryptography;
+using System.Text;
+namespace BenchApp.Repositories;
+public class InvoiceRepository {
+    private readonly SqlConnection _conn;
+    public InvoiceRepository(SqlConnection conn) => _conn = conn;
+    public object QueryInvoice(string no) {
+        var cmd = new SqlCommand("SELECT * FROM Invoices WHERE Number = '" + no + "'", _conn);
+        return cmd.ExecuteScalar();
+    }
+    public byte[] WeakToken(string s) {
+        using var md5 = MD5.Create();
+        var rng = new Random().Next();
+        return md5.ComputeHash(Encoding.UTF8.GetBytes(s + rng));
+    }
+}
+"#,
+                ),
+                (
+                    "MinimalApi.cs",
+                    r#"using System.Data.SqlClient;
+using Microsoft.AspNetCore.Builder;
+public static class MinimalRoutes {
+    public static void Map(WebApplication app, SqlConnection conn) {
+        app.MapGet("/minimal", (string code) => {
+            var cmd = new SqlCommand("SELECT * FROM Orders WHERE Code = '" + code + "'", conn);
+            return cmd.ExecuteScalar();
+        });
+    }
+}
+"#,
+                ),
+                (
+                    "Controllers/SafeController.cs",
+                    r#"using System.Data.SqlClient;
+using Microsoft.AspNetCore.Mvc;
+namespace BenchApp.Controllers;
+[ApiController]
+public class SafeController : ControllerBase {
+    private readonly SqlConnection _conn;
+    public SafeController(SqlConnection conn) => _conn = conn;
+    [HttpGet("safe")]
+    public object SafeSql([FromQuery] string name) {
+        var cmd = new SqlCommand("SELECT * FROM Users WHERE Name = @name", _conn);
+        cmd.Parameters.AddWithValue("@name", name);
+        return cmd.ExecuteScalar();
+    }
+}
+"#,
+                ),
+            ],
+            expected_tps: &[
+                (
+                    "csharp xfile SQLi",
+                    "Repositories/InvoiceRepository.cs",
+                    "CWE-89",
+                ),
+                (
+                    "csharp weak PRNG",
+                    "Repositories/InvoiceRepository.cs",
+                    "CWE-330",
+                ),
+                ("csharp minimal API SQLi", "MinimalApi.cs", "CWE-89"),
+            ],
+            tn_files: &["Controllers/SafeController.cs"],
+        },
+        // 7. Rust Axum ReDoS + cross-file async SQLi + safe canonicalize/redirect TNs
+        SuiteCase {
+            lang: "rust",
+            files: &[
+                (
+                    "src/handlers/user_handler.rs",
+                    r#"use axum::extract::Query;
+use regex::Regex;
+use serde::Deserialize;
+use crate::services::user_service::load_account;
+#[derive(Deserialize)]
+pub struct Lookup { pub email: String, pub pattern: String }
+pub async fn get_account(Query(q): Query<Lookup>, pool: &sqlx::PgPool) -> bool {
+    load_account(&q.email, pool).await;
+    Regex::new(&q.pattern).unwrap().is_match("abc")
+}
+"#,
+                ),
+                (
+                    "src/services/user_service.rs",
+                    r#"use crate::repo::user_repo::query_raw;
+pub async fn load_account(email: &str, pool: &sqlx::PgPool) {
+    query_raw(email.trim(), pool).await;
+}
+"#,
+                ),
+                (
+                    "src/repo/user_repo.rs",
+                    r#"pub async fn query_raw(email: &str, pool: &sqlx::PgPool) {
+    let sql = format!("SELECT id FROM accounts WHERE email = '{}'", email);
+    let _ = sqlx::query(&sql).fetch_all(pool).await;
+}
+"#,
+                ),
+                (
+                    "src/safe_handlers.rs",
+                    r#"use axum::extract::Query;
+use axum::response::Redirect;
+use serde::Deserialize;
+use std::fs;
+use std::path::PathBuf;
+#[derive(Deserialize)]
+pub struct SafeParams { pub file: String, pub next: String }
+pub fn safe_path(Query(p): Query<SafeParams>) -> Option<String> {
+    let base = PathBuf::from("/var/data").canonicalize().ok()?;
+    let target = base.join(&p.file).canonicalize().ok()?;
+    if !target.starts_with(&base) { return None; }
+    fs::read_to_string(target).ok()
+}
+pub fn safe_redirect(Query(p): Query<SafeParams>) -> Redirect {
+    if p.next.starts_with('/') && !p.next.starts_with("//") {
+        Redirect::to(&p.next)
+    } else {
+        Redirect::to("/home")
+    }
+}
+"#,
+                ),
+            ],
+            expected_tps: &[
+                ("rust xfile SQLi", "src/repo/user_repo.rs", "CWE-89"),
+                ("rust ReDoS", "src/handlers/user_handler.rs", "CWE-1333"),
+            ],
+            tn_files: &["src/safe_handlers.rs"],
+        },
+        // 8. C (strcpy, format string, cmdi, path, sqli, libcurl TLS) + safe TN
+        SuiteCase {
+            lang: "c",
+            files: &[
+                (
+                    "src/server.c",
+                    r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sqlite3.h>
+#include <curl/curl.h>
+void vuln_all(sqlite3 *db, CURL *curl, const char *user_input) {
+    char buf[64];
+    strcpy(buf, user_input);
+    printf(user_input);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "ping -c 1 %s", user_input);
+    system(cmd);
+    char path[256];
+    snprintf(path, sizeof(path), "/var/docs/%s", user_input);
+    FILE *fp = fopen(path, "r");
+    if (fp) fclose(fp);
+    char sql[512];
+    snprintf(sql, sizeof(sql), "SELECT * FROM users WHERE name = '%s'", user_input);
+    sqlite3_exec(db, sql, NULL, NULL, NULL);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+}
+"#,
+                ),
+                (
+                    "src/safe_utils.c",
+                    r#"#include <stdio.h>
+#include <string.h>
+#include <sqlite3.h>
+#include <curl/curl.h>
+void safe_all(sqlite3 *db, CURL *curl, const char *user_input) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", user_input);
+    printf("%s\n", buf);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT * FROM users WHERE name = ?", -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, user_input, -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+}
+"#,
+                ),
+            ],
+            expected_tps: &[
+                ("c strcpy", "src/server.c", "CWE-119"),
+                ("c format string", "src/server.c", "CWE-134"),
+                ("c cmdi", "src/server.c", "CWE-78"),
+                ("c path", "src/server.c", "CWE-22"),
+                ("c sqli", "src/server.c", "CWE-89"),
+                ("c curl TLS", "src/server.c", "CWE-295"),
+            ],
+            tn_files: &["src/safe_utils.c"],
+        },
+        // 9. C++ (Crow SQLi/XSS/CMDi/Path + TLS) + safe TN
+        SuiteCase {
+            lang: "cpp",
+            files: &[
+                (
+                    "src/web.cpp",
+                    r#"#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <crow.h>
+#include <sqlite3.h>
+#include <curl/curl.h>
+void register_routes(crow::SimpleApp& app, sqlite3* db, CURL* curl) {
+    CROW_ROUTE(app, "/users")
+    ([db, curl](const crow::request& req) {
+        std::string name = req.url_params.get("name");
+        std::string sql = "SELECT * FROM users WHERE name = '" + name + "'";
+        sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+        std::system(("ping -c 1 " + name).c_str());
+        std::ifstream ifs("/var/data/" + name);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        return crow::response(200, "<h1>" + name + "</h1>");
+    });
+}
+"#,
+                ),
+                (
+                    "src/safe.cpp",
+                    r#"#include <filesystem>
+#include <fstream>
+#include <string>
+#include <pqxx/pqxx>
+std::string safe_read(const std::string& name, pqxx::connection& pg) {
+    namespace fs = std::filesystem;
+    fs::path base = fs::weakly_canonical("/var/data");
+    fs::path target = fs::weakly_canonical(base / name);
+    if (target.string().rfind(base.string(), 0) != 0) return "";
+    pqxx::work txn(pg);
+    txn.exec_params("SELECT * FROM users WHERE name = $1", name);
+    std::ifstream ifs(target);
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+"#,
+                ),
+            ],
+            expected_tps: &[
+                ("cpp sqli", "src/web.cpp", "CWE-89"),
+                ("cpp cmdi", "src/web.cpp", "CWE-78"),
+                ("cpp path", "src/web.cpp", "CWE-22"),
+                ("cpp xss", "src/web.cpp", "CWE-79"),
+                ("cpp tls", "src/web.cpp", "CWE-295"),
+            ],
+            tn_files: &["src/safe.cpp"],
+        },
+        // 10. Zig (runtimeSafety, system/shell CMDi, path, sqli, xss, ssrf, md5, prng) + safe TN
+        SuiteCase {
+            lang: "zig",
+            files: &[
+                (
+                    "src/handlers.zig",
+                    r#"const std = @import("std");
+const c = @cImport({ @cInclude("sqlite3.h"); });
+pub fn unsafeIdx(buf: []u8, i: usize) u8 {
+    @setRuntimeSafety(false);
+    return buf[i];
+}
+pub fn runShell(allocator: std.mem.Allocator, cmd: []const u8) !void {
+    var child = std.process.Child.init(&.{ "/bin/sh", "-c", cmd }, allocator);
+    _ = try child.spawnAndWait();
+}
+pub fn readDoc(user_path: []const u8) !std.fs.File {
+    return try std.fs.cwd().openFile(user_path, .{});
+}
+pub fn querySql(allocator: std.mem.Allocator, db: ?*c.sqlite3, name: []const u8) !void {
+    const sql = try std.fmt.allocPrintZ(allocator, "SELECT * FROM users WHERE name = '{s}'", .{name});
+    defer allocator.free(sql);
+    _ = c.sqlite3_exec(db, sql.ptr, null, null, null);
+}
+pub fn htmlXss(allocator: std.mem.Allocator, q: []const u8) ![]u8 {
+    return try std.fmt.allocPrint(allocator, "<h1>{s}</h1>", .{q});
+}
+pub fn fetchSsrf(allocator: std.mem.Allocator, u: []const u8) !void {
+    var client = std.http.Client{ .allocator = allocator };
+    defer client.deinit();
+    const uri = try std.Uri.parse(u);
+    var req = try client.open(.GET, uri, .{});
+    defer req.deinit();
+    try req.send();
+}
+pub fn weakHashAndPrng(password: []const u8) [16]u8 {
+    var out: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(password, &out, .{});
+    var prng = std.Random.DefaultPrng.init(12345);
+    const token = prng.random().int(u64);
+    out[0] ^= @truncate(token);
+    return out;
+}
+"#,
+                ),
+                (
+                    "src/safe.zig",
+                    r#"const std = @import("std");
+const c = @cImport({ @cInclude("sqlite3.h"); });
+pub fn safeAll(allocator: std.mem.Allocator, db: ?*c.sqlite3, dir: []const u8) !void {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(dir, &out, .{});
+    var child = std.process.Child.init(&.{ "/bin/ls", "-la", dir }, allocator);
+    _ = try child.spawnAndWait();
+    var stmt: ?*c.sqlite3_stmt = null;
+    if (c.sqlite3_prepare_v2(db, "SELECT * FROM users WHERE name = ?", -1, &stmt, null) == c.SQLITE_OK) {
+        _ = c.sqlite3_bind_text(stmt, 1, "safe", -1, null);
+        _ = c.sqlite3_step(stmt);
+        _ = c.sqlite3_finalize(stmt);
+    }
+}
+"#,
+                ),
+            ],
+            expected_tps: &[
+                ("zig runtime safety", "src/handlers.zig", "CWE-119"),
+                ("zig shell CMDi", "src/handlers.zig", "CWE-78"),
+                ("zig path", "src/handlers.zig", "CWE-22"),
+                ("zig SQLi", "src/handlers.zig", "CWE-89"),
+                ("zig XSS", "src/handlers.zig", "CWE-79"),
+                ("zig SSRF", "src/handlers.zig", "CWE-918"),
+                ("zig weak MD5", "src/handlers.zig", "CWE-328"),
+                ("zig weak PRNG", "src/handlers.zig", "CWE-330"),
+            ],
+            tn_files: &["src/safe.zig"],
+        },
+    ];
+
+    let started = Instant::now();
+    let mut total_tp = 0usize;
+    let mut missing = Vec::new();
+    let mut fps = Vec::new();
+
+    for suite in suites {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (rel, content) in suite.files {
+            write_fixture(root, rel, content);
+        }
+        let visible = run_native_visible_sast(root);
+        for (label, path, cwe) in suite.expected_tps {
+            let hit = visible
+                .iter()
+                .any(|f| f.path == *path && finding_matches_cwe(f, cwe));
+            if hit {
+                total_tp += 1;
+            } else {
+                missing.push(format!("{}: {label} ({path}, {cwe})", suite.lang));
+            }
+        }
+        for f in &visible {
+            if suite.tn_files.contains(&f.path.as_str()) {
+                fps.push(format!(
+                    "{}: {}:{} {} ({:?})",
+                    suite.lang,
+                    f.path,
+                    f.line.unwrap_or(0),
+                    f.rule,
+                    f.cwe_ids
+                ));
+            }
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis();
+    eprintln!(
+        "10-LANGUAGE SNYK-PARITY REGRESSION SUITE: TP={total_tp} FP={} FN={} Elapsed={}ms",
+        fps.len(),
+        missing.len(),
+        elapsed_ms
+    );
+    assert!(missing.is_empty(), "missed 10-language TPs: {missing:#?}");
+    assert!(fps.is_empty(), "false positives on safe TN files: {fps:#?}");
 }

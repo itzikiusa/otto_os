@@ -46,7 +46,57 @@ fn match_go_crypto_tls_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<F
             "golang.org/x/crypto/ssh InsecureIgnoreHostKey disables SSH host key verification.",
             Unconditional,
         ),
+        "jwt.WithoutClaimsValidation" => hit(
+            "CWE-347",
+            NO_SANITIZER_MASK,
+            "otto.verifier.go.jwt-without-claims-validation",
+            "jwt.WithoutClaimsValidation skips JWT exp/nbf/iat claims validation.",
+            Unconditional,
+        ),
+        // `math/rand` functions that do NOT exist in `crypto/rand` (or 0-arg `rand.Int()`).
+        // Non-security uses (shuffling, jitter, etc.) are filtered out by `audit_notes/go.rs`.
+        "rand.Intn"
+        | "rand.IntN"
+        | "rand.Int31"
+        | "rand.Int31n"
+        | "rand.Int63"
+        | "rand.Int63n"
+        | "rand.Int64"
+        | "rand.Int64N"
+        | "rand.Uint32"
+        | "rand.Uint64"
+        | "rand.Uint64N"
+        | "rand.Float32"
+        | "rand.Float64" => hit(
+            "CWE-338",
+            NO_SANITIZER_MASK,
+            "otto.verifier.go.weak-random",
+            "math/rand produces predictable numbers; use crypto/rand for security-sensitive values.",
+            Unconditional,
+        ),
+        "rand.Int" if args_txt.is_empty() => hit(
+            "CWE-338",
+            NO_SANITIZER_MASK,
+            "otto.verifier.go.weak-random",
+            "math/rand produces predictable numbers; use crypto/rand for security-sensitive values.",
+            Unconditional,
+        ),
         _ => {
+            let jwt_none = args_txt.iter().any(|a| {
+                a.contains("SigningMethodNone") || a.contains("UnsafeAllowNoneSignatureType")
+            });
+            if jwt_none
+                && (matches!(f, "jwt.New" | "jwt.NewWithClaims")
+                    || matches!(mname, "SignedString" | "New" | "NewWithClaims"))
+            {
+                return Some(hit(
+                    "CWE-347",
+                    NO_SANITIZER_MASK,
+                    "otto.verifier.go.jwt-alg-none",
+                    "JWT signed or accepted with SigningMethodNone / UnsafeAllowNoneSignatureType.",
+                    Unconditional,
+                ));
+            }
             let tls_call = matches!(
                 f,
                 "tls.Dial" | "tls.DialWithDialer" | "tls.Client" | "tls.Server"

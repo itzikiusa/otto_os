@@ -142,7 +142,11 @@ pub(crate) fn is_c_path_normalizer(func_txt: &str, mname: &str) -> bool {
         {
             true
         }
-        "canonical" | "weakly_canonical" if f.contains("filesystem") || recv == "fs" => true,
+        "canonical" | "weakly_canonical"
+            if f.contains("filesystem") || recv == "fs" || recv.ends_with("fs") =>
+        {
+            true
+        }
         "canonicalFilePath" if !recv.is_empty() => true,
         _ => false,
     }

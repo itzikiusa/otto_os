@@ -1,0 +1,140 @@
+# Dependabot configuration.
+# Exclude intentional security test corpora, API conformance fixtures,
+# E2E fixtures, vendored crates, and example apps so Dependabot never scans
+# or opens PRs for deliberately vulnerable or synthetic manifests.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directories:
+      - "/"
+      - "/apps/desktop/src-tauri"
+      - "/packaging/signer"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "vendor/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "npm"
+    directories:
+      - "/ui"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "gomod"
+    directories:
+      - "**/*"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "maven"
+    directories:
+      - "**/*"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "gradle"
+    directories:
+      - "**/*"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "pip"
+    directories:
+      - "**/*"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "nuget"
+    directories:
+      - "**/*"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "bundler"
+    directories:
+      - "**/*"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "composer"
+    directories:
+      - "**/*"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "pub"
+    directories:
+      - "**/*"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: "swift"
+    directories:
+      - "**/*"
+    exclude-paths:
+      - "crates/otto-security/**"
+      - "crates/otto-apispec/conformance/**"
+      - "examples/**"
+      - "ui/e2e/fixtures/**"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0

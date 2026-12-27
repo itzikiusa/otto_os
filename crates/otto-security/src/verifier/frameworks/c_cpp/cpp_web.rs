@@ -60,6 +60,23 @@ fn match_cpp_http_responses(
             SinkArgScope::Index(0),
         );
     }
+    // Crow `crow::response(html)` / `crow::response(200, html)` (safe when JSON/plain content-type).
+    if f == "crow::response"
+        && n >= 1
+        && !any_arg_from_has(args, raw_args, 0, &["application/json", "text/plain"])
+    {
+        let scope = if n == 1 {
+            SinkArgScope::Index(0)
+        } else {
+            SinkArgScope::Last
+        };
+        return hit(
+            "CWE-79",
+            XSS,
+            "Tainted body returned via Crow crow::response.",
+            scope,
+        );
+    }
     if n == 0 {
         return None;
     }
@@ -157,11 +174,17 @@ fn match_cpp_http_responses(
             "Tainted body set on an HTTP response.",
             SinkArgScope::Index(0),
         ),
-        // uWebSockets `res->end(body)` / `res->write(body)` / `res->tryEnd(body)`
-        "end" | "write" | "tryEnd" if resp && func_txt.contains("->") => hit(
+        // uWebSockets `res->end(body)` / `res->write(body)` / `res->tryEnd(body)` and Crow `res.write(body)`
+        "end" | "tryEnd" if resp && func_txt.contains("->") => hit(
             "CWE-79",
             XSS,
             "Tainted body written to a uWebSockets HTTP response.",
+            SinkArgScope::Index(0),
+        ),
+        "write" if resp && (func_txt.contains("->") || (func_txt.contains('.') && n == 1)) => hit(
+            "CWE-79",
+            XSS,
+            "Tainted body written to a uWebSockets/Crow HTTP response.",
             SinkArgScope::Index(0),
         ),
         // Pistache `response.send(Http::Code::Ok, body, MIME(Text, Html))`

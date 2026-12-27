@@ -1,6 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use globset::GlobSet;
 use otto_core::{Error, Result};
@@ -21,18 +23,52 @@ use crate::{Check, Finding, FindingRelevance, ScanSettings, Severity};
 const REGISTRY: &str = "https://semgrep.dev/c/p/default";
 const SECONDARY_REGISTRIES: &[&str] = &[
     "https://semgrep.dev/c/p/owasp-top-ten",
+    "https://semgrep.dev/c/p/security-audit",
+    "https://semgrep.dev/c/p/java",
+    "https://semgrep.dev/c/p/javascript",
+    "https://semgrep.dev/c/p/typescript",
+    "https://semgrep.dev/c/p/nodejs",
+    "https://semgrep.dev/c/p/expressjs",
+    "https://semgrep.dev/c/p/react",
+    "https://semgrep.dev/c/p/python",
+    "https://semgrep.dev/c/p/django",
+    "https://semgrep.dev/c/p/flask",
     "https://semgrep.dev/c/p/golang",
     "https://semgrep.dev/c/p/rust",
     "https://semgrep.dev/c/p/csharp",
     "https://semgrep.dev/c/p/c",
-    "https://semgrep.dev/c/p/typescript",
-    "https://semgrep.dev/c/p/nodejs",
-    "https://semgrep.dev/c/p/python",
     "https://semgrep.dev/c/p/jwt",
+    "https://semgrep.dev/c/p/xss",
+    "https://semgrep.dev/c/p/sql-injection",
+    "https://semgrep.dev/c/p/command-injection",
     "https://semgrep.dev/c/p/github-actions",
 ];
 const MAX_PACK_BYTES: usize = 8 * 1024 * 1024;
-const RULES_SCHEMA_VERSION: u8 = 4;
+const RULES_SCHEMA_VERSION: u8 = 5;
+
+type CachedRulesEntry = (SystemTime, u64, Rules);
+
+fn rules_mem_cache() -> &'static Mutex<HashMap<PathBuf, CachedRulesEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRulesEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn cache_policed_rules(path: &Path, stamp: Option<(SystemTime, u64)>, rules: &Rules) {
+    let Some((modified, len)) = stamp else {
+        return;
+    };
+    if let Ok(mut guard) = rules_mem_cache().lock() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (modified, len, rules.clone()));
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Rules {
@@ -100,11 +136,27 @@ pub(crate) async fn refresh_rules(
     cancel: &CancellationToken,
 ) -> Result<Rules> {
     let path = dir.join("community-rules.json");
+    let stamp = file_stamp(&path).await;
+    if let Some((modified, len)) = stamp {
+        if let Ok(guard) = rules_mem_cache().lock() {
+            if let Some((cached_mod, cached_len, cached_rules)) = guard.get(&path) {
+                if *cached_mod == modified
+                    && *cached_len == len
+                    && cached_rules.schema_version >= RULES_SCHEMA_VERSION
+                    && fresh(&cached_rules.checked_at, 24)
+                {
+                    return Ok(cached_rules.clone());
+                }
+            }
+        }
+    }
     let current: Option<Rules> = read_json(&path).await;
     if current.as_ref().is_some_and(|rules| {
         rules.schema_version >= RULES_SCHEMA_VERSION && fresh(&rules.checked_at, 24)
     }) {
-        return with_scan_policy(current.expect("cached rules"));
+        let policed = with_scan_policy(current.expect("cached rules"))?;
+        cache_policed_rules(&path, stamp, &policed);
+        return Ok(policed);
     }
     let fetch = async {
         // Fetch primary + all secondary rule packs concurrently while preserving pack order.
@@ -145,15 +197,43 @@ pub(crate) async fn refresh_rules(
     match result {
         Ok(rules) => {
             write_json(&path, &rules).await?;
-            with_scan_policy(rules)
+            let new_stamp = file_stamp(&path).await;
+            let policed = with_scan_policy(rules)?;
+            cache_policed_rules(&path, new_stamp, &policed);
+            Ok(policed)
         }
-        Err(error) => with_scan_policy(current.ok_or(error)?),
+        Err(error) => {
+            let policed = with_scan_policy(current.ok_or(error)?)?;
+            cache_policed_rules(&path, stamp, &policed);
+            Ok(policed)
+        }
     }
 }
 
 /// Bumped whenever [`with_scan_policy`] changes what a scan runs or reports, so cached
 /// per-file results keyed on the rules digest are not reused across policies.
-const SCAN_POLICY: &str = "otto-sast-policy-3";
+const SCAN_POLICY: &str = "otto-sast-policy-7";
+
+/// Tight default `paths.include` globs for upstream `languages: ["generic"]` rules that omit
+/// `paths.include` and would otherwise spacegrep-scan every file of every extension in a repo.
+fn default_generic_paths_include(id: &str) -> Option<&'static [&'static str]> {
+    if id.starts_with("python.django.security.audit.xss.template-") {
+        Some(&["*.html", "*.htm", "*.djhtml"])
+    } else if id.starts_with("java.spring.security.audit.spring-actuator-non-health-enabled") {
+        Some(&["*.properties", "*.yml", "*.yaml"])
+    } else if id.starts_with("generic.ci.security.bash-reverse-shell") {
+        Some(&[
+            "*.sh",
+            "*.bash",
+            ".github/**",
+            "**/.gitlab-ci.yml",
+            "**/Jenkinsfile*",
+            "**/Makefile",
+        ])
+    } else {
+        None
+    }
+}
 
 /// Otto's own, version-pinned analysis options for every taint-mode rule. The remote
 /// pack's `options` are stripped at compile time; these are the only ones re-added:
@@ -181,6 +261,23 @@ fn with_scan_policy(mut rules: Rules) -> Result<Rules> {
             if rule["mode"].as_str() == Some("taint") {
                 if let Some(obj) = rule.as_object_mut() {
                     obj.insert("options".into(), taint_policy_options());
+                }
+            }
+            let is_generic = rule["languages"].as_array().is_some_and(|langs| {
+                langs
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|l| l.eq_ignore_ascii_case("generic"))
+            });
+            if is_generic && value_strings(&rule["paths"]["include"]).is_empty() {
+                if let Some(includes) = rule["id"].as_str().and_then(default_generic_paths_include)
+                {
+                    if let Some(obj) = rule.as_object_mut() {
+                        let paths = obj.entry("paths").or_insert_with(|| json!({}));
+                        if let Some(paths_obj) = paths.as_object_mut() {
+                            paths_obj.insert("include".into(), json!(includes));
+                        }
+                    }
                 }
             }
         }
@@ -421,9 +518,6 @@ fn retain_security_rule(rule: &Value) -> bool {
 }
 
 fn compile_rules_multi(packs: &[Vec<u8>]) -> Result<Rules> {
-    #[cfg(target_os = "macos")]
-    let _background = crate::download::BackgroundThread::enter();
-
     let primary_bytes = packs
         .first()
         .ok_or_else(|| upstream("No community security rules were returned."))?;
@@ -618,23 +712,656 @@ fn bundle_size(root: &Path, relative: &str) -> Option<u64> {
     is_bundle(&bytes).then_some(size)
 }
 
-/// Minified and bundled JavaScript that Opengrep leaves out, largest first, as paths
-/// relative to `root`. Rules hit their time limit on such files one after another, so a
-/// few hundred of them took most of a scan and still ended without an answer.
-/// Stage-2 verification keeps reading them.
-pub(crate) fn find_bundles(root: &Path, excludes: &GlobSet, selection: &Selection) -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    let _background = crate::download::BackgroundThread::enter();
+/// Language/extension/manifest inventory + minified bundles discovered in ONE filesystem pass.
+#[derive(Default)]
+struct RootScanInventory {
+    bundles: Vec<String>,
+    present_langs: HashSet<&'static str>,
+    present_exts: HashSet<String>,
+    present_filenames: HashSet<String>,
+    has_ci_files: bool,
+    /// Present when root `package.json` declares non-empty deps and is NOT a workspace root.
+    js_deps: Option<HashSet<String>>,
+    /// Lowercased `go.mod` text when root `go.mod` exists with `require`.
+    go_deps: Option<String>,
+    /// Lowercased Python dependency manifest text when present and non-empty.
+    py_deps: Option<String>,
+    /// Lowercased Java `pom.xml`/`build.gradle*` text when present and non-empty.
+    java_deps: Option<String>,
+    any_file: bool,
+}
 
+fn record_path_languages(
+    relative: &str,
+    present_langs: &mut HashSet<&'static str>,
+    present_exts: &mut HashSet<String>,
+    present_filenames: &mut HashSet<String>,
+    has_ci_files: &mut bool,
+) {
+    let path = Path::new(relative);
+    let rel_lower = relative.to_ascii_lowercase();
+    if rel_lower.contains(".github/workflows/")
+        || rel_lower.ends_with(".gitlab-ci.yml")
+        || rel_lower.contains(".circleci/")
+        || rel_lower.ends_with("jenkinsfile")
+    {
+        *has_ci_files = true;
+    }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !fname.is_empty() {
+        present_filenames.insert(fname.clone());
+    }
+    if fname == "dockerfile" || fname.starts_with("dockerfile.") || fname.ends_with(".dockerfile") {
+        present_langs.insert("dockerfile");
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext_raw) => {
+            let ext = ext_raw.to_ascii_lowercase();
+            match ext.as_str() {
+                "js" | "jsx" | "mjs" | "cjs" => {
+                    present_langs.extend(["javascript", "js"]);
+                }
+                "ts" | "tsx" | "mts" | "cts" => {
+                    present_langs.extend(["typescript", "ts", "javascript", "js"]);
+                }
+                "svelte" | "vue" => {
+                    present_langs.extend(["javascript", "js", "typescript", "ts", "html"]);
+                }
+                "py" | "pyw" | "pyi" => {
+                    present_langs.extend(["python", "py"]);
+                }
+                "go" => {
+                    present_langs.extend(["go", "golang"]);
+                }
+                "java" => {
+                    present_langs.insert("java");
+                }
+                "kt" | "kts" => {
+                    present_langs.extend(["kotlin", "kt"]);
+                }
+                "cs" | "csx" => {
+                    present_langs.extend(["csharp", "c#"]);
+                }
+                "cshtml" | "razor" => {
+                    present_langs.extend(["csharp", "c#", "html"]);
+                }
+                "rs" => {
+                    present_langs.insert("rust");
+                }
+                "c" => {
+                    present_langs.insert("c");
+                }
+                "h" => {
+                    present_langs.extend(["c", "cpp", "c++"]);
+                }
+                "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" => {
+                    present_langs.extend(["cpp", "c++", "c"]);
+                }
+                "rb" => {
+                    present_langs.insert("ruby");
+                }
+                "php" => {
+                    present_langs.insert("php");
+                }
+                "swift" => {
+                    present_langs.insert("swift");
+                }
+                "scala" => {
+                    present_langs.insert("scala");
+                }
+                "html" | "htm" | "xhtml" | "jinja" | "jinja2" | "j2" | "ejs" | "hbs"
+                | "handlebars" | "pug" | "jsp" | "erb" | "twig" | "njk" => {
+                    present_langs.insert("html");
+                }
+                "xml" | "xsd" | "xsl" | "xslt" | "plist" | "svg" | "csproj" | "vbproj"
+                | "fsproj" | "props" | "targets" | "config" => {
+                    present_langs.insert("xml");
+                }
+                "yml" | "yaml" => {
+                    present_langs.insert("yaml");
+                }
+                "json" | "jsonc" => {
+                    present_langs.insert("json");
+                }
+                "sh" | "bash" | "zsh" | "ksh" => {
+                    present_langs.extend(["bash", "sh"]);
+                }
+                "tf" | "tfvars" | "hcl" => {
+                    present_langs.extend(["hcl", "terraform"]);
+                }
+                _ => {}
+            }
+            present_exts.insert(ext);
+        }
+        None => {
+            // Extensionless scripts can be Python or shell.
+            present_langs.extend(["python", "py", "bash", "sh"]);
+        }
+    }
+}
+
+fn collect_package_json_deps(path: &Path, deps: &mut HashSet<String>) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(pkg) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        if let Some(obj) = pkg.get(section).and_then(Value::as_object) {
+            for k in obj.keys() {
+                deps.insert(k.to_ascii_lowercase());
+            }
+        }
+    }
+    pkg.get("workspaces").is_some()
+}
+
+#[allow(clippy::disallowed_methods)] // SAST workspace inventory runs inside `spawn_blocking`
+fn load_root_manifests(root: &Path, inv: &mut RootScanInventory) {
+    // JS/TS: root `package.json`, plus immediate workspace member `package.json` files when
+    // `workspaces` or `pnpm-workspace.yaml` is present so monorepos keep accurate framework pruning.
+    let mut deps = HashSet::new();
+    let has_workspaces = collect_package_json_deps(&root.join("package.json"), &mut deps)
+        || root.join("pnpm-workspace.yaml").is_file();
+    if has_workspaces {
+        let mut found_member = false;
+        for dir in ["packages", "apps", "libs", "services", "tools"] {
+            let Ok(rd) = std::fs::read_dir(root.join(dir)) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path().join("package.json");
+                if p.is_file() {
+                    collect_package_json_deps(&p, &mut deps);
+                    found_member = true;
+                }
+            }
+        }
+        // Only apply JS framework pruning on workspaces if we actually read member manifests.
+        if found_member && !deps.is_empty() {
+            inv.js_deps = Some(deps);
+        }
+    } else if !deps.is_empty() {
+        inv.js_deps = Some(deps);
+    }
+    // Go: root `go.mod` when it has `require` directives.
+    if let Ok(text) = std::fs::read_to_string(root.join("go.mod")) {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("require") {
+            inv.go_deps = Some(lower);
+        }
+    }
+    // Python: requirements*.txt / pyproject.toml / Pipfile.
+    let mut py_text = String::new();
+    for name in [
+        "requirements.txt",
+        "requirements-dev.txt",
+        "pyproject.toml",
+        "Pipfile",
+    ] {
+        if let Ok(text) = std::fs::read_to_string(root.join(name)) {
+            py_text.push_str(&text.to_ascii_lowercase());
+            py_text.push('\n');
+        }
+    }
+    if !py_text.trim().is_empty() {
+        inv.py_deps = Some(py_text);
+    }
+    // Java: pom.xml / build.gradle / build.gradle.kts.
+    let mut java_text = String::new();
+    for name in ["pom.xml", "build.gradle", "build.gradle.kts"] {
+        if let Ok(text) = std::fs::read_to_string(root.join(name)) {
+            java_text.push_str(&text.to_ascii_lowercase());
+            java_text.push('\n');
+        }
+    }
+    if !java_text.trim().is_empty() {
+        inv.java_deps = Some(java_text);
+    }
+}
+
+fn generic_path_pattern_matches(pat: &str, inv: &RootScanInventory) -> bool {
+    let p = pat.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    // Strip leading `**/` so `**/*.erb`, `**/bunfig.toml`, `**/.npmrc` match cleanly.
+    let stripped = p.strip_prefix("**/").unwrap_or(&p);
+    // Exact extension glob: `*.ext`
+    if let Some(ext) = stripped
+        .strip_prefix("*.")
+        .filter(|e| !e.contains(['/', '*', '?']))
+    {
+        return inv.present_exts.contains(ext);
+    }
+    // Directory path glob like `sites-available/*`, `sites-enabled/*`, or `.github/**`
+    if stripped.contains('/') {
+        if stripped.starts_with(".github/") {
+            return inv.has_ci_files;
+        }
+        let leaf = stripped.rsplit('/').next().unwrap_or("");
+        if let Some(ext) = leaf
+            .strip_prefix("*.")
+            .filter(|e| !e.contains(['/', '*', '?']))
+        {
+            return inv.present_exts.contains(ext);
+        }
+        if let Some(prefix) = leaf.strip_suffix('*') {
+            if !prefix.is_empty() && !prefix.contains('*') {
+                return inv.present_filenames.iter().any(|f| f.starts_with(prefix));
+            }
+        }
+        if !leaf.is_empty() && !leaf.contains('*') {
+            return inv.present_filenames.contains(leaf);
+        }
+        return stripped.contains("nginx")
+            && (inv.present_exts.contains("conf")
+                || inv.present_exts.contains("vhost")
+                || inv.present_filenames.iter().any(|f| f.contains("nginx")));
+    }
+    // Substring glob like `*conf*`, `*nginx*`, `*web.config*`, `*sbt*`
+    if let Some(mid) = stripped.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
+        if !mid.is_empty() && !mid.contains('*') {
+            return inv.present_filenames.iter().any(|f| f.contains(mid));
+        }
+    }
+    // Suffix glob like `*properties`, `*androidmanifest.xml`, `*web.config`
+    if let Some(suffix) = stripped.strip_prefix('*') {
+        if !suffix.is_empty() && !suffix.contains('*') {
+            return inv.present_filenames.iter().any(|f| f.ends_with(suffix));
+        }
+    }
+    // Prefix glob like `jenkinsfile*`
+    if let Some(prefix) = stripped.strip_suffix('*') {
+        if !prefix.is_empty() && !prefix.contains('*') {
+            return inv.present_filenames.iter().any(|f| f.starts_with(prefix));
+        }
+    }
+    // Exact filename like `bunfig.toml`, `.npmrc`, `pyproject.toml`
+    if !stripped.contains('*') {
+        return inv.present_filenames.contains(stripped);
+    }
+    false
+}
+
+fn generic_rule_matches_inventory(rule: &Value, inv: &RootScanInventory) -> bool {
+    let id = rule["id"].as_str().unwrap_or("").to_ascii_lowercase();
+    // Redundant with `otto-secrets`, `gitleaks`, and `trivy` secret scanners (which are 100x faster).
+    if id.starts_with("generic.secrets.") {
+        return false;
+    }
+    // Check nginx before `paths.include` so `*conf*` never triggers on `tsconfig.json` / `vite.config.ts`.
+    if id.starts_with("generic.nginx.") {
+        return inv.present_exts.contains("conf")
+            || inv.present_exts.contains("vhost")
+            || inv.present_filenames.iter().any(|f| f.contains("nginx"));
+    }
+    let includes = value_strings(&rule["paths"]["include"]);
+    if !includes.is_empty() {
+        return includes
+            .iter()
+            .any(|pat| generic_path_pattern_matches(pat, inv));
+    }
+    // Rules with empty `paths.include` must match their domain/language prefix instead of
+    // spacegrep-scanning every file in unrelated repositories.
+    if id.starts_with("java.") {
+        return inv.present_langs.contains("java");
+    }
+    if id.starts_with("python.") {
+        return inv.present_langs.contains("python");
+    }
+    if id.starts_with("ruby.") {
+        return inv.present_langs.contains("ruby");
+    }
+    if id.starts_with("go.") {
+        return inv.present_langs.contains("go");
+    }
+    if id.starts_with("csharp.") {
+        return inv.present_langs.contains("csharp");
+    }
+    if id.starts_with("scala.") {
+        return inv.present_langs.contains("scala");
+    }
+    if id.starts_with("javascript.") || id.starts_with("typescript.") {
+        return inv.present_langs.contains("javascript")
+            || inv.present_langs.contains("typescript");
+    }
+    if id.starts_with("html.") {
+        return inv.present_langs.contains("html");
+    }
+    if id.starts_with("generic.ci.") {
+        return inv.has_ci_files
+            || inv.present_exts.contains("sh")
+            || inv.present_exts.contains("bash")
+            || inv.present_filenames.contains("makefile");
+    }
+    false
+}
+
+/// Matches a package dependency name against a framework/library alias on package/token
+/// boundaries so short aliases like `"ejs"` never false-match unrelated scopes like
+/// `"@sveltejs/vite-plugin-svelte"`.
+fn dep_matches_alias(dep: &str, alias: &str) -> bool {
+    if dep == alias {
+        return true;
+    }
+    if alias.starts_with('@') {
+        return dep.starts_with(alias);
+    }
+    if dep.ends_with(&format!("/{alias}")) {
+        return true;
+    }
+    dep.starts_with(&format!("{alias}-"))
+        || dep.ends_with(&format!("-{alias}"))
+        || dep.contains(&format!("-{alias}-"))
+        || dep.contains(&format!("/{alias}-"))
+        || dep.starts_with(&format!("@{alias}/"))
+}
+
+/// Returns `false` ONLY when a rule is explicitly scoped to specific framework/library
+/// `metadata.technology` tags (or `<lang>.<framework>.*` rule id), the root has a non-empty
+/// manifest for that ecosystem, and NONE of the rule's required frameworks appear in that manifest.
+fn rule_technology_matches_manifests(rule: &Value, inv: &RootScanInventory) -> bool {
+    let mut techs: Vec<String> = value_strings(&rule["metadata"]["technology"])
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if let Some(id_fw) = rule["id"].as_str().and_then(|id| id.split('.').nth(1)) {
+        let fw = id_fw.to_ascii_lowercase();
+        if !matches!(
+            fw.as_str(),
+            "lang"
+                | "browser"
+                | "audit"
+                | "security"
+                | "best-practice"
+                | "correctness"
+                | "portability"
+        ) && !techs.contains(&fw)
+        {
+            techs.push(fw);
+        }
+    }
+    if techs.is_empty() {
+        return true;
+    }
+    let langs: Vec<String> = rule["languages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let id_lower = rule["id"].as_str().unwrap_or("").to_ascii_lowercase();
+    let is_js = langs
+        .iter()
+        .any(|l| matches!(l.as_str(), "javascript" | "typescript" | "js" | "ts"))
+        || id_lower.starts_with("javascript.")
+        || id_lower.starts_with("typescript.");
+    let is_go =
+        langs.iter().any(|l| matches!(l.as_str(), "go" | "golang")) || id_lower.starts_with("go.");
+    let is_py = langs.iter().any(|l| matches!(l.as_str(), "python" | "py"))
+        || id_lower.starts_with("python.");
+    let is_java = langs.iter().any(|l| l == "java") || id_lower.starts_with("java.");
+
+    if is_js {
+        if let Some(deps) = &inv.js_deps {
+            let mut specific = false;
+            let mut matched = false;
+            for t in &techs {
+                let aliases: &[&str] = match t.as_str() {
+                    "express" => &["express"],
+                    "angular" | "angularjs" => &["angular"],
+                    "react" => &["react"],
+                    "nestjs" => &["@nestjs/", "nestjs"],
+                    "fastify" => &["fastify"],
+                    "koa" => &["koa"],
+                    "hapi" => &["hapi"],
+                    "nextjs" | "next.js" => &["next"],
+                    "svelte" | "sveltekit" => &["svelte"],
+                    "vue" | "nuxt" => &["vue", "nuxt"],
+                    "jwt" | "jose" | "jsonwebtoken" => &["jsonwebtoken", "jose", "jwt"],
+                    "passport" => &["passport"],
+                    "aws-lambda" => &["aws-lambda", "@aws-sdk", "aws-sdk", "serverless"],
+                    "aws-cdk" => &["aws-cdk"],
+                    "playwright" => &["playwright"],
+                    "puppeteer" => &["puppeteer"],
+                    "sequelize" => &["sequelize"],
+                    "knex" => &["knex"],
+                    "mysql" | "mysql2" => &["mysql"],
+                    "node-postgres" => &["pg"],
+                    "mongoose" | "mongodb" => &["mongoose", "mongodb"],
+                    "prisma" => &["prisma"],
+                    "typeorm" => &["typeorm"],
+                    "mustache" => &["mustache"],
+                    "handlebars" | "handlbars" => &["handlebars"],
+                    "ejs" => &["ejs"],
+                    "pug" | "jade" => &["pug", "jade"],
+                    "nunjucks" => &["nunjucks"],
+                    "hogan.js" => &["hogan.js", "hogan"],
+                    "eta" => &["eta"],
+                    "squirrelly" => &["squirrelly"],
+                    "dot" => &["dot"],
+                    "vm2" => &["vm2"],
+                    "apollo" => &["apollo"],
+                    "axios" => &["axios"],
+                    "electron" => &["electron"],
+                    "cors" => &["cors"],
+                    "jquery" => &["jquery"],
+                    "lodash" => &["lodash"],
+                    "shelljs" => &["shelljs"],
+                    "serialize-javascript" => &["serialize-javascript"],
+                    "bluebird" => &["bluebird"],
+                    "grpc" => &["grpc"],
+                    "phantom" => &["phantom"],
+                    "fbjs" => &["fbjs"],
+                    "sax" => &["sax"],
+                    "node-expat" => &["node-expat"],
+                    "xml2json" => &["xml2json"],
+                    "wkhtmltopdf" => &["wkhtmltopdf"],
+                    "wkhtmltoimage" => &["wkhtmltoimage"],
+                    "chrome-remote-interface" => &["chrome-remote-interface"],
+                    "thenify" => &["thenify"],
+                    "sandbox" => &["sandbox"],
+                    "deno" => &["deno"],
+                    "ajv" => &["ajv"],
+                    "monaco-editor" => &["monaco-editor"],
+                    "argon2" => &["argon2"],
+                    _ => continue,
+                };
+                specific = true;
+                if deps
+                    .iter()
+                    .any(|d| aliases.iter().any(|a| dep_matches_alias(d, a)))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            if specific && !matched {
+                return false;
+            }
+        }
+    }
+    if is_go {
+        if let Some(gm) = &inv.go_deps {
+            let mut specific = false;
+            let mut matched = false;
+            for t in &techs {
+                let aliases: &[&str] = match t.as_str() {
+                    "gorilla" => &["gorilla/"],
+                    "gin" => &["gin-gonic/gin"],
+                    "echo" => &["labstack/echo"],
+                    "fiber" => &["gofiber/fiber"],
+                    "chi" => &["go-chi/chi"],
+                    "gorm" => &["gorm.io/"],
+                    "pgx" => &["jackc/pgx"],
+                    _ => continue,
+                };
+                specific = true;
+                if aliases.iter().any(|a| gm.contains(a)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if specific && !matched {
+                return false;
+            }
+        }
+    }
+    if is_py {
+        if let Some(py) = &inv.py_deps {
+            let mut specific = false;
+            let mut matched = false;
+            for t in &techs {
+                let aliases: &[&str] = match t.as_str() {
+                    "django" => &["django"],
+                    "flask" => &["flask"],
+                    "fastapi" => &["fastapi"],
+                    "pyramid" => &["pyramid"],
+                    "tornado" => &["tornado"],
+                    "aiohttp" => &["aiohttp"],
+                    "sqlalchemy" => &["sqlalchemy"],
+                    "requests" => &["requests"],
+                    "pycryptodome" => &["pycryptodome", "pycrypto"],
+                    "cryptography" => &["cryptography"],
+                    "celery" => &["celery"],
+                    "boto3" => &["boto3", "botocore"],
+                    _ => continue,
+                };
+                specific = true;
+                if aliases.iter().any(|a| py.contains(a)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if specific && !matched {
+                return false;
+            }
+        }
+    }
+    if is_java {
+        if let Some(jv) = &inv.java_deps {
+            let mut specific = false;
+            let mut matched = false;
+            for t in &techs {
+                let aliases: &[&str] = match t.as_str() {
+                    "spring" => &["spring"],
+                    "play" => &["playframework", "typesafe.play"],
+                    "struts" => &["struts"],
+                    "hibernate" => &["hibernate"],
+                    "vertx" => &["vertx"],
+                    "quarkus" => &["quarkus"],
+                    "micronaut" => &["micronaut"],
+                    _ => continue,
+                };
+                specific = true;
+                if aliases.iter().any(|a| jv.contains(a)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if specific && !matched {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn rule_matches_inventory(rule: &Value, inv: &RootScanInventory) -> bool {
+    if !inv.any_file {
+        return false;
+    }
+    let id = rule["id"].as_str().unwrap_or("");
+    // Package-manager policy/config lints (e.g. renovate.json minimumReleaseAge, .npmrc) are
+    // supply-chain config hygiene, not source-code SAST vulnerabilities, and spam one hit per rule.
+    // `generic.unicode.*` spacegrep-scans every file in the repo and false-positives on normal
+    // Hebrew/Arabic/RTL localization JSON and formatting code.
+    if id.starts_with("package_managers.") || id.starts_with("generic.unicode.") {
+        return false;
+    }
+    let Some(langs) = rule["languages"].as_array() else {
+        return false;
+    };
+    let mut lang_ok = false;
+    for lang in langs.iter().filter_map(Value::as_str) {
+        let lower = lang.to_ascii_lowercase();
+        if lower == "generic" {
+            if generic_rule_matches_inventory(rule, inv) {
+                lang_ok = true;
+                break;
+            }
+        } else if inv.present_langs.contains(lower.as_str()) {
+            lang_ok = true;
+            break;
+        }
+    }
+    lang_ok && rule_technology_matches_manifests(rule, inv)
+}
+
+fn filter_rules_for_inventory(config: &Value, inv: &RootScanInventory) -> Value {
+    let Some(list) = config["rules"].as_array() else {
+        return json!({ "rules": [] });
+    };
+    let filtered: Vec<&Value> = list
+        .iter()
+        .filter(|rule| rule_matches_inventory(rule, inv))
+        .collect();
+    json!({ "rules": filtered })
+}
+
+fn scan_root_inventory(
+    root: &Path,
+    excludes: &GlobSet,
+    selection: &Selection,
+    precollected_files: Option<&[String]>,
+) -> RootScanInventory {
+    let mut inv = RootScanInventory::default();
+    load_root_manifests(root, &mut inv);
     let mut found: Vec<(u64, String)> = Vec::new();
-    let mut check = |relative: &str| {
+    let mut visit = |relative: &str| {
+        if crate::audit_notes::is_test_file(relative) || relative.ends_with("_test.go") {
+            return;
+        }
+        inv.any_file = true;
+        record_path_languages(
+            relative,
+            &mut inv.present_langs,
+            &mut inv.present_exts,
+            &mut inv.present_filenames,
+            &mut inv.has_ci_files,
+        );
         if let Some(size) = bundle_size(root, relative) {
             found.push((size, relative.to_owned()));
         }
     };
     if let Selection::Files(files) = selection {
         for relative in files {
-            check(relative);
+            visit(relative);
+        }
+    } else if let Some(files) = precollected_files {
+        for relative in files {
+            let rel = relative.trim_start_matches('/');
+            let p = Path::new(rel);
+            let excluded = p.components().any(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .is_some_and(|name| BASE_EXCLUDED_DIRS.contains(&name))
+            }) || excludes.is_match(p);
+            if !excluded {
+                visit(rel);
+            }
         }
     } else {
         let mut walk = ignore::WalkBuilder::new(root);
@@ -660,13 +1387,13 @@ pub(crate) fn find_bundles(root: &Path, excludes: &GlobSet, selection: &Selectio
                 .ok()
                 .and_then(|path| path.to_str())
             {
-                check(relative);
+                visit(relative);
             }
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut room = MAX_BUNDLE_PATH_BYTES;
-    found
+    inv.bundles = found
         .into_iter()
         .map(|(_, path)| path)
         .take_while(|path| {
@@ -674,21 +1401,30 @@ pub(crate) fn find_bundles(root: &Path, excludes: &GlobSet, selection: &Selectio
             room = room.saturating_sub(path.len());
             fits
         })
-        .collect()
+        .collect();
+    inv
 }
 
-/// Memory limit needed for each Opengrep worker. Four workers peaked at 575 MiB together on
-/// large projects, so this leaves about half of the limit free.
-const MIB_PER_WORKER: u32 = 256;
-const MAX_WORKERS: usize = 4;
+/// Minified and bundled JavaScript that Opengrep leaves out, largest first, as paths
+/// relative to `root`. Rules hit their time limit on such files one after another, so a
+/// few hundred of them took most of a scan and still ended without an answer.
+/// Stage-2 verification keeps reading them.
+#[cfg(test)]
+pub(crate) fn find_bundles(root: &Path, excludes: &GlobSet, selection: &Selection) -> Vec<String> {
+    scan_root_inventory(root, excludes, selection, None).bundles
+}
 
-/// How many workers Opengrep gets: one for every four cores, as far as the memory limit
-/// goes, and never fewer than the project asks for. Scanners run at background priority,
-/// on the few efficiency cores; more workers than those would only slow each other down
-/// until rules run out of time.
+/// Memory budget per Opengrep worker. Empirical peak is ~110 MiB/worker on large TS/Svelte
+/// repos, so 128 MiB/worker unlocks up to 8 parallel workers on 16-core hosts under the default
+/// 1024 MiB RSS cap while `smaller_runs` steps down smoothly if OOM ever occurs.
+const MIB_PER_WORKER: u32 = 128;
+const MAX_WORKERS: usize = 8;
+
+/// How many workers Opengrep gets: up to half the cores, capped by the memory limit,
+/// and never fewer than the project asks for.
 fn workers(settings: &ScanSettings, cores: usize) -> u8 {
     let by_memory = (settings.memory_mib / MIB_PER_WORKER) as usize;
-    let workers = (cores / 4).min(by_memory).clamp(1, MAX_WORKERS) as u8;
+    let workers = (cores / 2).min(by_memory).clamp(1, MAX_WORKERS) as u8;
     workers.max(settings.parallelism)
 }
 
@@ -701,6 +1437,7 @@ pub(crate) fn with_workers(settings: &ScanSettings) -> ScanSettings {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn args(
     root: &Path,
     report: &Path,
@@ -710,15 +1447,40 @@ pub(crate) async fn args(
     excludes: &[String],
     selection: &Selection,
 ) -> Result<Vec<String>> {
-    let config = output.join("rules.json");
-    tokio::fs::write(&config, crate::store::encode(&rules.config)?)
-        .await
-        .map_err(io_error)?;
+    args_with_files(
+        root, report, output, rules, settings, excludes, selection, None,
+    )
+    .await
+}
+
+/// Builds Opengrep arguments while filtering `rules.json` to ONLY rules whose languages
+/// match the files present in `root`/`selection` (reusing `precollected_files` when supplied
+/// by a shared workspace walk to avoid an extra filesystem traversal).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn args_with_files(
+    root: &Path,
+    report: &Path,
+    output: &Path,
+    rules: &Rules,
+    settings: &ScanSettings,
+    excludes: &[String],
+    selection: &Selection,
+    precollected_files: Option<&[String]>,
+) -> Result<Vec<String>> {
     let (base, scope) = (root.to_path_buf(), selection.clone());
     let globs = exclude_globs_for_patterns(excludes)?;
-    let bundles = tokio::task::spawn_blocking(move || find_bundles(&base, &globs, &scope))
+    let precollected = precollected_files.map(<[String]>::to_vec);
+    let inv = tokio::task::spawn_blocking(move || {
+        scan_root_inventory(&base, &globs, &scope, precollected.as_deref())
+    })
+    .await
+    .map_err(|_| Error::Internal("bundle detection worker stopped".into()))?;
+    let filtered = filter_rules_for_inventory(&rules.config, &inv);
+    let config = output.join("rules.json");
+    tokio::fs::write(&config, crate::store::encode(&filtered)?)
         .await
-        .map_err(|_| Error::Internal("bundle detection worker stopped".into()))?;
+        .map_err(io_error)?;
+    let bundles = inv.bundles;
     let mut args = vec![
         "scan".into(),
         format!("--project-root={}", root.display()),
@@ -735,9 +1497,100 @@ pub(crate) async fn args(
         format!("--max-target-bytes={MAX_TARGET_BYTES}"),
         "--disable-nosem".into(),
     ];
+    // Non-code binary/media/sourcemap/lockfile artifacts that Opengrep should never traverse
+    // or spacegrep-scan during SAST (SCA scans lockfiles separately).
+    const SAST_SKIP_PATTERNS: &[&str] = &[
+        "dist",
+        "dist-sourcemaps",
+        "*.map",
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.webp",
+        "*.gif",
+        "*.ico",
+        "*.mp4",
+        "*.mov",
+        "*.webm",
+        "*.wav",
+        "*.mp3",
+        "*.woff",
+        "*.woff2",
+        "*.ttf",
+        "*.otf",
+        "*.glb",
+        "*.gltf",
+        "*.pdf",
+        "*.zip",
+        "*.svg",
+        "*.npz",
+        "*.npy",
+        "*.safetensors",
+        "*.onnx",
+        "*.pt",
+        "*.pth",
+        "*.bin",
+        "*.exr",
+        "*.hdr",
+        "*.ktx2",
+        "*.stl",
+        "*.usdz",
+        "*.parquet",
+        "*.o",
+        "*.obj",
+        "*.a",
+        "*.so",
+        "*.dylib",
+        "*.dll",
+        "*.exe",
+        "*.pdb",
+        "*.profraw",
+        "*.class",
+        "*.jar",
+        "*.war",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "Cargo.lock",
+        "poetry.lock",
+        "uv.lock",
+        "composer.lock",
+        "Gemfile.lock",
+        // Test-only script/Go/fixture files that `audit_notes::is_test_file` and
+        // `audit_notes/go.rs` unconditionally demote to `TEST_FILE` for SAST (secrets and
+        // SCA still scan test files / devDependencies independently when `include_tests`).
+        "*.test.ts",
+        "*.test.tsx",
+        "*.test.js",
+        "*.test.jsx",
+        "*.test.mjs",
+        "*.test.cjs",
+        "*.test.mts",
+        "*.test.cts",
+        "*.spec.ts",
+        "*.spec.tsx",
+        "*.spec.js",
+        "*.spec.jsx",
+        "*.spec.mjs",
+        "*.spec.cjs",
+        "*.spec.mts",
+        "*.spec.cts",
+        "*-spec.ts",
+        "*-spec.js",
+        "*.e2e.ts",
+        "*.e2e.js",
+        "*_test.go",
+        "__tests__",
+        "__mocks__",
+        "testdata",
+        "e2e/fixtures",
+        "tests/fixtures",
+        "test/fixtures",
+    ];
     for excluded in BASE_EXCLUDED_DIRS
         .iter()
-        .map(|s| s.to_string())
+        .chain(SAST_SKIP_PATTERNS.iter())
+        .map(|s| (*s).to_string())
         .chain(excludes.iter().cloned())
     {
         args.push(format!("--exclude={excluded}"));
@@ -758,13 +1611,15 @@ const SMALL_TARGET_BYTES: u64 = 65_536;
 /// that limit, so first comes the configured worker count. A single big source file can also be
 /// too much for one rule; without files over 64 KiB the rest of the project still gets its answer.
 pub(crate) fn smaller_runs(args: &[String], workers: u8, configured: u8) -> Vec<Vec<String>> {
-    let fewer: Vec<String> = args
-        .iter()
-        .map(|arg| match arg.starts_with("--jobs=") {
-            true => format!("--jobs={configured}"),
-            false => arg.clone(),
-        })
-        .collect();
+    let with_jobs = |jobs: u8| -> Vec<String> {
+        args.iter()
+            .map(|arg| match arg.starts_with("--jobs=") {
+                true => format!("--jobs={jobs}"),
+                false => arg.clone(),
+            })
+            .collect()
+    };
+    let fewer = with_jobs(configured);
     let smaller = fewer
         .iter()
         .map(|arg| match arg.starts_with("--max-target-bytes=") {
@@ -772,11 +1627,16 @@ pub(crate) fn smaller_runs(args: &[String], workers: u8, configured: u8) -> Vec<
             false => arg.clone(),
         })
         .collect();
-    if workers > configured {
-        vec![fewer, smaller]
-    } else {
-        vec![smaller]
+    let mut runs = Vec::new();
+    let half = workers / 2;
+    if half > configured {
+        runs.push(with_jobs(half));
     }
+    if workers > configured {
+        runs.push(fewer);
+    }
+    runs.push(smaller);
+    runs
 }
 
 pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Finding>> {
@@ -865,6 +1725,7 @@ mod tests {
         assert_eq!(
             smaller_runs(&args, 4, 1),
             [
+                ["scan", "--jobs=2", "--max-target-bytes=262144", "/p"],
                 ["scan", "--jobs=1", "--max-target-bytes=262144", "/p"],
                 ["scan", "--jobs=1", "--max-target-bytes=65536", "/p"],
             ]
@@ -1285,12 +2146,12 @@ mod tests {
             ..Default::default()
         };
         for (parallelism, memory_mib, cores, expected) in [
-            (1, 1024, 16, 4),
-            (1, 1024, 64, 4),
-            (1, 1024, 8, 2),
+            (1, 1024, 16, 8),
+            (1, 2048, 64, 8),
+            (1, 1024, 8, 4),
             (1, 1024, 2, 1),
-            (1, 512, 16, 2),
-            (1, 256, 16, 1),
+            (1, 512, 16, 4),
+            (1, 256, 16, 2),
             (2, 256, 2, 2),
         ] {
             assert_eq!(
@@ -1301,18 +2162,73 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn rules_json_is_filtered_to_languages_and_manifest_frameworks_present_in_root() {
+        let (dir, output) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dir.path().join("app.ts"), "const x = 1;\n").unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"demo","dependencies":{"svelte":"5.0.0","@sveltejs/vite-plugin-svelte":"5.0.0","react":"19.0.0"}}"#,
+        )
+        .unwrap();
+        let pack = serde_json::to_vec(&json!({"rules": [
+            {"id": "ts.rule", "languages": ["typescript"], "metadata": {"category": "security"}, "message": "TS"},
+            {"id": "js.rule", "languages": ["javascript"], "metadata": {"category": "security", "technology": ["javascript"]}, "message": "JS"},
+            {"id": "react.rule", "languages": ["typescript"], "metadata": {"category": "security", "technology": ["react"]}, "message": "React"},
+            {"id": "express.rule", "languages": ["typescript"], "metadata": {"category": "security", "technology": ["express", "ejs", "javascript"]}, "message": "Express"},
+            {"id": "generic.secrets.security.detected-github-token", "languages": ["generic"], "metadata": {"category": "security"}, "message": "Secret"},
+            {"id": "generic.nginx.security.alias-path-traversal", "languages": ["generic"], "paths": {"include": ["*conf*", "*nginx*"]}, "metadata": {"category": "security"}, "message": "Nginx"},
+            {"id": "py.rule", "languages": ["python"], "metadata": {"category": "security"}, "message": "Py"},
+            {"id": "go.rule", "languages": ["go"], "metadata": {"category": "security"}, "message": "Go"},
+            {"id": "java.rule", "languages": ["java"], "metadata": {"category": "security"}, "message": "Java"}
+        ]}))
+        .unwrap();
+        let rules = compile_rules(&pack).unwrap();
+        let _ = args(
+            dir.path(),
+            &output.path().join("report.json"),
+            output.path(),
+            &rules,
+            &ScanSettings::default(),
+            &[],
+            &Selection::Full,
+        )
+        .await
+        .unwrap();
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(output.path().join("rules.json")).unwrap())
+                .unwrap();
+        let ids: Vec<&str> = written["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["ts.rule", "js.rule", "react.rule"]);
+    }
+
     #[test]
     fn secondary_registries_include_expanded_packs_and_compile_retains_them() {
         for expected in [
             "https://semgrep.dev/c/p/owasp-top-ten",
+            "https://semgrep.dev/c/p/security-audit",
+            "https://semgrep.dev/c/p/java",
+            "https://semgrep.dev/c/p/javascript",
             "https://semgrep.dev/c/p/golang",
             "https://semgrep.dev/c/p/rust",
             "https://semgrep.dev/c/p/csharp",
             "https://semgrep.dev/c/p/c",
             "https://semgrep.dev/c/p/typescript",
             "https://semgrep.dev/c/p/nodejs",
+            "https://semgrep.dev/c/p/expressjs",
+            "https://semgrep.dev/c/p/react",
             "https://semgrep.dev/c/p/python",
+            "https://semgrep.dev/c/p/django",
+            "https://semgrep.dev/c/p/flask",
             "https://semgrep.dev/c/p/jwt",
+            "https://semgrep.dev/c/p/xss",
+            "https://semgrep.dev/c/p/sql-injection",
+            "https://semgrep.dev/c/p/command-injection",
             "https://semgrep.dev/c/p/github-actions",
         ] {
             assert!(
@@ -1320,8 +2236,8 @@ mod tests {
                 "missing secondary registry pack: {expected}"
             );
         }
-        assert_eq!(RULES_SCHEMA_VERSION, 4);
-        assert_eq!(SCAN_POLICY, "otto-sast-policy-3");
+        assert_eq!(RULES_SCHEMA_VERSION, 5);
+        assert_eq!(SCAN_POLICY, "otto-sast-policy-7");
 
         let pack = serde_json::to_vec(&json!({"rules": [
             {"id": "ts.xss", "languages": ["typescript"], "metadata": {"category": "security", "cwe": "CWE-79"}, "message": "TS XSS"},

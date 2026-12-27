@@ -14,6 +14,7 @@ struct Advisory {
     ids: Vec<String>,
     summary: String,
     details: String,
+    references: Vec<String>,
 }
 
 /// A vulnerable package that is compiled into the build.
@@ -28,11 +29,53 @@ struct InBuild {
 #[derive(Default)]
 pub(crate) struct GovulncheckReport {
     pub complete: bool,
+    /// True when produced by `govulncheck -scan=package`: proves package-import reachability
+    /// (so unimported vulnerable packages are soundly `Unreachable`), without symbol call-graph
+    /// checks (so imported packages keep full severity and are never marked `NoCallFound`).
+    package_only: bool,
     advisories: HashMap<String, Advisory>,
     in_build: Vec<InBuild>,
+    /// Module-level Go VulnDB matches collected when `govulncheck ./...` could not
+    /// build the module. Kept separate from `in_build` so `complete` stays `false`
+    /// (preventing any severity demotion) while still reporting missed Go advisories.
+    fallback_hits: Vec<InBuild>,
     // Advisory aliases share one trace. Index by ID first, never scan every
     // advisory for every installed package.
     by_id: HashMap<String, HashMap<String, Versions>>,
+}
+
+impl GovulncheckReport {
+    pub(crate) fn from_vulndb_fallback(matches: &[crate::govulndb::GoVulnMatch]) -> Self {
+        let mut report = Self::default();
+        let dep_only = Arc::new(Reachability {
+            state: ReachState::DependencyOnly,
+            truncated: false,
+            steps: Vec::new(),
+        });
+        for m in matches {
+            let id = normalized(&m.id);
+            if id.is_empty() {
+                continue;
+            }
+            report
+                .advisories
+                .entry(id.clone())
+                .or_insert_with(|| Advisory {
+                    ids: m.aliases.iter().map(|a| normalized(a)).collect(),
+                    summary: m.summary.clone(),
+                    details: m.details.clone(),
+                    references: m.references.clone(),
+                });
+            report.fallback_hits.push(InBuild {
+                advisory: id,
+                module: m.module.clone(),
+                version: m.version.clone(),
+                fixed: m.fixed.clone(),
+                reach: Arc::clone(&dep_only),
+            });
+        }
+        report
+    }
 }
 
 struct Evidence {
@@ -95,8 +138,12 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
             return GovulncheckReport::default();
         }
         if let Some(config) = v.get("config") {
-            valid &=
-                !configured && config["scan_level"] == "symbol" && config["scan_mode"] == "source";
+            let level = config["scan_level"].as_str();
+            let supported_level = matches!(level, Some("symbol" | "package"));
+            valid &= !configured && supported_level && config["scan_mode"] == "source";
+            if level == Some("package") {
+                report.package_only = true;
+            }
             configured = true;
         } else if let Some(osv) = v.get("osv") {
             let Some(id) = osv["id"]
@@ -132,6 +179,7 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
                     ids: Vec::new(),
                     summary: text(osv["summary"].as_str().unwrap_or_default(), 240),
                     details: text(osv["details"].as_str().unwrap_or_default(), 600),
+                    references: Vec::new(),
                 });
             // An advisory about the standard library and a module is listed once for each.
             let known: &mut Vec<String> = aliases.entry(normalized(id)).or_default();
@@ -178,6 +226,8 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
             let reach = Reachability {
                 state: if called {
                     ReachState::Called
+                } else if report.package_only {
+                    ReachState::DependencyOnly
                 } else {
                     ReachState::NoCallFound
                 },
@@ -366,6 +416,23 @@ pub(crate) fn apply_govulncheck_reachability_for_module(
                 f.mitigation_reason = None;
             }
         }
+        if report.package_only {
+            // Package-level scan proves import-graph reachability without symbol call graphs:
+            // unimported vulnerable packages are soundly `Unreachable` (never lowering severity
+            // or fabricating `NoCallFound`), while imported packages stay `Applicable`.
+            if no_call.is_some()
+                && !in_build
+                && called.is_none()
+                && f.reachability
+                    .as_ref()
+                    .is_none_or(|r| r.state != ReachState::Called)
+                && matches!(f.relevance, None | Some(FindingRelevance::Applicable))
+            {
+                f.relevance = Some(FindingRelevance::Unreachable);
+                f.mitigation_reason = Some(NOT_IN_BUILD_REASON.into());
+            }
+            continue;
+        }
         if let Some(reach) = called {
             // Reprocessing a saved row must undo only our own prior reduction.
             if f.reachability
@@ -423,9 +490,13 @@ pub(crate) fn add_govulncheck_findings(
     module_dir: &Path,
     report: &GovulncheckReport,
 ) -> usize {
-    if !report.complete {
+    let source_hits: &[InBuild] = if report.complete {
+        &report.in_build
+    } else if !report.fallback_hits.is_empty() {
+        &report.fallback_hits
+    } else {
         return 0;
-    }
+    };
     let Some(mod_rel) = module_rel_prefix(root, module_dir) else {
         return 0;
     };
@@ -437,7 +508,7 @@ pub(crate) fn add_govulncheck_findings(
     };
     let before = findings.len();
     // A call first: it is the stronger evidence for the same advisory.
-    let mut in_build: Vec<&InBuild> = report.in_build.iter().collect();
+    let mut in_build: Vec<&InBuild> = source_hits.iter().collect();
     in_build.sort_by_key(|hit| hit.reach.state != ReachState::Called);
     for hit in in_build {
         // Vulnerabilities of the Go toolchain on this machine aren't dependencies.
@@ -507,7 +578,11 @@ pub(crate) fn add_govulncheck_findings(
             package_name: Some(hit.module.clone()),
             installed_version: Some(hit.version.clone()),
             fixed_version: fixed,
-            references: vec![format!("https://pkg.go.dev/vuln/{}", hit.advisory)],
+            references: if advisory.references.is_empty() {
+                vec![format!("https://pkg.go.dev/vuln/{}", hit.advisory)]
+            } else {
+                advisory.references.clone()
+            },
             original_severity: None,
             relevance: Some(FindingRelevance::Applicable),
             mitigation_reason: None,

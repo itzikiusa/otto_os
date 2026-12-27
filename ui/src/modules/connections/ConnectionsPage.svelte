@@ -762,7 +762,7 @@
 {/if}
 {#if importOpen && ws.currentId}
   <LazyMount lazy={ImportLazy} what="the import dialog" quiet onerror={() => (importOpen = false)}
-    props={{ wsId: ws.currentId, onclose: () => (importOpen = false), onimported: () => void connectionList.refresh() }} />
+    props={{ wsId: ws.currentId, onclose: () => (importOpen = false), onimported: () => void refreshConnections() }} />
 {/if}
 {#if clusterForm}
   <LazyMount lazy={ClusterFormLazy} what="the cluster form" quiet onerror={() => (clusterForm = null)}

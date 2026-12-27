@@ -81,6 +81,15 @@ pub(super) fn match_cmd_crypto_ldap_sink(c: &Call<'_>) -> Option<FrameworkSinkHi
             Unconditional,
         );
     }
+    // Auth0 Java-JWT `Algorithm.none()` disables JWT signature verification.
+    if is_exact_class_receiver(c.obj, "Algorithm") && c.m == "none" && c.args.is_empty() {
+        return hit(
+            "CWE-347",
+            "otto.verifier.java.jwt-alg-none",
+            "Auth0 Java-JWT Algorithm.none() accepts/signs unsigned JWT tokens.",
+            Unconditional,
+        );
+    }
     None
 }
 

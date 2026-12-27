@@ -295,7 +295,8 @@ fn is_query_builder(recv: &str) -> bool {
             || contains_any(
                 seg,
                 &[
-                    "gorm", "xorm", "engine", "conn", "query", "session", "builder", "pop",
+                    "gorm", "xorm", "squirrel", "engine", "conn", "query", "session", "builder",
+                    "pop",
                 ],
             )
     });
@@ -349,7 +350,8 @@ fn is_typed_condition(arg: &str) -> bool {
 pub(crate) fn is_query_clause(owner: &str, method: &str) -> bool {
     matches!(
         method,
-        "Where"
+        "Select"
+            | "Where"
             | "Or"
             | "Not"
             | "Order"
@@ -361,6 +363,9 @@ pub(crate) fn is_query_clause(owner: &str, method: &str) -> bool {
             | "Distinct"
             | "Limit"
             | "Offset"
+            | "Values"
+            | "Set"
+            | "SetMap"
             | "Preload"
             | "Session"
             | "WithContext"
@@ -433,7 +438,7 @@ fn match_go_sql_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framewor
         // GORM / Bun / Squirrel / xorm / pop / sqlbuilder string conditions: struct/map args safe.
         "Raw" | "Where" | "Or" | "Not" | "Order" | "OrderBy" | "Having" | "Group" | "Joins"
         | "Select" | "Distinct" | "Pluck" | "Table" | "NewRaw" | "OrderExpr" | "ColumnExpr"
-        | "TableExpr" | "WhereOr" | "GroupExpr" | "ModelTableExpr" | "Join" | "JoinOn"
+        | "TableExpr" | "WhereOr" | "GroupExpr" | "ModelTableExpr" | "Join" | "JoinOn" | "Set"
             if is_query_builder(recv) =>
         {
             if first.starts_with('&')

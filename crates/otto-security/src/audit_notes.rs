@@ -15,10 +15,11 @@ mod java;
 mod js;
 mod python;
 pub(crate) mod record;
+mod svelte_html;
 
 use serde_json::Value;
 
-use crate::{Finding, FindingRelevance};
+use crate::{Finding, FindingRelevance, ReachState};
 
 const TEST_FILE: &str =
     "This file is only used by tests, so nothing in it runs in the finished program.";
@@ -151,6 +152,8 @@ struct Sources<'a> {
     cookie_login: Option<bool>,
     /// The JavaScript file whose data flow was looked at last.
     js_file: Option<crate::verifier::js_proof::ParsedFile>,
+    /// Memoized cross-file HTML-sanitizer checks for `(rel_path, symbol_name)`.
+    html_sanitizer_cache: HashMap<(String, String), bool>,
 }
 
 impl<'a> Sources<'a> {
@@ -161,6 +164,7 @@ impl<'a> Sources<'a> {
             fixed_host: None,
             cookie_login: None,
             js_file: None,
+            html_sanitizer_cache: HashMap::new(),
         }
     }
 
@@ -315,6 +319,30 @@ pub(crate) fn mark_sast(
             }
             continue;
         }
+        // Cross-file proven taint flows from Otto's verifier carry explicit FlowReported
+        // provenance and must never be demoted by single-file dataflow heuristics.
+        // Still evaluate test-file status and CWE-328 checksum context (weak-hash is not taint).
+        if f.engine == "otto-verifier"
+            && f.reachability
+                .as_ref()
+                .is_some_and(|r| r.state == ReachState::FlowReported)
+        {
+            if let Some(line) = f.line {
+                let reason = if is_test_file(&f.path)
+                    || (f.path.ends_with(".py") && python::is_test_file_in(&mut src, &f.path))
+                {
+                    Some(TEST_FILE)
+                } else if f.cwe_ids.iter().any(|c| c == "CWE-328") {
+                    checksum(&mut src, f, line)
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    demote(f, reason);
+                }
+            }
+            continue;
+        }
         go::name_weakness(&mut src, f);
         js::name_weakness(&mut src, f);
         let Some(line) = f.line else { continue };
@@ -350,8 +378,6 @@ pub(crate) fn mark_sast(
             _ => None,
         }
         .or_else(|| has_cwe("CWE-328").then(|| checksum(&mut src, f, line))?)
-        // Rust's `transmute` has the same standing as the pack's rule for `unsafe` blocks.
-        .or_else(|| f.rule.ends_with(".unsafe-transmute").then_some(REVIEW_ONLY))
         .or_else(|| f.rule.ends_with(".rust.sql-format").then_some(NO_DATA_FLOW))
         .or_else(|| language_note(&mut src, f, line));
         if let Some(reason) = reason {
@@ -367,24 +393,102 @@ pub(crate) fn mark_actions(root: &Path, findings: &mut [Finding]) {
 }
 
 /// Folders the Go tool never builds, and the file names the JavaScript test runners look for.
-fn is_test_file(path: &str) -> bool {
+pub(crate) fn is_test_file(path: &str) -> bool {
     let mut parts = path.rsplit('/');
     let name = parts.next().unwrap_or("");
     let script = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]
         .iter()
         .any(|end| name.ends_with(end));
-    let mut folders = parts;
+    let folders = parts;
     // `login.integration-test.ts`, `login.test-utils.ts`
     let mut marks = name.split('.').skip(1);
     let marked =
         marks.any(|mark| mark == "e2e" || mark.starts_with("test-") || mark.ends_with("-test"));
+    let is_rust = name.ends_with(".rs");
+    let mut prev_dir = "";
+    let mut in_e2e_fixtures = false;
+    let mut in_test_dir = false;
+    for dir in folders {
+        if dir == "testdata"
+            || (script && matches!(dir, "__tests__" | "__mocks__"))
+            || (is_rust && dir == "tests")
+        {
+            in_test_dir = true;
+            break;
+        }
+        if prev_dir == "fixtures" && matches!(dir, "e2e" | "test" | "tests") {
+            in_e2e_fixtures = true;
+            break;
+        }
+        prev_dir = dir;
+    }
     (script
         && (marked
             || [".test.", ".spec.", "-spec."]
                 .iter()
                 .any(|mark| name.contains(mark))))
-        || folders
-            .any(|dir| dir == "testdata" || (script && matches!(dir, "__tests__" | "__mocks__")))
+        || name.ends_with("_test.rs")
+        || name.ends_with("_tests.rs")
+        || name == "tests.rs"
+        || in_test_dir
+        || in_e2e_fixtures
+}
+
+/// True when 1-based `line` sits inside a `#[cfg(test)]` `mod` or `#[test]` / `#[tokio::test]`
+/// item in a Rust source file. Tracks brace depth so code after a closed `#[cfg(test)]` block
+/// is never affected.
+fn rust_in_cfg_test(lines: &[String], line: u64) -> bool {
+    let target = line as usize;
+    if target == 0 || target > lines.len() {
+        return false;
+    }
+    let mut pending_test_attr = false;
+    let mut in_test_brace_depth: Option<i32> = None;
+    let mut depth: i32 = 0;
+    for (idx, raw) in lines.iter().enumerate() {
+        let ln = idx + 1;
+        let trimmed = raw.trim();
+        let stripped = trimmed.split("//").next().unwrap_or("").trim();
+        if in_test_brace_depth.is_none() {
+            if stripped.starts_with("#[") {
+                let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact.starts_with("#[cfg(test)]")
+                    || compact.starts_with("#[test]")
+                    || compact.contains("::test]")
+                    || compact.contains("::test(")
+                    || compact.starts_with("#[rstest")
+                {
+                    pending_test_attr = true;
+                }
+            } else if pending_test_attr && !stripped.is_empty() {
+                if stripped.contains('{') {
+                    in_test_brace_depth = Some(depth);
+                    pending_test_attr = false;
+                } else if stripped.ends_with(';') {
+                    // External module declaration `#[cfg(test)] mod foo;`
+                    pending_test_attr = false;
+                }
+            }
+        }
+        if ln == target {
+            return in_test_brace_depth.is_some();
+        }
+        for b in stripped.bytes() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if let Some(start_d) = in_test_brace_depth {
+                        if depth <= start_d {
+                            in_test_brace_depth = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn language_note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'static str> {
@@ -399,6 +503,7 @@ fn language_note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'stat
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" => {
             js::note(src, f, line)
         }
+        "rs" if rust_in_cfg_test(src.lines(&f.path), line) => Some(TEST_FILE),
         // Scripts often have no file extension.
         _ if f.rule.starts_with("python.") => python::note(src, f, line),
         _ => None,
@@ -430,10 +535,37 @@ fn rule_note(rule: &Value, quiet: bool, path: &str) -> Option<&'static str> {
     if cwes.contains("CWE-862:") && rule["severity"].as_str() == Some("INFO") {
         return Some(ONE_CLASS);
     }
-    let runs_code = ["CWE-78:", "CWE-94:", "CWE-95:"]
-        .iter()
-        .any(|c| cwes.contains(c));
-    if is("subcategory", "audit") && is("confidence", "low") && !runs_code {
+    // High-signal security CWEs (code/command execution, XXE, deserialization, JWT, TLS,
+    // weak crypto/random, cookies, hardcoded secrets, LDAP/XPath, ReDoS, CORS) are NOT
+    // blanket-demoted on low confidence; dataflow-heavy pattern-only audit guesses (e.g.
+    // CWE-22/79/89 search rules) still step back in favor of taint/verifier findings.
+    let keep_low_audit = [
+        "CWE-78:",
+        "CWE-90:",
+        "CWE-94:",
+        "CWE-95:",
+        "CWE-295:",
+        "CWE-297:",
+        "CWE-321:",
+        "CWE-326:",
+        "CWE-327:",
+        "CWE-328:",
+        "CWE-330:",
+        "CWE-338:",
+        "CWE-347:",
+        "CWE-502:",
+        "CWE-611:",
+        "CWE-614:",
+        "CWE-643:",
+        "CWE-798:",
+        "CWE-942:",
+        "CWE-1004:",
+        "CWE-1333:",
+        "CWE-1336:",
+    ]
+    .iter()
+    .any(|c| cwes.contains(c));
+    if is("subcategory", "audit") && is("confidence", "low") && !keep_low_audit {
         return Some(LOW_TRUST_AUDIT);
     }
     // The verifier follows these itself in these languages, so its silence says something.
@@ -579,11 +711,18 @@ fn python_note(src: &mut Sources<'_>, f: &Finding, line: u64, text: &str) -> Opt
             .iter()
             .filter(|_| call.contains("subprocess.") || call.contains("Popen("))
             .find_map(|c| call.split_once(c))?;
-        let shell = ["shell=", "\"-c\"", "'-c'", "\"/c\"", "'/c'"];
+        let shell_true = args.contains("shell=True")
+            || args.contains("shell = True")
+            || (args.contains("shell=")
+                && !args.contains("shell=False")
+                && !args.contains("shell = False"))
+            || ["\"-c\"", "'-c'", "\"/c\"", "'/c'"]
+                .iter()
+                .any(|s| args.contains(s));
         let list = args.trim_start().strip_prefix('[')?.trim_start();
         // `[tool, name]`: whoever sets `tool` chooses the program.
         let fixed = list.starts_with(['"', '\'']) || list.starts_with("sys.executable");
-        return (fixed && !shell.iter().any(|s| args.contains(s))).then_some(NO_SHELL);
+        return (fixed && !shell_true).then_some(NO_SHELL);
     }
     if has_cwe("CWE-502") {
         let loads = text.replace("weights_only=True", "");
@@ -622,7 +761,29 @@ fn checksum(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'static st
     if f.path.ends_with(".go") {
         return go::hash_note(src, &f.path, line);
     }
+    if f.path.ends_with(".py") {
+        return python::hash_note(src, &f.path, line);
+    }
     let around = src.around(&f.path, line, 15);
+    if f.path.ends_with(".rs") {
+        // Explicit Rust MD5/SHA1 verifier alerts are only demoted when nearby code clearly uses
+        // the digest for a non-security checksum/cache/ETag/fingerprint purpose.
+        const CHECKSUM_WORDS: &[&str] = &[
+            "etag",
+            "checksum",
+            "cache",
+            "fingerprint",
+            "content_md5",
+            "content-md5",
+            "dedup",
+            "shard",
+            "bucket",
+        ];
+        return (!around.is_empty()
+            && names_any(&around, &[CHECKSUM_WORDS])
+            && !names_any(&around, &[SECRET_WORDS]))
+        .then_some(CHECKSUM);
+    }
     (!around.is_empty() && !names_any(&around, &[SECRET_WORDS])).then_some(CHECKSUM)
 }
 
@@ -773,6 +934,9 @@ mod tests {
             "src/login.integration-test.ts",
             "src/login.test-utils.ts",
             "src/login.e2e.js",
+            "src/conn_import/tests.rs",
+            "src/skill_eval_recovery_tests.rs",
+            "src/foo_test.rs",
         ];
         assert!(tests.iter().all(|path| is_test_file(path)));
         let shipped = [
@@ -781,8 +945,33 @@ mod tests {
             "src/spec.ts",
             "src/test.spec.yml",
             "a/testing/b.go",
+            "src/attester.rs",
         ];
         assert!(!shipped.iter().any(|path| is_test_file(path)));
+
+        let rs_lines: Vec<String> = r#"
+fn prod() {
+    let _ = std::env::temp_dir();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn helper() {
+        let _ = std::env::temp_dir();
+    }
+}
+
+fn after_test_mod() {
+    let _ = std::env::temp_dir();
+}
+"#
+        .lines()
+        .map(str::to_owned)
+        .collect();
+        assert!(!rust_in_cfg_test(&rs_lines, 3));
+        assert!(rust_in_cfg_test(&rs_lines, 10));
+        assert!(!rust_in_cfg_test(&rs_lines, 15));
     }
 
     /// Lines still shown after marking.

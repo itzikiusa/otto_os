@@ -6,7 +6,8 @@
 use super::super::{contains_any, FrameworkSinkHit, SinkArgScope};
 use super::sanitizers::is_fixed_host_url_expr;
 use super::{
-    last_name, Call, CELERY_PICKLE, CMDI, DESER, LDAPI, SCRIPT, SSRF, WEAK_CRYPTO, WEAK_HASH, XXE,
+    last_name, Call, CELERY_PICKLE, CMDI, DESER, JWT_BYPASS, LDAPI, SCRIPT, SSRF, WEAK_CRYPTO,
+    WEAK_HASH, XXE,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -624,6 +625,45 @@ pub(super) fn match_crypto(c: &Call<'_>) -> Option<FrameworkSinkHit> {
         && (c.obj == "modes" || c.obj.ends_with(".modes") || (c.obj.is_empty() && crypto_imp))
     {
         return Some(WEAK_CRYPTO.at(SinkArgScope::Unconditional));
+    }
+    None
+}
+
+/// JWT signature verification bypasses in PyJWT and python-jose (CWE-347):
+/// - `jwt.decode(tok, options={"verify_signature": False})`
+/// - `jwt.decode(tok, verify=False)` (PyJWT 1.x / python-jose)
+/// - `jwt.decode(..., algorithms=["none"])` or `jwt.encode(..., algorithm="none")`
+pub(super) fn match_jwt(c: &Call<'_>) -> Option<FrameworkSinkHit> {
+    let is_jwt = matches!(c.obj, "jwt" | "pyjwt")
+        || c.obj.ends_with(".jwt")
+        || (c.obj.is_empty() && c.contains_any_import(&["import jwt", "from jwt", "from jose"]));
+    if !is_jwt || !matches!(c.m, "decode" | "encode") {
+        return None;
+    }
+    if c.m == "decode" {
+        if c.kw_flag("verify") == Some(false) {
+            return Some(JWT_BYPASS.at(SinkArgScope::Unconditional));
+        }
+        if let Some(opts) = c.kw_raw.get("options") {
+            let compact: String = opts
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if compact.contains("'verify_signature':false")
+                || compact.contains("\"verify_signature\":false")
+            {
+                return Some(JWT_BYPASS.at(SinkArgScope::Unconditional));
+            }
+        }
+    }
+    for key in ["algorithms", "algorithm"] {
+        if let Some(raw) = c.kw_raw.get(key) {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("'none'") || lower.contains("\"none\"") {
+                return Some(JWT_BYPASS.at(SinkArgScope::Unconditional));
+            }
+        }
     }
     None
 }

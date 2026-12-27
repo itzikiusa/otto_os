@@ -12,7 +12,7 @@ fn dbeaver_url_fallback_uses_engine_scheme_only() {
     let (rows, _) = parse_dbeaver(
         r#"{"connections":{"c":{"configuration":{"url":"jdbc:postgresql://redis.example.test/mysql"}}}}"#,
     );
-    assert_eq!(rows[0].kind, Some(ConnectionKind::Postgres));
+    assert_eq!(rows[0].kind, Some(ImportConnectionKind::Postgres));
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn dbeaver_generic_provider_can_identify_a_supported_jdbc_driver() {
     let (rows, _) = parse_dbeaver(
         r#"{"connections":{"db":{"provider":"generic","driver":"redis","configuration":{"url":"jdbc:redis://db:6380/3"}}}}"#,
     );
-    assert_eq!(rows[0].kind, Some(ConnectionKind::Redis));
+    assert_eq!(rows[0].kind, Some(ImportConnectionKind::Redis));
     assert_eq!(rows[0].params["db"], "3");
 }
 
@@ -193,7 +193,7 @@ fn workbench_normal_and_ssl() {
 
     let a = &conns[0];
     assert_eq!(a.name, "Local App DB");
-    assert_eq!(a.kind, Some(ConnectionKind::Mysql));
+    assert_eq!(a.kind, Some(ImportConnectionKind::Mysql));
     assert!(a.supported);
     assert!(a.needs_password);
     assert_eq!(
@@ -325,7 +325,7 @@ fn dbeaver_mysql_with_ssh_tunnel() {
     let (conns, warnings) = parse_dbeaver(DBEAVER_JSON);
     assert!(warnings.is_empty(), "warnings: {warnings:?}");
     let mysql = conns.iter().find(|c| c.name == "Prod MySQL").unwrap();
-    assert_eq!(mysql.kind, Some(ConnectionKind::Mysql));
+    assert_eq!(mysql.kind, Some(ImportConnectionKind::Mysql));
     assert!(mysql.supported);
     assert_eq!(mysql.params["host"], json!("mysql.example.com"));
     assert_eq!(mysql.params["port"], json!(3306));
@@ -343,7 +343,7 @@ fn dbeaver_mysql_with_ssh_tunnel() {
 fn dbeaver_clickhouse_with_ssl() {
     let (conns, _) = parse_dbeaver(DBEAVER_JSON);
     let ch = conns.iter().find(|c| c.name == "Analytics CH").unwrap();
-    assert_eq!(ch.kind, Some(ConnectionKind::Clickhouse));
+    assert_eq!(ch.kind, Some(ImportConnectionKind::Clickhouse));
     assert_eq!(ch.params["host"], json!("ch.example.com"));
     assert_eq!(ch.params["port"], json!(8443));
     assert_eq!(ch.params["db"], json!("metrics"));
@@ -354,7 +354,7 @@ fn dbeaver_clickhouse_with_ssl() {
 fn dbeaver_postgres_supported() {
     let (conns, _) = parse_dbeaver(DBEAVER_JSON);
     let pg = conns.iter().find(|c| c.name == "Reporting PG").unwrap();
-    assert_eq!(pg.kind, Some(ConnectionKind::Postgres));
+    assert_eq!(pg.kind, Some(ImportConnectionKind::Postgres));
     assert!(pg.supported);
 }
 
@@ -422,7 +422,7 @@ fn datagrip_mysql_joins_local_user_and_ssl() {
     let (conns, warnings) = parse_datagrip(DG_XML, &local);
     assert!(warnings.is_empty(), "warnings: {warnings:?}");
     let my = conns.iter().find(|c| c.name == "MySQL Local").unwrap();
-    assert_eq!(my.kind, Some(ConnectionKind::Mysql));
+    assert_eq!(my.kind, Some(ImportConnectionKind::Mysql));
     assert_eq!(my.params["host"], json!("localhost"));
     assert_eq!(my.params["port"], json!(3306));
     assert_eq!(my.params["db"], json!("shop"));
@@ -436,7 +436,7 @@ fn datagrip_clickhouse_no_db_no_user() {
     let local = parse_datagrip_local(DG_LOCAL_XML);
     let (conns, _) = parse_datagrip(DG_XML, &local);
     let ch = conns.iter().find(|c| c.name == "CH Cluster").unwrap();
-    assert_eq!(ch.kind, Some(ConnectionKind::Clickhouse));
+    assert_eq!(ch.kind, Some(ImportConnectionKind::Clickhouse));
     assert_eq!(ch.params["host"], json!("ch.internal"));
     assert_eq!(ch.params["port"], json!(9000));
     assert!(ch.params.get("db").is_none());
@@ -450,7 +450,7 @@ fn datagrip_mongo_builds_conn_string() {
     let local = parse_datagrip_local(DG_LOCAL_XML);
     let (conns, _) = parse_datagrip(DG_XML, &local);
     let mongo = conns.iter().find(|c| c.name == "Mongo").unwrap();
-    assert_eq!(mongo.kind, Some(ConnectionKind::Mongodb));
+    assert_eq!(mongo.kind, Some(ImportConnectionKind::Mongodb));
     // user known → {secret} placeholder present.
     assert_eq!(
         mongo.params["conn_string"],
@@ -465,7 +465,7 @@ fn datagrip_postgres_supported() {
     let (conns, _) = parse_datagrip(DG_XML, &local);
     let pg = conns.iter().find(|c| c.name == "Postgres").unwrap();
     assert!(pg.supported);
-    assert_eq!(pg.kind, Some(ConnectionKind::Postgres));
+    assert_eq!(pg.kind, Some(ImportConnectionKind::Postgres));
 }
 
 // --- NoSQLBooster -----------------------------------------------------------
@@ -512,7 +512,7 @@ fn nosqlbooster_srv() {
     let (conns, warnings) = parse_nosqlbooster(NSB_JSON);
     assert!(warnings.is_empty(), "warnings: {warnings:?}");
     let srv = conns.iter().find(|c| c.name == "Atlas SRV").unwrap();
-    assert_eq!(srv.kind, Some(ConnectionKind::Mongodb));
+    assert_eq!(srv.kind, Some(ImportConnectionKind::Mongodb));
     assert!(srv.needs_password);
     let cs = srv.params["conn_string"].as_str().unwrap();
     // srv → no ports; username → {secret} placeholder; options preserved.
@@ -566,7 +566,7 @@ fn dedupe_drops_identical() {
     let mk = || ParsedConnection {
         source: ImportSource::Dbeaver,
         name: "Dup".into(),
-        kind: Some(ConnectionKind::Mysql),
+        kind: Some(ImportConnectionKind::Mysql),
         params: json!({"host":"h","port":3306}),
         supported: true,
         needs_password: true,
@@ -682,14 +682,14 @@ fn navicat_conn_types_map_and_the_rest_are_listed_with_a_reason() {
             .clone()
     };
     let my = by("my");
-    assert_eq!(my.kind, Some(ConnectionKind::Mysql));
+    assert_eq!(my.kind, Some(ImportConnectionKind::Mysql));
     assert_eq!(
         my.params,
         json!({"host":"my.example.test","port":3306,"user":"app","db":"shop"})
     );
     assert!(my.needs_password && my.saved_password.is_none());
-    assert_eq!(by("maria").kind, Some(ConnectionKind::Mysql));
-    assert_eq!(by("pg").kind, Some(ConnectionKind::Postgres));
+    assert_eq!(by("maria").kind, Some(ImportConnectionKind::Mysql));
+    assert_eq!(by("pg").kind, Some(ImportConnectionKind::Postgres));
     assert_eq!(
         by("redis").params,
         json!({"host":"r.example.test","port":6380,"db":"3"})
@@ -821,6 +821,7 @@ fn export_profile(kind: &str, params: Value) -> crate::conn_export::ExportProfil
     crate::conn_export::ExportProfile {
         record: json!({"id":format!("id-{kind}"),"name":format!("{kind} profile"),"kind":kind,"workspace_id":null,"params":params,"secret_ref":"opaque","first_command":null,"environment":"staging","read_only":true}),
         password: Some(format!("pw-{kind}")),
+        extra_secrets: Vec::new(),
     }
 }
 
@@ -894,9 +895,87 @@ fn otto_json_and_csv_exports_import_back_with_passwords_as_secrets() {
     let mysql = scan
         .connections
         .iter()
-        .find(|c| c.kind == Some(ConnectionKind::Mysql))
+        .find(|c| c.kind == Some(ImportConnectionKind::Mysql))
         .unwrap();
     assert!(mysql.needs_password && mysql.saved_password.is_none());
+}
+
+#[test]
+fn otto_json_and_csv_exports_round_trip_kafka_with_and_without_passwords() {
+    let kafka = crate::conn_export::ExportProfile {
+        record: json!({
+            "id": "k-1",
+            "name": "Prod Kafka",
+            "kind": "kafka",
+            "workspace_id": null,
+            "params": {
+                "bootstrap_servers": "b1.prod:9092,b2.prod:9092",
+                "security_protocol": "sasl_ssl",
+                "sasl_mechanism": "scram_sha_256",
+                "sasl_username": "ops",
+                "tls_skip_verify": false,
+                "schema_registry_url": "https://sr.prod:8081",
+                "schema_registry_username": "sr-user",
+                "metrics_url": "http://prom:9100/metrics",
+                "color": "#ff5f57",
+                "ssh": {"host": "bastion.prod", "port": 22, "user": "jump"}
+            },
+            "secret_ref": "broker-k-1",
+            "sr_secret_ref": "broker-sr-k-1",
+            "environment": "prod",
+            "read_only": true
+        }),
+        password: Some("sasl-s3cr3t!".into()),
+        extra_secrets: vec![("schema_registry_password".into(), "sr-s3cr3t!".into())],
+    };
+
+    for format in ["json", "csv"] {
+        // With passwords: both SASL and Schema Registry passwords round-trip encrypted.
+        let with_pw = crate::conn_export::render(format, vec![kafka.clone()], true).unwrap();
+        assert!(with_pw.contains_passwords, "{format}");
+        assert_eq!(with_pw.exported_connections, 1, "{format}");
+        assert!(!with_pw.files[0].content.contains("broker-k-1"));
+        assert!(!with_pw.files[0].content.contains("broker-sr-k-1"));
+        let scan = parse_import_file(&with_pw.files[0].content);
+        assert_eq!(scan.source, ImportSource::Otto, "{format}");
+        assert_eq!(scan.connections.len(), 1, "{format}");
+        let row = &scan.connections[0];
+        assert_eq!(row.kind, Some(ImportConnectionKind::Kafka));
+        assert!(row.supported);
+        assert!(!row.needs_password);
+        assert_eq!(row.environment, Some(Environment::Prod));
+        assert_eq!(row.read_only, Some(true));
+        assert_eq!(
+            navicat_decrypt(row.saved_password.as_deref().unwrap()).as_deref(),
+            Some("sasl-s3cr3t!")
+        );
+        assert_eq!(
+            navicat_decrypt(row.saved_sr_password.as_deref().unwrap()).as_deref(),
+            Some("sr-s3cr3t!")
+        );
+        let wire = serde_json::to_string(&scan).unwrap();
+        assert!(!wire.contains("sasl-s3cr3t!"));
+        assert!(!wire.contains("sr-s3cr3t!"));
+
+        // Without passwords: zero secrets exported, import flags needs_password.
+        let no_pw = crate::conn_export::render(format, vec![kafka.clone()], false).unwrap();
+        assert!(!no_pw.contains_passwords, "{format}");
+        assert!(!no_pw.files[0].content.contains("sasl-s3cr3t!"));
+        assert!(!no_pw.files[0].content.contains("sr-s3cr3t!"));
+        let scan_plain = parse_import_file(&no_pw.files[0].content);
+        let row_plain = &scan_plain.connections[0];
+        assert_eq!(row_plain.kind, Some(ImportConnectionKind::Kafka));
+        assert!(row_plain.needs_password);
+        assert!(row_plain.saved_password.is_none());
+        assert!(row_plain.saved_sr_password.is_none());
+    }
+
+    // Native DB-only formats skip Kafka explicitly without leaking credentials.
+    let native = crate::conn_export::render("dbeaver_mysql", vec![kafka], true).unwrap();
+    assert_eq!(native.exported_connections, 0);
+    assert_eq!(native.skipped.len(), 1);
+    assert_eq!(native.skipped[0].kind, "kafka");
+    assert!(!native.contains_passwords);
 }
 
 #[test]

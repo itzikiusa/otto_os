@@ -293,7 +293,9 @@ fn match_rust_client_sink_raw(f: &str, mname: &str) -> Option<FrameworkSinkHit> 
     let client_like = client_recv
         && !non_http
         && (lower.contains("client")
-            || lower.contains("agent")
+            || lower == "agent"
+            || lower.ends_with("_agent")
+            || lower.contains("ureq")
             || lower.contains("http")
             || lower.contains("awc")
             || lower.contains("cyper")

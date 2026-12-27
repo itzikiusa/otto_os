@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::super::super::eval::{cwe_to_mask, AbstractValue, MethodAnalysis, SinkObservation};
+use super::super::super::eval::{
+    cwe_to_mask, AbstractValue, MethodAnalysis, SinkObservation, CWE_MASK_PATH, CWE_MASK_REDIRECT,
+    CWE_MASK_SSRF, CWE_MASK_XSS,
+};
 use super::data_sinks::match_data_sink;
 use super::scanner::{
     call_sites, collect_idents, field_value, has_non_straight_line_syntax, header_captures,
@@ -21,6 +24,12 @@ pub(super) struct Ctx {
     pub(super) analysis: MethodAnalysis,
     env: HashMap<String, AbstractValue>,
     mutable: HashSet<String>,
+    normalized: HashSet<String>,
+    no_parent_steps: HashSet<String>,
+    fn_name: String,
+    fn_header: String,
+    prng_vars: HashMap<String, u64>,
+    pending_html_format_sinks: Vec<SinkObservation>,
     resp_non_html: bool,
     pub(super) start: u64,
     block_depth: u32,
@@ -110,6 +119,8 @@ pub(super) struct Analyzer {
     pub(super) ctxs: Vec<Ctx>,
     frames: Vec<Frame>,
     pub(super) results: Vec<SpanAnalysis>,
+    seed_pub_params: bool,
+    called_fns: HashSet<String>,
 }
 
 impl Analyzer {
@@ -128,7 +139,38 @@ impl Analyzer {
                 last_child_if: None,
             }],
             results: Vec::new(),
+            seed_pub_params: false,
+            called_fns: HashSet::new(),
         }
+    }
+
+    pub(super) fn for_single_file(stmts: &[Stmt]) -> Self {
+        let mut an = Self::new();
+        an.seed_pub_params = true;
+        // Collect function names called anywhere in this file so internal helpers aren't blindly seeded.
+        let mut defined: HashSet<String> = HashSet::new();
+        for s in stmts {
+            if is_fn_header(s.text.trim()) {
+                let name = extract_zig_fn_name(s.text.trim());
+                if !name.is_empty() {
+                    defined.insert(name);
+                }
+            }
+        }
+        let mut current_fn = String::new();
+        for s in stmts {
+            if is_fn_header(s.text.trim()) {
+                current_fn = extract_zig_fn_name(s.text.trim());
+                continue;
+            }
+            for site in call_sites(&s.text) {
+                let m = site.callee.rsplit('.').next().unwrap_or(&site.callee);
+                if defined.contains(m) && m != current_fn {
+                    an.called_fns.insert(m.to_owned());
+                }
+            }
+        }
+        an
     }
 
     fn ctx(&mut self) -> &mut Ctx {
@@ -337,7 +379,7 @@ impl Analyzer {
             }
         }
         if owns_ctx {
-            let inherited: HashMap<String, AbstractValue> = {
+            let mut inherited: HashMap<String, AbstractValue> = {
                 let root = &self.ctxs[0];
                 root.env
                     .iter()
@@ -345,8 +387,24 @@ impl Analyzer {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             };
+            let fn_name = extract_zig_fn_name(header);
+            // Standalone exported `pub fn` APIs taking `[]const u8` / C-string parameters (without
+            // an explicit Request/Context param and not called internally in the same file) receive
+            // external caller input; safe parameterized SQL, fixed non-shell argv, and path guards
+            // still stay 0 FP.
+            if self.seed_pub_params
+                && header.starts_with("pub ")
+                && !self.called_fns.contains(&fn_name)
+                && !zig_header_has_request_param(header)
+            {
+                for pname in extract_zig_pub_string_params(header) {
+                    inherited.entry(pname).or_insert(AbstractValue::Tainted);
+                }
+            }
             self.ctxs.push(Ctx {
                 env: inherited,
+                fn_name,
+                fn_header: header.to_owned(),
                 start: stmt.start,
                 ..Ctx::default()
             });
@@ -356,6 +414,9 @@ impl Analyzer {
             ctx.block_depth += 1;
             if is_loop {
                 ctx.loop_depth += 1;
+            }
+            if !dead {
+                self.apply_zig_positive_guard(header);
             }
         }
         self.frames.push(Frame {
@@ -374,7 +435,27 @@ impl Analyzer {
         }
         let frame = self.frames.pop().expect("checked length");
         if frame.owns_ctx && self.ctxs.len() > 1 {
-            let ctx = self.ctxs.pop().expect("checked length");
+            let mut ctx = self.ctxs.pop().expect("checked length");
+            // Flush deferred unescaped HTML format sinks only if no downstream response sink already
+            // reported CWE-79 in this function and the response was not set to JSON/plain text.
+            if !ctx.pending_html_format_sinks.is_empty()
+                && !ctx.resp_non_html
+                && !ctx
+                    .analysis
+                    .detected_sinks
+                    .iter()
+                    .any(|s| s.cwe == "CWE-79")
+            {
+                for obs in ctx.pending_html_format_sinks.drain(..) {
+                    push_unique(
+                        &mut ctx.analysis,
+                        obs.line,
+                        obs.cwe,
+                        obs.rule_id,
+                        obs.message,
+                    );
+                }
+            }
             self.results.push(((ctx.start, stmt.start), ctx.analysis));
         } else if !frame.owns_ctx {
             let ctx = self.ctx();
@@ -414,6 +495,7 @@ impl Analyzer {
         }
         self.check_and_havoc_aliases(&masked);
         let recognized_sink = self.process_statement(stmt);
+        self.apply_zig_early_return_guard(text);
         let is_simple = self.apply_assignment(text, recognized_sink);
         if !is_simple {
             self.ctx().analysis.incomplete = true;
@@ -508,9 +590,15 @@ impl Analyzer {
                 let name = lhs.split(':').next().unwrap_or(lhs).trim().to_string();
                 if name.chars().all(is_ident_char) && !name.is_empty() && name != "_" {
                     let v = self.eval(rhs);
+                    let is_norm = is_zig_path_normalizer(rhs);
                     let ctx = self.ctx();
                     if is_var {
                         ctx.mutable.insert(name.clone());
+                    }
+                    if is_norm {
+                        ctx.normalized.insert(name.clone());
+                    } else {
+                        ctx.normalized.remove(&name);
                     }
                     ctx.env.insert(name, v);
                     true
@@ -700,6 +788,8 @@ impl Analyzer {
                 let line = line_of(stmt, site.offset);
                 self.record(line, sink);
                 matched = true;
+            } else {
+                self.check_zig_html_format_sink(&site, stmt);
             }
         }
         if self.statement_level_sinks(stmt) {
@@ -830,8 +920,526 @@ impl Analyzer {
                 matched = true;
             }
         }
+        // Weak non-cryptographic PRNG (`DefaultPrng`/`Xoshiro256`/`Pcg`/`Sfc64`/`Xoroshiro128`)
+        // used in a security/secret context (tokens, keys, nonces, passwords, sessions, OTPs).
+        const WEAK_PRNGS: &[&str] = &["DefaultPrng", "Xoshiro256", "Pcg", "Sfc64", "Xoroshiro128"];
+        if WEAK_PRNGS.iter().any(|p| masked.contains(p)) {
+            let line = line_of(stmt, 0);
+            if let Some((lhs, _, _)) = split_assign(text) {
+                let var = extract_zig_decl_name(lhs);
+                if !var.is_empty() {
+                    self.ctx().prng_vars.insert(var.to_owned(), line);
+                }
+            }
+            let fn_secret = is_zig_secret_ident(&self.ctx_ref().fn_name)
+                || is_zig_secret_ident(&self.ctx_ref().fn_header);
+            let lhs_secret = split_assign(text).is_some_and(|(lhs, _, _)| is_zig_secret_ident(lhs));
+            if fn_secret || lhs_secret {
+                push_unique(
+                    &mut self.ctx().analysis,
+                    line,
+                    "CWE-338",
+                    "otto.verifier.zig.weak-random",
+                    "Non-cryptographic PRNG (DefaultPrng/Xoshiro/Pcg) used for security secret; use std.crypto.random.",
+                );
+                matched = true;
+            }
+        } else if let Some((lhs, rhs, _)) = split_assign(text) {
+            // `const token = prng.random().int(u64);` where `prng` was initialized with a weak PRNG.
+            if is_zig_secret_ident(lhs) {
+                let prng_line = self.ctx_ref().prng_vars.iter().find_map(|(var, &ln)| {
+                    (rhs.contains(&format!("{var}.random("))
+                        || rhs.contains(&format!("{var}.next(")))
+                    .then_some(ln)
+                });
+                if let Some(line) = prng_line {
+                    push_unique(
+                        &mut self.ctx().analysis,
+                        line,
+                        "CWE-338",
+                        "otto.verifier.zig.weak-random",
+                        "Non-cryptographic PRNG (DefaultPrng/Xoshiro/Pcg) used for security secret; use std.crypto.random.",
+                    );
+                    matched = true;
+                }
+            }
+        }
         matched
     }
+
+    /// Detects unescaped tainted values interpolated into HTML markup via `std.fmt.allocPrint` /
+    /// `bufPrint` (deferred until function close so downstream `req.respond` sinks aren't duplicated).
+    fn check_zig_html_format_sink(&mut self, site: &CallSite, stmt: &Stmt) {
+        let method = site.callee.rsplit('.').next().unwrap_or(&site.callee);
+        if !matches!(
+            method,
+            "allocPrint" | "allocPrintZ" | "bufPrint" | "bufPrintZ"
+        ) {
+            return;
+        }
+        if site.args.len() < 3 {
+            return;
+        }
+        let fmt_raw = site.args[1].trim();
+        let Some(fmt) = crate::verifier::frameworks::literal_text(fmt_raw) else {
+            return;
+        };
+        let lower = fmt.to_ascii_lowercase();
+        let has_html_tag = [
+            "<html", "<body", "<h1", "<h2", "<h3", "<div", "<span", "<p>", "<p ", "<script", "<a ",
+            "<img ", "<form", "<table", "<tr", "<td", "<li", "<ul",
+        ]
+        .iter()
+        .any(|tag| lower.contains(tag));
+        if !has_html_tag || !fmt.contains("{s}") {
+            return;
+        }
+        let tuple_val = self.eval(&site.args[2]);
+        if tuple_val.is_tainted_for(CWE_MASK_XSS) {
+            let line = line_of(stmt, site.offset);
+            self.ctx().pending_html_format_sinks.push(SinkObservation {
+                line,
+                cwe: "CWE-79",
+                rule_id: "otto.verifier.zig.xss",
+                message: "Unsanitized user input interpolated into HTML markup via std.fmt.allocPrint/bufPrint.",
+            });
+        }
+    }
+
+    /// Refines path/URL variables on early-return guards like:
+    /// `if (std.mem.indexOf(u8, name, "..") != null) return error.InvalidPath;`
+    /// `if (!std.mem.startsWith(u8, resolved, "/var/data/")) return error.Forbidden;`
+    /// `if (!std.mem.eql(u8, host, "api.example.com")) return error.Forbidden;`
+    fn apply_zig_early_return_guard(&mut self, text: &str) {
+        let trimmed = text.trim();
+        let Some(rest) = trimmed.strip_prefix("if") else {
+            return;
+        };
+        let rest = rest.trim_start();
+        if !rest.starts_with('(') {
+            return;
+        }
+        let masked = mask_literals(rest);
+        let Some(close) = matching_close(&masked, 0) else {
+            return;
+        };
+        let body = rest[close + 1..].trim();
+        if !body.starts_with("return") {
+            return;
+        }
+        let cond = rest[1..close].trim();
+        // `if (std.mem.indexOf(u8, x, "..") != null) return ...;`
+        if cond.contains("indexOf(") && cond.contains("\"..\"") && cond.contains("!= null") {
+            if let Some(var) = zig_mem_second_arg(cond, "indexOf(") {
+                self.ctx().no_parent_steps.insert(var);
+            }
+        }
+        if (cond.contains("indexOfScalar(") || cond.contains("indexOf("))
+            && (cond.contains("'/'") || cond.contains("\"/\""))
+            && cond.contains("!= null")
+        {
+            if let Some(var) = zig_mem_second_arg(cond, "indexOfScalar(")
+                .or_else(|| zig_mem_second_arg(cond, "indexOf("))
+            {
+                if self.ctx_ref().no_parent_steps.contains(&var) {
+                    let cur = self.lookup(&var);
+                    self.ctx()
+                        .env
+                        .insert(var, cur.with_sanitized(CWE_MASK_PATH));
+                }
+            }
+        }
+        // `if (!std.mem.startsWith(u8, resolved, "/var/data/")) return ...;`
+        if let Some(inner) = cond.strip_prefix('!').map(str::trim) {
+            self.apply_zig_starts_with_or_allowlist(inner);
+        }
+    }
+
+    fn apply_zig_positive_guard(&mut self, header: &str) {
+        let trimmed = header.trim();
+        let Some(rest) = trimmed.strip_prefix("if") else {
+            return;
+        };
+        let rest = rest.trim_start();
+        if !rest.starts_with('(') {
+            return;
+        }
+        let masked = mask_literals(rest);
+        let Some(close) = matching_close(&masked, 0) else {
+            return;
+        };
+        let cond = rest[1..close].trim();
+        if !cond.starts_with('!') {
+            self.apply_zig_starts_with_or_allowlist(cond);
+        }
+    }
+
+    fn apply_zig_starts_with_or_allowlist(&mut self, cond: &str) {
+        if let Some(pos) = cond.find("startsWith(") {
+            let rest = &cond[pos + "startsWith(".len()..];
+            let args = split_args(rest.trim_end_matches(')'));
+            if args.len() >= 3 {
+                let target = args[1].trim();
+                let base = args[2].trim();
+                let target_ok = target.chars().all(is_ident_char)
+                    && (self.ctx_ref().normalized.contains(target)
+                        || self.ctx_ref().no_parent_steps.contains(target));
+                let base_ok = is_nontrivial_zig_base(base, &self.ctx_ref().env);
+                if target_ok && base_ok {
+                    let cur = self.lookup(target);
+                    self.ctx()
+                        .env
+                        .insert(target.to_owned(), cur.with_sanitized(CWE_MASK_PATH));
+                }
+            }
+        } else if let Some(pos) = cond.find("eql(") {
+            let rest = &cond[pos + "eql(".len()..];
+            let args = split_args(rest.trim_end_matches(')'));
+            if args.len() >= 3 {
+                let (a, b) = (args[1].trim(), args[2].trim());
+                let (var, lit) = if b.starts_with('"') {
+                    (a, b)
+                } else if a.starts_with('"') {
+                    (b, a)
+                } else {
+                    return;
+                };
+                if var.chars().all(is_ident_char) && lit.len() > 2 {
+                    let cur = self.lookup(var);
+                    self.ctx().env.insert(
+                        var.to_owned(),
+                        cur.with_sanitized(CWE_MASK_REDIRECT | CWE_MASK_SSRF | CWE_MASK_PATH),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn extract_zig_fn_name(header: &str) -> String {
+    let Some(pos) = header.find("fn ") else {
+        return String::new();
+    };
+    header[pos + 3..]
+        .trim_start()
+        .chars()
+        .take_while(|c| is_ident_char(*c))
+        .collect()
+}
+
+fn extract_zig_decl_name(lhs: &str) -> &str {
+    let trimmed = lhs
+        .trim()
+        .trim_start_matches("pub ")
+        .trim_start_matches("const ")
+        .trim_start_matches("var ")
+        .trim();
+    trimmed.split(':').next().unwrap_or(trimmed).trim()
+}
+
+fn zig_header_has_request_param(header: &str) -> bool {
+    let Some(open) = header.find('(') else {
+        return false;
+    };
+    let masked = mask_literals(header);
+    let Some(close) = matching_close(&masked, open) else {
+        return false;
+    };
+    let params = &header[open + 1..close];
+    params.contains("Request") || params.contains("Context")
+}
+
+/// Extracts `const` byte-slice / C-string parameters (`[]const u8`, `[:0]const u8`, `[*:0]const u8`,
+/// `[*c]const u8`) from a standalone `pub fn` header.
+fn extract_zig_pub_string_params(header: &str) -> Vec<String> {
+    let Some(open) = header.find('(') else {
+        return Vec::new();
+    };
+    let masked = mask_literals(header);
+    let Some(close) = matching_close(&masked, open) else {
+        return Vec::new();
+    };
+    split_args(&header[open + 1..close])
+        .into_iter()
+        .filter_map(|arg| {
+            let (name, ty) = arg.split_once(':')?;
+            let name = name.trim();
+            let ty = ty.trim().trim_start_matches('?').trim();
+            let is_str = matches!(
+                ty,
+                "[]const u8" | "[:0]const u8" | "[*:0]const u8" | "[*c]const u8"
+            );
+            (is_str && !name.is_empty() && name.chars().all(is_ident_char)).then(|| name.to_owned())
+        })
+        .collect()
+}
+
+fn is_zig_path_normalizer(rhs: &str) -> bool {
+    rhs.contains("std.fs.path.resolve(")
+        || rhs.contains(".realpathAlloc(")
+        || rhs.contains("std.fs.realpathAlloc(")
+        || rhs.contains("std.fs.realpath(")
+        || rhs.contains(".realpath(")
+}
+
+fn zig_mem_second_arg(cond: &str, needle: &str) -> Option<String> {
+    let pos = cond.find(needle)?;
+    let rest = &cond[pos + needle.len()..];
+    let args = split_args(rest.split(')').next().unwrap_or(rest));
+    let target = args.get(1)?.trim();
+    target.chars().all(is_ident_char).then(|| target.to_owned())
+}
+
+fn is_nontrivial_zig_base(base: &str, env: &HashMap<String, AbstractValue>) -> bool {
+    if let Some(lit) = crate::verifier::frameworks::literal_text(base) {
+        return lit.len() > 1 && lit != "/" && !lit.contains("..");
+    }
+    base.chars().all(is_ident_char) && env.get(base).is_some_and(AbstractValue::is_always_safe)
+}
+
+pub(super) fn is_zig_secret_ident(text: &str) -> bool {
+    let l = text.to_ascii_lowercase();
+    let about = ["count", "len", "size", "index", "test", "mock", "dummy"]
+        .iter()
+        .any(|w| l.contains(w));
+    !about
+        && [
+            "token", "secret", "password", "passwd", "nonce", "salt", "otp", "api_key", "apikey",
+            "session", "csrf", "key", "auth",
+        ]
+        .iter()
+        .any(|w| l.contains(w))
+}
+
+/// Fast cross-file and same-file inter-procedural taint propagation for Zig (`handler -> helper -> sink`).
+pub(crate) fn analyze_zig_cross_file(
+    files: &[(String, String)],
+) -> HashMap<String, Vec<SinkObservation>> {
+    use super::scanner::{split_statements, StmtKind};
+    use std::collections::VecDeque;
+
+    struct ZigFnDef {
+        file_idx: usize,
+        params: Vec<Option<String>>,
+        stmt_start: usize,
+        stmt_end: usize,
+    }
+
+    let mut all_stmts: Vec<Vec<Stmt>> = Vec::with_capacity(files.len());
+    let mut fn_defs: Vec<ZigFnDef> = Vec::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for (file_idx, (_rel, src)) in files.iter().enumerate() {
+        let (stmts, _) = split_statements(src);
+        let mut depth: i32 = 0;
+        let mut active: Option<(String, Vec<Option<String>>, usize, i32)> = None;
+        for (i, st) in stmts.iter().enumerate() {
+            match st.kind {
+                StmtKind::Open => {
+                    if active.is_none() && is_fn_header(st.text.trim()) {
+                        let name = extract_zig_fn_name(st.text.trim());
+                        let params = extract_zig_fn_params(st.text.trim());
+                        if !name.is_empty() {
+                            active = Some((name, params, i, depth));
+                        }
+                    }
+                    depth += 1;
+                }
+                StmtKind::Close => {
+                    depth = (depth - 1).max(0);
+                    if let Some((name, params, start, target_depth)) = active.as_ref() {
+                        if depth == *target_depth {
+                            let idx = fn_defs.len();
+                            by_name.entry(name.clone()).or_default().push(idx);
+                            fn_defs.push(ZigFnDef {
+                                file_idx,
+                                params: params.clone(),
+                                stmt_start: *start,
+                                stmt_end: i,
+                            });
+                            active = None;
+                        }
+                    }
+                }
+                StmtKind::Simple => {}
+            }
+        }
+        all_stmts.push(stmts);
+    }
+
+    let run_fn_with_seed = |def: &ZigFnDef,
+                            seeded: &HashMap<String, AbstractValue>|
+     -> (Vec<SinkObservation>, Vec<(String, Vec<usize>)>) {
+        let stmts = &all_stmts[def.file_idx];
+        let mut an = Analyzer::new();
+        let mut calls: Vec<(String, Vec<usize>)> = Vec::new();
+        for (pos, st) in stmts[def.stmt_start..=def.stmt_end].iter().enumerate() {
+            match st.kind {
+                StmtKind::Open => {
+                    an.open_block(st);
+                    if pos == 0 {
+                        for (k, v) in seeded {
+                            an.ctx().env.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                StmtKind::Close => an.close_block(st),
+                StmtKind::Simple => {
+                    for site in call_sites(&st.text) {
+                        let tainted: Vec<usize> = site
+                            .args
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, a)| an.eval(a).is_unprotected().then_some(i))
+                            .collect();
+                        if !tainted.is_empty() {
+                            let method = site
+                                .callee
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(&site.callee)
+                                .to_owned();
+                            calls.push((method, tainted));
+                        }
+                    }
+                    an.simple(st);
+                }
+            }
+        }
+        let mut sinks = Vec::new();
+        for (_, a) in an.results {
+            sinks.extend(a.detected_sinks);
+        }
+        for ctx in an.ctxs {
+            sinks.extend(ctx.analysis.detected_sinks);
+        }
+        (sinks, calls)
+    };
+
+    let mut queue: VecDeque<(usize, u32, u8)> = VecDeque::new();
+    let mut visited: HashSet<(usize, u32)> = HashSet::new();
+    let mut out: HashMap<String, Vec<SinkObservation>> = HashMap::new();
+
+    for def in &fn_defs {
+        let stmts = &all_stmts[def.file_idx];
+        let body_has_source = stmts[def.stmt_start..=def.stmt_end].iter().any(|s| {
+            let masked = mask_literals(&s.text);
+            contains_source(&s.text, &masked)
+        });
+        if !body_has_source {
+            continue;
+        }
+        let (_sinks, calls) = run_fn_with_seed(def, &HashMap::new());
+        for (callee, tainted) in calls {
+            if let Some(cands) = by_name.get(&callee) {
+                if cands.len() > 4 {
+                    continue;
+                }
+                let mask = tainted.iter().fold(0u32, |m, &i| m | (1u32 << i.min(31)));
+                for &idx in cands {
+                    if mask != 0 && visited.insert((idx, mask)) {
+                        queue.push_back((idx, mask, 1));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut steps = 0usize;
+    while let Some((fn_idx, mask, hop)) = queue.pop_front() {
+        if steps >= 256 {
+            break;
+        }
+        steps += 1;
+        let def = &fn_defs[fn_idx];
+        let mut seeded = HashMap::new();
+        for (i, p) in def.params.iter().enumerate() {
+            if mask & (1u32 << i.min(31)) != 0 {
+                if let Some(name) = p {
+                    seeded.insert(name.clone(), AbstractValue::Tainted);
+                }
+            }
+        }
+        if seeded.is_empty() {
+            continue;
+        }
+        let (baseline_sinks, _) = run_fn_with_seed(def, &HashMap::new());
+        let base_set: HashSet<(u64, &'static str)> = baseline_sinks
+            .into_iter()
+            .map(|s| (s.line, s.cwe))
+            .collect();
+        let (sinks, calls) = run_fn_with_seed(def, &seeded);
+        let rel = &files[def.file_idx].0;
+        for sink in sinks {
+            if !base_set.contains(&(sink.line, sink.cwe)) {
+                let entry = out.entry(rel.clone()).or_default();
+                if !entry
+                    .iter()
+                    .any(|s| s.line == sink.line && s.cwe == sink.cwe)
+                {
+                    entry.push(sink);
+                }
+            }
+        }
+        if hop < 4 {
+            for (callee, tainted) in calls {
+                if let Some(cands) = by_name.get(&callee) {
+                    if cands.len() > 4 {
+                        continue;
+                    }
+                    let next_mask = tainted.iter().fold(0u32, |m, &i| m | (1u32 << i.min(31)));
+                    for &idx in cands {
+                        if next_mask != 0 && visited.insert((idx, next_mask)) {
+                            queue.push_back((idx, next_mask, hop + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn extract_zig_fn_params(header: &str) -> Vec<Option<String>> {
+    let Some(open) = header.find('(') else {
+        return Vec::new();
+    };
+    let masked = mask_literals(header);
+    let Some(close) = matching_close(&masked, open) else {
+        return Vec::new();
+    };
+    split_args(&header[open + 1..close])
+        .into_iter()
+        .map(|arg| {
+            let (name, ty) = arg.split_once(':')?;
+            let name = name.trim();
+            let ty = ty.trim();
+            if name.is_empty()
+                || !name.chars().all(is_ident_char)
+                || is_allocator_name(name)
+                || matches!(
+                    ty,
+                    "usize"
+                        | "isize"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "f32"
+                        | "f64"
+                        | "bool"
+                )
+            {
+                return None;
+            }
+            Some(name.to_owned())
+        })
+        .collect()
 }
 
 fn push_unique(

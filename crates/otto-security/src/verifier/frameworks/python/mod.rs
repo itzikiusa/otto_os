@@ -338,6 +338,12 @@ pub(super) const WEAK_HASH: Sink = Sink {
     rule_id: "otto.verifier.python.weak-hash",
     message: "Weak cryptographic hash algorithm (MD5/SHA-1) used.",
 };
+pub(super) const JWT_BYPASS: Sink = Sink {
+    cwe: "CWE-347",
+    mask: CWE_MASK_CRYPTO,
+    rule_id: "otto.verifier.python.jwt-signature-bypass",
+    message: "JWT signature verification is disabled or permits the insecure 'none' algorithm.",
+};
 
 // ---------------------------------------------------------------------------------------------
 // Shared text & call helpers
@@ -520,6 +526,7 @@ pub(crate) fn match_py_framework_sink(
         .or_else(|| sinks_extra::match_ldap(&c))
         .or_else(|| sinks_extra::match_task_queue_pickle(&c))
         .or_else(|| sinks_extra::match_crypto(&c))
+        .or_else(|| sinks_extra::match_jwt(&c))
 }
 
 /// Fast prefilter: true when `src` may contain any modeled framework sink.
@@ -721,6 +728,9 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
         "TripleDES",
         "algorithms.IDEA",
         "modes.ECB",
+        "jwt.decode",
+        "jwt.encode",
+        "verify_signature",
     ];
     static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
     AC.get_or_init(|| super::build_ac(TOKENS)).is_match(src)

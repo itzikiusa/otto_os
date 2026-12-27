@@ -270,6 +270,9 @@ impl<'a> PyEvaluator<'a> {
         }
 
         // 2. Command Injection (CWE-78): os.system / os.popen / subprocess.*
+        //    When `subprocess.run`/`Popen`/`call` receives a list whose first element is a fixed
+        //    non-shell executable (e.g. `["/bin/ls", "-la", folder]`) and `shell` is NOT True,
+        //    no shell parses the arguments so it is immune to command injection.
         if matches!(func_txt, "os.system" | "os.popen")
             || (obj_txt == "subprocess"
                 && matches!(
@@ -278,14 +281,45 @@ impl<'a> PyEvaluator<'a> {
                 ))
         {
             if let Some(cmd) = pos_args.first() {
-                self.record_sink_args(line, CWE_MASK_CMDI, std::slice::from_ref(cmd));
-                if cmd.is_tainted_for(CWE_MASK_CMDI) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-78",
-                        rule_id: "otto.verifier.python.command-injection",
-                        message: "Tainted command reaches OS process execution.",
+                let shell_on = matches!(kw_args.get("shell"), Some(AbstractValue::ConstBool(true)))
+                    || kw_raw.get("shell").is_some_and(|r| r.trim() == "True");
+                let safe_fixed_argv = obj_txt == "subprocess"
+                    && mname != "getoutput"
+                    && !shell_on
+                    && kw_raw.get("#0").is_some_and(|raw| {
+                        let trimmed = raw.trim();
+                        if !self.analysis.incomplete && self.safe_argv_tuple_vars.contains(trimmed)
+                        {
+                            return true;
+                        }
+                        if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+                            return false;
+                        }
+                        let inner = trimmed[1..trimmed.len() - 1].trim();
+                        let first = inner.split(',').next().unwrap_or("").trim();
+                        if !self.analysis.incomplete {
+                            if let Some(splat_var) = first.strip_prefix('*').map(str::trim) {
+                                if self.safe_argv_list_vars.contains(splat_var) {
+                                    return true;
+                                }
+                            }
+                        }
+                        crate::verifier::frameworks::literal_text(first).is_some_and(|prog| {
+                            !crate::verifier::frameworks::runs_its_arguments(&prog)
+                        })
                     });
+                if safe_fixed_argv {
+                    self.record_sink_args(line, CWE_MASK_CMDI, &[AbstractValue::Clean]);
+                } else {
+                    self.record_sink_args(line, CWE_MASK_CMDI, std::slice::from_ref(cmd));
+                    if cmd.is_tainted_for(CWE_MASK_CMDI) {
+                        self.analysis.detected_sinks.push(SinkObservation {
+                            line,
+                            cwe: "CWE-78",
+                            rule_id: "otto.verifier.python.command-injection",
+                            message: "Tainted command reaches OS process execution.",
+                        });
+                    }
                 }
             }
             return true;
@@ -706,6 +740,7 @@ impl<'a> PyEvaluator<'a> {
         }
         for name in names {
             self.fixed_host_url_vars.remove(name);
+            self.safe_argv_list_vars.remove(name);
             widen_var(env, name, &AbstractValue::Unknown);
         }
         self.analysis.incomplete = true;

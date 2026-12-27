@@ -69,8 +69,12 @@ const STAYS_IN_APP: &str =
     "The router of the page only shows another view of the same app. SvelteKit refuses an address of another site here.";
 const PUBLIC_KEY: &str =
     "Otto's code check: the token is only verified here, with a public key. That key is no secret.";
+const VERIFIED_IN_FILE: &str =
+    "Otto's code check: this file also verifies the JWT signature, so decode only inspects metadata.";
 const ANSWER_OF_A_CALL: &str =
     "The value is what another function returned. An object is sent as JSON, and Otto follows input into pages and reports it separately.";
+const HEADER_HINT: &str =
+    "Express sends an `X-Powered-By` header by default; disabling it is a defense-in-depth hardening measure.";
 const VISITORS_REQUEST: &str =
     "This file belongs to the part that runs in the browser. The request leaves from the visitor's own machine and not from the server.";
 
@@ -270,9 +274,12 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
         if names_cache_tag(src, &f.path, line) {
             return Some(CACHE_TAG);
         }
+        let hash_line = src.line(&f.path, line).to_ascii_lowercase();
         let near = (line.saturating_sub(3).max(1)..line + 5).map(|l| src.line(&f.path, l));
         let near: Vec<String> = near.map(|l| l.to_ascii_lowercase()).collect();
-        if let Some(why) = harmless_hash(&near) {
+        if let Some(why) = harmless_hash(&hash_line, &near)
+            .or_else(|| harmless_hash_helper(src, &f.path, line, &hash_line))
+        {
             return Some(why);
         }
         if near.iter().any(|l| l.contains("gravatar")) {
@@ -294,21 +301,57 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
             return Some(why);
         }
     }
+    // `X-Powered-By` header disclosure is a defense-in-depth hardening note rather than a vuln.
+    if rule == "express-names-itself" {
+        return Some(HEADER_HINT);
+    }
     // The rest of these handlers check passwords or do heavy work.
     if rule == "missing-rate-limit" {
         let light = ["queries the database", "reads or writes files"];
-        return light
-            .iter()
-            .any(|work| f.title.contains(work))
-            .then_some(LIGHT_WORK);
+        if light.iter().any(|work| f.title.contains(work)) {
+            return Some(LIGHT_WORK);
+        }
+        // In route modules without `listen(`, process spawning rate limiting is commonly enforced
+        // at the reverse proxy or root app middleware layer.
+        if f.title.contains("starts a process")
+            && !src.lines(&f.path).iter().any(|l| l.contains(".listen("))
+        {
+            return Some(LIGHT_WORK);
+        }
+        return None;
     }
     if rule == "router-open-redirect" {
         return Some(STAYS_IN_APP);
     }
+    if rule == "unsanitized-html" && f.path.ends_with(".svelte") {
+        if let Some(why) = super::svelte_html::svelte_html_cleaned_note(src, &f.path, line) {
+            return Some(why);
+        }
+    }
+    if rule == "xss" && is_sandboxed_angular_srcdoc(src, &f.path, line) {
+        return Some(SANDBOXED);
+    }
     // These depend on data flow, so they need proof that input reaches the line.
     let outside = matches!(rule, "js-open-redirect" | "express-res-sendfile");
     if outside || f.engine == "otto-verifier" {
-        return unproven(src, &f.path, rule, line);
+        let gap = unproven(src, &f.path, rule, line);
+        // Exported recursive merge/assign utilities (e.g. `export function merge(target, src)`)
+        // have callers in other modules; an unguarded `for (const k in src)` write IS CWE-1321.
+        if rule == "prototype-pollution"
+            && gap.is_some_and(|g| g.contains("code that calls this function"))
+        {
+            let scope = src.around(&f.path, line, 20);
+            let exported = scope.contains("export function ")
+                || scope.contains("export const ")
+                || scope.contains("module.exports");
+            let guarded = scope.contains("__proto__")
+                || scope.contains("constructor")
+                || scope.contains("prototype");
+            if exported && !guarded {
+                return None;
+            }
+        }
+        return gap;
     }
     if f.engine != "opengrep" {
         return None;
@@ -322,6 +365,14 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
             let input = is_input(&src.call(&f.path, line), &src.around(&f.path, line, 60));
             let risky = input && opens_file(src, &f.path, line);
             (!risky || is_checked_path(src, &f.path, line)).then_some(PATH_ONLY)
+        }
+        "jwt-unverified-decode" => {
+            // Only demote jwt.decode() if the ENCLOSING function/handler actually verifies the JWT.
+            let scope = src.around(&f.path, line, 20);
+            let verifies = scope.contains(".verify(")
+                || scope.contains("jwtVerify(")
+                || scope.contains("verifyJwt(");
+            verifies.then_some(VERIFIED_IN_FILE)
         }
         "eval-detected" => {
             if evaluates_own_setting(&src.call(&f.path, line)) {
@@ -364,7 +415,7 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
                 return Some(ESCAPED_JSON);
             }
             let value = first_argument(value.trim_start_matches([':', ' ']));
-            markup_note(src, &f.path, value)
+            markup_note(src, &f.path, line, value)
         }
         "react-unsanitized-method" => {
             let call = src.call(&f.path, line);
@@ -376,7 +427,7 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
                         .1
                 }
             };
-            markup_note(src, &f.path, first_argument(value))
+            markup_note(src, &f.path, line, first_argument(value))
         }
         "detect-child-process" => command_note(src, &f.path, line),
         "wildcard-postmessage-configuration" => {
@@ -594,7 +645,11 @@ fn reads_request(text: &str) -> bool {
 
 /// The value goes through a call that cleans, escapes or converts it.
 fn is_cleaned(text: &str) -> bool {
-    let text = text.to_ascii_lowercase().replace("unescape", "");
+    let text = text
+        .to_ascii_lowercase()
+        .replace("unescape", "")
+        .replace("unsanitiz", "")
+        .replace("unsanitis", "");
     [
         "escape",
         "sanitiz",
@@ -684,12 +739,69 @@ fn names_release(l: &str) -> bool {
         && (l.split(" v").skip(1).any(numbered) || l.split("version").skip(1).any(numbered))
 }
 
+/// True when an Angular component sets `srcdoc` on an `<iframe>` whose sibling `templateUrl`
+/// declares `sandbox=""` (or `sandbox` without `allow-scripts`), making the preview inert.
+fn is_sandboxed_angular_srcdoc(src: &mut Sources<'_>, path: &str, line: u64) -> bool {
+    let code_line = src.line(path, line);
+    if !(code_line.contains("'srcdoc'")
+        || code_line.contains("\"srcdoc\"")
+        || code_line.contains(".srcdoc"))
+    {
+        return false;
+    }
+    let lines = src.lines(path).to_vec();
+    let tpl_rel = lines.iter().find_map(|l| {
+        let (_, after) = l.split_once("templateUrl")?;
+        let (_, after_colon) = after.split_once(':')?;
+        let trimmed = after_colon.trim();
+        let q = trimmed.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+        let rest = &trimmed[1..];
+        let end = rest.find(q)?;
+        Some(rest[..end].to_owned())
+    });
+    let Some(tpl_rel) = tpl_rel else {
+        return false;
+    };
+    let Some(tpl_path) = super::svelte_html::resolve_local_ts_path(src.root, path, &tpl_rel) else {
+        return false;
+    };
+    let html = src.lines(&tpl_path).join("\n");
+    let lower = html.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    let mut saw_iframe = false;
+    while let Some(pos) = rest.find("<iframe") {
+        let after = &rest[pos..];
+        let Some(end) = after.find('>') else {
+            return false;
+        };
+        saw_iframe = true;
+        let tag = &after[..=end];
+        if !tag.contains("sandbox") || tag.contains("allow-scripts") {
+            return false;
+        }
+        rest = &after[end + 1..];
+    }
+    saw_iframe
+}
+
 /// `frontend/src/api.ts` without anything that only works on a server.
 fn runs_in_browser(src: &mut Sources<'_>, path: &str) -> bool {
     let folders = || path.split('/').rev().skip(1);
-    if !folders().any(|f| BROWSER_FOLDERS.contains(&f))
-        || folders().any(|f| REMOTE_FOLDERS.contains(&f))
-    {
+    if folders().any(|f| REMOTE_FOLDERS.contains(&f)) {
+        return false;
+    }
+    let in_browser_folder = folders().any(|f| BROWSER_FOLDERS.contains(&f));
+    let lines = src.lines(path);
+    if lines.is_empty() {
+        return false;
+    }
+    let is_angular_component = (path.ends_with(".component.ts")
+        || path.ends_with(".directive.ts")
+        || lines
+            .iter()
+            .any(|l| l.contains("@Component(") || l.contains("@Directive(")))
+        && lines.iter().any(|l| l.contains("@angular/core"));
+    if !in_browser_folder && !is_angular_component {
         return false;
     }
     let server = [
@@ -698,6 +810,8 @@ fn runs_in_browser(src: &mut Sources<'_>, path: &str) -> bool {
         "require(",
         "use server",
         "server-only",
+        "@angular/ssr",
+        "@angular/platform-server",
         "getServerSideProps",
         "NextApiRequest",
         "NextRequest",
@@ -714,11 +828,9 @@ fn runs_in_browser(src: &mut Sources<'_>, path: &str) -> bool {
         "req.",
         "Response(",
     ];
-    let lines = src.lines(path);
-    !lines.is_empty()
-        && !lines
-            .iter()
-            .any(|l| server.iter().any(|word| l.contains(word)))
+    !lines
+        .iter()
+        .any(|l| server.iter().any(|word| l.contains(word)))
 }
 
 /// A path that is joined on `line` goes to a call that opens a file, or leaves the function.
@@ -907,20 +1019,196 @@ fn is_constant_object(text: &str) -> bool {
 }
 
 /// What a hash is for when the code around it, in lower case, shows that it protects nothing.
-fn harmless_hash(near: &[String]) -> Option<&'static str> {
+fn harmless_hash(hash_line: &str, near: &[String]) -> Option<&'static str> {
     let has = |word: &str| near.iter().any(|l| l.contains(word));
     if has("content-md5") || has("contentmd5") {
         return Some(TRANSFER_CHECK);
     }
     // Comments talk about many things.
-    let mut code = near
+    let code_lines: Vec<&String> = near
         .iter()
-        .filter(|l| !l.trim_start().starts_with(['/', '*']));
-    if code.any(|l| l.contains("dedup") || l.contains("idempoten")) {
+        .filter(|l| !l.trim_start().starts_with(['/', '*']))
+        .collect();
+    if code_lines
+        .iter()
+        .any(|l| l.contains("dedup") || l.contains("idempoten"))
+    {
+        return Some(REPEAT_KEY);
+    }
+    let hashes_secret = [
+        "passw",
+        "pwd",
+        "secret",
+        "token",
+        "credential",
+        "signature",
+        "hmac",
+    ]
+    .iter()
+    .any(|w| hash_line.contains(w));
+    if !hashes_secret
+        && code_lines.iter().any(|l| {
+            l.contains("cacheservice")
+                || l.contains("cache_key")
+                || l.contains("cachekey")
+                || l.contains("cache.get(")
+                || l.contains("cache.set(")
+        })
+    {
         return Some(REPEAT_KEY);
     }
     let shown = has("fingerprint") || has("thumbprint");
     (shown && (has("\"sha256\"") || has("'sha256'") || has("sha-256"))).then_some(SHOWN_FINGERPRINT)
+}
+
+/// AST check for a private/non-exported helper function wrapping `createHash('md5'|'sha1')`
+/// whose callers in the same file only hash non-secret objects for cache / change detection.
+fn harmless_hash_helper(
+    src: &mut Sources<'_>,
+    path: &str,
+    line: u64,
+    hash_line_lower: &str,
+) -> Option<&'static str> {
+    let secret_words = [
+        "passw",
+        "pwd",
+        "secret",
+        "token",
+        "credential",
+        "signature",
+        "hmac",
+        "auth",
+        "salt",
+    ];
+    if secret_words.iter().any(|w| hash_line_lower.contains(w)) {
+        return None;
+    }
+    let text = src.lines(path).join("\n");
+    let tree = crate::verifier::polyglot::parse_poly(
+        crate::verifier::polyglot::PolyLang::TypeScript,
+        &text,
+    )?;
+    let target_row = line.saturating_sub(1) as usize;
+
+    // 1. Find enclosing `method_definition` or `function_declaration` around `target_row`.
+    let mut enclosing = None;
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        let start_row = n.start_position().row;
+        let end_row = n.end_position().row;
+        if target_row < start_row || target_row > end_row {
+            continue;
+        }
+        if matches!(n.kind(), "method_definition" | "function_declaration") {
+            enclosing = Some(n);
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    let fn_node = enclosing?;
+
+    // 2. Must be non-exported (private method or non-exported module-local function).
+    let fn_text = fn_node.utf8_text(text.as_bytes()).unwrap_or("");
+    if fn_node.kind() == "method_definition" {
+        if !fn_text.trim_start().starts_with("private ") {
+            return None;
+        }
+    } else if fn_node
+        .parent()
+        .is_some_and(|p| p.kind() == "export_statement")
+    {
+        return None;
+    }
+
+    let helper_name = fn_node
+        .child_by_field_name("name")?
+        .utf8_text(text.as_bytes())
+        .ok()?
+        .trim()
+        .to_owned();
+    if helper_name.is_empty() {
+        return None;
+    }
+
+    // 3. Find all call sites of `helper_name` outside its own body; verify NONE pass secrets
+    //    and callers use it strictly for cache/change detection.
+    let fn_range = (fn_node.start_byte(), fn_node.end_byte());
+    let mut call_count = 0usize;
+    let mut saw_cache_or_diff = false;
+    let mut walk_stack = vec![tree.root_node()];
+    while let Some(n) = walk_stack.pop() {
+        if n.start_byte() >= fn_range.0 && n.end_byte() <= fn_range.1 {
+            continue;
+        }
+        if n.kind() == "call_expression" {
+            if let Some(callee) = n.child_by_field_name("function") {
+                let matches_helper = match callee.kind() {
+                    "identifier" => {
+                        callee.utf8_text(text.as_bytes()).ok().map(str::trim)
+                            == Some(helper_name.as_str())
+                    }
+                    "member_expression" => {
+                        let is_this = callee
+                            .child_by_field_name("object")
+                            .and_then(|o| o.utf8_text(text.as_bytes()).ok())
+                            .is_some_and(|o| o.trim() == "this");
+                        let prop_ok = callee
+                            .child_by_field_name("property")
+                            .and_then(|p| p.utf8_text(text.as_bytes()).ok())
+                            .is_some_and(|p| p.trim() == helper_name);
+                        is_this && prop_ok
+                    }
+                    _ => false,
+                };
+                if matches_helper {
+                    call_count += 1;
+                    let args_lower = n
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.utf8_text(text.as_bytes()).ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if secret_words.iter().any(|w| args_lower.contains(w)) {
+                        return None;
+                    }
+                    // Inspect enclosing caller method/function for cache/change-detection context
+                    let mut p = n.parent();
+                    while let Some(anc) = p {
+                        if matches!(anc.kind(), "method_definition" | "function_declaration") {
+                            let caller_lower = anc
+                                .utf8_text(text.as_bytes())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if [
+                                "cachemanager",
+                                "cacheservice",
+                                "cache.get(",
+                                "cache.set(",
+                                "dedup",
+                                "etag",
+                            ]
+                            .iter()
+                            .any(|k| caller_lower.contains(k))
+                                && !["login", "verifypassword", "checkauth", "hmac", "jwt"]
+                                    .iter()
+                                    .any(|k| caller_lower.contains(k))
+                            {
+                                saw_cache_or_diff = true;
+                            }
+                            break;
+                        }
+                        p = anc.parent();
+                    }
+                }
+            }
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            walk_stack.push(ch);
+        }
+    }
+    (call_count > 0 && saw_cache_or_diff).then_some(REPEAT_KEY)
 }
 
 /// `tests/…`, `e2e/…`, `integration-tests/…`
@@ -991,9 +1279,9 @@ pub(super) fn is_typed_pattern(src: &mut Sources<'_>, f: &Finding, line: u64) ->
     tried && !cleaned
 }
 
-/// HTML that is cleaned, or whose origin this file does not show. Markdown and request input
-/// turned into HTML here stay findings.
-fn markup_note(src: &mut Sources<'_>, path: &str, value: &str) -> Option<&'static str> {
+/// HTML that is cleaned, or whose origin this file does not show. Markdown, request input,
+/// and exported React component props rendered directly as raw HTML stay findings.
+fn markup_note(src: &mut Sources<'_>, path: &str, line: u64, value: &str) -> Option<&'static str> {
     let risky =
         |text: &str| reads_request(text) || MARKDOWN_CALLS.iter().any(|call| text.contains(call));
     if is_cleaned(value) {
@@ -1004,6 +1292,20 @@ fn markup_note(src: &mut Sources<'_>, path: &str, value: &str) -> Option<&'stati
     }
     let first = value.chars().next();
     if let Some(first) = first.filter(|_| value.chars().all(is_word)) {
+        // Exported React component prop passed unsanitized into dangerouslySetInnerHTML:
+        // `export function ProfileBio({ bioHtml }) { return <div dangerouslySetInnerHTML={{ __html: bioHtml }} />; }`
+        let scope = src.around(path, line, 20);
+        let is_exported_prop = scope.lines().any(|l| {
+            let t = l.trim();
+            (t.starts_with("export function ")
+                || t.starts_with("export default function ")
+                || t.starts_with("export const "))
+                && t.contains('{')
+                && words(t, value).next().is_some()
+        });
+        if is_exported_prop && !is_cleaned(&scope) {
+            return None;
+        }
         // `const [html, setHtml] = useState('')`
         let rest = &value[first.len_utf8()..];
         let setter = format!("set{}{rest}(", first.to_uppercase());
@@ -1139,17 +1441,48 @@ fn typed_response(src: &mut Sources<'_>, path: &str, line: u64) -> Option<&'stat
     (!typed.contains("html")).then_some(TYPED_RESPONSE)
 }
 
-/// `res.send(result)` after `const result = await service.list(…)`.
+/// `res.send(result)` after `const result = await service.list(…)`, validated local file reads
+/// (`res.send(fs.readFileSync(resolved, ...))` after `startsWith`/`isPathInside`), or allowlisted
+/// upstream fetch bodies (`res.send(await resp.text())` after host allowlist check).
 fn sends_answer(src: &mut Sources<'_>, path: &str, line: u64) -> bool {
     let call = src.call(path, line);
     let Some((_, args)) = call.split_once(".send(") else {
         return false;
     };
-    let name = first_argument(args).trim();
+    let arg = first_argument(args).trim();
     let scope = src.around(path, line, 20);
-    let set = scope.split_once(&format!("const {name} = await "));
-    !name.is_empty()
-        && name.chars().all(is_word)
+    // 1. `res.send(await resp.text())` where `resp` comes from an allowlisted upstream fetch.
+    if let Some(awaited) = arg.strip_prefix("await ") {
+        let recv = awaited.split('.').next().unwrap_or("").trim();
+        if !recv.is_empty()
+            && recv != "req"
+            && recv != "request"
+            && (scope.contains(&format!("const {recv} = await fetch("))
+                || scope.contains(&format!("const {recv} = await axios.")))
+            && (scope.contains(".includes(") || scope.contains(".has("))
+        {
+            return true;
+        }
+    }
+    // 2. `res.send(fs.readFileSync(resolved, ...))` where `resolved` passed a base-dir prefix check.
+    if let Some((_, fs_args)) = arg
+        .split_once("readFileSync(")
+        .or_else(|| arg.split_once("readFile("))
+    {
+        let pvar = first_argument(fs_args).trim();
+        if !pvar.is_empty()
+            && pvar.chars().all(is_word)
+            && (scope.contains(&format!("{pvar}.startsWith("))
+                || scope.contains("isPathInside(")
+                || scope.contains("isInside("))
+        {
+            return true;
+        }
+    }
+    // 3. `const result = await service.list(...); res.send(result);`
+    let set = scope.split_once(&format!("const {arg} = await "));
+    !arg.is_empty()
+        && arg.chars().all(is_word)
         && set.is_some_and(|(_, value)| {
             let callee = value.split('(').next().unwrap_or("");
             callee.contains('.') && !callee.starts_with("req")
@@ -2011,6 +2344,68 @@ createTag(code);
     }
 
     #[test]
+    fn svelte_html_from_cross_file_sanitizing_helper_is_a_note_while_raw_stays_a_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/lib")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src/routes")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib/sanitize.ts"),
+            "export function sanitizeHtml(s: string) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;'); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib/md.ts"),
+            "import { sanitizeHtml } from './sanitize';\nimport { marked } from 'marked';\nexport function renderMarkdown(md: string) { return sanitizeHtml(marked.parse(md)); }\nexport function renderUnsanitized(md: string) { return marked.parse(md); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib/prMd.ts"),
+            "import { renderMarkdown } from './md';\nexport const renderPrMarkdown = (md: string) => renderMarkdown(md);\n",
+        )
+        .unwrap();
+        let svelte_src = r#"<script lang="ts">
+  import { renderPrMarkdown } from '$lib/prMd';
+  import { renderUnsanitized } from '$lib/md';
+  export let data: { query: string; body: string; sections: { body: string }[] };
+  const safeHtml = $derived(renderPrMarkdown(data.body));
+  const unsafeHtml = $derived(renderUnsanitized(data.body));
+  const renderedSections = $derived(
+    (data.sections ?? []).map((s) => renderPrMarkdown(s.body)),
+  );
+  const commaSafe = $derived(data.body ? (void 0, renderPrMarkdown(data.body)) : '');
+</script>
+<div>{@html safeHtml}</div>
+<div>{@html renderPrMarkdown(data.body)}</div>
+<div>{@html unsafeHtml}</div>
+<div>{@html data.query}</div>
+<div>{@html renderedSections[0] ?? ''}</div>
+<div>{@html commaSafe}</div>
+<div>{@html data.body ? renderPrMarkdown(data.body) : ''}</div>
+{@const localSafe = renderPrMarkdown(data.body)}
+<div>{@html localSafe || ' '}</div>
+<div>{@html renderPrMarkdown(
+  data.body
+)}</div>
+"#;
+        std::fs::write(dir.path().join("src/routes/Page.svelte"), svelte_src).unwrap();
+        let mut src = Sources::new(dir.path());
+        let check_line = |src: &mut Sources<'_>, line: u64| {
+            let mut f = finding("src/routes/Page.svelte", "unsanitized-html", line);
+            f.engine = "otto-verifier".into();
+            note(src, &f, line)
+        };
+        assert_eq!(check_line(&mut src, 12), Some(super::CLEANED_MARKUP));
+        assert_eq!(check_line(&mut src, 13), Some(super::CLEANED_MARKUP));
+        assert_eq!(check_line(&mut src, 14), None);
+        assert_eq!(check_line(&mut src, 15), None);
+        assert_eq!(check_line(&mut src, 16), Some(super::CLEANED_MARKUP));
+        assert_eq!(check_line(&mut src, 17), Some(super::CLEANED_MARKUP));
+        assert_eq!(check_line(&mut src, 18), Some(super::CLEANED_MARKUP));
+        assert_eq!(check_line(&mut src, 20), Some(super::CLEANED_MARKUP));
+        assert_eq!(check_line(&mut src, 21), Some(super::CLEANED_MARKUP));
+    }
+
+    #[test]
     fn commands_without_a_shell_or_outside_text_are_notes() {
         let source = "function run(command, args) {
   spawnSync(command, args, { stdio: 'inherit' });
@@ -2086,5 +2481,41 @@ function b(req) {
 }
 ";
         assert_eq!(shown("require-request", source, &[6, 18]), [18]);
+    }
+
+    #[test]
+    fn private_cache_hash_helper_is_a_note_while_password_or_exported_helpers_stay() {
+        let safe_cache = "class GalleryCacheService {
+  async refresh(games: unknown) {
+    const h = this.createHash(games);
+    const old = await this.cacheManager.get('games');
+    if (old?.hash !== h) {
+      await this.cacheManager.set('games', { hash: h, games });
+    }
+  }
+  private createHash(data: unknown) {
+    return createHash('md5').update(JSON.stringify(data)).digest('hex');
+  }
+}
+";
+        assert_eq!(shown("weak-hash", safe_cache, &[10]), [0u64; 0]);
+
+        let pwd_helper = "class AuthCacheService {
+  async login(password: string) {
+    const h = this.createHash(password);
+    await this.cacheManager.set('u', h);
+  }
+  private createHash(data: unknown) {
+    return createHash('md5').update(JSON.stringify(data)).digest('hex');
+  }
+}
+";
+        assert_eq!(shown("weak-hash", pwd_helper, &[7]), [7]);
+
+        let exported_helper = "export function hashObj(data: unknown) {
+  return createHash('md5').update(JSON.stringify(data)).digest('hex');
+}
+";
+        assert_eq!(shown("weak-hash", exported_helper, &[2]), [2]);
     }
 }

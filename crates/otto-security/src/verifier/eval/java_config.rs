@@ -358,7 +358,11 @@ impl<'a> MethodEvaluator<'a> {
                     );
                 }
             }
-            ("parse", _) if nodes.len() == 1 && self.source.contains("setSigningKey(") => {
+            ("parse", _)
+                if nodes.len() == 1
+                    && (self.source.contains("setSigningKey(")
+                        || self.source.contains("verifyWith(")) =>
+            {
                 let Some(object) = object else {
                     return;
                 };
@@ -368,16 +372,31 @@ impl<'a> MethodEvaluator<'a> {
                     .and_then(|c| c.parent())
                     .is_some_and(|p| p.kind() == "cast_expression");
                 if !is_cast
-                    && parser.contains("setSigningKey(")
+                    && (parser.contains("setSigningKey(") || parser.contains("verifyWith("))
                     && (parser.contains("Jwts.parser") || parser.contains("new DefaultJwtParser("))
                 {
                     self.report(
                         line,
                         "CWE-347",
                         "otto.verifier.java.jwt-unsigned-accepted",
-                        "parse() accepts tokens without a signature. Use parseClaimsJws().",
+                        "parse() accepts tokens without a signature. Use parseClaimsJws() / parseSignedClaims().",
                     );
                 }
+            }
+            ("decode", _)
+                if nodes.len() == 1
+                    && object.is_some_and(|o| {
+                        matches!(self.text(o).trim(), "JWT" | "com.auth0.jwt.JWT")
+                    })
+                    && !self.source.contains(".verify(")
+                    && !self.source.contains("JWTVerifier") =>
+            {
+                self.report(
+                    line,
+                    "CWE-347",
+                    "otto.verifier.java.jwt-unverified-decode",
+                    "JWT.decode() parses JWT claims without verifying the signature. Use JWT.require(alg).build().verify(token).",
+                );
             }
             ("addCookie", _) if nodes.len() == 1 => self.check_cookie_flags(line, nodes[0]),
             ("csrf" | "disable", _) => self.check_csrf_off(method, list),
@@ -526,6 +545,15 @@ impl<'a> MethodEvaluator<'a> {
         if short {
             self.report_short_key(line);
         }
+        if class == "Random" && is_security_random_context(&self.method_name) {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: "CWE-330",
+                rule_id: "otto.verifier.java.weak-random",
+                message:
+                    "Predictable java.util.Random used in a security-sensitive generator; use SecureRandom.",
+            });
+        }
     }
 
     fn report_short_key(&mut self, line: u64) {
@@ -536,4 +564,51 @@ impl<'a> MethodEvaluator<'a> {
             "The key is too short to resist attack. Use RSA 2048, EC 256 or AES 128 bits or more.",
         );
     }
+}
+
+fn is_security_random_context(method_name: &str) -> bool {
+    let lower = method_name.to_ascii_lowercase();
+    [
+        "salt",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "nonce",
+        "otp",
+        "session",
+        "csrf",
+        "auth",
+        "pin",
+        "cipher",
+        "crypt",
+        "cookie",
+        "rememberme",
+        "apikey",
+        "api_key",
+        "secretkey",
+        "privatekey",
+        "signingkey",
+        "sessionkey",
+        "authkey",
+        "aeskey",
+        "hmackey",
+        "encryptkey",
+        "masterkey",
+        "accesskey",
+        "keygen",
+        "generatekey",
+        "captcha",
+        "invite",
+        "reset",
+        "verify",
+        "challenge",
+        "signature",
+        "hmac",
+        "credential",
+        "bearer",
+        "jwt",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }

@@ -26,6 +26,18 @@ impl<'a> PolyEvaluator<'a> {
                         return;
                     }
                 }
+                "condition_clause"
+                    if cur.named_child_count() == 1
+                        && cur
+                            .named_child(0)
+                            .is_some_and(|n| n.kind() != "declaration") =>
+                {
+                    if let Some(inner) = cur.named_child(0) {
+                        cur = inner;
+                    } else {
+                        return;
+                    }
+                }
                 "unary_expression" | "prefix_unary_expression"
                     if self.text(cur).trim_start().starts_with('!') =>
                 {
@@ -161,26 +173,55 @@ impl<'a> PolyEvaluator<'a> {
                         self.apply_guard_refinements(l, holds, env, 1);
                     }
                 }
-                // JS/TS same-origin relative redirect guard:
-                // `url.startsWith('/') && !url.startsWith('//')`
-                // A browser reads `/\host` as `//host`, a server often escapes the backslash.
+                // Same-origin relative redirect guard:
+                // - JS/TS: `url.startsWith('/') && !url.startsWith('//')`
+                // - Rust:  `p.next.starts_with('/') && !p.next.starts_with("//")`
+                // - C#:    `url.StartsWith("/") && !url.StartsWith("//")`
+                // - C++:   `url.starts_with('/') && !url.starts_with("//")`
+                // Also handles early-return negation: `if (!x.starts_with('/') || x.starts_with("//")) return`.
                 let escapes = self.fn_text.contains(r"\\") || self.fn_text.contains("new URL(");
-                if holds && op == "&&" && self.is_js() && (escapes || !self.is_browser_code()) {
+                let allow_rel_redirect = match self.lang {
+                    PolyLang::JavaScript
+                    | PolyLang::TypeScript
+                    | PolyLang::Tsx
+                    | PolyLang::Svelte => escapes || !self.is_browser_code(),
+                    PolyLang::Rust | PolyLang::CSharp | PolyLang::Cpp => true,
+                    _ => false,
+                };
+                if allow_rel_redirect {
                     let ctxt = self.text(cur).replace(' ', "");
-                    if (ctxt.contains(".startsWith('/')") || ctxt.contains(".startsWith(\"/\")"))
-                        && (ctxt.contains("!.startsWith")
-                            || ctxt.contains(".startsWith('//')")
-                            || ctxt.contains(".startsWith(\"//\")"))
-                    {
-                        if let Some(var) = ctxt
-                            .split(".startsWith(")
-                            .next()
-                            .map(|s| s.trim_start_matches(['(', '!']))
-                            .filter(|s| is_plain_ident(s))
+                    let sep = [".startsWith(", ".StartsWith(", ".starts_with("]
+                        .into_iter()
+                        .find(|s| ctxt.contains(s));
+                    if let Some(sep) = sep {
+                        let checks_single_slash = ctxt.contains(&format!("{sep}'/')"))
+                            || ctxt.contains(&format!("{sep}\"/\")"));
+                        let checks_double_slash = ctxt.contains(&format!("{sep}'//')"))
+                            || ctxt.contains(&format!("{sep}\"//\")"));
+                        let negated_double = (holds && op == "&&")
+                            && (ctxt.contains("&&!") || ctxt.contains("!.starts"));
+                        let early_return_or = (!holds && op == "||")
+                            && (ctxt.starts_with('!') || ctxt.starts_with("(!"));
+                        if checks_single_slash
+                            && checks_double_slash
+                            && (negated_double || early_return_or)
                         {
-                            let v = env.get_var(var);
-                            env.vars
-                                .insert(var.to_owned(), v.with_sanitized(CWE_MASK_REDIRECT));
+                            if let Some(target) = ctxt
+                                .split(sep)
+                                .next()
+                                .map(|s| s.trim_start_matches(['(', '!']))
+                                .filter(|s| !s.is_empty() && s.split('.').all(is_plain_ident))
+                            {
+                                if is_plain_ident(target) {
+                                    let v = env.get_var(target);
+                                    env.vars.insert(
+                                        target.to_owned(),
+                                        v.with_sanitized(CWE_MASK_REDIRECT),
+                                    );
+                                } else {
+                                    env.mark_passed_check(target, CWE_MASK_REDIRECT);
+                                }
+                            }
                         }
                     }
                 }
@@ -255,8 +296,10 @@ impl<'a> PolyEvaluator<'a> {
                 };
                 let arg_val = self.eval_expr(expr, env);
                 let raw = self.text(expr).trim();
-                let rust_safe_base =
-                    self.lang == PolyLang::Rust && is_starts_with && !arg_val.is_any_tainted() && {
+                let rust_safe_base = self.lang == PolyLang::Rust
+                    && is_starts_with
+                    && (!arg_val.is_any_tainted() || stmts::is_looked_up_record(&arg_val))
+                    && {
                         let base_ident = raw.trim_start_matches('&').trim();
                         is_plain_ident(base_ident) && self.safe_path_bases.contains(base_ident)
                     };
@@ -294,6 +337,32 @@ impl<'a> PolyEvaluator<'a> {
         let func = call
             .child_by_field_name("function")
             .map_or("", |n| self.text(n).trim());
+        // Rust `if otto_core::paths::safe_component(&id).is_none() { return ...; }`
+        if self.lang == PolyLang::Rust && func.ends_with(".is_none") {
+            if let Some(inner_call) = call
+                .child_by_field_name("function")
+                .and_then(|f| f.child_by_field_name("value"))
+                .filter(|v| v.kind() == "call_expression")
+            {
+                let inner_fn = inner_call
+                    .child_by_field_name("function")
+                    .map_or("", |n| self.text(n).trim());
+                if inner_fn.contains("::") && inner_fn.ends_with("::safe_component") {
+                    if let Some(arg) = inner_call
+                        .child_by_field_name("arguments")
+                        .and_then(|al| al.named_child(0))
+                    {
+                        let raw = self
+                            .text(arg)
+                            .trim()
+                            .trim_start_matches("&mut ")
+                            .trim_start_matches('&')
+                            .trim();
+                        env.mark_passed_check(raw, CWE_MASK_PATH);
+                    }
+                }
+            }
+        }
         let args: Vec<Node<'a>> = call
             .child_by_field_name("arguments")
             .map(|al| al.named_children(&mut al.walk()).collect())

@@ -867,10 +867,15 @@ impl<'a> MethodEvaluator<'a> {
                 | "map"
                 | "apply"
         );
-        // Another class decides what `provider.find(input)` returns.
+        // Another class decides what `provider.find(input)` or `getProvider().find(input)` returns.
         let another = !keeps_text
-            && object.is_some_and(|o| {
-                o.kind() == "identifier" && self.text(o).starts_with(|c: char| c.is_lowercase())
+            && object.is_some_and(|o| match o.kind() {
+                "identifier" => self.text(o).starts_with(|c: char| c.is_lowercase()),
+                "method_invocation"
+                | "field_access"
+                | "parenthesized_expression"
+                | "cast_expression" => self.text(o) != "this",
+                _ => false,
             });
         let result = if another || is_guess(recv) {
             AbstractValue::Sanitized(GUESSED)
@@ -914,6 +919,77 @@ class A {
   private static Repository open(String name) { return new Repository(name); }
 }
 "#,
+        );
+    }
+
+    #[test]
+    fn same_arity_overloaded_fixed_origin_helper_and_getter_service_call_do_not_fp_redirect() {
+        let (_dir, index) = project(&[
+            (
+                "UrlUtil.java",
+                r#"package com.psp.common;
+public class UrlUtil {
+  public static final String DEFAULT_PROVIDER = "psp";
+  public static String resolveRouter() { return System.getenv("GW"); }
+  public static String generateRouterRedirectUrl(String provider, int brandId, String domain, String platform) {
+    return resolveRouter() + "/" + provider + "/" + brandId + "/" + domain + "/" + platform + "/";
+  }
+  public static String generateRouterRedirectUrl(int brandId, String domain, String platform) {
+    return generateRouterRedirectUrl(DEFAULT_PROVIDER, brandId, domain, platform);
+  }
+  public static String generateRouterRedirectUrl(int brandId, String domain, String platform, Status status) {
+    return generateRouterRedirectUrl(brandId, domain, platform) + status.getName() + "/";
+  }
+}
+"#,
+            ),
+            (
+                "PayResource.java",
+                "package com.psp;\npublic class PayResource {}\n",
+            ),
+        ]);
+        check_in(
+            r#"
+package com.psp;
+import com.psp.common.UrlUtil;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.core.Response;
+import java.net.URI;
+
+@Path("/pay")
+public class PayResource {
+  @GET
+  public Response safeOverloaded(@PathParam("brand_id") int brandId, @PathParam("domain") String domain, @PathParam("platform") String platform) throws Exception {
+    String url = getRouterUrl(brandId, domain, platform);
+    return Response.seeOther(new URI(url + "ok")).build(); //-601
+  }
+
+  @GET
+  public Response safeServiceGetter(@PathParam("id") String id) throws Exception {
+    String url = getService().prepareWithdrawal(id);
+    return Response.seeOther(new URI(url)).build(); //-601
+  }
+
+  @GET
+  public Response unsafeProtected(@PathParam("domain") String domain) throws Exception {
+    String url = getUnsafeUrl(domain);
+    return Response.seeOther(new URI(url)).build(); //+601
+  }
+
+  protected String getRouterUrl(int brandId, String domain, String platform) {
+    return UrlUtil.generateRouterRedirectUrl(brandId, domain, platform);
+  }
+
+  protected String getUnsafeUrl(String domain) {
+    return "https://" + domain;
+  }
+
+  WithdrawalSvc getService() { return null; }
+}
+"#,
+            &index,
         );
     }
 

@@ -148,9 +148,13 @@ async fn run_inner(
         NetworkScope::TemplateUpdate => SandboxPolicy::for_template_update(tool_dir, cache, output),
     };
     let (launcher, args) = policy.wrap(&program.to_string_lossy(), args);
-    let mut command = Command::new("/usr/sbin/taskpolicy");
+    // Run at polite nice +5 instead of `taskpolicy -b` (PRIO_DARWIN_BG), which
+    // pins Apple Silicon scanners to E-cores and throttles all disk I/O.
+    // macOS Seatbelt confinement, RSS memory cap, RLIMIT_CPU/RLIMIT_FSIZE, and
+    // process-group SIGKILL remain 100% enforced.
+    let mut command = Command::new("/usr/bin/nice");
     command
-        .args(["-b", "/usr/bin/nice", "-n", "19", &launcher])
+        .args(["-n", "5", &launcher])
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -160,7 +164,10 @@ async fn run_inner(
         .env("XDG_CONFIG_HOME", output)
         .env("NUCLEI_TEMPLATES_DIR", cache)
         .env("GOMAXPROCS", settings.parallelism.to_string())
-        .env("GOMEMLIMIT", format!("{}MiB", settings.memory_mib / 2))
+        .env(
+            "GOMEMLIMIT",
+            format!("{}MiB", (settings.memory_mib * 3) / 4),
+        )
         .env("GOENV", "off")
         .env("GOPROXY", "off")
         .env("GOSUMDB", "off")

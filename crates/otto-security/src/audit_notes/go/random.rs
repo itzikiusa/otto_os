@@ -32,6 +32,29 @@ const DRAWS: &[&str] = &[
     ".ExpFloat",
 ];
 
+/// True when a `math/rand` call at `line` visibly contributes to a security-sensitive value
+/// (session cookie, token, secret, password, key, OTP, salt, CSRF, nonce).
+pub(super) fn call_makes_secret(src: &mut Sources<'_>, path: &str, line: u64) -> bool {
+    let raw_line = src.line(path, line);
+    if WAITS.iter().any(|w| raw_line.contains(w)) || names_request(&raw_line) {
+        return false;
+    }
+    if names_secret(&raw_line) || sets_login_header(&raw_line) {
+        return true;
+    }
+    let around = src.around(path, line, 6);
+    if names_any(&around, &[UNGUESSABLE, MAYBE_UNGUESSABLE])
+        && !WAITS.iter().any(|w| around.contains(w))
+    {
+        return true;
+    }
+    let Some(function) = Function::around(src, path, line) else {
+        return false;
+    };
+    let name = function.name();
+    is_secret_name(name) || becomes_secret(&function, &raw_line)
+}
+
 /// A number or text made with `math/rand` visibly becomes a token, password, key or code: by the
 /// name it gets, by the name of the function that makes it, or where that function is called.
 /// `line` holds the import.

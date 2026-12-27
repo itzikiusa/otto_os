@@ -36,21 +36,21 @@ const GOOD_GO: &[&str] = &[
     "use-tls",
 ];
 const WEAK_GO: &[&str] = &[
-    "cookie-missing-secure",
     "no-direct-write-to-responsewriter",
     "no-fprintf-to-responsewriter",
 ];
-const WEAK_JS: &[&str] = &[
-    "active-url",
-    "eval-detected",
-    "express-res-sendfile",
-    "jwt-unverified-decode",
-];
-/// Weaknesses that give an attacker code, data or files. A Go rule for one of these is hidden only
-/// for a weak record, not for a missing one.
+/// JS/TS rules that are noisy pattern-only guesses without dataflow context.
+/// Note: `eval-detected`, `express-res-sendfile`, and `jwt-unverified-decode` are filtered
+/// surgically by `audit_notes/js.rs` instead of blanket-demoted here so real tainted/unverified
+/// usages stay visible.
+const WEAK_JS: &[&str] = &["active-url"];
+/// Weaknesses that give an attacker code, data, files, auth bypass, or broken crypto/TLS.
+/// A Go rule for one of these is hidden only for a proven weak record, never for `NO_RECORD`.
 const SERIOUS: &[&str] = &[
-    "CWE-22", "CWE-77", "CWE-78", "CWE-79", "CWE-89", "CWE-90", "CWE-94", "CWE-95", "CWE-502",
-    "CWE-611", "CWE-643", "CWE-918", "CWE-943", "CWE-1336",
+    "CWE-22", "CWE-77", "CWE-78", "CWE-79", "CWE-89", "CWE-90", "CWE-94", "CWE-95", "CWE-117",
+    "CWE-134", "CWE-295", "CWE-297", "CWE-321", "CWE-326", "CWE-327", "CWE-328", "CWE-330",
+    "CWE-338", "CWE-347", "CWE-352", "CWE-502", "CWE-601", "CWE-611", "CWE-614", "CWE-643",
+    "CWE-798", "CWE-918", "CWE-942", "CWE-943", "CWE-1004", "CWE-1333", "CWE-1336",
 ];
 
 /// Moves alerts of rules without a good record to low confidence.
@@ -66,14 +66,15 @@ pub(crate) fn mark(findings: &mut [Finding]) {
 }
 
 fn reason(f: &Finding) -> Option<&'static str> {
-    if !matches!(f.engine.as_str(), "opengrep" | "gosec" | "otto-verifier") {
+    // Otto's own Stage-2 verifier proves dataflow/configuration directly and is never
+    // blanket-demoted by external-engine track records.
+    if !matches!(f.engine.as_str(), "opengrep" | "gosec") {
         return None;
     }
     let rule = f.rule.rsplit('.').next().unwrap_or(&f.rule);
     match f.path.rsplit('.').next()? {
         "go" if WEAK_GO.contains(&rule) => Some(WEAK_RECORD),
-        // Otto's own checks followed the value, or looked for one exact mistake.
-        "go" if f.engine == "otto-verifier" || GOOD_GO.contains(&rule) => None,
+        "go" if GOOD_GO.contains(&rule) => None,
         "go" => {
             let serious = f.cwe_ids.iter().any(|c| SERIOUS.contains(&c.as_str()));
             (!serious).then_some(NO_RECORD)
@@ -134,13 +135,24 @@ mod tests {
         let md5 = "go.lang.security.audit.crypto.use_of_weak_crypto.use-of-md5";
         assert_eq!(run("opengrep", md5, "CWE-328"), None);
         assert_eq!(
-            run("opengrep", "go.x.cookie-missing-secure", "CWE-614").as_deref(),
+            run(
+                "opengrep",
+                "go.x.no-direct-write-to-responsewriter",
+                "CWE-79"
+            )
+            .as_deref(),
             Some(WEAK_RECORD)
         );
         assert_eq!(
             run("opengrep", "go.x.some-new-rule", "CWE-200").as_deref(),
             Some(NO_RECORD)
         );
+        // High-signal Go security CWEs (redirects, TLS, JWT, cookies, weak crypto, ReDoS) stay visible.
+        for cwe in [
+            "CWE-601", "CWE-295", "CWE-347", "CWE-614", "CWE-1333", "CWE-798",
+        ] {
+            assert_eq!(run("opengrep", "go.x.security-rule", cwe), None, "{cwe}");
+        }
     }
 
     #[test]
@@ -150,12 +162,29 @@ mod tests {
             note("otto-verifier", "a.go", "otto.go.new", "CWE-200"),
             None
         );
+        assert_eq!(
+            note(
+                "otto-verifier",
+                "a.tsx",
+                "otto.verifier.js.active-url",
+                "CWE-79"
+            ),
+            None
+        );
     }
 
     #[test]
     fn only_weak_rules_step_back_in_scripts_and_other_languages_are_left_alone() {
-        let weak = note("opengrep", "a.tsx", "js.x.eval-detected", "CWE-95");
+        let weak = note("opengrep", "a.tsx", "js.x.active-url", "CWE-79");
         assert_eq!(weak.as_deref(), Some(WEAK_RECORD));
+        assert_eq!(
+            note("opengrep", "a.ts", "js.x.eval-detected", "CWE-95"),
+            None
+        );
+        assert_eq!(
+            note("opengrep", "a.ts", "js.x.jwt-unverified-decode", "CWE-347"),
+            None
+        );
         assert_eq!(
             note("opengrep", "a.ts", "js.x.some-new-rule", "CWE-200"),
             None

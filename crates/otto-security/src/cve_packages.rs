@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use crate::engine::BASE_EXCLUDED_DIRS;
 use crate::report::merge_advisory_ids;
 use crate::sca_graph::{
-    lockfile_kind_for_name, normalize_pep503, safe_read_contained_lockfile, LockfileEcosystem,
-    LockfileGraph,
+    load_lockfile_graph, lockfile_kind_for_name, manifest_fallback_kind_for_name, manifest_family,
+    normalize_pep503, safe_read_contained_lockfile, LockfileEcosystem, LockfileGraph,
 };
 use crate::{Check, Finding, ReachState, Reachability, ScanSettings, Severity};
 
@@ -86,44 +86,226 @@ fn package_key(eco: &str, name: &str) -> String {
 fn eco_of(kind: LockfileEcosystem) -> &'static str {
     match kind {
         LockfileEcosystem::Cargo => "cargo",
-        LockfileEcosystem::Npm | LockfileEcosystem::Pnpm | LockfileEcosystem::Yarn => "npm",
+        LockfileEcosystem::Npm
+        | LockfileEcosystem::Pnpm
+        | LockfileEcosystem::Yarn
+        | LockfileEcosystem::Bun => "npm",
         LockfileEcosystem::Go => "go",
         LockfileEcosystem::Python => "pypi",
+        LockfileEcosystem::Maven | LockfileEcosystem::Gradle => "maven",
+        LockfileEcosystem::NuGet => "nuget",
+        LockfileEcosystem::Ruby => "rubygems",
+        LockfileEcosystem::Php => "packagist",
     }
 }
 
-/// A release number as SemVer orders it. `None` for anything else (a git revision, a Go
-/// pseudo-version, a PEP 440 `rc1`), which is never guessed at.
-#[derive(Debug, PartialEq, Eq)]
+/// Release ordering stage across SemVer, PEP 440, Maven, and Go.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum VersionStage {
+    Dev(u64),
+    Alpha(u64),
+    Beta(u64),
+    Milestone(u64),
+    Rc(u64),
+    OtherPre(String),
+    Release,
+    Post(u64),
+}
+
+/// A parsed version supporting SemVer, PEP 440 (epochs, `a`/`b`/`rc`/`dev`/`post`),
+/// Maven qualifiers (`.Final`, `.RELEASE`, `.GA`, `-jre`, `-SP1`, `-M1`), Go `v`-prefixes
+/// & non-zero base pseudo-versions, and npm/pip range prefixes (`^`, `~`, `>=`, `==`, `~=`).
+/// Returns `None` for non-versions (git URLs, `latest`, `link:`, Go `0.0.0-<timestamp>-<hash>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Version {
+    epoch: u64,
     numbers: [u64; 4],
-    pre: Option<String>,
+    stage: VersionStage,
+    raw_pre: Option<String>,
+}
+
+fn parse_stage_token(token: &str) -> VersionStage {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "final" | "release" | "ga" | "jre" | "android" | "rel"
+        )
+    {
+        return VersionStage::Release;
+    }
+    // Jetty / OSGi timestamp qualifiers like `v20240826` are release variants.
+    if let Some(rest) = lower.strip_prefix('v') {
+        if rest.len() >= 6 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return VersionStage::Release;
+        }
+    }
+    let parse_num = |s: &str| -> u64 {
+        let trimmed = s.trim_start_matches(['.', '-', '_']);
+        let end = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        trimmed[..end].parse::<u64>().unwrap_or(0)
+    };
+    if let Some(rest) = lower.strip_prefix("dev") {
+        return VersionStage::Dev(parse_num(rest));
+    }
+    if let Some(rest) = lower.strip_prefix("alpha").or_else(|| {
+        lower
+            .strip_prefix('a')
+            .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_digit() || r.starts_with('.'))
+    }) {
+        return VersionStage::Alpha(parse_num(rest));
+    }
+    if let Some(rest) = lower.strip_prefix("beta").or_else(|| {
+        lower
+            .strip_prefix('b')
+            .filter(|r| r.is_empty() || r.as_bytes()[0].is_ascii_digit() || r.starts_with('.'))
+    }) {
+        return VersionStage::Beta(parse_num(rest));
+    }
+    if let Some(rest) = lower.strip_prefix("milestone").or_else(|| {
+        lower
+            .strip_prefix('m')
+            .filter(|r| !r.is_empty() && r.as_bytes()[0].is_ascii_digit())
+    }) {
+        return VersionStage::Milestone(parse_num(rest));
+    }
+    if let Some(rest) = lower
+        .strip_prefix("rc")
+        .or_else(|| lower.strip_prefix("cr"))
+        .or_else(|| {
+            lower
+                .strip_prefix('c')
+                .filter(|r| !r.is_empty() && r.as_bytes()[0].is_ascii_digit())
+        })
+    {
+        return VersionStage::Rc(parse_num(rest));
+    }
+    if let Some(rest) = lower
+        .strip_prefix("post")
+        .or_else(|| lower.strip_prefix("sp"))
+    {
+        return VersionStage::Post(parse_num(rest));
+    }
+    VersionStage::OtherPre(lower)
 }
 
 fn parse_version(raw: &str) -> Option<Version> {
     let raw = raw.trim();
-    let raw = raw.strip_prefix('v').unwrap_or(raw);
-    let raw = raw.split('+').next()?;
-    let (release, pre) = match raw.split_once('-') {
-        Some((release, pre)) => (release, Some(pre.to_owned())),
-        None => (raw, None),
-    };
-    // `v0.0.0-20240102150405-abcdef123456` names a commit, not a release.
-    if pre.as_deref().is_some_and(|p| {
-        p.split(['.', '-'])
-            .any(|part| part.len() == 14 && part.bytes().all(|b| b.is_ascii_digit()))
-    }) {
+    if raw.is_empty() {
         return None;
     }
-    let mut numbers = [0u64; 4];
-    for (i, part) in release.split('.').enumerate() {
-        *numbers.get_mut(i)? = part.parse().ok()?;
+    // Strip optional manifest range prefixes (`^`, `~`, `>=`, `~=`, `==`, `=`) and `v`/`V`.
+    let raw = raw
+        .strip_prefix("===")
+        .or_else(|| raw.strip_prefix("=="))
+        .or_else(|| raw.strip_prefix(">="))
+        .or_else(|| raw.strip_prefix("~="))
+        .or_else(|| raw.strip_prefix('^'))
+        .or_else(|| raw.strip_prefix('~'))
+        .or_else(|| raw.strip_prefix('='))
+        .unwrap_or(raw)
+        .trim();
+    let raw = raw
+        .strip_prefix('v')
+        .or_else(|| raw.strip_prefix('V'))
+        .unwrap_or(raw);
+    let raw = raw.split('+').next()?.trim();
+    if raw.is_empty() || !raw.as_bytes()[0].is_ascii_digit() {
+        return None;
     }
-    Some(Version { numbers, pre })
+
+    // Optional PEP 440 epoch (`1!2.3.4`).
+    let (epoch, rest) = match raw.split_once('!') {
+        Some((ep, after)) => (ep.parse::<u64>().ok()?, after),
+        None => (0u64, raw),
+    };
+
+    let (release_raw, dash_suffix) = match rest.split_once('-') {
+        Some((release, pre)) => (release, Some(pre)),
+        None => (rest, None),
+    };
+
+    // Parse dot-separated release numbers, allowing PEP 440 / Maven trailing qualifiers
+    // such as `1.4rc1`, `1.4.dev0`, `1.4.post1`, `2.14.1.Final`, `9.4.56.v20240826`.
+    let mut numbers = [0u64; 4];
+    let mut num_idx = 0usize;
+    let mut dot_qualifier: Option<String> = None;
+
+    for part in release_raw.split('.') {
+        if part.is_empty() {
+            return None;
+        }
+        if dot_qualifier.is_some() {
+            // Extra dot-separated qualifier piece (e.g. `.RELEASE.1`).
+            if let Some(q) = dot_qualifier.as_mut() {
+                q.push('.');
+                q.push_str(part);
+            }
+            continue;
+        }
+        if let Ok(n) = part.parse::<u64>() {
+            if num_idx < 4 {
+                numbers[num_idx] = n;
+                num_idx += 1;
+            }
+        } else {
+            // Check for PEP 440 attached suffix like `4rc1`, `0a2`, `2b1`, `3post1`, `1dev0`.
+            let digits = part.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                if num_idx < 4 {
+                    numbers[num_idx] = part[..digits].parse::<u64>().ok()?;
+                    num_idx += 1;
+                }
+                dot_qualifier = Some(part[digits..].to_owned());
+            } else if num_idx > 0 {
+                dot_qualifier = Some(part.to_owned());
+            } else {
+                return None;
+            }
+        }
+    }
+    if num_idx == 0 {
+        return None;
+    }
+
+    // `0.0.0-20240102150405-abcdef123456` has no base release tag and cannot be ordered
+    // reliably against semver advisory bounds; non-zero Go pseudo-versions like
+    // `1.2.4-0.20240102150405-abcdef123456` are pre-releases strictly `< 1.2.4` and `> 1.2.3`.
+    if numbers == [0; 4]
+        && dash_suffix.is_some_and(|p| {
+            p.split(['.', '-'])
+                .any(|part| part.len() == 14 && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
+        return None;
+    }
+
+    let combined_suffix = match (dot_qualifier, dash_suffix) {
+        (Some(dq), Some(ds)) => Some(format!("{dq}-{ds}")),
+        (Some(dq), None) => Some(dq),
+        (None, Some(ds)) => Some(ds.to_owned()),
+        (None, None) => None,
+    };
+
+    let (stage, raw_pre) = match combined_suffix {
+        None => (VersionStage::Release, None),
+        Some(suf) => {
+            let st = parse_stage_token(&suf);
+            let keep_raw = (st != VersionStage::Release).then_some(suf);
+            (st, keep_raw)
+        }
+    };
+
+    Some(Version {
+        epoch,
+        numbers,
+        stage,
+        raw_pre,
+    })
 }
 
 fn compare_pre(a: &str, b: &str) -> Ordering {
-    let (mut left, mut right) = (a.split('.'), b.split('.'));
+    let (mut left, mut right) = (a.split(['.', '-']), b.split(['.', '-']));
     loop {
         let order = match (left.next(), right.next()) {
             (None, None) => return Ordering::Equal,
@@ -143,13 +325,15 @@ fn compare_pre(a: &str, b: &str) -> Ordering {
 }
 
 fn compare(a: &Version, b: &Version) -> Ordering {
-    a.numbers
-        .cmp(&b.numbers)
-        .then_with(|| match (&a.pre, &b.pre) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
-            (Some(x), Some(y)) => compare_pre(x, y),
+    a.epoch
+        .cmp(&b.epoch)
+        .then_with(|| a.numbers.cmp(&b.numbers))
+        .then_with(|| match (&a.stage, &b.stage) {
+            (VersionStage::OtherPre(x), VersionStage::OtherPre(y)) => compare_pre(x, y),
+            (x, y) => x.cmp(y).then_with(|| match (&a.raw_pre, &b.raw_pre) {
+                (Some(px), Some(py)) => compare_pre(px, py),
+                _ => Ordering::Equal,
+            }),
         })
 }
 
@@ -161,7 +345,8 @@ impl Advisory {
                 return false;
             };
             // A lower bound of 0 means "every earlier version", pre-releases included.
-            let from_start = low_v.numbers == [0; 4] && low_v.pre.is_none();
+            let from_start =
+                low_v.epoch == 0 && low_v.numbers == [0; 4] && low_v.stage == VersionStage::Release;
             (from_start || compare(version, &low_v) != Ordering::Less)
                 && match compare(version, &high_v) {
                     Ordering::Less => true,
@@ -186,12 +371,15 @@ impl Advisory {
     }
 }
 
-/// Lockfiles under `root`, relative to it, with the folders and patterns Trivy skips.
+/// Lockfiles (and manifest fallbacks when no sibling lockfile exists for that ecosystem
+/// family in the same directory) under `root`, relative to it, with the folders and patterns
+/// Trivy skips.
 pub(crate) fn lockfiles(root: &Path, settings: &ScanSettings) -> Vec<(String, LockfileEcosystem)> {
     let excludes =
         crate::incremental::exclude_globs_for_patterns(&settings.effective_excludes_for_root(root))
             .ok();
-    let mut found = Vec::new();
+    let mut primary = Vec::new();
+    let mut fallbacks = Vec::new();
     let walk = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
@@ -205,17 +393,25 @@ pub(crate) fn lockfiles(root: &Path, settings: &ScanSettings) -> Vec<(String, Lo
         })
         .build();
     for entry in walk.flatten() {
-        if found.len() >= MAX_LOCKFILES_PER_ROOT {
+        if primary.len() + fallbacks.len() >= MAX_LOCKFILES_PER_ROOT * 2 {
             break;
         }
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let Some(kind) = entry.file_name().to_str().and_then(lockfile_kind_for_name) else {
+        let Some(fname) = entry.file_name().to_str() else {
             continue;
         };
         // go.sum lists every version ever considered, not the ones that are built.
-        if entry.file_name().eq_ignore_ascii_case("go.sum") {
+        if fname.eq_ignore_ascii_case("go.sum") {
+            continue;
+        }
+        let primary_kind = lockfile_kind_for_name(fname);
+        let fallback_kind = primary_kind
+            .is_none()
+            .then(|| manifest_fallback_kind_for_name(fname))
+            .flatten();
+        if primary_kind.is_none() && fallback_kind.is_none() {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
@@ -227,13 +423,52 @@ pub(crate) fn lockfiles(root: &Path, settings: &ScanSettings) -> Vec<(String, Lo
         }) {
             continue;
         }
-        found.push((
-            crate::consensus::normalize_path(&rel.to_string_lossy()),
-            kind,
-        ));
+        let norm = crate::consensus::normalize_path(&rel.to_string_lossy());
+        if let Some(kind) = primary_kind {
+            primary.push((norm, kind));
+        } else if let Some(kind) = fallback_kind {
+            fallbacks.push((norm, kind));
+        }
     }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    found
+    combine_lockfiles_and_fallbacks(primary, fallbacks)
+}
+
+/// Filter manifest fallbacks so a manifest (`package.json`, `build.gradle`, `*.csproj`,
+/// `composer.json`, `pyproject.toml`) is only included when no primary lockfile for the
+/// same ecosystem family exists in the same directory or any ancestor directory (e.g., a
+/// workspace root `pnpm-lock.yaml` covers every `packages/*/package.json` member).
+pub(crate) fn combine_lockfiles_and_fallbacks(
+    mut primary: Vec<(String, LockfileEcosystem)>,
+    fallbacks: Vec<(String, LockfileEcosystem)>,
+) -> Vec<(String, LockfileEcosystem)> {
+    let locked_dirs: HashSet<(String, &'static str)> = primary
+        .iter()
+        .map(|(p, kind)| (parent_dir(p).to_owned(), manifest_family(*kind)))
+        .collect();
+    for (path, kind) in fallbacks {
+        if primary.len() >= MAX_LOCKFILES_PER_ROOT {
+            break;
+        }
+        let family = manifest_family(kind);
+        let mut dir = parent_dir(&path);
+        let mut covered = false;
+        loop {
+            if locked_dirs.contains(&(dir.to_owned(), family)) {
+                covered = true;
+                break;
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent_dir(dir);
+        }
+        if !covered {
+            primary.push((path, kind));
+        }
+    }
+    primary.sort_by(|a, b| a.0.cmp(&b.0));
+    primary.truncate(MAX_LOCKFILES_PER_ROOT);
+    primary
 }
 
 /// Modules a go.mod builds from somewhere else, so their required version says nothing.
@@ -255,23 +490,43 @@ fn parent_dir(path: &str) -> &str {
 
 /// Adds the vulnerable dependencies the other scanners don't know about yet, and gives the
 /// findings they share the CVE id. Returns how many findings were added.
+#[allow(dead_code)]
 pub(crate) fn supplement(
     roots: &[PathBuf],
     settings: &ScanSettings,
     findings: &mut Vec<Finding>,
 ) -> usize {
-    supplement_from(bundled(), roots, settings, findings)
+    supplement_from(bundled(), roots, settings, None, None, findings)
+}
+
+/// Same as [`supplement`], reusing pre-discovered lockfile lists per root and populating
+/// `graph_cache` for downstream `sca_graph::enrich_sca_findings_with_cache`.
+pub(crate) fn supplement_with_lockfiles(
+    roots: &[PathBuf],
+    settings: &ScanSettings,
+    precollected: &HashMap<PathBuf, Vec<(String, LockfileEcosystem)>>,
+    graph_cache: &mut HashMap<(String, String), Option<LockfileGraph>>,
+    findings: &mut Vec<Finding>,
+) -> usize {
+    supplement_from(
+        bundled(),
+        roots,
+        settings,
+        Some(precollected),
+        Some(graph_cache),
+        findings,
+    )
 }
 
 fn supplement_from(
     advisories: &Index,
     roots: &[PathBuf],
     settings: &ScanSettings,
+    precollected: Option<&HashMap<PathBuf, Vec<(String, LockfileEcosystem)>>>,
+    mut graph_cache: Option<&mut HashMap<(String, String), Option<LockfileGraph>>>,
     findings: &mut Vec<Finding>,
 ) -> usize {
-    // Lockfiles don't all say which packages are for development only, and those are left
-    // out when tests are.
-    if !settings.include_tests || !settings.checks.contains(&Check::Vulnerability) {
+    if !settings.checks.contains(&Check::Vulnerability) {
         return 0;
     }
     let before = findings.len();
@@ -280,25 +535,36 @@ fn supplement_from(
             continue;
         };
         let root_key = crate::consensus::normalize_root(&root.to_string_lossy());
-        for (path, kind) in lockfiles(root, settings) {
-            let Some(content) = safe_read_contained_lockfile(&root_canon, &root.join(&path)) else {
-                continue;
-            };
+        let root_lockfiles = match precollected.and_then(|map| map.get(root)) {
+            Some(list) => list.clone(),
+            None => lockfiles(root, settings),
+        };
+        for (path, kind) in root_lockfiles {
+            let abs = root.join(&path);
             let mut replaced = HashSet::new();
-            let graph = match kind {
-                LockfileEcosystem::Cargo => LockfileGraph::parse_cargo_lock(&path, &content),
-                LockfileEcosystem::Npm => LockfileGraph::parse_package_lock_json(&path, &content),
-                LockfileEcosystem::Pnpm => LockfileGraph::parse_pnpm_lock_yaml(&path, &content),
-                LockfileEcosystem::Yarn => LockfileGraph::parse_yarn_lock(&path, &content),
-                LockfileEcosystem::Go => {
-                    replaced = replaced_go_modules(&content);
-                    LockfileGraph::parse_go_mod_and_sum(&path, &content, None)
+            let graph = if kind == LockfileEcosystem::Go {
+                // Never supplement from `go.sum` here: `go.sum` retains historical versions
+                // that are no longer required by `go.mod` after an upgrade.
+                let Some(content) = safe_read_contained_lockfile(&root_canon, &abs) else {
+                    continue;
+                };
+                replaced = replaced_go_modules(&content);
+                LockfileGraph::parse_go_mod_and_sum(&path, &content, None)
+            } else {
+                let Some(g) = load_lockfile_graph(&root_canon, &path, &abs, kind) else {
+                    continue;
+                };
+                if let Some(cache) = graph_cache.as_deref_mut() {
+                    cache.insert((root_key.clone(), path.clone()), Some(g.clone()));
                 }
-                LockfileEcosystem::Python => LockfileGraph::parse_python_lockfile(&path, &content),
+                g
             };
             let eco = eco_of(kind);
             let mut seen = HashSet::new();
             for node in graph.nodes.iter().filter(|n| !n.is_root) {
+                if !settings.include_tests && node.is_dev {
+                    continue;
+                }
                 let name = package_key(eco, &node.name);
                 if replaced.contains(&name) {
                     continue;
@@ -309,11 +575,16 @@ fn supplement_from(
                 let Some(version) = parse_version(&node.version) else {
                     continue;
                 };
+                let node_ver_norm = node.version.trim().trim_start_matches(['v', 'V']);
                 for advisory in known {
                     let Some(range) = advisory.affected_range(&version) else {
                         continue;
                     };
-                    if !seen.insert((name.clone(), advisory.id.as_str())) {
+                    if !seen.insert((
+                        name.clone(),
+                        node_ver_norm.to_ascii_lowercase(),
+                        advisory.id.as_str(),
+                    )) {
                         continue;
                     }
                     let mut reported = false;
@@ -322,6 +593,11 @@ fn supplement_from(
                             && f.package_name
                                 .as_deref()
                                 .is_some_and(|p| package_key(eco, p) == name)
+                            && f.installed_version.as_deref().is_none_or(|v| {
+                                v.trim()
+                                    .trim_start_matches(['v', 'V'])
+                                    .eq_ignore_ascii_case(node_ver_norm)
+                            })
                             && parent_dir(&f.path) == parent_dir(&path)
                             && crate::consensus::normalize_root(&f.root) == root_key
                             && std::iter::once(&f.rule)
@@ -360,11 +636,19 @@ fn finding(
     let fixed = (!inclusive).then(|| high.clone());
     let mut cve_ids = vec![advisory.id.clone()];
     merge_advisory_ids(&mut cve_ids, advisory.alias.iter().map(String::as_str));
-    // The same identity Trivy's findings use: a dismissal survives when Trivy catches up.
-    let identity = format!(
-        "{root}\0{path}\0{check:?}\0{}\0{package}\0{:?}",
-        advisory.id, None::<u64>
-    );
+    // The same identity Trivy's findings use: a dismissal survives when Trivy catches up,
+    // and multiple installed versions of the same package in one lockfile stay distinct.
+    let identity = if !version.is_empty() {
+        format!(
+            "{root}\0{path}\0{check:?}\0{}\0{package}\0{version}\0{:?}",
+            advisory.id, None::<u64>
+        )
+    } else {
+        format!(
+            "{root}\0{path}\0{check:?}\0{}\0{package}\0{:?}",
+            advisory.id, None::<u64>
+        )
+    };
     Finding {
         sarif_source: None,
         fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
@@ -444,7 +728,7 @@ mod tests {
     fn scan(dir: &tempfile::TempDir, row: Advisory, settings: &ScanSettings) -> Vec<Finding> {
         let mut found = Vec::new();
         let roots = [dir.path().to_path_buf()];
-        let added = supplement_from(&index(vec![row]), &roots, settings, &mut found);
+        let added = supplement_from(&index(vec![row]), &roots, settings, None, None, &mut found);
         assert_eq!(added, found.len());
         found
     }
@@ -494,6 +778,22 @@ mod tests {
         // Two maintained lines: the gap between them is fixed.
         let lines = [("2.5.3", "2.5.8", true), ("3.1.3", "3.2.6", true)];
         assert!(hit("2.5.4", &lines) && hit("3.2.6", &lines) && !hit("3.0.0", &lines));
+        // PEP 440 pre/post/dev, Maven qualifiers, Go non-zero pseudo-versions, npm ranges.
+        assert!(hit("1.4rc1", &[("0", "1.4.0", false)]));
+        assert!(!hit("1.4.post1", &[("0", "1.4.0", true)]));
+        assert!(hit("1.4.dev0", &[("0", "1.4a1", false)]));
+        assert!(hit("2.14.1.Final", &[("2.0.0", "2.15.0", false)]));
+        assert!(hit("2.14.1-jre", &[("2.0.0", "2.15.0", false)]));
+        assert!(hit(
+            "v1.2.4-0.20240102150405-abcdef123456",
+            &[("1.2.0", "1.2.4", false)]
+        ));
+        assert!(!hit(
+            "v1.2.4-0.20240102150405-abcdef123456",
+            &[("0", "1.2.3", true)]
+        ));
+        assert!(hit("^1.5.0", &[("1.2.0", "2.0.0", false)]));
+        assert!(hit("~1.5.0", &[("1.2.0", "2.0.0", false)]));
         // Not release numbers: never guessed.
         for version in [
             "",
@@ -501,8 +801,6 @@ mod tests {
             "link:../demo",
             "git+https://example.org/demo.git#abc",
             "0.0.0-20240102150405-abcdef123456",
-            "v1.2.4-0.20240102150405-abcdef123456",
-            "1.4rc1",
         ] {
             assert!(!hit(version, &[("0", "9.0.0", false)]), "{version}");
         }
@@ -519,12 +817,18 @@ mod tests {
         found[0].cve_ids = vec!["GHSA-2222-3333-4444".into()];
         let rows = index(vec![row]);
         let settings = ScanSettings::default();
-        assert_eq!(supplement_from(&rows, &roots, &settings, &mut found), 0);
+        assert_eq!(
+            supplement_from(&rows, &roots, &settings, None, None, &mut found),
+            0
+        );
         assert_eq!(found.len(), 1);
         assert!(found[0].cve_ids.contains(&"CVE-2026-1000".to_owned()));
         // The same advisory in another project folder is a separate finding.
         found[0].path = "other/package-lock.json".into();
-        assert_eq!(supplement_from(&rows, &roots, &settings, &mut found), 1);
+        assert_eq!(
+            supplement_from(&rows, &roots, &settings, None, None, &mut found),
+            1
+        );
     }
 
     #[test]
@@ -564,31 +868,40 @@ mod tests {
     }
 
     #[test]
-    fn excluded_folders_and_production_only_scans_add_nothing() {
-        let lock = npm_lock("demo", "1.4.0");
-        let row = || advisory("npm", "demo", &[("0", "2.0.0", false)]);
+    fn excluded_folders_and_dev_vs_production_scopes_are_respected() {
+        let lock = r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"packages":{
+          "":{"name":"app","version":"1.0.0","dependencies":{"prod-demo":"*"},"devDependencies":{"dev-demo":"*"}},
+          "node_modules/prod-demo":{"version":"1.4.0"},
+          "node_modules/dev-demo":{"version":"1.4.0","dev":true}}}"#;
+        let prod_row = || advisory("npm", "prod-demo", &[("0", "2.0.0", false)]);
+        let dev_row = || advisory("npm", "dev-demo", &[("0", "2.0.0", false)]);
         let dir = project(&[
-            ("node_modules/x/package-lock.json", &lock),
-            ("legacy/package-lock.json", &lock),
+            ("node_modules/x/package-lock.json", lock),
+            ("legacy/package-lock.json", lock),
         ]);
         let excluding = ScanSettings {
             excludes: vec!["legacy".into()],
             ..ScanSettings::default()
         };
-        assert_eq!(scan(&dir, row(), &ScanSettings::default()).len(), 1);
-        assert!(scan(&dir, row(), &excluding).is_empty());
-        for settings in [
-            ScanSettings {
-                include_tests: false,
-                ..ScanSettings::default()
-            },
-            ScanSettings {
-                checks: vec![Check::Sast],
-                ..ScanSettings::default()
-            },
-        ] {
-            assert!(scan(&dir, row(), &settings).is_empty());
-        }
+        assert_eq!(scan(&dir, prod_row(), &ScanSettings::default()).len(), 1);
+        assert_eq!(scan(&dir, dev_row(), &ScanSettings::default()).len(), 1);
+        assert!(scan(&dir, prod_row(), &excluding).is_empty());
+
+        // Production-only scan (`include_tests: false`) MUST still match production deps
+        // while excluding dev-only deps!
+        let prod_only = ScanSettings {
+            include_tests: false,
+            ..ScanSettings::default()
+        };
+        assert_eq!(scan(&dir, prod_row(), &prod_only).len(), 1);
+        assert!(scan(&dir, dev_row(), &prod_only).is_empty());
+
+        // Non-vulnerability scans add nothing.
+        let sast_only = ScanSettings {
+            checks: vec![Check::Sast],
+            ..ScanSettings::default()
+        };
+        assert!(scan(&dir, prod_row(), &sast_only).is_empty());
     }
 
     #[test]

@@ -7,6 +7,14 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.21
+
+- **Deeper code security scans across all ten languages.** Otto now traces untrusted input across files and framework boundaries in JavaScript, TypeScript, Angular, SvelteKit, Python, Go, Java, C#, Rust, C, C++, and Zig, catching cross-file controller-to-service-to-database flows while keeping parameterized queries, allowlisted hosts, canonicalized paths, and cross-file Svelte HTML sanitizers quiet.
+- **Broader dependency scanning across twelve ecosystems.** Dependency checks now cover Maven (including properties, dependency management, and test scope), Gradle, NuGet, Ruby, PHP, Bun, Python (`Pipfile.lock`, `pyproject.toml`, and ranged `requirements.txt`), and lockfile-less `package.json`, with full transitive upgrade paths, canonical advisory aliases, and production CVE matching even when tests are excluded.
+- **Much faster SAST and SCA scans.** Scanners now run in parallel across roots and engines on full CPU cores, share one workspace file walk, prune unrelated generic and framework rules before starting Opengrep, and cache unchanged extra-scanner results (`gosec`, `govulncheck`, `gitleaks`, `cargo-audit`) locally — cutting cold scans up to 10× and repeat scans to milliseconds.
+- **Cleaner GitHub security alerts.** Dependabot and CodeQL now exclude intentional API conformance and security test fixtures.
+- **Export and import Kafka connections.** Otto JSON and CSV connection exports now include saved Kafka clusters (`kind: "kafka"`) alongside SSH and database profiles, and the Connections import flow imports them cleanly into the Message Brokers store. Password export/import respects the same `include_passwords` toggle for both SASL and Schema Registry credentials.
+
 #### 0.8.6-rc.20
 
 - **Otto signs in for you.** Add a service behind **Cloudflare Access** and a Microsoft (Azure) account in **Settings → Sign-ins**. Otto opens the page, picks the provider and fills in the name and password; you only do the second factor, on the Mac or on a paired phone. Jenkins, Argo CD, Kubernetes and the API page then use that session, and Otto renews it in the background while that needs nobody. The password goes only to the hosts you confirm, and a wrong one is never tried twice. It needs Otto's own Chromium (**Settings → Browser**).

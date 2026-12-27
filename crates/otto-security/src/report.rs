@@ -137,10 +137,17 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
         180,
     );
     let root = root.to_string_lossy().into_owned();
-    let identity = format!(
-        "{root}\0{path}\0{check:?}\0{rule}\0{}\0{line:?}",
-        issue.pkg_name
-    );
+    let identity = if check == Check::Vulnerability && !issue.installed_version.is_empty() {
+        format!(
+            "{root}\0{path}\0{check:?}\0{rule}\0{}\0{}\0{line:?}",
+            issue.pkg_name, issue.installed_version
+        )
+    } else {
+        format!(
+            "{root}\0{path}\0{check:?}\0{rule}\0{}\0{line:?}",
+            issue.pkg_name
+        )
+    };
     let fingerprint = hex::encode(Sha256::digest(identity.as_bytes()));
     let (title, description, fix) = match check {
         Check::Secret => (
@@ -202,14 +209,15 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
             let cve_ids = if check == Check::Vulnerability {
                 // Vulnerability advisories routinely mention *earlier, already-fixed* CVEs in
                 // prose ("incomplete fix for CVE-XXXX-YYYY"). Populate advisory IDs strictly from
-                // Trivy's structured VulnerabilityID + VendorIDs fields so historical references in
-                // descriptions never create false-positive advisory matches.
+                // Trivy's structured VulnerabilityID + VendorIDs fields plus canonical advisory
+                // URLs in PrimaryURL/References — never from prose descriptions.
                 let mut ids = extract_cve_ids(&[&rule]);
                 let rule_id = std::iter::once(rule.as_str());
                 merge_advisory_ids(
                     &mut ids,
                     rule_id.chain(issue.vendor_ids.iter().map(String::as_str)),
                 );
+                extract_reference_advisory_aliases(&mut ids, &issue.primary_url, &issue.references);
                 ids
             } else {
                 extract_cve_ids(&[&rule, &issue.title, &issue.description])
@@ -323,6 +331,148 @@ pub(crate) fn merge_advisory_ids<'a>(
             ids.push(id);
         }
     }
+}
+
+/// Extracts canonical advisory aliases from structured reference URLs when Trivy's
+/// `VendorIDs` omits them (common for Ruby `ruby-advisory-db` and PHP `FriendsOfPHP`
+/// entries whose `References` still link the exact GitHub Security Advisory or NVD CVE URLs).
+///
+/// Strict precision rules:
+/// - GHSA aliases are added ONLY when `ids` has no `GHSA-` yet, preferring a unique
+///   `github.com/advisories/GHSA-...` URL and otherwise accepting a unique
+///   `github.com/<owner>/<repo>/security/advisories/GHSA-...` URL (multi-GHSA repo refs are
+///   skipped so sibling-package advisories never leak onto this finding).
+/// - NVD/CVE.org/MITRE CVE aliases are added ONLY when `ids` has no `CVE-` yet (e.g.
+///   GHSA-keyed umbrella advisories for vendored C libraries such as Nokogiri's libxml2).
+fn extract_reference_advisory_aliases(
+    ids: &mut Vec<String>,
+    primary_url: &str,
+    references: &[String],
+) {
+    let urls = std::iter::once(primary_url).chain(references.iter().map(String::as_str));
+
+    let has_ghsa = ids
+        .iter()
+        .any(|id| id.len() >= 5 && id[..5].eq_ignore_ascii_case("GHSA-"));
+    if !has_ghsa {
+        let mut global_ghsas: Vec<String> = Vec::new();
+        let mut repo_ghsas: Vec<String> = Vec::new();
+        for raw in urls.clone() {
+            if let Some((ghsa, is_global)) = extract_ghsa_from_url(raw) {
+                let target = if is_global {
+                    &mut global_ghsas
+                } else {
+                    &mut repo_ghsas
+                };
+                if !target.iter().any(|k| k.eq_ignore_ascii_case(&ghsa)) {
+                    target.push(ghsa);
+                }
+            }
+        }
+        let chosen = if global_ghsas.len() == 1 {
+            global_ghsas.first()
+        } else if global_ghsas.is_empty() && repo_ghsas.len() == 1 {
+            repo_ghsas.first()
+        } else {
+            None
+        };
+        if let Some(ghsa) = chosen {
+            merge_advisory_ids(ids, std::iter::once(ghsa.as_str()));
+        }
+    }
+
+    let has_cve = ids
+        .iter()
+        .any(|id| id.len() >= 4 && id[..4].eq_ignore_ascii_case("CVE-"));
+    if !has_cve {
+        let mut ref_cves: Vec<String> = Vec::new();
+        for raw in urls {
+            if let Some(cve) = extract_canonical_cve_from_url(raw) {
+                if !ref_cves.iter().any(|k| k.eq_ignore_ascii_case(&cve)) {
+                    ref_cves.push(cve);
+                }
+            }
+        }
+        if !ref_cves.is_empty() {
+            merge_advisory_ids(ids, ref_cves.iter().map(String::as_str));
+        }
+    }
+}
+
+fn is_valid_ghsa_id(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() == 19
+        && b[0..5].eq_ignore_ascii_case(b"GHSA-")
+        && b[9] == b'-'
+        && b[14] == b'-'
+        && b[5..9].iter().all(|c| c.is_ascii_alphanumeric())
+        && b[10..14].iter().all(|c| c.is_ascii_alphanumeric())
+        && b[15..19].iter().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Parses `https://github.com/advisories/GHSA-xxxx-xxxx-xxxx` (`is_global = true`) or
+/// `https://github.com/<owner>/<repo>/security/advisories/GHSA-xxxx-xxxx-xxxx` (`is_global = false`).
+fn extract_ghsa_from_url(raw: &str) -> Option<(String, bool)> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let path = rest.split(['?', '#']).next()?;
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let host = segs.next()?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let parts: Vec<&str> = segs.collect();
+    if parts.len() == 2 && parts[0].eq_ignore_ascii_case("advisories") && is_valid_ghsa_id(parts[1])
+    {
+        return Some((format!("GHSA-{}", parts[1][5..].to_ascii_lowercase()), true));
+    }
+    if parts.len() == 5
+        && parts[2].eq_ignore_ascii_case("security")
+        && parts[3].eq_ignore_ascii_case("advisories")
+        && is_valid_ghsa_id(parts[4])
+    {
+        return Some((
+            format!("GHSA-{}", parts[4][5..].to_ascii_lowercase()),
+            false,
+        ));
+    }
+    None
+}
+
+/// Parses canonical NVD / CVE.org / MITRE advisory URLs strictly into a `CVE-YYYY-NNNN...` id.
+fn extract_canonical_cve_from_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let candidate = if let Some(after) =
+        strip_prefix_ignore_ascii_case(rest, "nvd.nist.gov/vuln/detail/")
+    {
+        after.split(['/', '?', '#']).next()
+    } else if let Some(after) = strip_prefix_ignore_ascii_case(rest, "www.cve.org/CVERecord?id=")
+        .or_else(|| strip_prefix_ignore_ascii_case(rest, "cve.org/CVERecord?id="))
+    {
+        after.split(['&', '#', '/']).next()
+    } else if let Some(after) =
+        strip_prefix_ignore_ascii_case(rest, "cve.mitre.org/cgi-bin/cvename.cgi?name=")
+    {
+        after.split(['&', '#', '/']).next()
+    } else {
+        None
+    }?;
+    let extracted = extract_cve_ids(&[candidate]);
+    if extracted.len() == 1 && extracted[0].eq_ignore_ascii_case(candidate) {
+        Some(extracted[0].clone())
+    } else {
+        None
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    (s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
+        .then(|| &s[prefix.len()..])
 }
 
 /// An advisory id shaped `PREFIX-REST` (`CVE-2024-1`, `GHSA-xxxx-xxxx-xxxx`,
@@ -613,6 +763,64 @@ mod tests {
         assert_eq!(
             findings[0].cve_ids,
             vec!["CVE-2026-41409", "GHSA-xxxx-yyyy-zzzz"]
+        );
+    }
+
+    #[test]
+    fn reference_urls_backfill_ghsa_and_umbrella_nvd_cves_safely() {
+        let data = br#"{"Results":[
+          {"Target":"composer.lock","Vulnerabilities":[
+            {"VulnerabilityID":"CVE-2022-29248","PkgName":"guzzlehttp/guzzle","InstalledVersion":"7.4.2",
+             "References":[
+               "https://github.com/guzzle/guzzle/security/advisories/GHSA-cwmx-hcrq-mhc3",
+               "https://nvd.nist.gov/vuln/detail/CVE-2022-29248",
+               "https://nvd.nist.gov/vuln/detail/CVE-2020-99999"
+             ]},
+            {"VulnerabilityID":"CVE-2026-46636","PkgName":"twig/twig","InstalledVersion":"3.4.0",
+             "References":[
+               "https://github.com/twigphp/Twig/security/advisories/GHSA-529h-vh3j-85hq",
+               "https://github.com/twigphp/Twig/security/advisories/GHSA-64jr-qjx4-w2fh"
+             ]},
+            {"VulnerabilityID":"CVE-2026-46638","PkgName":"twig/twig","InstalledVersion":"3.4.0",
+             "References":[
+               "https://github.com/advisories/GHSA-6j75-5wfj-gh66",
+               "https://github.com/twigphp/Twig/security/advisories/GHSA-7fxw-r6jv-74c8"
+             ]}
+          ]},
+          {"Target":"Gemfile.lock","Vulnerabilities":[
+            {"VulnerabilityID":"GHSA-353f-x4gh-cqq8","PkgName":"nokogiri","InstalledVersion":"1.13.6",
+             "Title":"Nokogiri patches vendored libxml2 to resolve multiple CVEs",
+             "References":[
+               "https://github.com/advisories/GHSA-353f-x4gh-cqq8",
+               "https://nvd.nist.gov/vuln/detail/CVE-2025-49794",
+               "https://www.cve.org/CVERecord?id=CVE-2025-49795",
+               "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2025-49796"
+             ]}
+          ]}
+        ]}"#;
+        let findings = parse_report(data, Path::new("/repo")).unwrap();
+        assert_eq!(findings.len(), 4);
+        // Single repo GHSA backfilled; unrelated CVE-2020-99999 NOT added because finding already has CVE-2022-29248.
+        assert_eq!(
+            findings[0].cve_ids,
+            vec!["CVE-2022-29248", "GHSA-cwmx-hcrq-mhc3"]
+        );
+        // Two ambiguous repo GHSAs without a single global advisory URL -> neither guessed.
+        assert_eq!(findings[1].cve_ids, vec!["CVE-2026-46636"]);
+        // Single global github.com/advisories/GHSA-... wins over extra repo GHSA.
+        assert_eq!(
+            findings[2].cve_ids,
+            vec!["CVE-2026-46638", "GHSA-6j75-5wfj-gh66"]
+        );
+        // GHSA-only umbrella advisory backfills canonical NVD/CVE.org/MITRE CVEs.
+        assert_eq!(
+            findings[3].cve_ids,
+            vec![
+                "GHSA-353f-x4gh-cqq8",
+                "CVE-2025-49794",
+                "CVE-2025-49795",
+                "CVE-2025-49796"
+            ]
         );
     }
 

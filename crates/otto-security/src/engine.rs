@@ -17,8 +17,89 @@ use crate::{Check, EngineVersion, Finding, ScanMetrics, ScanSettings, ScanStage}
 const MIB: u64 = 1024 * 1024;
 const DB_REFRESH_HOURS: i64 = 6;
 const DB_REPO: &str = "aquasecurity/trivy-db";
-pub(crate) const BASE_EXCLUDED_DIRS: &[&str] =
-    &[".git", "node_modules", "target", ".venv", ".gradle"];
+pub(crate) const BASE_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    ".claude",
+    ".worktrees",
+    ".codex",
+    ".cursor",
+    ".aider",
+    ".windsurf",
+    ".antigravitycli",
+    ".gemini",
+    ".blood",
+    "node_modules",
+    "target",
+    ".venv",
+    ".gradle",
+    ".svelte-kit",
+    ".next",
+    ".nuxt",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".turbo",
+    ".cache",
+    ".angular",
+    "storybook-static",
+    "_app",
+    "coverage",
+    "playwright-report",
+    "test-results",
+];
+
+/// Poll up to `limit` futures concurrently without requiring `'static`, cancelling remaining
+/// futures on drop if any returns `Err`. Preserves input order in the returned `Vec<T>`.
+pub(crate) async fn try_join_bounded<T, Fut>(futures: Vec<Fut>, limit: usize) -> Result<Vec<T>>
+where
+    Fut: Future<Output = Result<T>>,
+{
+    let total = futures.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = limit.max(1).min(total);
+    let mut pending: std::collections::VecDeque<(usize, Fut)> =
+        futures.into_iter().enumerate().collect();
+    let mut active: Vec<(usize, std::pin::Pin<Box<Fut>>)> = Vec::with_capacity(cap);
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+
+    std::future::poll_fn(|cx| {
+        while active.len() < cap {
+            if let Some((idx, fut)) = pending.pop_front() {
+                active.push((idx, Box::pin(fut)));
+            } else {
+                break;
+            }
+        }
+        let mut i = 0;
+        while i < active.len() {
+            match active[i].1.as_mut().poll(cx) {
+                std::task::Poll::Ready(Ok(val)) => {
+                    let (idx, _) = active.swap_remove(i);
+                    results[idx] = Some(val);
+                    if let Some((next_idx, next_fut)) = pending.pop_front() {
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+                std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+                std::task::Poll::Pending => i += 1,
+            }
+        }
+        if active.is_empty() && pending.is_empty() {
+            let out: Vec<T> = std::mem::take(&mut results)
+                .into_iter()
+                .map(|o| o.expect("completed future result"))
+                .collect();
+            std::task::Poll::Ready(Ok(out))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
 
 pub(crate) struct Engine {
     dir: PathBuf,
@@ -190,6 +271,24 @@ impl Engine {
     where
         Fut: Future<Output = bool> + Send,
     {
+        self.execute_with_index(roots, settings, hints, None, progress, cancel, busy)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_with_index<Fut>(
+        &self,
+        roots: &[PathBuf],
+        settings: &ScanSettings,
+        hints: &RuntimeHints,
+        index: Option<&crate::incremental::WorkspaceFileIndex>,
+        progress: Option<&ProgressTracker>,
+        cancel: &CancellationToken,
+        busy: &(impl Fn() -> Fut + Sync),
+    ) -> Result<(crate::EngineRun, Vec<Finding>, bool)>
+    where
+        Fut: Future<Output = bool> + Send,
+    {
         if !cfg!(target_os = "macos") {
             return Err(Error::Invalid(
                 "Security scans require macOS Seatbelt.".into(),
@@ -235,7 +334,7 @@ impl Engine {
             mode: crate::ScanMode::Cached,
         };
         let key = crate::store::encode(&(
-            "8",
+            "10",
             &version.version,
             &cache,
             rules.as_ref().map(|rules| &rules.digest),
@@ -249,76 +348,86 @@ impl Engine {
         let cache_context = crate::incremental::CacheContext::new(&self.dir, &key, settings);
         let mut findings = Vec::new();
         let mut truncated = false;
-        for root in roots {
-            let root_str = root.to_string_lossy().into_owned();
-            let repo_name = root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(&root_str);
-            crate::service::wait_for_idle_with_progress(busy, cancel, progress).await?;
-            if let Some(tracker) = progress {
-                tracker.set_stage(
-                    ScanStage::Hashing,
-                    format!("Checking changed files in {repo_name}"),
-                    Some(self.kind.name()),
-                    Some(&root_str),
-                );
-            }
-            let plan = cache_context.plan(root, self.kind, cancel).await?;
-            let effective_excludes = settings.effective_excludes_for_root(root);
-            let (run, results) = match &plan.selection {
-                crate::incremental::Selection::Files(files) if files.is_empty() => {
-                    (ScanMetrics::default(), Vec::new())
-                }
-                selection => {
-                    crate::service::wait_for_idle_with_progress(busy, cancel, progress).await?;
-                    if let Some(tracker) = progress {
-                        let (step, total) = tracker.current_step_display();
-                        tracker.set_stage(
-                            ScanStage::Scanning,
-                            format!(
-                                "Scanning {repo_name} with {} ({step}/{total})",
-                                self.kind.name()
-                            ),
-                            Some(self.kind.name()),
-                            Some(&root_str),
-                        );
-                    }
-                    self.scan_root(
+
+        // Scan multi-root workspaces concurrently when permitted (preserving sequential
+        // per-root `WaitingIdle` yielding when `progress` is tracked at `parallelism <= 1`).
+        let parallel_roots = roots.len() > 1 && (settings.parallelism > 1 || progress.is_none());
+        if parallel_roots {
+            let max_concurrent = usize::from(settings.parallelism)
+                .clamp(2, 4)
+                .min(roots.len());
+            let futs: Vec<_> = roots
+                .iter()
+                .map(|root| {
+                    self.execute_one_root(
+                        root,
                         &program,
                         &cache,
-                        root,
                         settings,
-                        &effective_excludes,
+                        hints,
                         rules.as_ref(),
-                        selection,
+                        &cache_context,
+                        index.and_then(|idx| idx.get(root)),
+                        progress,
                         cancel,
+                        busy,
                     )
-                    .await?
+                })
+                .collect();
+            let started_multi = std::time::Instant::now();
+            let per_root = try_join_bounded(futs, max_concurrent).await?;
+            let wall_ms = started_multi.elapsed().as_millis() as u64;
+            let mut max_root_wall = 0u64;
+            for (root_mode, run, mut results) in per_root {
+                engine_run.mode = engine_run.mode.max(root_mode);
+                max_root_wall = max_root_wall.max(run.wall_ms);
+                engine_run.metrics.peak_cpu_percent = engine_run
+                    .metrics
+                    .peak_cpu_percent
+                    .max(run.peak_cpu_percent);
+                engine_run.metrics.peak_rss_bytes =
+                    engine_run.metrics.peak_rss_bytes.max(run.peak_rss_bytes);
+                findings.append(&mut results);
+                if findings.len() > crate::report::MAX_FINDINGS * 2 {
+                    truncated |= crate::report::sort_and_truncate_findings(
+                        &mut findings,
+                        crate::report::MAX_FINDINGS,
+                    );
                 }
-            };
-            let mut results = cache_context
-                .finish(root, plan, &mut engine_run.mode, results, cancel)
-                .await?;
-            let exclude_set = crate::incremental::exclude_globs_for_patterns(&effective_excludes)?;
-            results.retain(|finding| !exclude_set.is_match(Path::new(&finding.path)));
-            crate::relevance::evaluate_relevance(&mut results, hints);
-            if let Some(tracker) = progress {
-                tracker.record_step_complete(root, &results);
             }
-            engine_run.metrics.wall_ms += run.wall_ms;
-            engine_run.metrics.peak_cpu_percent = engine_run
-                .metrics
-                .peak_cpu_percent
-                .max(run.peak_cpu_percent);
-            engine_run.metrics.peak_rss_bytes =
-                engine_run.metrics.peak_rss_bytes.max(run.peak_rss_bytes);
-            findings.append(&mut results);
-            if findings.len() > crate::report::MAX_FINDINGS * 2 {
-                truncated |= crate::report::sort_and_truncate_findings(
-                    &mut findings,
-                    crate::report::MAX_FINDINGS,
-                );
+            engine_run.metrics.wall_ms = max_root_wall.max(wall_ms);
+        } else {
+            for root in roots {
+                let (root_mode, run, mut results) = self
+                    .execute_one_root(
+                        root,
+                        &program,
+                        &cache,
+                        settings,
+                        hints,
+                        rules.as_ref(),
+                        &cache_context,
+                        index.and_then(|idx| idx.get(root)),
+                        progress,
+                        cancel,
+                        busy,
+                    )
+                    .await?;
+                engine_run.mode = engine_run.mode.max(root_mode);
+                engine_run.metrics.wall_ms += run.wall_ms;
+                engine_run.metrics.peak_cpu_percent = engine_run
+                    .metrics
+                    .peak_cpu_percent
+                    .max(run.peak_cpu_percent);
+                engine_run.metrics.peak_rss_bytes =
+                    engine_run.metrics.peak_rss_bytes.max(run.peak_rss_bytes);
+                findings.append(&mut results);
+                if findings.len() > crate::report::MAX_FINDINGS * 2 {
+                    truncated |= crate::report::sort_and_truncate_findings(
+                        &mut findings,
+                        crate::report::MAX_FINDINGS,
+                    );
+                }
             }
         }
         truncated |=
@@ -326,31 +435,120 @@ impl Engine {
         Ok((engine_run, findings, truncated))
     }
 
-    /// Trivy's second, much smaller run: see `pnpm_dev`.
-    async fn scan_pnpm_dev_packages(
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_one_root<F, Fut>(
+        &self,
+        root: &Path,
+        program: &Path,
+        cache: &Path,
+        settings: &ScanSettings,
+        hints: &RuntimeHints,
+        rules: Option<&crate::sast::Rules>,
+        cache_context: &crate::incremental::CacheContext<'_>,
+        root_index: Option<&crate::incremental::RootFileIndex>,
+        progress: Option<&ProgressTracker>,
+        cancel: &CancellationToken,
+        busy: &F,
+    ) -> Result<(crate::ScanMode, ScanMetrics, Vec<Finding>)>
+    where
+        F: Fn() -> Fut + Sync,
+        Fut: Future<Output = bool> + Send,
+    {
+        let root_str = root.to_string_lossy().into_owned();
+        let repo_name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&root_str);
+        crate::service::wait_for_idle_with_progress(busy, cancel, progress).await?;
+        if let Some(tracker) = progress {
+            tracker.set_stage(
+                ScanStage::Hashing,
+                format!("Checking changed files in {repo_name}"),
+                Some(self.kind.name()),
+                Some(&root_str),
+            );
+        }
+        let plan = cache_context
+            .plan_with_index(root, self.kind, root_index, cancel)
+            .await?;
+        let effective_excludes = settings.effective_excludes_for_root(root);
+        let (run, results) = match &plan.selection {
+            crate::incremental::Selection::Files(files) if files.is_empty() => {
+                (ScanMetrics::default(), Vec::new())
+            }
+            selection => {
+                crate::service::wait_for_idle_with_progress(busy, cancel, progress).await?;
+                if let Some(tracker) = progress {
+                    let (step, total) = tracker.current_step_display();
+                    tracker.set_stage(
+                        ScanStage::Scanning,
+                        format!(
+                            "Scanning {repo_name} with {} ({step}/{total})",
+                            self.kind.name()
+                        ),
+                        Some(self.kind.name()),
+                        Some(&root_str),
+                    );
+                }
+                self.scan_root(
+                    program,
+                    cache,
+                    root,
+                    settings,
+                    &effective_excludes,
+                    rules,
+                    selection,
+                    root_index,
+                    cancel,
+                )
+                .await?
+            }
+        };
+        let mut root_mode = crate::ScanMode::Cached;
+        let mut results = cache_context
+            .finish(root, plan, &mut root_mode, results, cancel)
+            .await?;
+        let exclude_set = crate::incremental::exclude_globs_for_patterns(&effective_excludes)?;
+        results.retain(|finding| !exclude_set.is_match(Path::new(&finding.path)));
+        crate::relevance::evaluate_relevance(&mut results, hints);
+        if let Some(tracker) = progress {
+            tracker.record_step_complete(root, &results);
+        }
+        Ok((root_mode, run, results))
+    }
+
+    /// Trivy's parallel staged run for manifests & dev-scopes Trivy skips natively: see `pnpm_dev`.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_staged_manifests(
         &self,
         program: &Path,
         cache: &Path,
         root: &Path,
         settings: &ScanSettings,
+        limits: &ScanSettings,
         output: &Path,
+        lockfiles: Option<&[(String, crate::sca_graph::LockfileEcosystem)]>,
         cancel: &CancellationToken,
     ) -> Result<Option<(crate::pnpm_dev::Staged, Vec<u8>)>> {
-        let (project, scope, dir) = (root.to_path_buf(), settings.clone(), output.join("pnpm"));
-        let staged =
-            tokio::task::spawn_blocking(move || crate::pnpm_dev::stage(&project, &scope, &dir))
-                .await
-                .map_err(|_| Error::Internal("security report worker stopped".into()))??;
+        let (project, scope, dir) = (root.to_path_buf(), settings.clone(), output.join("staged"));
+        let precollected = lockfiles.map(<[_]>::to_vec);
+        let staged = tokio::task::spawn_blocking(move || match precollected {
+            Some(list) => crate::pnpm_dev::stage_from_list(&project, &scope, &dir, &list),
+            None => crate::pnpm_dev::stage(&project, &scope, &dir),
+        })
+        .await
+        .map_err(|_| Error::Internal("security report worker stopped".into()))??;
         let Some(staged) = staged else {
             return Ok(None);
         };
-        let settings = ScanSettings {
+        let staged_settings = ScanSettings {
             checks: vec![Check::Vulnerability],
-            ..settings.clone()
+            ..limits.clone()
         };
-        let report = output.join("pnpm.json");
-        let config = output.join("config.yaml");
-        let args = trivy_args(&staged.dir, cache, &report, &config, &settings, &[]);
+        let report = output.join("staged.json");
+        let config = output.join("staged-config.yaml");
+        tokio::fs::write(&config, "{}\n").await.map_err(io_error)?;
+        let args = trivy_args(&staged.dir, cache, &report, &config, &staged_settings, &[]);
         let scope = scan_network_scope(self.kind);
         governor::run_with_network(
             program,
@@ -358,7 +556,7 @@ impl Engine {
             &staged.dir,
             cache,
             output,
-            &settings,
+            &staged_settings,
             scope,
             cancel,
         )
@@ -377,6 +575,7 @@ impl Engine {
         excludes: &[String],
         rules: Option<&crate::sast::Rules>,
         selection: &crate::incremental::Selection,
+        root_index: Option<&crate::incremental::RootFileIndex>,
         cancel: &CancellationToken,
     ) -> Result<(ScanMetrics, Vec<Finding>)> {
         let scratch = tempfile::tempdir_in(&self.dir).map_err(io_error)?;
@@ -384,40 +583,62 @@ impl Engine {
             .await
             .map_err(io_error)?;
         let report = output.join("report.json");
-        let scaled =
-            (self.kind == EngineKind::Opengrep).then(|| crate::sast::with_workers(settings));
+        let scaled = match self.kind {
+            EngineKind::Opengrep => Some(crate::sast::with_workers(settings)),
+            EngineKind::Trivy => Some(trivy_with_workers(settings)),
+            _ => None,
+        };
         let limits = scaled.as_ref().unwrap_or(settings);
+        let precollected_files = root_index.map(|idx| idx.rel_paths.as_slice());
         let args = if let Some(rules) = rules {
-            crate::sast::args(root, &report, &output, rules, limits, excludes, selection).await?
+            crate::sast::args_with_files(
+                root,
+                &report,
+                &output,
+                rules,
+                limits,
+                excludes,
+                selection,
+                precollected_files,
+            )
+            .await?
         } else {
             let config = output.join("config.yaml");
             tokio::fs::write(&config, "{}\n").await.map_err(io_error)?;
-            trivy_args(root, cache, &report, &config, settings, excludes)
+            trivy_args(root, cache, &report, &config, limits, excludes)
         };
         let scope = scan_network_scope(self.kind);
-        let mut run =
-            governor::run_with_network(program, &args, root, cache, &output, limits, scope, cancel)
-                .await;
-        if self.kind == EngineKind::Opengrep {
-            for smaller in
-                crate::sast::smaller_runs(&args, limits.parallelism, settings.parallelism)
-            {
-                if !run.as_ref().is_err_and(memory_limit_hit) {
-                    break;
-                }
-                tracing::warn!(root = %root.display(), "Opengrep ran out of memory; scanning again with less work at once");
-                run = governor::run_with_network(
-                    program, &smaller, root, cache, &output, settings, scope, cancel,
+        let (metrics, staged) = if self.kind == EngineKind::Trivy {
+            let lockfiles = root_index.map(|idx| idx.lockfiles.as_slice());
+            let (main_res, staged_res) = tokio::join!(
+                governor::run_with_network(
+                    program, &args, root, cache, &output, limits, scope, cancel
+                ),
+                self.scan_staged_manifests(
+                    program, cache, root, settings, limits, &output, lockfiles, cancel
                 )
-                .await;
-            }
-        }
-        let metrics = run?;
-        let staged = if self.kind == EngineKind::Trivy {
-            self.scan_pnpm_dev_packages(program, cache, root, settings, &output, cancel)
-                .await?
+            );
+            (main_res?, staged_res?)
         } else {
-            None
+            let mut run = governor::run_with_network(
+                program, &args, root, cache, &output, limits, scope, cancel,
+            )
+            .await;
+            if self.kind == EngineKind::Opengrep {
+                for smaller in
+                    crate::sast::smaller_runs(&args, limits.parallelism, settings.parallelism)
+                {
+                    if !run.as_ref().is_err_and(memory_limit_hit) {
+                        break;
+                    }
+                    tracing::warn!(root = %root.display(), "Opengrep ran out of memory; scanning again with less work at once");
+                    run = governor::run_with_network(
+                        program, &smaller, root, cache, &output, settings, scope, cancel,
+                    )
+                    .await;
+                }
+            }
+            (run?, None)
         };
         let path = root.to_path_buf();
         let data = tokio::fs::read(&report).await.map_err(io_error)?;
@@ -428,6 +649,7 @@ impl Engine {
             crate::incremental::Selection::Full => None,
             crate::incremental::Selection::Files(files) => Some(files.clone()),
         };
+        let precollected_for_verify = precollected_files.map(<[String]>::to_vec);
         let verify_cancel = cancel.clone();
         let findings = tokio::task::spawn_blocking(move || match kind {
             EngineKind::Trivy => {
@@ -443,7 +665,7 @@ impl Engine {
                     &path,
                     rules.as_ref().expect("prepared Opengrep rules"),
                 )?;
-                let mut stats = crate::verifier::verify_sast_findings_with_options(
+                let mut stats = crate::verifier::verify_sast_findings_with_files(
                     &path,
                     &mut parsed,
                     &crate::verifier::VerifyOptions {
@@ -452,6 +674,7 @@ impl Engine {
                         augment: true,
                         cancel: Some(&verify_cancel),
                     },
+                    precollected_for_verify.as_deref(),
                 );
                 if verify_cancel.is_cancelled() {
                     return Err(cancelled());
@@ -890,6 +1113,18 @@ fn scan_network_scope(kind: EngineKind) -> governor::NetworkScope {
     }
 }
 
+/// Adaptive worker count for Trivy (`GOMAXPROCS` & `--parallel`), safely bounded
+/// by CPU cores and memory budget while preserving the user's configured floor.
+fn trivy_with_workers(settings: &ScanSettings) -> ScanSettings {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let by_memory = (settings.memory_mib / 192) as usize;
+    let workers = (cores / 2).min(by_memory).clamp(1, 6) as u8;
+    ScanSettings {
+        parallelism: workers.max(settings.parallelism),
+        ..settings.clone()
+    }
+}
+
 fn trivy_args(
     root: &Path,
     cache: &Path,
@@ -931,6 +1166,9 @@ fn trivy_args(
         "--skip-version-check".into(),
         "--disable-telemetry".into(),
         "--no-progress".into(),
+        "--list-all-pkgs=false".into(),
+        "--pkg-types".into(),
+        "library".into(),
         "--scanners".into(),
         checks,
         "--parallel".into(),
@@ -1375,6 +1613,30 @@ mod tests {
             scan_network_scope(EngineKind::Opengrep),
             governor::NetworkScope::Offline
         );
+    }
+
+    #[tokio::test]
+    async fn try_join_bounded_enforces_concurrency_limit_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let futs: Vec<_> = (0..8usize)
+            .map(|i| {
+                let active = &active;
+                let peak = &peak;
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<_, Error>(i * 10)
+                }
+            })
+            .collect();
+        let out = try_join_bounded(futs, 3).await.unwrap();
+        assert_eq!(out, vec![0, 10, 20, 30, 40, 50, 60, 70]);
+        assert!(peak.load(Ordering::SeqCst) <= 3);
+        assert!(peak.load(Ordering::SeqCst) >= 2);
     }
 
     fn print_metrics(run: &crate::EngineRun, start: std::time::Instant) {

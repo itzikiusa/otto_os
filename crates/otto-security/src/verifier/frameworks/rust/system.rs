@@ -168,6 +168,66 @@ fn match_rust_crypto_tls_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option
             Unconditional,
         ));
     }
+    // `jsonwebtoken` signature verification disabled / dangerous insecure decode (CWE-347).
+    if matches!(
+        mname,
+        "dangerous_insecure_decode" | "insecure_decode" | "insecure_disable_signature_validation"
+    ) {
+        return Some(hit(
+            "CWE-347",
+            NO_SANITIZER_MASK,
+            "otto.verifier.rust.jwt-unverified",
+            "JWT decoded or validated with signature verification disabled.",
+            Unconditional,
+        ));
+    }
+    // Hardcoded JWT signing secret (`EncodingKey::from_secret(b"...")`, CWE-798).
+    if tail == "EncodingKey" && mname == "from_secret" {
+        let secret = first.trim_start_matches("b\"").trim_start_matches('"');
+        let is_lit = (first.starts_with("b\"") || first.starts_with('"'))
+            && first.ends_with('"')
+            && secret.len() > 1;
+        let inner = secret.trim_end_matches('"').to_ascii_lowercase();
+        let placeholder = inner.is_empty()
+            || matches!(
+                inner.as_str(),
+                "test" | "dummy" | "changeme" | "placeholder"
+            )
+            || inner.chars().all(|c| matches!(c, '*' | 'x' | '.'));
+        if is_lit && !placeholder {
+            return Some(hit(
+                "CWE-798",
+                NO_SANITIZER_MASK,
+                "otto.verifier.rust.hardcoded-jwt-secret",
+                "Hardcoded JWT signing secret passed to EncodingKey::from_secret.",
+                Unconditional,
+            ));
+        }
+    }
+    // ReDoS / untrusted regex compilation (`Regex::new`, `RegexBuilder::new`, `RegexSet::new`,
+    // `fancy_regex::Regex::new`).
+    if matches!(tail, "Regex" | "RegexBuilder" | "RegexSet") && mname == "new" {
+        if f.contains("fancy_regex") {
+            if let Some(pat) = crate::verifier::frameworks::literal_text(first) {
+                if crate::verifier::frameworks::js_ts::has_nested_quantifier_redos(&pat) {
+                    return Some(hit(
+                        "CWE-1333",
+                        NO_SANITIZER_MASK,
+                        "otto.verifier.rust.redos",
+                        "fancy_regex pattern contains nested quantifiers vulnerable to ReDoS.",
+                        Unconditional,
+                    ));
+                }
+            }
+        }
+        return Some(hit(
+            "CWE-1333",
+            crate::verifier::eval::CWE_MASK_REGEX,
+            "otto.verifier.rust.redos",
+            "Untrusted input compiled as a regular expression (ReDoS / regex compilation DoS).",
+            SinkArgScope::Index(0),
+        ));
+    }
     None
 }
 

@@ -1,7 +1,33 @@
 //! Process, C interop, filesystem, archive, dynamic library, script engine, and crypto sinks for Zig.
 
 use super::analyzer::{is_c_recv, Mk, Sel, ZigSink};
-use super::scanner::CallSite;
+use super::scanner::{field_value, split_args, CallSite};
+
+/// True when a Zig argv slice literal (`&.{ "echo", user }` or `&[_][]const u8{ "/usr/bin/wc", "-l", user }`)
+/// starts with a fixed program that does NOT execute its arguments (no shell invocation).
+fn is_safe_fixed_zig_argv(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let Some(open) = trimmed.find('{') else {
+        return false;
+    };
+    let Some(close) = trimmed.rfind('}') else {
+        return false;
+    };
+    if close <= open {
+        return false;
+    }
+    let items = split_args(&trimmed[open + 1..close]);
+    let Some(first) = items.first() else {
+        return false;
+    };
+    let Some(prog) = crate::verifier::frameworks::literal_text(first) else {
+        return false;
+    };
+    !crate::verifier::frameworks::runs_its_arguments(&prog)
+}
 
 const CMD: &str = "otto.verifier.zig.command-injection";
 const BOF: &str = "otto.verifier.zig.buffer-overflow";
@@ -23,20 +49,27 @@ pub(super) fn match_system_sink(
     let child = recv.ends_with("Child") || recv.ends_with("ChildProcess");
     let lower = recv.to_ascii_lowercase();
     match method {
-        "init" if child => mk(
-            "CWE-78",
-            CMD,
-            "Tainted argv reaches std.process.Child.init.",
-            Sel::Index(0),
-            true,
-        ),
-        "run" | "exec" | "execWait" if child => mk(
-            "CWE-78",
-            CMD,
-            "Tainted argv reaches std.process.Child.run.",
-            Sel::Field("argv"),
-            true,
-        ),
+        "init" if child => {
+            let safe_prog = is_safe_fixed_zig_argv(site.args.first().map(String::as_str));
+            mk(
+                "CWE-78",
+                CMD,
+                "Tainted argv reaches std.process.Child.init.",
+                Sel::Index(0),
+                !safe_prog,
+            )
+        }
+        "run" | "exec" | "execWait" if child => {
+            let joined = site.args.join(", ");
+            let safe_prog = is_safe_fixed_zig_argv(field_value(&joined, "argv"));
+            mk(
+                "CWE-78",
+                CMD,
+                "Tainted argv reaches std.process.Child.run.",
+                Sel::Field("argv"),
+                !safe_prog,
+            )
+        }
         "addSystemCommand" | "runAllowFail" | "run"
             if matches!(lower.as_str(), "b" | "builder") =>
         {

@@ -186,10 +186,20 @@ fn weak_filter(
     if let Some(body) = regex.filter(|_| inner.is_empty()) {
         let tag = body.trim_start_matches(['.', '*', '+']);
         if tag.starts_with("<script") || tag.starts_with("<(script") {
-            return Some((
-                "CWE-79",
-                "Script tags are removed in one pass, so nested ones come back together.",
-            ));
+            // Plain-text converters that strip all remaining HTML tags afterwards, or SFC source
+            // parsers stripping `<script>`/`<style>` blocks from `.svelte`/`.vue` templates, are
+            // not HTML sanitizers trying to preserve safe markup.
+            let strips_all_tags = function.contains("replace(/<\\/?[")
+                || function.contains("replace(/<[^>]+>/g")
+                || function.contains("replace(/<[^>]*>/g");
+            let parses_sfc_source =
+                function.contains(".endsWith('.svelte')") || function.contains(".endsWith('.vue')");
+            if !strips_all_tags && !parses_sfc_source {
+                return Some((
+                    "CWE-79",
+                    "Script tags are removed in one pass, so nested ones come back together.",
+                ));
+            }
         }
         if body.contains(r"on\w+") && body.contains('=') {
             return Some((

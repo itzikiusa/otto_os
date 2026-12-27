@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  brokerClusterToTarget,
   buildImportItem,
   buildSavedConnectionIndex,
   computeSelectionSummary,
@@ -10,8 +11,9 @@ import {
   matchUniqueTarget,
   reconcileImportResults,
   stillNeedsPassword,
+  summarizeParams,
 } from '../src/modules/connections/importHelpers.ts';
-import type { Connection, ConnectionSection, ParsedConnection } from '../src/lib/api/types';
+import type { BrokerCluster, Connection, ConnectionSection, ParsedConnection } from '../src/lib/api/types';
 
 const conn = (over: Partial<Connection>): Connection => ({
   id: 'c1',
@@ -184,4 +186,73 @@ test('source folders resolve to existing sections and create only the missing on
 
 test('an Otto export row keeps its own environment (C-456)', () => {
   assert.equal(defaultImportEnvironment(parsed({ name: 'orders-prod', environment: 'staging' })), 'staging');
+});
+
+test('Kafka clusters index, summarize, carry optional SR password, and reconcile through import', () => {
+  const cluster: BrokerCluster = {
+    id: 'k1',
+    workspace_id: null,
+    name: 'events-prod',
+    bootstrap_servers: 'b1.prod:9092,b2.prod:9092',
+    security_protocol: 'sasl_ssl',
+    sasl_mechanism: 'scram_sha_256',
+    sasl_username: 'ops',
+    has_sasl_password: true,
+    tls_skip_verify: false,
+    schema_registry_url: 'https://sr.prod:8081',
+    schema_registry_username: 'sr-user',
+    has_sr_password: true,
+    metrics_url: null,
+    color: '#ff5f57',
+    ssh: { host: 'bastion.prod', port: 22, user: 'jump' },
+    section_id: null,
+    environment: 'prod',
+    read_only: true,
+    created_by: 'u1',
+    created_at: '2026-01-01T00:00:00Z',
+  };
+  const target = brokerClusterToTarget(cluster);
+  const idx = buildSavedConnectionIndex([conn({ id: 'c1', name: 'events-prod', kind: 'mysql' }), target]);
+  const kafkaRow = {
+    source: 'otto' as const,
+    name: 'events-prod',
+    kind: 'kafka' as const,
+    params: {
+      bootstrap_servers: 'b1.prod:9092,b2.prod:9092',
+      security_protocol: 'sasl_ssl',
+      sasl_username: 'ops',
+      ssh: { host: 'bastion.prod', port: 22, user: 'jump' },
+    },
+    supported: true,
+    needs_password: false,
+    saved_password: 'AABB',
+    saved_sr_password: 'CCDD',
+    read_only: true,
+  };
+  assert.equal(matchUniqueTarget(idx, kafkaRow), 'k1');
+  assert.equal(summarizeParams('kafka', kafkaRow.params), 'bastion.prod → ops@b1.prod:9092,b2.prod:9092');
+  assert.equal(defaultImportEnvironment(kafkaRow), 'prod');
+  assert.equal(stillNeedsPassword(kafkaRow, true), false);
+  assert.equal(stillNeedsPassword(kafkaRow, false), true);
+
+  const createdWithPw = buildImportItem(kafkaRow, 'create', { environment: 'prod', savePassword: true });
+  assert.equal(createdWithPw.saved_password, 'AABB');
+  assert.equal(createdWithPw.saved_sr_password, 'CCDD');
+  const createdNoPw = buildImportItem(kafkaRow, 'create', { environment: 'prod', savePassword: false });
+  assert.equal(createdNoPw.saved_password, undefined);
+  assert.equal(createdNoPw.saved_sr_password, undefined);
+  const updated = buildImportItem(kafkaRow, 'update', { target, environment: 'dev', savePassword: true });
+  assert.equal(updated.target_id, 'k1');
+  assert.equal(updated.saved_password, undefined);
+  assert.equal(updated.saved_sr_password, undefined);
+
+  const outcomes = reconcileImportResults([kafkaRow], [0], ['create'], {
+    created: [],
+    updated: [],
+    skipped: [],
+    failed: [],
+    created_clusters: [{ ...cluster, id: 'k-new' }],
+  });
+  assert.equal(outcomes.get(0)?.status, 'created');
+  assert.equal(outcomes.get(0)?.cluster?.id, 'k-new');
 });

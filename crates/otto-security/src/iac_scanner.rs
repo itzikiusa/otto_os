@@ -1861,6 +1861,33 @@ fn has_iac_files_blocking(roots: &[PathBuf]) -> bool {
     false
 }
 
+fn collect_iac_files_from_index(
+    root_idx: &crate::incremental::RootFileIndex,
+) -> Vec<(String, PathBuf, IacFileKind)> {
+    let mut files = Vec::new();
+    for f in &root_idx.files {
+        if files.len() >= MAX_IAC_FILES_PER_ROOT {
+            break;
+        }
+        if f.gitignored || f.in_hidden_dir || f.size == 0 || f.size > MAX_IAC_FILE_BYTES {
+            continue;
+        }
+        let rel = crate::consensus::normalize_path(&f.rel_path);
+        let kind = if is_dockerfile_name(&f.abs_path) {
+            IacFileKind::Dockerfile
+        } else if is_terraform_name(&f.abs_path) {
+            IacFileKind::Terraform
+        } else if is_candidate_k8s_yaml_path(&f.abs_path, &rel) {
+            IacFileKind::KubernetesYaml
+        } else {
+            continue;
+        };
+        files.push((rel, f.abs_path.clone(), kind));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
 /// Scan Dockerfiles, Kubernetes YAML manifests, and Terraform `.tf` files across
 /// all `roots`.
 ///
@@ -1869,6 +1896,15 @@ fn has_iac_files_blocking(roots: &[PathBuf]) -> bool {
 pub fn scan_roots_blocking(
     roots: &[PathBuf],
     settings: &ScanSettings,
+    cancel: &CancellationToken,
+) -> otto_core::Result<Option<(EngineRun, Vec<Finding>)>> {
+    scan_roots_with_index_blocking(roots, settings, None, cancel)
+}
+
+pub(crate) fn scan_roots_with_index_blocking(
+    roots: &[PathBuf],
+    settings: &ScanSettings,
+    index: Option<&crate::incremental::WorkspaceFileIndex>,
     cancel: &CancellationToken,
 ) -> otto_core::Result<Option<(EngineRun, Vec<Finding>)>> {
     let started = Instant::now();
@@ -1889,7 +1925,10 @@ pub fn scan_roots_blocking(
             continue;
         }
 
-        let files = collect_iac_files(root, &root_canon, settings, cancel)?;
+        let files = match index.and_then(|idx| idx.get(root)) {
+            Some(root_idx) => collect_iac_files_from_index(root_idx),
+            None => collect_iac_files(root, &root_canon, settings, cancel)?,
+        };
         for (rel, abs, kind) in files {
             if cancel.is_cancelled() {
                 return Err(cancelled());

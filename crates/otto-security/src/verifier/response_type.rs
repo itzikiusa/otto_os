@@ -84,6 +84,30 @@ fn root(expr: &str) -> Option<&str> {
     Some(&t[..end]).filter(|r| is_plain_ident(r) && !matches!(*r, "this" | "self"))
 }
 
+pub(super) fn note_content_type_set(
+    plain_responses: &mut std::collections::HashSet<String>,
+    callee: &str,
+    method: &str,
+    args: &[AbstractValue],
+    raw: &[&str],
+) {
+    let (Some(plain), Some(name)) = (content_type_set(method, args, raw), root(callee)) else {
+        return;
+    };
+    if plain {
+        plain_responses.insert(name.to_owned());
+    } else {
+        plain_responses.remove(name);
+    }
+}
+
+pub(super) fn is_plain_response_set(
+    plain_responses: &std::collections::HashSet<String>,
+    expr: &str,
+) -> bool {
+    root(expr).is_some_and(|name| plain_responses.contains(name))
+}
+
 impl Env {
     /// Records `w.Header().Set("Content-Type", …)`, `res.type('json')`, `resp.setContentType(…)`.
     pub(super) fn note_content_type(
@@ -93,18 +117,11 @@ impl Env {
         args: &[AbstractValue],
         raw: &[&str],
     ) {
-        let (Some(plain), Some(name)) = (content_type_set(method, args, raw), root(callee)) else {
-            return;
-        };
-        if plain {
-            self.plain_responses.insert(name.to_owned());
-        } else {
-            self.plain_responses.remove(name);
-        }
+        note_content_type_set(&mut self.plain_responses, callee, method, args, raw);
     }
 
     pub(super) fn is_plain_response(&self, expr: &str) -> bool {
-        root(expr).is_some_and(|name| self.plain_responses.contains(name))
+        is_plain_response_set(&self.plain_responses, expr)
     }
 
     /// `name = rhs`: a writer taken from a plain response is plain too.

@@ -5,6 +5,7 @@
 //! mongoc/libbson, hiredis, libmemcached, LMDB, RocksDB C API, LevelDB C API, OpenLDAP,
 //! libcurl, libsoup, libfetch, libneon, libssh, libssh2, libxmlrpc, libnet, libpcap.
 
+use crate::verifier::eval::AbstractValue;
 use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
 use super::helpers::{hit, is_fixed_host_c_api_url, lower_has};
@@ -56,10 +57,14 @@ const SQL_ARG1_FUNCS: &[&str] = &[
 ];
 
 /// Dispatcher for C database, NoSQL, KV, LDAP, HTTP client, SSH, and network free functions.
-pub(super) fn match_c_db_net(name: &str, raw_args: &[&str]) -> Option<FrameworkSinkHit> {
+pub(super) fn match_c_db_net(
+    name: &str,
+    args: &[AbstractValue],
+    raw_args: &[&str],
+) -> Option<FrameworkSinkHit> {
     match_c_sql_kv(name, raw_args)
         .or_else(|| match_c_nosql_ldap(name, raw_args))
-        .or_else(|| match_c_net_ssh(name, raw_args))
+        .or_else(|| match_c_net_ssh(name, args, raw_args))
 }
 
 /// Relational SQL & embedded KV C drivers.
@@ -181,8 +186,13 @@ fn match_c_nosql_ldap(name: &str, raw_args: &[&str]) -> Option<FrameworkSinkHit>
 }
 
 /// Outbound HTTP/network/DB-connect SSRF, SSH exec, RPC, DNS, and pcap file C sinks.
-fn match_c_net_ssh(name: &str, raw_args: &[&str]) -> Option<FrameworkSinkHit> {
+fn match_c_net_ssh(
+    name: &str,
+    args: &[AbstractValue],
+    raw_args: &[&str],
+) -> Option<FrameworkSinkHit> {
     const SSRF: &str = "otto.verifier.c.ssrf";
+    const TLS: &str = "otto.verifier.c.tls-verify-disabled";
     const CMD: &str = "otto.verifier.c.command-injection";
     const PATH: &str = "otto.verifier.c.path-traversal";
     match name {
@@ -197,6 +207,26 @@ fn match_c_net_ssh(name: &str, raw_args: &[&str]) -> Option<FrameworkSinkHit> {
                 SSRF,
                 "Tainted URL reaches libcurl CURLOPT_URL.",
                 SinkArgScope::Index(2),
+            )
+        }
+        "curl_easy_setopt"
+            if raw_args.get(1).is_some_and(|r| {
+                matches!(r.trim(), "CURLOPT_SSL_VERIFYPEER" | "CURLOPT_SSL_VERIFYHOST")
+            }) && (matches!(
+                args.get(2),
+                Some(AbstractValue::ConstInt(0) | AbstractValue::ConstBool(false))
+            ) || raw_args.get(2).is_some_and(|v| {
+                matches!(
+                    v.trim(),
+                    "0" | "0L" | "0l" | "0UL" | "0ul" | "false" | "FALSE"
+                )
+            })) =>
+        {
+            hit(
+                "CWE-295",
+                TLS,
+                "libcurl TLS certificate/hostname verification disabled (CURLOPT_SSL_VERIFYPEER/VERIFYHOST = 0).",
+                SinkArgScope::Unconditional,
             )
         }
         "soup_message_new" | "soup_message_new_from_uri" => hit(

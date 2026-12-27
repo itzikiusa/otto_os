@@ -16,7 +16,7 @@ pub use http::{
     api_router, owner_private_enabled, require_conn_owner_or_root, ConnectionsCtx,
     OpenConnectionReq,
 };
-pub use service::{ConnectionsService, DbTester, Spawner};
+pub use service::{ConnectionsService, DbTester, KafkaImporter, Spawner};
 
 mod access;
 

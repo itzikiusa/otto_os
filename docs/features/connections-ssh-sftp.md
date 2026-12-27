@@ -761,8 +761,8 @@ server-side files.
 
 | Format | Connections | Credentials and destination |
 |---|---|---|
-| Otto JSON | All seven kinds | Complete profile fields and advanced parameters; optional plaintext `password` per profile. Opaque Keychain references are excluded. |
-| CSV | All seven kinds | Summary columns plus a `record_json` field containing the complete equivalent profile. Parse that JSON field for a lossless round trip, including quotes/newlines in passwords. Summary values are JSON literals to avoid spreadsheet formula interpretation. |
+| Otto JSON | All eight kinds (incl. Kafka) | Complete profile fields and advanced parameters; optional plaintext `password` (and `schema_registry_password` for Kafka clusters) per profile. Opaque Keychain references are excluded. |
+| CSV | All eight kinds (incl. Kafka) | Summary columns plus a `record_json` field containing the complete equivalent profile. Parse that JSON field for a lossless round trip, including quotes/newlines in passwords. Summary values are JSON literals to avoid spreadsheet formula interpretation. |
 | MySQL Workbench | Direct MySQL | `connections.xml`, plus an optional credential JSON sidecar for manual **Store in Vault** entry. Workbench passwords cannot be portably imported from its platform vault. |
 | DBeaver MySQL | Direct MySQL | Custom CSV import with the MySQL driver; optional password column. |
 | DBeaver MongoDB | Direct MongoDB | Custom CSV import with the MongoDB driver, available in supporting DBeaver editions; optional URI/CSV credentials. |

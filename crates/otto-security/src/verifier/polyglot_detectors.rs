@@ -68,10 +68,12 @@ pub(super) fn analyze_svelte_source(
             }
         }
         if let Some(tree) = parse_poly(PolyLang::TypeScript, script_src) {
-            // Collect immutable top-level `const` bindings ONLY: mutable `let`/`var` bindings
-            // can be written inside functions, async handlers, reactive `$:` statements, or
-            // template `bind:`/`on:` directives, so NEVER treat `let`/`var` as Clean.
+            // Collect immutable top-level `const` bindings AND single-assigned Svelte reactive
+            // `$: name = expr;` bindings (when `name` is not reassigned elsewhere in `<script>`
+            // and not bound via `bind:` in the template). Mutable `let`/`var` bindings are NEVER
+            // treated as Clean.
             let mut const_names: HashSet<String> = HashSet::new();
+            let mut reactive_candidates: Vec<String> = Vec::new();
             let mut root_c = tree.root_node().walk();
             for ch in tree.root_node().named_children(&mut root_c) {
                 if ch.kind() == "lexical_declaration" {
@@ -93,6 +95,44 @@ pub(super) fn analyze_svelte_source(
                             }
                         }
                     }
+                } else if ch.kind() == "labeled_statement" {
+                    let is_dollar = ch
+                        .child_by_field_name("label")
+                        .or_else(|| ch.named_child(0))
+                        .and_then(|n| n.utf8_text(script_src.as_bytes()).ok())
+                        .is_some_and(|l| l.trim() == "$");
+                    if is_dollar {
+                        let body = ch.child_by_field_name("body").or_else(|| ch.named_child(1));
+                        let expr = body.and_then(|b| {
+                            if b.kind() == "expression_statement" {
+                                b.named_child(0)
+                            } else {
+                                Some(b)
+                            }
+                        });
+                        if let Some(assign) = expr.filter(|e| e.kind() == "assignment_expression") {
+                            if let Some(lhs) = assign.child_by_field_name("left") {
+                                if lhs.kind() == "identifier" {
+                                    if let Ok(id) = lhs.utf8_text(script_src.as_bytes()) {
+                                        let id = id.trim();
+                                        if is_plain_ident(id) {
+                                            reactive_candidates.push(id.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for cand in reactive_candidates {
+                // Only promote `$: cand = ...` when assigned exactly once in `<script>` and
+                // never mutated via template `bind:` directives.
+                let assigns_in_script = count_js_ident_writes(script_src, &cand);
+                let bound_in_template = source.contains(&format!("bind:{cand}"))
+                    || source.contains(&format!("={{{cand}}}"));
+                if assigns_in_script == 1 && !bound_in_template {
+                    const_names.insert(cand);
                 }
             }
             let block_ctx = collect_file_context(PolyLang::Svelte, script_src, tree.root_node());
@@ -1454,6 +1494,9 @@ pub(super) fn is_rust_dynamic_unquoted_format(tt_txt: &str, env: &Env) -> bool {
     let Some((fmt, rest)) = extract_rust_format_literal(tt_txt) else {
         return false;
     };
+    if super::rust_flow::is_posix_single_quoted_format(&fmt, tt_txt) {
+        return false;
+    }
     let (has_placeholder, named_idents) = parse_rust_format_placeholders(&fmt);
     if !has_placeholder {
         return false;
@@ -1603,6 +1646,25 @@ pub(super) fn is_plain_ident(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Counts identifier write assignments (`ident = ...`, excluding `==`/`===`/`=>`) in JS/TS code.
+fn count_js_ident_writes(src: &str, ident: &str) -> usize {
+    src.match_indices(ident)
+        .filter(|(at, _)| {
+            let before_ok = !src[..*at]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.'));
+            let after = src[*at + ident.len()..].trim_start();
+            let is_write = after
+                .strip_prefix('=')
+                .is_some_and(|rest| !rest.starts_with(['=', '>']))
+                || after.starts_with("+=")
+                || after.starts_with("-=")
+                || after.starts_with("++")
+                || after.starts_with("--");
+            before_ok && is_write
+        })
+        .count()
+}
+
 /// Extracts the bare method/function identifier from a callee expression, stripping trailing
 /// balanced generic/template type arguments (`conn.Query<User>` -> `"Query"`,
 /// `db.Select<Dictionary<string, int>>` -> `"Select"`, `sqlx::query_as::<_, User>` -> `"query_as"`).
@@ -1637,13 +1699,20 @@ pub(super) fn extract_method_name(func_txt: &str) -> &str {
 
 pub(super) fn is_rust_shell_chain(func_txt: &str) -> bool {
     func_txt.contains("\"sh\"")
+        || func_txt.contains("/sh\"")
         || func_txt.contains("\"bash\"")
+        || func_txt.contains("/bash\"")
         || func_txt.contains("\"dash\"")
+        || func_txt.contains("/dash\"")
         || func_txt.contains("\"zsh\"")
+        || func_txt.contains("/zsh\"")
         || func_txt.contains("\"cmd\"")
         || func_txt.contains("\"cmd.exe\"")
+        || func_txt.contains("cmd.exe\"")
         || func_txt.contains("\"powershell\"")
+        || func_txt.contains("powershell.exe\"")
         || func_txt.contains("\"pwsh\"")
+        || func_txt.contains("/pwsh\"")
         || func_txt.contains("\"-c\"")
         || func_txt.contains("\"/C\"")
         || func_txt.contains("\"/c\"")
@@ -1656,6 +1725,15 @@ pub(super) fn resolve_normalized_target(target: &str, env: &Env) -> Option<(Stri
     let t = target.trim();
     if is_plain_ident(t) {
         return Some((t.to_owned(), env.normalized_vars.contains(t)));
+    }
+    // C++ `canonical.string()` / `canonical.native()` / `canonical.c_str()` on a normalized path.
+    for suffix in [".string()", ".native()", ".c_str()", ".u8string()"] {
+        if let Some(base) = t.strip_suffix(suffix) {
+            let b = base.trim();
+            if is_plain_ident(b) {
+                return Some((b.to_owned(), env.normalized_vars.contains(b)));
+            }
+        }
     }
     // Single-argument wrapper: `filepath.Clean(p)`, `path.Clean(p)`, `path.normalize(p)`,
     // `path.resolve(p)`, `Path.GetFullPath(p)`, `fs.realpathSync(p)`.
@@ -1692,14 +1770,17 @@ pub(super) fn resolve_normalized_target(target: &str, env: &Env) -> Option<(Stri
 }
 
 /// Returns true when a Rust expression builds a non-root constant base directory path
-/// (e.g. `PathBuf::from("/var/data").canonicalize().unwrap()`), rejecting `"/"`, `"."`, `".."`.
+/// (e.g. `PathBuf::from("/var/data").canonicalize().unwrap()` or `fs::canonicalize("/var/data")`),
+/// rejecting `"/"`, `"."`, `".."`.
 pub(super) fn is_nontrivial_rust_path_base_expr(raw: &str) -> bool {
-    let t = raw.trim();
+    let t = raw.trim().trim_end_matches('?').trim();
     let Some(rest) = t
         .strip_prefix("PathBuf::from(")
         .or_else(|| t.strip_prefix("std::path::PathBuf::from("))
         .or_else(|| t.strip_prefix("Path::new("))
         .or_else(|| t.strip_prefix("std::path::Path::new("))
+        .or_else(|| t.strip_prefix("fs::canonicalize("))
+        .or_else(|| t.strip_prefix("std::fs::canonicalize("))
     else {
         return false;
     };
@@ -1714,6 +1795,11 @@ pub(super) fn is_nontrivial_rust_path_base_expr(raw: &str) -> bool {
         || tail.contains(".push(")
         || (!tail.is_empty()
             && !tail.starts_with(".canonicalize(")
+            && !tail.starts_with(".unwrap(")
+            && !tail.starts_with(".expect(")
+            && !tail.starts_with(".ok(")
+            && !tail.starts_with(".ok_or(")
+            && !tail.starts_with(".ok_or_else(")
             && tail != ".as_path()"
             && tail != ".to_path_buf()")
     {

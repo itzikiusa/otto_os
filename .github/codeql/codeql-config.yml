@@ -41,6 +41,10 @@ paths-ignore:
   - '**/*_test.rs'
   - '**/*_tests.rs'
   - crates/**/benches/**
+  - crates/otto-apispec/conformance/**
+  - crates/otto-security/examples/**
+  - crates/otto-security/fixtures/**
+  - crates/otto-security/src/review/fixture.rs
   - ui/e2e/**
   - ui/unit/**
   - examples/**

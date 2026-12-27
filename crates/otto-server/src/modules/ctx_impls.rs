@@ -667,6 +667,46 @@ impl otto_connections::ConnectionsCtx for ServerCtx {
             db: Arc::clone(&self.db_explorer),
         }))
     }
+    fn kafka_importer(&self) -> Option<Arc<dyn otto_connections::KafkaImporter>> {
+        Some(Arc::new(BrokersKafkaImporter(Arc::clone(&self.brokers))))
+    }
+}
+
+pub(crate) struct BrokersKafkaImporter(pub(crate) Arc<otto_brokers::BrokersService>);
+
+impl BrokersKafkaImporter {
+    fn convert(
+        i: otto_connections::conn_import::KafkaImportItem,
+    ) -> otto_brokers::PortableKafkaImport {
+        otto_brokers::PortableKafkaImport {
+            name: i.name,
+            params: i.params,
+            sasl_password: i.sasl_password,
+            schema_registry_password: i.schema_registry_password,
+            section_id: i.section_id,
+            environment: i.environment,
+            read_only: i.read_only,
+        }
+    }
+}
+
+impl otto_connections::KafkaImporter for BrokersKafkaImporter {
+    fn create_kafka_cluster<'a>(
+        &'a self,
+        user_id: &'a Id,
+        item: otto_connections::conn_import::KafkaImportItem,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        let p = Self::convert(item);
+        Box::pin(async move { self.0.create_from_portable_import(user_id.clone(), p).await })
+    }
+    fn update_kafka_cluster<'a>(
+        &'a self,
+        id: &'a Id,
+        item: otto_connections::conn_import::KafkaImportItem,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        let p = Self::convert(item);
+        Box::pin(async move { self.0.update_from_portable_import(id, p).await })
+    }
 }
 
 /// Bridges `DbTester` (from `otto-connections`) to `DbViewerService::test`,

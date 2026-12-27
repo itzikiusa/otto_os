@@ -1489,3 +1489,61 @@ fn round5_programmatic_catalog_integrity_and_prefilter_completeness() {
         );
     }
 }
+
+#[test]
+fn squirrel_parameterized_eq_is_safe_while_raw_where_still_flags_sqli() {
+    use crate::verifier::polyglot::{analyze_poly_source, PolyLang};
+
+    let safe_src = r#"package dao
+import (
+    "context"
+    "github.com/Masterminds/squirrel"
+    "github.com/gofiber/fiber/v2"
+)
+func (d *Dao) GetCurrency(c *fiber.Ctx) error {
+    country := c.Query("country")
+    query, args, err := squirrel.Select("currency_code").From("brand_country_currency").
+        Where(squirrel.Eq{"brand_id": 1, "iso2_country_code": country}).
+        OrderBy("brand_id DESC").Limit(1).ToSql()
+    if err != nil { return err }
+    var out string
+    return d.conn.GetContext(context.Background(), &out, query, args...)
+}
+"#;
+    let safe_hits: Vec<_> = analyze_poly_source(PolyLang::Go, safe_src, None, false)
+        .expect("parse go")
+        .into_iter()
+        .flat_map(|(_, a)| a.detected_sinks)
+        .filter(|s| s.cwe == "CWE-89")
+        .collect();
+    assert!(
+        safe_hits.is_empty(),
+        "parameterized squirrel.Eq must not FP as SQLi: {safe_hits:?}"
+    );
+
+    let unsafe_src = r#"package dao
+import (
+    "context"
+    "github.com/Masterminds/squirrel"
+    "github.com/gofiber/fiber/v2"
+)
+func (d *Dao) GetCurrencyRaw(c *fiber.Ctx) error {
+    country := c.Query("country")
+    query, args, err := squirrel.Select("currency_code").From("brand_country_currency").
+        Where("iso2_country_code = '" + country + "'").ToSql()
+    if err != nil { return err }
+    var out string
+    return d.conn.GetContext(context.Background(), &out, query, args...)
+}
+"#;
+    let unsafe_hits: Vec<_> = analyze_poly_source(PolyLang::Go, unsafe_src, None, false)
+        .expect("parse go")
+        .into_iter()
+        .flat_map(|(_, a)| a.detected_sinks)
+        .filter(|s| s.cwe == "CWE-89")
+        .collect();
+    assert!(
+        !unsafe_hits.is_empty(),
+        "raw string concat in squirrel.Where must still be flagged as SQLi"
+    );
+}

@@ -4,6 +4,9 @@
 import type {
   Id,
 } from './core';
+import type {
+  BrokerCluster,
+} from './brokers';
 
 export type ConnectionKind =
   | 'ssh'
@@ -13,6 +16,9 @@ export type ConnectionKind =
   | 'mongodb'
   | 'clickhouse'
   | 'custom';
+
+/** Connection kinds supported by portable JSON/CSV export & import (all DB/SSH kinds plus Kafka). */
+export type ImportConnectionKind = ConnectionKind | 'kafka';
 
 /** Deployment environment. `prod` is write-guarded in the DB Explorer. */
 export type Environment = 'dev' | 'staging' | 'prod';
@@ -137,7 +143,7 @@ export interface ParsedConnection {
   source: ImportSource;
   name: string;
   /** null for an engine Otto doesn't support (still listed so the user sees why). */
-  kind?: ConnectionKind | null;
+  kind?: ImportConnectionKind | null;
   params: Record<string, unknown>;
   supported: boolean;
   /** True when the source had a username but no recoverable password — the user
@@ -147,6 +153,8 @@ export interface ParsedConnection {
   /** The source's saved password as Navicat-AES hex — never plaintext. Echo it
    *  back on create to store it in the Keychain. Absent from older daemons. */
   saved_password?: string;
+  /** Secondary saved password (Kafka Schema Registry) as Navicat-AES hex. */
+  saved_sr_password?: string;
   /** The source tool's folder path ("Prod/EU"). */
   folder?: string;
   /** Carried by an Otto export. */
@@ -167,12 +175,14 @@ export interface ImportCreateItem {
   action?: 'create' | 'update' | 'skip';
   target_id?: string;
   name: string;
-  kind: ConnectionKind;
+  kind: ImportConnectionKind;
   params: Record<string, unknown>;
   environment?: Environment;
   read_only?: boolean;
   /** `ParsedConnection.saved_password`, echoed back; stored on create only. */
   saved_password?: string;
+  /** `ParsedConnection.saved_sr_password` (Kafka Schema Registry), stored on create only. */
+  saved_sr_password?: string;
   /** Section for this row, overriding the request's `section_id`. */
   section_id?: Id | null;
 }
@@ -189,6 +199,10 @@ export interface ImportCreateResult {
   skipped: string[];
   created: Connection[];
   failed: { name: string; error: string }[];
+  /** Created Kafka cluster profiles (omitted when none). */
+  created_clusters?: BrokerCluster[];
+  /** Updated Kafka cluster profiles (omitted when none). */
+  updated_clusters?: BrokerCluster[];
 }
 
 // ---------------------------------------------------------------------------

@@ -69,6 +69,26 @@ struct Pooled {
     last_used: Instant,
 }
 
+/// Transient Kafka export payload (no `Debug`: may hold opted-in secrets).
+#[derive(Clone)]
+pub struct BrokerExportRecord {
+    pub record: serde_json::Value,
+    pub sasl_password: Option<String>,
+    pub schema_registry_password: Option<String>,
+}
+
+/// Normalized portable Kafka cluster import item (no `Debug`: may carry opted-in secrets).
+#[derive(Clone)]
+pub struct PortableKafkaImport {
+    pub name: String,
+    pub params: serde_json::Value,
+    pub sasl_password: Option<String>,
+    pub schema_registry_password: Option<String>,
+    pub section_id: Option<Id>,
+    pub environment: Option<otto_core::domain::Environment>,
+    pub read_only: Option<bool>,
+}
+
 pub struct BrokersService {
     repo: BrokerClustersRepo,
     secrets: Arc<dyn SecretStore>,
@@ -245,6 +265,299 @@ impl BrokersService {
 
     pub async fn get_cluster(&self, id: &Id) -> Result<BrokerCluster> {
         Ok(row_to_cluster(self.repo.get(id).await?))
+    }
+
+    /// Explicit root-only portable export of saved Kafka clusters. Mirrors
+    /// `ConnectionsService::export_profiles_batch`: verifies active root once,
+    /// loads clusters in `(name, id)` order, never touches Keychain when
+    /// `include_passwords` is false (or the format does not support `"kafka"`),
+    /// and reads referenced SASL + Schema Registry secrets concurrently with
+    /// fail-closed semantics when opted in.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn export_profiles_batch(
+        &self,
+        actor_id: &Id,
+        pool: &otto_state::DbPool,
+        scope_all: bool,
+        workspace_ids: &[Id],
+        connection_ids: &[Id],
+        include_passwords: bool,
+        password_kinds: &[&str],
+    ) -> Result<Vec<BrokerExportRecord>> {
+        use futures_util::stream::{self, StreamExt};
+        use std::collections::HashSet;
+
+        const MAX_PROFILES: usize = 10_000;
+        const SECRET_CONCURRENCY: usize = 8;
+
+        let actor = otto_state::UsersRepo::new(pool.clone())
+            .get(actor_id)
+            .await?;
+        if actor.disabled || !actor.is_root {
+            return Err(Error::Forbidden(
+                "connection export requires an active root user".into(),
+            ));
+        }
+
+        let rows = self
+            .repo
+            .list_all_ordered((MAX_PROFILES + 1) as i64)
+            .await?;
+        if rows.len() > MAX_PROFILES {
+            return Err(Error::Invalid(
+                "Connection export exceeds 10,000 profiles".into(),
+            ));
+        }
+
+        let ws_set: HashSet<&str> = workspace_ids.iter().map(String::as_str).collect();
+        let conn_set: HashSet<&str> = connection_ids.iter().map(String::as_str).collect();
+        let wants_kafka_secrets = include_passwords
+            && (password_kinds.contains(&"*") || password_kinds.contains(&"kafka"));
+
+        #[derive(Clone, Copy)]
+        enum SecretSlot {
+            Sasl,
+            SchemaRegistry,
+        }
+
+        let mut records: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
+        let mut secret_jobs: Vec<(usize, SecretSlot, String)> = Vec::new();
+        for row in rows {
+            if !conn_set.is_empty() && !conn_set.contains(row.id.as_str()) {
+                continue;
+            }
+            if !scope_all
+                && row
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(|w| !ws_set.contains(w))
+            {
+                continue;
+            }
+            let ssh: Option<SshTunnelConfig> = row
+                .ssh_config
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let mut params = serde_json::json!({
+                "bootstrap_servers": row.bootstrap_servers,
+                "security_protocol": row.security_protocol,
+                "tls_skip_verify": row.tls_skip_verify,
+            });
+            if let Some(m) = &row.sasl_mechanism {
+                params["sasl_mechanism"] = serde_json::json!(m);
+            }
+            if let Some(u) = &row.sasl_username {
+                params["sasl_username"] = serde_json::json!(u);
+            }
+            if let Some(u) = &row.schema_registry_url {
+                params["schema_registry_url"] = serde_json::json!(u);
+            }
+            if let Some(u) = &row.schema_registry_username {
+                params["schema_registry_username"] = serde_json::json!(u);
+            }
+            if let Some(u) = &row.metrics_url {
+                params["metrics_url"] = serde_json::json!(u);
+            }
+            if let Some(c) = &row.color {
+                params["color"] = serde_json::json!(c);
+            }
+            if let Some(s) = ssh {
+                params["ssh"] = serde_json::to_value(s).unwrap_or(serde_json::Value::Null);
+            }
+            let record = serde_json::json!({
+                "id": row.id,
+                "workspace_id": row.workspace_id,
+                "name": row.name,
+                "kind": "kafka",
+                "params": params,
+                "section_id": row.section_id,
+                "environment": row.environment,
+                "read_only": row.read_only,
+                "created_by": row.created_by,
+                "created_at": row.created_at,
+            });
+            let idx = records.len();
+            if wants_kafka_secrets {
+                if let Some(r) = row.secret_ref {
+                    secret_jobs.push((idx, SecretSlot::Sasl, r));
+                }
+                if let Some(r) = row.sr_secret_ref {
+                    secret_jobs.push((idx, SecretSlot::SchemaRegistry, r));
+                }
+            }
+            records.push(record);
+        }
+
+        let mut sasl_pws: Vec<Option<String>> = vec![None; records.len()];
+        let mut sr_pws: Vec<Option<String>> = vec![None; records.len()];
+        if !secret_jobs.is_empty() {
+            let secrets = Arc::clone(&self.secrets);
+            let fetched: Vec<Result<(usize, SecretSlot, String)>> = stream::iter(secret_jobs)
+                .map(move |(idx, slot, reference)| {
+                    let secrets = Arc::clone(&secrets);
+                    async move {
+                        let secret = otto_core::secrets::get_async(&secrets, &reference)
+                            .await
+                            .map_err(|_| {
+                                Error::Internal(
+                                    "Could not read a saved connection credential; no export was produced"
+                                        .into(),
+                                )
+                            })?
+                            .ok_or_else(|| {
+                                Error::Conflict(
+                                    "A saved connection credential is missing; reconnect it or export without passwords"
+                                        .into(),
+                                )
+                            })?;
+                        Ok((idx, slot, secret))
+                    }
+                })
+                .buffer_unordered(SECRET_CONCURRENCY)
+                .collect()
+                .await;
+            for item in fetched {
+                let (idx, slot, secret) = item?;
+                match slot {
+                    SecretSlot::Sasl => sasl_pws[idx] = Some(secret),
+                    SecretSlot::SchemaRegistry => sr_pws[idx] = Some(secret),
+                }
+            }
+        }
+
+        Ok(records
+            .into_iter()
+            .zip(sasl_pws)
+            .zip(sr_pws)
+            .map(
+                |((record, sasl_password), schema_registry_password)| BrokerExportRecord {
+                    record,
+                    sasl_password,
+                    schema_registry_password,
+                },
+            )
+            .collect())
+    }
+
+    /// Parse a portable import item into a validated [`UpsertClusterReq`],
+    /// preserving unspecified fields when updating an existing cluster.
+    pub fn parse_portable_import_req(
+        item: PortableKafkaImport,
+        existing: Option<&BrokerCluster>,
+    ) -> Result<UpsertClusterReq> {
+        let p = item
+            .params
+            .as_object()
+            .ok_or_else(|| Error::Invalid("kafka params must be an object".into()))?;
+        let opt_str = |k: &str| -> Option<String> {
+            p.get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let bootstrap_servers = opt_str("bootstrap_servers")
+            .or_else(|| existing.map(|e| e.bootstrap_servers.clone()))
+            .ok_or_else(|| Error::Invalid("kafka profile requires bootstrap_servers".into()))?;
+        let security_protocol = match p.get("security_protocol").and_then(|v| v.as_str()) {
+            Some(raw) => SecurityProtocol::parse(raw)
+                .ok_or_else(|| Error::Invalid(format!("unknown security_protocol: {raw}")))?,
+            None => existing
+                .map(|e| e.security_protocol)
+                .unwrap_or(SecurityProtocol::Plaintext),
+        };
+        let sasl_mechanism =
+            match p.get("sasl_mechanism") {
+                Some(serde_json::Value::Null) => None,
+                Some(v) => {
+                    let raw = v
+                        .as_str()
+                        .ok_or_else(|| Error::Invalid("invalid sasl_mechanism".into()))?;
+                    if raw.is_empty() {
+                        None
+                    } else {
+                        Some(SaslMechanism::parse(raw).ok_or_else(|| {
+                            Error::Invalid(format!("unknown sasl_mechanism: {raw}"))
+                        })?)
+                    }
+                }
+                None => existing.and_then(|e| e.sasl_mechanism),
+            };
+        let ssh: Option<Option<SshTunnelConfig>> = match p.get("ssh") {
+            Some(serde_json::Value::Null) => Some(None),
+            Some(v) => Some(Some(serde_json::from_value(v.clone()).map_err(|e| {
+                Error::Invalid(format!("invalid kafka ssh config: {e}"))
+            })?)),
+            None => None,
+        };
+        let merged_opt = |k: &str, prev: Option<&String>| -> Option<String> {
+            if p.contains_key(k) {
+                opt_str(k)
+            } else {
+                prev.cloned()
+            }
+        };
+        Ok(UpsertClusterReq {
+            name: existing.map_or(item.name, |e| e.name.clone()),
+            bootstrap_servers,
+            security_protocol,
+            sasl_mechanism,
+            sasl_username: merged_opt(
+                "sasl_username",
+                existing.and_then(|e| e.sasl_username.as_ref()),
+            ),
+            sasl_password: if existing.is_some() {
+                None
+            } else {
+                item.sasl_password
+            },
+            tls_skip_verify: p
+                .get("tls_skip_verify")
+                .and_then(|v| v.as_bool())
+                .or_else(|| existing.map(|e| e.tls_skip_verify)),
+            schema_registry_url: merged_opt(
+                "schema_registry_url",
+                existing.and_then(|e| e.schema_registry_url.as_ref()),
+            ),
+            schema_registry_username: merged_opt(
+                "schema_registry_username",
+                existing.and_then(|e| e.schema_registry_username.as_ref()),
+            ),
+            schema_registry_password: if existing.is_some() {
+                None
+            } else {
+                item.schema_registry_password
+            },
+            metrics_url: merged_opt("metrics_url", existing.and_then(|e| e.metrics_url.as_ref())),
+            color: merged_opt("color", existing.and_then(|e| e.color.as_ref())),
+            ssh,
+            section_id: item.section_id.map(Some),
+            environment: item.environment,
+            read_only: item.read_only,
+        })
+    }
+
+    pub async fn create_from_portable_import(
+        &self,
+        created_by: Id,
+        item: PortableKafkaImport,
+    ) -> Result<serde_json::Value> {
+        let req = Self::parse_portable_import_req(item, None)?;
+        let cluster = self.create_cluster(None, created_by, req).await?;
+        serde_json::to_value(cluster)
+            .map_err(|e| Error::Internal(format!("serialize cluster: {e}")))
+    }
+
+    pub async fn update_from_portable_import(
+        &self,
+        id: &Id,
+        item: PortableKafkaImport,
+    ) -> Result<serde_json::Value> {
+        let existing = self.get_cluster(id).await?;
+        let req = Self::parse_portable_import_req(item, Some(&existing))?;
+        let cluster = self.update_cluster(id, req).await?;
+        serde_json::to_value(cluster)
+            .map_err(|e| Error::Internal(format!("serialize cluster: {e}")))
     }
 
     pub async fn create_cluster(

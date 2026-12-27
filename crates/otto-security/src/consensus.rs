@@ -95,8 +95,8 @@ pub fn canonical_cwe(raw: &str) -> String {
         "CWE-328" | "CWE-916" => "CWE-328",
         // Weak randomness family
         "CWE-338" => "CWE-330",
-        // TLS certificate validation family
-        "CWE-295" | "CWE-296" | "CWE-297" | "CWE-299" => "CWE-295",
+        // TLS / SSH certificate & host-key validation family
+        "CWE-295" | "CWE-296" | "CWE-297" | "CWE-299" | "CWE-322" => "CWE-295",
         // JWT / cryptographic signature verification family
         "CWE-345" | "CWE-347" => "CWE-347",
         // Prototype pollution / mass assignment family
@@ -736,12 +736,97 @@ fn is_sca_manifest_path(norm_path: &str) -> bool {
             | "package.json"
             | "pnpm-lock.yaml"
             | "yarn.lock"
+            | "bun.lock"
             | "go.mod"
             | "go.sum"
             | "poetry.lock"
             | "uv.lock"
+            | "pipfile.lock"
             | "pyproject.toml"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "gradle.lockfile"
+            | "packages.lock.json"
+            | "gemfile.lock"
+            | "gemfile"
+            | "composer.lock"
+            | "composer.json"
     ) || (fname.starts_with("requirements") && fname.ends_with(".txt"))
+        || fname.ends_with(".csproj")
+}
+
+fn is_ancestor_dir(ancestor: &str, descendant: &str) -> bool {
+    if ancestor == descendant {
+        return false;
+    }
+    if ancestor.is_empty() {
+        return !descendant.is_empty();
+    }
+    descendant
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Drops unlocated (`line: None`) Maven reactor/inheritance `pom.xml` duplicates when a
+/// concrete ancestor or descendant `pom.xml:<line>` finding in the same root already reports
+/// the same advisory on the same `(package, installed_version)` — covering both parent
+/// reactor rollups (`pom.xml:None` + `sub/pom.xml:73`) and inherited child POMs
+/// (`pom.xml:60` + `sub/pom.xml:None`).
+fn drop_ancestor_maven_reactor_rollups(output: &mut Vec<Finding>, stats: &mut ConsensusStats) {
+    let sigs: Vec<Signature> = output.iter().map(Signature::from_finding).collect();
+    let norm_roots: Vec<String> = output.iter().map(|f| normalize_root(&f.root)).collect();
+    let norm_paths: Vec<String> = output.iter().map(|f| normalize_path(&f.path)).collect();
+    let is_pom: Vec<bool> = norm_paths
+        .iter()
+        .map(|p| {
+            p.rsplit('/')
+                .next()
+                .unwrap_or(p)
+                .eq_ignore_ascii_case("pom.xml")
+        })
+        .collect();
+
+    let mut drop_idx = vec![false; output.len()];
+    for i in 0..output.len() {
+        if output[i].check != Check::Vulnerability
+            || output[i].line.is_some()
+            || !is_pom[i]
+            || sigs[i].advisories.is_empty()
+        {
+            continue;
+        }
+        let dir_i = manifest_dir_key(&norm_paths[i]);
+        let shadowed = (0..output.len()).any(|j| {
+            if j == i
+                || output[j].check != Check::Vulnerability
+                || output[j].line.is_none()
+                || !is_pom[j]
+                || norm_roots[j] != norm_roots[i]
+            {
+                return false;
+            }
+            let dir_j = manifest_dir_key(&norm_paths[j]);
+            (is_ancestor_dir(&dir_i, &dir_j) || is_ancestor_dir(&dir_j, &dir_i))
+                && sets_intersect(&sigs[i].advisories, &sigs[j].advisories)
+                && packages_compatible(&sigs[i].package, &sigs[j].package)
+                && versions_compatible(&sigs[i].installed_version, &sigs[j].installed_version)
+        });
+        if shadowed {
+            drop_idx[i] = true;
+        }
+    }
+
+    let dropped = drop_idx.iter().filter(|&&d| d).count();
+    if dropped > 0 {
+        let mut idx = 0usize;
+        output.retain(|_| {
+            let keep = !drop_idx[idx];
+            idx += 1;
+            keep
+        });
+        stats.findings_deduplicated += dropped;
+    }
 }
 
 fn manifest_dir_key(norm_path: &str) -> String {
@@ -1329,6 +1414,7 @@ pub fn cluster_and_deduplicate(findings: &mut Vec<Finding>) -> ConsensusStats {
         }
     }
 
+    drop_ancestor_maven_reactor_rollups(&mut output, &mut stats);
     sort_findings(&mut output);
     stats.output_findings = output.len();
     stats.elapsed_us = started.elapsed().as_micros() as u64;
@@ -1850,6 +1936,7 @@ mod tests {
         assert_eq!(canonical_cwe("CWE-1336"), "CWE-94");
         assert_eq!(canonical_cwe("CWE-502"), "CWE-502");
         assert_eq!(canonical_cwe("CWE-295"), "CWE-295");
+        assert_eq!(canonical_cwe("CWE-322"), "CWE-295");
         assert_eq!(canonical_cwe("CWE-829"), "CWE-829");
         assert_eq!(canonical_cwe("CWE-494"), "CWE-829");
         assert_eq!(canonical_cwe("CWE-787"), "CWE-119");
@@ -2223,5 +2310,116 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(stats.corroborated_findings, 1);
         assert!(findings[0].description.contains("2 independent engines"));
+    }
+
+    #[test]
+    fn polyglot_sibling_manifests_and_maven_reactor_rollups_deduplicate() {
+        assert!(is_sca_manifest_path("Gemfile.lock"));
+        assert!(is_sca_manifest_path("composer.lock"));
+        assert!(is_sca_manifest_path("app/Web.csproj"));
+        assert!(is_sca_manifest_path("pom.xml"));
+        assert!(is_sca_manifest_path("bun.lock"));
+
+        // Sibling Gemfile + Gemfile.lock in same directory collapse into 1 finding.
+        let mut gem_lock = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "Gemfile.lock",
+            Some(12),
+            "CVE-2024-34342",
+            &[],
+            &["CVE-2024-34342"],
+        );
+        gem_lock.package_name = Some("nokogiri".into());
+        gem_lock.installed_version = Some("1.16.0".into());
+
+        let mut gem_manifest = make_finding(
+            "osv-scanner",
+            Check::Vulnerability,
+            Severity::High,
+            "Gemfile",
+            None,
+            "GHSA-abcd-1234-efgh",
+            &[],
+            &["CVE-2024-34342", "GHSA-abcd-1234-efgh"],
+        );
+        gem_manifest.package_name = Some("nokogiri".into());
+        gem_manifest.installed_version = Some("1.16.0".into());
+
+        let mut ruby_findings = vec![gem_lock, gem_manifest];
+        cluster_and_deduplicate(&mut ruby_findings);
+        assert_eq!(ruby_findings.len(), 1);
+
+        // Unlocated parent Maven reactor pom.xml rollup is dropped when child pom.xml:73 exists.
+        let mut parent_pom = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "pom.xml",
+            None,
+            "CVE-2026-102554",
+            &[],
+            &["CVE-2026-102554"],
+        );
+        parent_pom.package_name = Some("com.google.guava:guava".into());
+        parent_pom.installed_version = Some("33.4.7-jre".into());
+
+        let mut child_pom = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "balance-adjustment-integration/pom.xml",
+            Some(73),
+            "CVE-2026-102554",
+            &[],
+            &["CVE-2026-102554"],
+        );
+        child_pom.package_name = Some("com.google.guava:guava".into());
+        child_pom.installed_version = Some("33.4.7-jre".into());
+
+        let mut maven_findings = vec![parent_pom, child_pom];
+        let stats = cluster_and_deduplicate(&mut maven_findings);
+        assert_eq!(maven_findings.len(), 1);
+        assert_eq!(
+            maven_findings[0].path,
+            "balance-adjustment-integration/pom.xml"
+        );
+        assert_eq!(maven_findings[0].line, Some(73));
+        assert_eq!(stats.findings_deduplicated, 1);
+
+        // Symmetric case: parent `pom.xml:60` declares dependency, child `sub/pom.xml:None` inherits it.
+        let mut parent_decl = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "pom.xml",
+            Some(60),
+            "CVE-2026-102554",
+            &[],
+            &["CVE-2026-102554"],
+        );
+        parent_decl.package_name = Some("com.google.guava:guava".into());
+        parent_decl.installed_version = Some("33.5.0-jre".into());
+
+        let mut child_inherited = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "config-server-client-java/pom.xml",
+            None,
+            "CVE-2026-102554",
+            &[],
+            &["CVE-2026-102554"],
+        );
+        child_inherited.package_name = Some("com.google.guava:guava".into());
+        child_inherited.installed_version = Some("33.5.0-jre".into());
+
+        let mut inherited_findings = vec![child_inherited, parent_decl];
+        let stats2 = cluster_and_deduplicate(&mut inherited_findings);
+        assert_eq!(inherited_findings.len(), 1);
+        assert_eq!(inherited_findings[0].path, "pom.xml");
+        assert_eq!(inherited_findings[0].line, Some(60));
+        assert_eq!(stats2.findings_deduplicated, 1);
     }
 }

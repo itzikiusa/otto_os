@@ -456,3 +456,36 @@ fn dtds_without_a_resolver_load_nothing() {
 }"#;
     assert_eq!(cs(src, "CWE-611"), [3, 5]);
 }
+
+#[test]
+fn safe_read_with_starts_with_guard_marks_line_sink_safe() {
+    let src = r#"using System.IO;
+public class OrdersApi {
+    public string SafeRead(string fileName) {
+        var baseDir = Path.GetFullPath("/srv/files");
+        var full = Path.GetFullPath(Path.Combine(baseDir, fileName));
+        if (!full.StartsWith(baseDir + Path.DirectorySeparatorChar)) throw new UnauthorizedAccessException();
+        return File.ReadAllText(full);
+    }
+}"#;
+    let tree = super::parse_poly(super::PolyLang::CSharp, src).unwrap();
+    let methods =
+        super::analyze_poly_source(super::PolyLang::CSharp, src, None, false).expect("parsed");
+    let (_, a) = methods.first().expect("SafeRead analyzed");
+    assert!(
+        !a.incomplete,
+        "incomplete=true! sexp={} line_sink_args={:?} detected={:?}",
+        tree.root_node().to_sexp(),
+        a.line_sink_args,
+        a.detected_sinks
+    );
+    let args = a
+        .line_sink_args
+        .get(&(7, crate::verifier::eval::CWE_MASK_PATH))
+        .unwrap_or_else(|| panic!("no CWE-22 sink on line 7! all={:?}", a.line_sink_args));
+    assert!(
+        args.iter()
+            .all(|v| v.is_provably_safe_for(crate::verifier::eval::CWE_MASK_PATH)),
+        "line 7 args not provably safe: {args:?}"
+    );
+}

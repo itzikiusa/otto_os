@@ -937,6 +937,33 @@ pub async fn has_workflow_files(roots: &[PathBuf]) -> bool {
     false
 }
 
+pub(crate) fn collect_workflow_files_from_index(
+    root_idx: &crate::incremental::RootFileIndex,
+) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
+    for f in &root_idx.files {
+        if files.len() >= MAX_WORKFLOW_FILES_PER_ROOT {
+            break;
+        }
+        let norm = crate::consensus::normalize_path(&f.rel_path);
+        let is_wf = if let Some(rest) = norm.strip_prefix(".github/workflows/") {
+            !rest.contains('/')
+                && (rest.to_ascii_lowercase().ends_with(".yml")
+                    || rest.to_ascii_lowercase().ends_with(".yaml"))
+        } else if norm.starts_with(".github/actions/") {
+            let depth = norm.matches('/').count();
+            depth <= MAX_ACTION_DEPTH + 1 && is_action_manifest_name(&f.abs_path)
+        } else {
+            norm.eq_ignore_ascii_case("action.yml") || norm.eq_ignore_ascii_case("action.yaml")
+        };
+        if is_wf {
+            files.push((norm, f.abs_path.clone()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
 /// Scan `.github/workflows/*.{yml,yaml}`, `.github/actions/**/action.{yml,yaml}`,
 /// and root `action.{yml,yaml}` across all `roots`.
 ///
@@ -946,6 +973,15 @@ pub async fn has_workflow_files(roots: &[PathBuf]) -> bool {
 pub fn scan_roots_blocking(
     roots: &[PathBuf],
     settings: &ScanSettings,
+    cancel: &CancellationToken,
+) -> otto_core::Result<Option<(EngineRun, Vec<Finding>)>> {
+    scan_roots_with_index_blocking(roots, settings, None, cancel)
+}
+
+pub(crate) fn scan_roots_with_index_blocking(
+    roots: &[PathBuf],
+    settings: &ScanSettings,
+    index: Option<&crate::incremental::WorkspaceFileIndex>,
     cancel: &CancellationToken,
 ) -> otto_core::Result<Option<(EngineRun, Vec<Finding>)>> {
     let started = Instant::now();
@@ -960,7 +996,10 @@ pub fn scan_roots_blocking(
         if findings.len() >= MAX_GHA_FINDINGS {
             break;
         }
-        let files = collect_workflow_files(root, settings, cancel)?;
+        let files = match index.and_then(|idx| idx.get(root)) {
+            Some(root_idx) => collect_workflow_files_from_index(root_idx),
+            None => collect_workflow_files(root, settings, cancel)?,
+        };
         if files.is_empty() {
             continue;
         }
