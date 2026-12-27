@@ -38,7 +38,9 @@ pub(crate) fn local_view(label: &str) -> bool {
 }
 
 pub(crate) fn permits(label: &str, command: &str) -> bool {
-    local_view(label) && (label != crate::clipboard::LABEL || command.starts_with("clipboard_"))
+    local_view(label)
+        && (label != crate::clipboard::LABEL || command.starts_with("clipboard_"))
+        && (!command.starts_with("screen_") || crate::screen::allowed(label))
 }
 
 pub fn bootstrap(label: &str, key: &str) -> Result<String> {
@@ -76,7 +78,8 @@ impl Order {
             return Turn::default();
         }
         // An action can wait for a person (a Save sheet) or for the page.
-        if name == "browser_eval" || name == "browser_action" {
+        // A picture of a screen comes after what was done to it before.
+        if matches!(name, "browser_eval" | "browser_action" | "screen_snapshot") {
             return Turn {
                 previous: self.0.clone(),
                 release: None,
@@ -84,6 +87,7 @@ impl Order {
         }
         if ![
             "browser_",
+            "screen_",
             "window_",
             "pane_",
             "bar_",
@@ -272,6 +276,17 @@ extern "C" fn otto_notification_result(id: u64, result: i32) {
     {
         let _ = tx.send(result);
     }
+}
+/// Shows a notice of the app's own. Nothing waits for it, and macOS leaves it out
+/// when the person turned Otto's notifications off.
+pub(crate) fn notify(title: &str, body: &str) {
+    let (Ok(title), Ok(body)) = (CString::new(title), CString::new(body)) else {
+        return;
+    };
+    // No one asks for the outcome of number 0.
+    let _ = app().run_on_main_thread(move || unsafe {
+        otto_notify(0, 2, title.as_ptr(), body.as_ptr());
+    });
 }
 async fn notification(cmd: i32, options: &Value) -> Result<Value> {
     let title = CString::new(options["title"].as_str().unwrap_or("Otto")).map_err(err)?;
@@ -492,6 +507,67 @@ async fn dispatch(
                 _ => return Err("Unknown desktop command".into()),
             }
             Ok(Value::Null)
+        }),
+        "screen_open" => {
+            let session = arg(&args, "session")?;
+            let place = crate::screen::Place {
+                x: arg(&args, "x")?,
+                y: arg(&args, "y")?,
+                width: arg(&args, "width")?,
+                height: arg(&args, "height")?,
+            };
+            json(crate::screen::screen_open(caller, session, place).await?)
+        }
+        name if name.starts_with("screen_") => caller.with_window(|_| {
+            use crate::screen::*;
+            let page = &caller;
+            match name {
+                "screen_bounds" => json(screen_bounds(
+                    page,
+                    &arg::<String>(&args, "session")?,
+                    Place {
+                        x: arg(&args, "x")?,
+                        y: arg(&args, "y")?,
+                        width: arg(&args, "width")?,
+                        height: arg(&args, "height")?,
+                    },
+                )?),
+                "screen_visible" => json(screen_visible(
+                    page,
+                    &arg::<String>(&args, "session")?,
+                    arg(&args, "visible")?,
+                )?),
+                "screen_focus" => json(screen_focus(page, &arg::<String>(&args, "session")?)?),
+                "screen_show" => json(screen_show(
+                    page,
+                    &arg::<String>(&args, "session")?,
+                    arg(&args, "target")?,
+                )?),
+                "screen_options" => json(screen_options(
+                    page,
+                    &arg::<String>(&args, "session")?,
+                    Options {
+                        view_only: arg(&args, "view_only")?,
+                        all_shortcuts: arg(&args, "all_shortcuts")?,
+                        actual: arg(&args, "actual")?,
+                        max_side: arg(&args, "max_side")?,
+                        clipboard: arg(&args, "clipboard")?,
+                    },
+                )?),
+                "screen_send" => json(screen_send(
+                    page,
+                    &arg::<String>(&args, "session")?,
+                    &arg::<String>(&args, "shortcut")?,
+                )?),
+                "screen_snapshot" => {
+                    json(screen_snapshot(page, &arg::<String>(&args, "session")?)?)
+                }
+                "screen_fullscreen" => {
+                    json(screen_fullscreen(page, &arg::<String>(&args, "session")?)?)
+                }
+                "screen_close" => json(screen_close(page, &arg::<String>(&args, "session")?)?),
+                _ => Err("Unknown desktop command".into()),
+            }
         }),
         "windows_registry" => json(crate::windows::windows_registry()),
         "snip_get_shortcut" => json(crate::snip::snip_get_shortcut(app)),
@@ -760,6 +836,46 @@ mod tests {
         assert!(!next.previous.as_ref().unwrap().has_changed().unwrap());
         drop(closing);
         assert!(next.begin().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_picture_of_a_screen_waits_for_its_place_and_holds_up_nothing() {
+        let mut order = Order::default();
+        let placing = order.reserve("screen_bounds").begin().await;
+        let picture = order.reserve("screen_snapshot");
+        assert!(picture.previous.is_some() && picture.release.is_none());
+        assert!(order.reserve("screen_close").release.is_some());
+        drop(placing);
+        assert!(picture.begin().await.is_none());
+    }
+
+    #[test]
+    fn a_page_of_another_computer_never_reaches_a_screen_command() {
+        for command in [
+            "screen_open",
+            "screen_send",
+            "screen_snapshot",
+            "screen_close",
+        ] {
+            for label in ["main", "w2", "popout-1", "host-room-3"] {
+                assert!(permits(label, command), "{label} {command}");
+            }
+            for label in [
+                "room-1",
+                "remote-otto-1",
+                "otto-browser-1",
+                "otto-pane-main",
+                crate::tray::POPOVER_LABEL,
+                crate::bar::LABEL,
+                crate::clipboard::LABEL,
+                "otto-ide-window",
+                "ide-1",
+            ] {
+                assert!(!permits(label, command), "{label} {command}");
+            }
+        }
+        // The others keep what they had.
+        assert!(permits("otto-pane-main", "browser_open"));
     }
 
     #[test]

@@ -573,17 +573,20 @@ pub struct Status {
     access: mac::Access,
     /// Accessibility granted (Return pastes; else it copies only).
     accessibility: bool,
+    /// Where macOS keeps that permission: `accessibility` or `override`.
+    control_place: &'static str,
     count: usize,
     target: Option<String>,
 }
 
 fn status() -> Result<Status, String> {
-    let accessibility = mac::accessibility(false);
+    let accessibility = mac::accessibility();
     with_store(|s| Status {
         enabled: s.settings.enabled,
         paused: s.settings.paused,
         access: s.access,
         accessibility,
+        control_place: crate::screen::control_place(),
         count: s.entries.len(),
         target: s.target.as_ref().map(|t| t.name.clone()),
     })
@@ -681,8 +684,10 @@ pub async fn clipboard_clear() -> Result<Status, String> {
 pub fn clipboard_open_settings(pane: String) -> Result<(), String> {
     let anchor = match pane.as_str() {
         "accessibility" => {
-            mac::accessibility(true); // lists Otto in the pane
-            "Privacy_Accessibility"
+            // The same permission as for controlling this Mac from another one.
+            // macOS lists Otto there when it asks.
+            crate::screen::ask_control();
+            return Ok(());
         }
         "paste" => "Privacy_Pasteboard",
         _ => return Err("unknown settings pane".into()),
@@ -846,7 +851,7 @@ pub async fn clipboard_paste(
         None
     };
     let plan = if paste {
-        history::paste_plan(mac::accessibility(false))
+        history::paste_plan(mac::accessibility())
     } else {
         PastePlan::CopyOnly
     };

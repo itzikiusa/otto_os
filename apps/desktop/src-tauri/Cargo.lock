@@ -1689,6 +1689,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "open",
+ "otto-screen-link",
  "percent-encoding",
  "raw-window-handle",
  "reqwest",
@@ -1705,6 +1706,16 @@ dependencies = [
  "uuid",
  "window-vibrancy",
  "wry",
+]
+
+[[package]]
+name = "otto-screen-link"
+version = "0.7.0"
+dependencies = [
+ "base64",
+ "ring",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

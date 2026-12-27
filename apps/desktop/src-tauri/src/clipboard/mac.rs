@@ -181,12 +181,11 @@ extern "C" {
     fn CFRelease(cf: *mut c_void);
 }
 
-/// Accessibility (needed to send ⌘V). `prompt` shows macOS's dialog and
-/// lists Otto in System Settings → Privacy & Security → Accessibility.
-pub fn accessibility(prompt: bool) -> bool {
+/// May Otto send ⌘V? Asks nothing: `crate::screen::ask_control` does.
+pub fn accessibility() -> bool {
     let opts = NSDictionary::from_slices(
         &[&*ns("AXTrustedCheckOptionPrompt")],
-        &[&*NSNumber::new_bool(prompt)],
+        &[&*NSNumber::new_bool(false)],
     );
     // SAFETY: NSDictionary is toll-free bridged to CFDictionary; it outlives the call.
     unsafe { AXIsProcessTrustedWithOptions(Retained::as_ptr(&opts).cast()) }

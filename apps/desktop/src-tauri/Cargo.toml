@@ -41,11 +41,11 @@ base64 = "0.23.1"
 # already in the tree through the release verifier.
 semver = "1.0.28"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "time", "sync"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "time", "sync", "net", "io-util"] }
 dirs = "7.0.0"
 # Clipboard history (clipboard/mac.rs): typed NSPasteboard / NSWorkspace —
 # the same objc2 0.6 family tao and wry already build.
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSData", "NSArray", "NSURL", "NSDictionary", "NSValue", "NSAttributedString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSData", "NSArray", "NSURL", "NSDictionary", "NSValue", "NSAttributedString", "NSProcessInfo"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
 # desktop.log: SIGTERM / SIGINT / SIGHUP via a self-pipe (lifecycle.rs).
 signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
@@ -55,6 +55,9 @@ signal-hook = { version = "0.4.6", default-features = false, features = ["iterat
 tar = "0.4.47"
 flate2 = "1.1.11"
 libc = "0.2.191"
+# Screens of other Macs (screen/): the link both ends speak, shared with the
+# daemon, which also talks to this app in its words.
+otto-screen-link = { path = "../../../crates/otto-screen-link" }
 
 [dev-dependencies]
 minisign = "0.11.0"
@@ -73,6 +76,17 @@ strip = "debuginfo"
 
 [profile.release.package.flate2]
 opt-level = 2
+
+# Every packet of a shared screen is sealed and pieced together here, thousands
+# a second: without optimization that alone costs more than the network.
+[profile.release.package.otto-screen-link]
+opt-level = 3
+[profile.release.package.ring]
+opt-level = 3
+[profile.dev.package.otto-screen-link]
+opt-level = 3
+[profile.dev.package.ring]
+opt-level = 3
 
 # Shipped release profile (.github/workflows/release.yml): thin LTO + -Os +
 # symbol strip dramatically shrinks otto-desktop while staying hidden behind
