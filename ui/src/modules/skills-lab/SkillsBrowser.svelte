@@ -437,7 +437,9 @@
   }
 
   // ---- ⌘K ---------------------------------------------------------------------
+  const pageActive = usePageActive();
   $effect(() => {
+    if (!pageActive()) return;
     const g = selected;
     return registry.register('skills-lab', [
       { id: 'skills.new', title: 'New skill…', group: 'Skills Lab', keywords: 'create skill template', run: openNew },

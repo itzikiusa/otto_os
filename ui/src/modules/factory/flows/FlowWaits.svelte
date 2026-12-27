@@ -6,7 +6,8 @@
   import type { FlowWait } from '../../../lib/api/types';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
-  import { pollWhileVisible } from '../../../lib/poll';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { toastError } from '../../../lib/toastError';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -24,6 +25,7 @@
     level?: 2 | 4;
   }
   let { runId, waits, canEdit, asking = false, gated = false, level = 4 }: Props = $props();
+  const pageActive = usePageActive();
   let now = $state(Date.now());
   const open = $derived(longWaits(waits, now).filter((w) => !asking || asksYou(w)));
   const past = $derived(asking ? [] : pastWaits(waits));
@@ -31,7 +33,7 @@
   $effect(() => {
     if (!running) return;
     now = Date.now();
-    const ticker = pollWhileVisible(() => { now = Date.now(); }, { ms: 5_000 });
+    const ticker = pagePollWhileVisible(() => { now = Date.now(); }, { ms: 5_000 }, pageActive);
     return () => ticker.stop();
   });
 

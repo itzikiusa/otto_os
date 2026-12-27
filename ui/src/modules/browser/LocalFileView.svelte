@@ -11,12 +11,14 @@
   import type { FsRead } from '../../lib/api/types';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { nativeBrowser } from '../../lib/nativeBrowser';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import LocalPage from './LocalPage.svelte';
   import { nativePages } from './native/pages.svelte';
   import { nextZoom } from './native/siteMemory';
   import { frameDocument, isPagePath, localName, localPath, readFileInput, type FileInput, type LocalDocument } from './localFile';
 
   let { id, input, close, navigate, openFile }: { id: string; input: FileInput; openFile: (f: FileInput, beside?: boolean) => void; close: () => void; navigate: (address: string) => void } = $props();
+  const pageActive = usePageActive();
   let draft = $state('');
   let source = $state(false);
   let scripts = $state(false);
@@ -123,7 +125,7 @@
 
   let addressInput: HTMLInputElement;
   function shortcut(e: KeyboardEvent) {
-    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.defaultPrevented || !addressInput?.closest('.files')?.contains(document.activeElement)) return;
+    if (!pageActive() || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.defaultPrevented || !addressInput?.closest('.files')?.contains(document.activeElement)) return;
     if (e.key.toLowerCase() === 'l') { e.preventDefault(); addressInput.select(); }
     if (e.key.toLowerCase() === 'r') { e.preventDefault(); reload(); }
     if (e.key.toLowerCase() === 'p' && asPage && nativeBrowserAvailable) { e.preventDefault(); void nativePages.act(id, 'print'); }

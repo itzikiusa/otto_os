@@ -114,9 +114,9 @@
   $effect(() => { if (router.module === 'projects') router.go('settings/context-soul'); });
   // Transcript cache + keep-alive identity: daemon + signed-in user.
   const keepAlive = new KeepAlivePool();
-  let lastKeepIdentity = '';
+  let lastKeepIdentity = '', authReset = $state(0);
   $effect(() => { const identity = JSON.stringify([baseUrl(), auth.me?.id ?? '']); transcriptStore.setIdentity(identity); runtimeDrafts.setIdentity(identity); if (lastKeepIdentity && lastKeepIdentity !== identity) keepAlive.clear(); lastKeepIdentity = identity; });
-
+  $effect(() => { const reset = () => { keepAlive.clear(); authReset++; }; window.addEventListener('otto:auth-changed', reset); return () => window.removeEventListener('otto:auth-changed', reset); });
   const moduleName = $derived(router.module === '' ? 'agents' : router.module);
 
   // The dialogs and their lazy-load failure handlers share these resets.
@@ -139,7 +139,7 @@
     trackActivePlugin(router.module);
     keepAlive.pruneDisabled();
   });
-  $effect.pre(() => { if (!focused && Page && KEEP_ALIVE_PAGES.has(pageKey)) keepAlive.touch(pageKey, Page); });
+  $effect.pre(() => { void authReset; if (!focused && Page && KEEP_ALIVE_PAGES.has(pageKey)) keepAlive.touch(pageKey, Page); });
   $effect(() => {
     router.setPrepare(timedRoute(prepareRoute));
     return () => router.setPrepare(null);

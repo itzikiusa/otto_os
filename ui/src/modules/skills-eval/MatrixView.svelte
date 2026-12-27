@@ -18,7 +18,9 @@
   import { runStatus, sentenceCase } from '../../lib/status';
   import { rel } from '../../lib/stores/now.svelte';
   import { plural } from '../../lib/plural';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const pageActive = usePageActive();
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import type { EvalMatrix, MatrixCell, MatrixPrompt, SkillSourceReq, StartMatrixReq } from '../../lib/api/types';
@@ -153,7 +155,7 @@
     if (!id) return;
     // No event covers matrix cells: a disciplined poll (in-flight guard,
     // paused while hidden, backoff) instead of a bare interval.
-    const p = pollWhileVisible(() => refreshSelected(id), { ms: 2500, immediate: false });
+    const p = pagePollWhileVisible(() => refreshSelected(id), { ms: 2500, immediate: false }, pageActive);
     return () => p.stop();
   });
 

@@ -27,9 +27,10 @@
   import { arrivalKind } from './clusterViewPrefs';
   import { monitorPath, parseK8sRoute } from '../../lib/k8s/viewState';
   import { registry } from '../../lib/commands.svelte';
-  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { toasts } from '../../lib/toast.svelte';
   const isPageActive = usePageActive();
+  const k8sParts = useOwnRouteParts('kubernetes', () => router.parts, isPageActive);
 
   // perf K8s R5: the Monitor views (and MonitorInsights → `marked`) load on
   // first use, so the console chunk stays small; LazyMount designs the
@@ -39,7 +40,7 @@
   const MonitorClusterLazy = lazyComponent(() => import('./monitor/MonitorCluster.svelte'));
   const MonitorFleetLazy = lazyComponent(() => import('./monitor/MonitorFleet.svelte'));
 
-  const route = $derived(parseK8sRoute(router.parts));
+  const route = $derived(parseK8sRoute(k8sParts() as string[]));
   // `#/kubernetes/monitor` (overview) and `#/kubernetes/monitor/fleet[/<tab>]`
   // (the cross-cluster ClickHouse dashboard — `fleet` is a reserved segment,
   // never a cluster id) are cluster-less Monitor pages.

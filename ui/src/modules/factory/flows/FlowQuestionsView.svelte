@@ -14,9 +14,11 @@
   import { asksYou } from './flowWaits';
   import { questionMeta } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
-  import { pollWhileVisible } from '../../../lib/poll';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
+  const pageActive = usePageActive();
   const open = $derived(snap.questions.filter((q) => q.status === 'open'));
   const closed = $derived(snap.questions.filter((q) => q.status !== 'open'));
   const BLOCKING = { label: 'Blocking', tone: 'danger' } as const;
@@ -52,7 +54,7 @@
   let now = $state(Date.now());
   $effect(() => {
     if (!open.some((q) => q.auto_answer_at)) return;
-    const ticker = pollWhileVisible(() => { now = Date.now(); }, { ms: 15_000 });
+    const ticker = pagePollWhileVisible(() => { now = Date.now(); }, { ms: 15_000 }, pageActive);
     return () => ticker.stop();
   });
   /** "Auto-answers in 8 min with “64 MiB”", "Waits for your answer" for a

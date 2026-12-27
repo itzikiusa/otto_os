@@ -9,7 +9,9 @@
   import SectionIntro from './SectionIntro.svelte';
   import SettingToggle from './SettingToggle.svelte';
   import { REPORTS, schedulePreview } from '../../lib/insightsSchedulePreview';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const pageActive = usePageActive();
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { insightsApi } from '../../lib/api/insights';
   import type { InsightsConfig } from '../../lib/api/types';
@@ -81,7 +83,7 @@
   $effect(() => {
     if (!anyOn || saving) return;
     previewError = false;
-    const poll = pollWhileVisible(async signal => {
+    const poll = pagePollWhileVisible(async signal => {
       try {
         const current = await insightsApi.getConfig(signal);
         if (!cfg || signal.aborted || saving) return;
@@ -98,7 +100,7 @@
         const remaining = preview.earliest - Date.now();
         return Math.min(preview.running.length ? 15_000 : 60_000, remaining > 0 ? remaining + 250 : Infinity);
       },
-    });
+    }, pageActive);
     return () => poll.stop();
   });
   // A provider/model change made while another save is in flight is queued

@@ -28,14 +28,14 @@ export const SIDEBAR_MODULES: BuiltinPlugin[] = [
   },
   { id: 'rooms', icon: 'people', label: 'Rooms', group: 'work', feature: 'agents', keywords: 'collaborate join invite session room chat voice',
     telemetry: true, commandOpen: true, commandPane: true,
-    load: () => import('../shell/RoomsRoute.svelte'),
+    keepAlive: true, load: () => import('../shell/RoomsRoute.svelte'),
   },
   // ── Automate ──
   { id: 'workflows', icon: 'split', label: 'Workflows', group: 'automate', feature: 'workflows', keywords: 'pipeline steps runs pr review automation goal loop objective criteria iterate',
     telemetry: true, commandOpen: true, commandPane: true,
     keepAlive: true, load: () => import('../modules/workflows/WorkflowsPage.svelte'),
     routes: {
-      loops: { label: 'Goal Loops', ownPane: true, ownAccess: true, telemetry: true, commandPane: true, load: () => import('../modules/loops/LoopsPage.svelte') },
+      loops: { label: 'Goal Loops', ownPane: true, ownAccess: true, keepAlive: true, telemetry: true, commandPane: true, load: () => import('../modules/loops/LoopsPage.svelte') },
     },
   },
   {
@@ -49,7 +49,7 @@ export const SIDEBAR_MODULES: BuiltinPlugin[] = [
     telemetry: true, commandOpen: true, commandPane: true,
     keepAlive: true, load: () => import('../modules/scheduled-tasks/ScheduledTasksPage.svelte'),
     routes: {
-      'personal-agents': { label: 'Personal Agents', telemetry: true, commandOpen: true, load: () => import('../modules/personal-agents/PersonalAgentsPage.svelte') },
+      'personal-agents': { label: 'Personal Agents', keepAlive: true, telemetry: true, commandOpen: true, load: () => import('../modules/personal-agents/PersonalAgentsPage.svelte') },
     },
   },
   // ── Build ──
@@ -64,7 +64,7 @@ export const SIDEBAR_MODULES: BuiltinPlugin[] = [
   },
   { id: 'factory', icon: 'layers', label: 'Factory', group: 'build', feature: 'agents', keywords: 'factory work items queue board spec plan build verify review ship pull request agents',
     telemetry: true, commandOpen: true, commandPane: true,
-    load: () => import('../modules/factory/FactoryPage.svelte'),
+    keepAlive: true, load: () => import('../modules/factory/FactoryPage.svelte'),
   },
   { id: 'git', icon: 'branch', label: 'Git', group: 'build', feature: 'git', keywords: 'repos prs pull requests diff commit',
     telemetry: true, commandOpen: true, commandPane: true,
@@ -106,7 +106,7 @@ export const SIDEBAR_MODULES: BuiltinPlugin[] = [
   },
   { id: 'skills-eval', icon: 'zap', label: 'Skills Lab', group: 'build', feature: 'skill_eval', keywords: 'skill lab evaluate validate review edit improve',
     telemetry: true, commandOpen: true, commandPane: true,
-    load: () => import('../modules/skills-lab/SkillsLabPage.svelte'),
+    keepAlive: true, load: () => import('../modules/skills-lab/SkillsLabPage.svelte'),
   },
   // ── Infrastructure ──
   // The unified hub: SSH/custom terminals + databases + Kafka clusters live in
@@ -133,7 +133,7 @@ export const SIDEBAR_MODULES: BuiltinPlugin[] = [
   // of them is viewable, same shape as Connections/Database.
   { id: 'aws', icon: 'cloud', label: 'AWS', group: 'infra', featureAny: ['aws', 'aws_s3', 'aws_sqs', 'aws_ec2', 'aws_athena', 'aws_eks', 'aws_rds'], keywords: 'amazon cloud s3 bucket sqs queue ec2 instance athena query eks account profile sso',
     telemetry: true, commandOpen: true, commandPane: true,
-    load: () => import('../modules/aws/AwsPage.svelte'),
+    keepAlive: true, load: () => import('../modules/aws/AwsPage.svelte'),
   },
   { id: 'kubernetes', icon: 'helm', label: 'Kubernetes', group: 'infra', feature: 'kubernetes', keywords: 'k8s kubectl k9s cluster context namespace pod deployment logs exec rollout argo argocd restart',
     telemetry: true, commandOpen: true, commandPane: true,
@@ -154,16 +154,16 @@ export const SIDEBAR_MODULES: BuiltinPlugin[] = [
   },
   { id: 'browser', icon: 'compass', label: 'Browser', group: 'infra', feature: 'browser', keywords: 'reader mode tabs annotate url fetch page web',
     telemetry: true, commandOpen: true, commandPane: true,
-    load: () => import('../modules/browser/BrowserView.svelte'),
+    keepAlive: true, load: () => import('../modules/browser/BrowserView.svelte'),
   },
   { id: 'mcp', icon: 'server', label: 'MCP', group: 'infra', feature: 'mcp', keywords: 'model context protocol control plane server tool governance allowlist policy approval audit injection risk',
     telemetry: true, commandOpen: true, commandPane: true,
-    load: () => import('../modules/mcp/McpPage.svelte'),
+    keepAlive: true, load: () => import('../modules/mcp/McpPage.svelte'),
   },
   // ── Insight ──
   { id: 'insights', icon: 'gauge', label: 'Insights', group: 'insight', feature: 'insights', keywords: 'reports daily weekly monthly summary analytics activity',
     telemetry: true, commandOpen: true, commandPane: true,
-    load: () => import('../modules/insights/InsightsPage.svelte'),
+    keepAlive: true, load: () => import('../modules/insights/InsightsPage.svelte'),
   },
   { id: 'usage', icon: 'chart', label: 'Usage', group: 'insight', feature: 'usage', keywords: 'cost tokens clickhouse metrics cpu ram billing analytics',
     telemetry: true, commandOpen: true, commandPane: true,
@@ -175,9 +175,9 @@ export const SIDEBAR_MODULES: BuiltinPlugin[] = [
 // activation. The route gate is private to the shell.
 export const ROUTE_GATE = 'route-gate';
 export const BUILTIN_PAGES = indexBuiltinPages(SIDEBAR_MODULES, {
-  settings: { label: 'Settings', telemetry: true, commandOpen: true, commandPane: true, load: () => import('../modules/settings/Settings.svelte') },
-  walkthroughs: { label: 'Help', telemetry: true, load: () => import('../modules/help/Walkthroughs.svelte') },
-  plugin: { label: 'Plugin', noPrefetch: true, telemetry: true, load: () => import('../shell/PluginRoute.svelte') },
+  settings: { label: 'Settings', keepAlive: true, telemetry: true, commandOpen: true, commandPane: true, load: () => import('../modules/settings/Settings.svelte') },
+  walkthroughs: { label: 'Help', keepAlive: true, telemetry: true, load: () => import('../modules/help/Walkthroughs.svelte') },
+  plugin: { label: 'Plugin', keepAlive: true, noPrefetch: true, telemetry: true, load: () => import('../shell/PluginRoute.svelte') },
   snip: { label: 'Snip', noPrefetch: true, telemetry: true, load: () => import('../modules/snip/SnipEditor.svelte') },
   'route-gate': { label: 'Page not found', noPrefetch: true, load: () => import('../shell/RouteGate.svelte') },
 });

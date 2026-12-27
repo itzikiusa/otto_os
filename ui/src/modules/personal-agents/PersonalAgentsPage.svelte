@@ -18,6 +18,7 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { registry } from '../../lib/commands.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import AutomateGuide from '../../lib/components/LazyAutomateGuide.svelte';
@@ -66,16 +67,18 @@
     fallbackView: 'agents',
   } satisfies ViewCustomization;
 
-  const sub = $derived(router.parts[1] ?? '');
-  const deepTab = $derived(router.parts[2] ?? '');
+  const pageActive = usePageActive();
+  const paParts = useOwnRouteParts('personal-agents', () => router.parts, pageActive);
+  const sub = $derived(paParts()[1] ?? '');
+  const deepTab = $derived(paParts()[2] ?? '');
   const pinned = $derived(pagePrefs.pinnedActions(automateView.pageId, automateView.defaultActions));
   const landing = $derived.by(() => {
-    if (router.module !== 'personal-agents' || sub) return null;
+    if (!pageActive() || router.module !== 'personal-agents' || sub) return null;
     return untrack(() => pagePrefs.defaultView(automateView.pageId, automateView.fallbackView, automateView.views));
   });
   const goToTasks = $derived(landing === 'tasks');
   const rooms = $derived(sub === 'rooms' || landing === 'rooms');
-  $effect(() => { if (goToTasks) router.replace('scheduled-tasks'); });
+  $effect(() => { if (pageActive() && goToTasks) router.replace('scheduled-tasks'); });
 
   // First-message drafts survive switching agents within this page.
   async function selectTab(id: AutomateTasksTab): Promise<void> {
@@ -187,16 +190,17 @@
 
   // ⌘K verbs while the module is open — keyed on the agent list itself (order
   // doesn't matter here), not the rail order that re-sorts per autonomy load.
-  $effect(() =>
-    registry.register('personal-agents', [
+  $effect(() => {
+    if (!pageActive()) return;
+    return registry.register('personal-agents', [
       { id: 'personal-agents.new', title: 'New personal agent…', group: 'Personal Agents', keywords: 'create agent assistant schedule', run: () => { creating = true; } },
       { id: 'personal-agents.rooms', title: 'Open agent channels', group: 'Personal Agents', keywords: 'channel agent rooms talk', run: () => router.go('personal-agents/rooms') },
       ...personalAgents.agents.flatMap((a) => [
         { id: `personal-agents.chat.${a.id}`, title: `Chat with ${a.name}`, group: 'Personal Agents', keywords: 'agent message talk', run: () => router.go(`personal-agents/${a.id}`) },
         { id: `personal-agents.open.${a.id}`, title: `${a.name}: settings`, group: 'Personal Agents', detail: 'Personal agent', keywords: 'agent page settings runs routines', run: () => router.go(`personal-agents/${a.id}/about`) },
       ]),
-    ]),
-  );
+    ]);
+  });
 </script>
 
 <div class="pa-page">

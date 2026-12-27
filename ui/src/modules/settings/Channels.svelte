@@ -26,7 +26,10 @@
   import { copyTextOrThrow } from '../../lib/clipboard';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import RelTime from '../../lib/components/RelTime.svelte';
-  import { pollWhileVisible, type Poller } from '../../lib/poll';
+  import { type Poller } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const pageActive = usePageActive();
   import { latestOnly } from '../../lib/latest';
   import AllowedIdsEditor from './AllowedIdsEditor.svelte';
   import SlackActAsMe from './SlackActAsMe.svelte';
@@ -177,7 +180,7 @@
     statusError = '';
     statusLoaded = false;
     if (!id) return;
-    const p = pollWhileVisible(async (signal) => {
+    const p = pagePollWhileVisible(async (signal) => {
       try {
         const list = await api.get<ListenerStatus[]>(`/workspaces/${encodeURIComponent(id)}/integrations/status`, signal);
         if (wg !== workspaceGen || wsId !== id) return true;
@@ -191,7 +194,7 @@
         }
         return false;
       }
-    }, { ms: 10_000 });
+    }, { ms: 10_000 }, pageActive);
     statusPoll = p;
     return () => {
       p.stop();

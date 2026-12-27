@@ -4,7 +4,8 @@
   // switcher, state filter…). `/` focuses the filter from anywhere in the view.
   import type { Snippet } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { AUTO_REFRESH_MS, effectiveRefreshMs } from './refresh';
 
   interface Props {
@@ -35,23 +36,24 @@
   }: Props = $props();
 
   let filterEl = $state<HTMLInputElement | null>(null);
+  const pageActive = usePageActive();
 
   // Auto-refresh: re-armed whenever the toggle flips or the cadence changes;
   // stopped on unmount. A chain (next tick 10 s after the previous refresh
-  // SETTLES), paused while the window is hidden — an interval stacked slow
-  // `aws` CLI refreshes. All-regions mode spawns ~17 processes per tick, so
-  // its cadence is floored at 30 s.
+  // SETTLES), paused while the window or kept-alive page is hidden — an
+  // interval stacked slow `aws` CLI refreshes. All-regions mode spawns ~17
+  // processes per tick, so its cadence is floored at 30 s.
   const refreshMs = $derived(effectiveRefreshMs(AUTO_REFRESH_MS, region));
   $effect(() => {
     if (!auto || !onrefresh) return;
     const fn = onrefresh;
     const ms = refreshMs;
-    const poller = pollWhileVisible(async () => { await fn(); }, { ms, immediate: false });
+    const poller = pagePollWhileVisible(async () => { await fn(); }, { ms, immediate: false }, pageActive);
     return () => poller.stop();
   });
 
   function onKey(e: KeyboardEvent): void {
-    if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (!pageActive() || e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
     if (t?.closest('.cm-editor')) return;

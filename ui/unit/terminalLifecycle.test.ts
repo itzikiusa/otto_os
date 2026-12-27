@@ -19,7 +19,7 @@ function pane() {
     'scheduleResizeCompact', 'runResizeCompact', 'cancelResizeCompact', 'rebuildFromServer'], {
     ...grid, resizeDecision, term, container, ui: {termFontSize: 13}, viewport: {navDrawer: false},
     lastRows: 36, lastCols: 80, lastFitBoxW: 650, lastFitBoxH: 600, lastFitFont: 13, lastFitZoom: 13,
-    lastFitPhone: false, localReflowed: false, preferDom: true, connected: true, wheelCtl: null,
+    lastFitPhone: false, localReflowed: false, preferDom: true, connected: true, wheelCtl: null, isPageActive: () => true,
     measuredGrid: {...term}, preferredGrid: {...term}, resizeSendTimer: null, resizeForcePending: false, confirmGrid: null,
     gridSync: {settle() {}}, mirroring: () => false, MIN_FIT_COLS: 80, effFontSize: 13,
     fit: {proposeDimensions: () => ({cols: 80, rows: Math.floor(container.clientHeight / 16.5)})},

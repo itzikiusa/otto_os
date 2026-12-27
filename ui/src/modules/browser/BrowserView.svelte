@@ -2,7 +2,8 @@
   import { untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import { openExternal, safeHttpUrl } from '../../lib/external';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
@@ -76,6 +77,7 @@
     targetSessionId?: string | null;
   }
   let { embedded = false, targetSessionId = null }: Props = $props();
+  const pageActive = usePageActive();
 
   const files = fileTabs();
   const preview = $derived(files.active);
@@ -119,7 +121,7 @@
   // Single unified handler for `#/browser?...` deep-links (Git PR previews,
   // IDE dev-server chips, device presets, and simulator handoffs).
   $effect(() => {
-    if (embedded || !ws.currentId) return;
+    if (embedded || !ws.currentId || !pageActive()) return;
     void router.parts;
     const run = () =>
       void consumeBrowserDeepLink({
@@ -365,8 +367,8 @@
     const id = active.id;
     const url = active.url;
     // Shared poll chain: never overlaps a stalled `browser_eval`, and pauses
-    // while the Otto window is hidden (SB-14) — one catch-up tick on return.
-    const p = pollWhileVisible(() => untrack(() => pollOverlay(id, url)), { ms: 700, floorMs: 500, maxBackoff: 4 });
+    // while the Otto window or kept-alive page is hidden (SB-14).
+    const p = pagePollWhileVisible(() => untrack(() => pollOverlay(id, url)), { ms: 700, floorMs: 500, maxBackoff: 4 }, pageActive);
     return () => p.stop();
   });
 
@@ -412,7 +414,7 @@
     };
     // In-flight guard + hidden pause (SB-14): a stalled `browser_eval` used to
     // stack one more call every second.
-    const p = pollWhileVisible(() => untrack(() => check()), { ms: 1000, maxBackoff: 4 });
+    const p = pagePollWhileVisible(() => untrack(() => check()), { ms: 1000, maxBackoff: 4 }, pageActive);
     return () => {
       stopped = true;
       p.stop();
@@ -555,7 +557,7 @@
   // ⌘L → address, ⌘R → reload the live or Reader page. The streamed page's own
   // key sink handles both itself while it has focus.
   $effect(() => {
-    if (embedded || preview) return;
+    if (embedded || preview || !pageActive()) return;
     const claim = (e: KeyboardEvent): boolean => {
       const k = e.key.toLowerCase();
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || (k !== 'l' && k !== 'r' && !(k === 'p' && activeLive)) || ui.overlayOpen) return false;
@@ -571,7 +573,7 @@
   // ⌘K: the page's verbs (the module page only — the docked panel copy of this
   // view would register the same commands twice).
   $effect(() => {
-    if (embedded || preview) return;
+    if (embedded || preview || !pageActive()) return;
     const tab = browser.activeTab;
     const hasUrl = !!tab?.url;
     return registry.register('browser', [

@@ -4,6 +4,7 @@
   // list itself lives in ./sections.ts (labels, groups, keywords, access) so
   // the nav, each page title and the ⌘K "Settings: …" commands can't drift.
   import { router } from '../../lib/router.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -153,22 +154,24 @@
     sessions: lazyComponent(() => import('./AdminSessions.svelte')),
   };
 
+  const pageActive = usePageActive();
+  const settingsParts = useOwnRouteParts('settings', () => router.parts, pageActive);
   const sections = $derived(availableSections(auth));
   const customization = $derived({
     pageId: 'settings',
     views: sections.map(({ id, label }) => ({ id, label })),
     fallbackView: 'appearance',
   } satisfies ViewCustomization);
-  const rawId = $derived(sheet ? settingsUi.sheetPage : (router.parts[1] ?? ''));
+  const rawId = $derived(sheet ? settingsUi.sheetPage : (settingsParts()[1] ?? ''));
   // Accept both the section/control URL and the short control alias.
-  const alias = $derived(!sheet && !router.parts[2] ? settingLink(rawId) : undefined);
+  const alias = $derived(!sheet && !settingsParts()[2] ? settingLink(rawId) : undefined);
   const routedId = $derived(alias?.section ?? rawId);
   let sheetTarget = $state.raw<SettingLink | undefined>();
-  const target = $derived(sheet ? sheetTarget : alias ?? settingLink(router.parts[2] ?? ''));
+  const target = $derived(sheet ? sheetTarget : alias ?? settingLink(settingsParts()[2] ?? ''));
   let focusRequest = $state(0);
   let quickSetting = $state<SettingLink | null>(null);
   const openingView = $derived.by(() => {
-    if (sheet || (routedId && !router.remembered)) return '';
+    if (sheet || !pageActive() || (routedId && !router.remembered)) return '';
     const { pageId, views } = customization;
     // Changing a preference in the open header applies on the next visit.
     return untrack(() => pagePrefs.defaultView(pageId, '', views));
@@ -177,7 +180,7 @@
   const wideSection = $derived(['access-groups', 'users', 'sessions', 'logs'].includes(pageId));
   $effect(() => {
     phoneOpen = !!(target || routedId || openingView);
-    if (openingView && routedId && openingView !== routedId) untrack(() => router.replace(`settings/${openingView}`));
+    if (pageActive() && openingView && routedId && openingView !== routedId) untrack(() => router.replace(`settings/${openingView}`));
   });
   const section = $derived(findSection(pageId));
   // A routed section is openable, known-but-forbidden (a stale link or a role

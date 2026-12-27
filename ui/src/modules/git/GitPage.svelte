@@ -28,7 +28,7 @@
   const GitLandingLazy = lazyComponent(() => import('./GitLanding.svelte'));
   import { PHONE_MAX, TABLET_MAX, viewport } from '../../lib/stores/viewport.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
-  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -134,7 +134,9 @@
   // pinned before the repo tabs goes to #/git/focus; a repo tab, the Git
   // crumb, a repo link inside Focus or Back leave it. The legacy
   // #/git/<repo>/focus opens that repo, then Focus.
-  const route = $derived(parseGitRoute(router.parts));
+  const isPageActive = usePageActive();
+  const gitParts = useOwnRouteParts('git', () => router.parts, isPageActive);
+  const route = $derived(parseGitRoute(gitParts() as string[]));
   const focusView = $derived(route.focus);
   function setFocus(on: boolean): void {
     router.go(focusPath(on));
@@ -149,7 +151,6 @@
     if (id && router.parts[0] === 'git' && router.parts.length > 1) router.go('git');
   }
 
-  const isPageActive = usePageActive();
   // Gate live repo status refreshes to while the Git page is active; returning
   // to Git flushes any `liveDirty` repos that changed while off-page (IU-1).
   $effect(() => {

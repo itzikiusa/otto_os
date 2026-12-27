@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import { resetShellScroll } from '../src/lib/viewportFit.ts';
 
-test('KeepAlivePool keeps hot pages in stable insertion order and enforces LRU cap', () => {
+test('KeepAlivePool retains all persistent shell pages in stable insertion order and enforces bounded LRU cap', () => {
   const { KeepAlivePool, KEEP_ALIVE_CAP, KEEP_ALIVE_PAGES } = loadSource(
     new URL('../src/shell/keepAlive.svelte.ts', import.meta.url),
     {}, {}, { relative: true },
   ) as {
-    KeepAlivePool: new () => {
+    KeepAlivePool: new (cap?: number) => {
       slots: { key: string; component: unknown }[];
       has(key: string): boolean;
       touch(key: string, component: unknown): void;
@@ -19,44 +19,98 @@ test('KeepAlivePool keeps hot pages in stable insertion order and enforces LRU c
     KEEP_ALIVE_PAGES: ReadonlySet<string>;
   };
 
-  assert.equal(KEEP_ALIVE_CAP, 12);
-  for (const k of [
-    'home', 'agents', 'threads', 'connections', 'database', 'git', 'usage',
-    'ide', 'vault', 'api', 'workflows', 'kubernetes', 'ci', 'brokers',
-    'product', 'design', 'containers', 'scheduled-tasks',
-  ]) {
+  assert.ok(KEEP_ALIVE_CAP >= KEEP_ALIVE_PAGES.size, `KEEP_ALIVE_CAP (${KEEP_ALIVE_CAP}) must cover all ${KEEP_ALIVE_PAGES.size} persistent pages`);
+  const allPersistent = [
+    'home', 'agents', 'threads', 'rooms', 'workflows', 'loops',
+    'scheduled-tasks', 'personal-agents', 'ide', 'factory', 'git',
+    'design', 'product', 'vault', 'skills-eval', 'connections', 'database',
+    'brokers', 'aws', 'kubernetes', 'containers', 'ci', 'api', 'browser',
+    'mcp', 'insights', 'usage', 'settings', 'walkthroughs', 'plugin',
+  ];
+  for (const k of allPersistent) {
     assert.equal(KEEP_ALIVE_PAGES.has(k), true, `${k} must be keep-alive eligible`);
   }
-  assert.equal(KEEP_ALIVE_PAGES.has('rooms'), false, 'rooms must stay out of keep-alive (WebRTC)');
-  assert.equal(KEEP_ALIVE_PAGES.has('browser'), false, 'browser must stay out of keep-alive (WKWebView)');
-
-  const pool = new KeepAlivePool();
-  const comps = Object.fromEntries([...KEEP_ALIVE_PAGES].map((k) => [k, { name: k }]));
-  pool.touch('rooms', { name: 'rooms' }); // non-hot page ignored
-  pool.touch('browser', { name: 'browser' }); // non-hot page ignored
-  assert.equal(pool.slots.length, 0);
-
-  pool.touch('database', comps.database);
-  pool.touch('connections', comps.connections);
-  pool.touch('usage', comps.usage);
-  assert.deepEqual([...pool.slots.map((s) => s.key)], ['database', 'connections', 'usage']);
-  // Re-touching 'database' must NOT reorder DOM slots.
-  pool.touch('database', comps.database);
-  assert.deepEqual([...pool.slots.map((s) => s.key)], ['database', 'connections', 'usage']);
-
-  for (const k of ['home', 'agents', 'threads', 'git', 'ide', 'vault', 'product', 'design', 'containers']) {
-    pool.touch(k, comps[k]);
+  for (const nonPersistent of ['workbench', 'canvas', 'snip', 'route-gate']) {
+    assert.equal(KEEP_ALIVE_PAGES.has(nonPersistent), false, `${nonPersistent} redirect/utility route must stay out of keep-alive`);
   }
-  assert.equal(pool.slots.length, 12);
-  assert.equal(pool.has('database'), true);
-  // Touching a 13th hot page evicts the LRU ('connections', since 'database' was re-touched).
-  pool.touch('api', comps.api);
-  assert.equal(pool.slots.length, 12);
-  assert.equal(pool.has('connections'), false);
-  assert.equal(pool.has('database'), true);
-  assert.equal(pool.has('api'), true);
-  pool.clear();
-  assert.equal(pool.slots.length, 0);
+
+  // Default pool keeps every persistent page mounted without evicting any earlier page.
+  const fullPool = new KeepAlivePool();
+  const comps = Object.fromEntries([...KEEP_ALIVE_PAGES].map((k) => [k, { name: k }]));
+  fullPool.touch('route-gate', { name: 'route-gate' });
+  fullPool.touch('snip', { name: 'snip' });
+  assert.equal(fullPool.slots.length, 0);
+
+  for (const k of allPersistent) fullPool.touch(k, comps[k]);
+  assert.equal(fullPool.slots.length, allPersistent.length);
+  assert.deepEqual([...fullPool.slots.map((s) => s.key)], allPersistent);
+  // Re-touching 'browser' must NOT reorder DOM slots.
+  fullPool.touch('browser', comps.browser);
+  assert.deepEqual([...fullPool.slots.map((s) => s.key)], allPersistent);
+
+  // Explicit small cap still enforces deterministic LRU eviction while keeping DOM order stable.
+  const bounded = new KeepAlivePool(3);
+  bounded.touch('browser', comps.browser);
+  bounded.touch('agents', comps.agents);
+  bounded.touch('ide', comps.ide);
+  bounded.touch('browser', comps.browser); // bump recency without reordering slots
+  assert.deepEqual([...bounded.slots.map((s) => s.key)], ['browser', 'agents', 'ide']);
+  bounded.touch('aws', comps.aws); // evicts LRU ('agents')
+  assert.equal(bounded.slots.length, 3);
+  assert.equal(bounded.has('agents'), false);
+  assert.equal(bounded.has('browser'), true);
+  assert.equal(bounded.has('ide'), true);
+  assert.equal(bounded.has('aws'), true);
+
+  fullPool.clear();
+  assert.equal(fullPool.slots.length, 0);
+});
+
+test('useOwnRouteParts latches module route segments while hidden and updates immediately on return', () => {
+  const preEffects: (() => void)[] = [];
+  const fakeEffect = Object.assign(
+    (fn: () => void) => { fn(); },
+    {
+      pre: (fn: () => void) => {
+        preEffects.push(fn);
+        fn();
+      },
+      root: (fn: () => void) => {
+        fn();
+        return () => {};
+      },
+    },
+  );
+  const { matchesModuleParts, useOwnRouteParts } = loadSource(
+    new URL('../src/lib/pageActive.svelte.ts', import.meta.url),
+    { svelte: { getContext: () => undefined, setContext() {}, untrack: <T>(fn: () => T) => fn() } },
+    { $effect: fakeEffect },
+    { relative: true },
+  ) as {
+    matchesModuleParts(module: string, parts: readonly string[]): boolean;
+    useOwnRouteParts(module: string, getParts: () => readonly string[], isActive?: () => boolean): () => readonly string[];
+  };
+
+  assert.equal(matchesModuleParts('browser', ['browser?url=foo']), true);
+  assert.equal(matchesModuleParts('agents', []), true);
+  assert.equal(matchesModuleParts('aws', ['agents', 's1']), false);
+
+  let currentParts: readonly string[] = ['aws', 'acct-1', 's3', 'my-bucket'];
+  let active = true;
+  const parts = useOwnRouteParts('aws', () => currentParts, () => active);
+  assert.deepEqual(parts(), ['aws', 'acct-1', 's3', 'my-bucket']);
+
+  // Leaving AWS for Agents: latched segments stay on the open S3 bucket.
+  active = false;
+  currentParts = ['agents', 'sess-9'];
+  for (const fn of preEffects) fn();
+  assert.deepEqual(parts(), ['aws', 'acct-1', 's3', 'my-bucket']);
+
+  // Returning to AWS on a new sub-route updates immediately.
+  active = true;
+  currentParts = ['aws', 'acct-1', 'logs', '/aws/lambda/fn'];
+  for (const fn of preEffects) fn();
+  assert.deepEqual(parts(), ['aws', 'acct-1', 'logs', '/aws/lambda/fn']);
 });
 
 test('usage.loadAll({ force: false }) serves 30 s SWR cache with zero network calls while force: true refetches', async () => {

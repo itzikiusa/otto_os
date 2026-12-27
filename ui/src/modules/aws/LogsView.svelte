@@ -20,7 +20,7 @@
   import { copyTextOrThrow } from '../../lib/clipboard';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import { initialSelection, rememberSelection } from '../../lib/lastSelection';
-  import { pollWhileVisible, type Poller } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; import type { Poller } from '../../lib/poll';
   import { adaptiveCadence, statusPollMs } from '../../lib/pollBackoff';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import { exportCsv } from '../../lib/components/exporters';
@@ -48,7 +48,7 @@
     account: AwsAccount;
     onsignin: () => void;
   }
-  let { account, onsignin }: Props = $props();
+  let { account, onsignin }: Props = $props(); const pageActive = usePageActive();
 
   const RING = 5000;
   const TAIL_MIN_MS = 2000;
@@ -271,7 +271,7 @@
       tailError = '';
       tailFails = 0;
     });
-    tailPoller = pollWhileVisible(
+    tailPoller = pagePollWhileVisible(
       async (signal) => {
         const req = cursor.nextRequest(Date.now());
         if (!req) return;
@@ -311,12 +311,7 @@
           }
         }
       },
-      {
-        get ms() {
-          return cadence.ms;
-        },
-        immediate: false,
-      },
+      { get ms() { return cadence.ms; }, immediate: false }, pageActive,
     );
     return () => {
       tailPoller?.stop();

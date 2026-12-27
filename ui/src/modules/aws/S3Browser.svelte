@@ -21,7 +21,7 @@
   import { confirmProd } from '../../lib/confirmProd';
   import S3Preview from './S3Preview.svelte';
   import S3TransferBars from './S3TransferBars.svelte';
-  import { router } from '../../lib/router.svelte';
+  import { router } from '../../lib/router.svelte'; import { useOwnRouteHash, useOwnRouteParts } from '../../lib/pageActive.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
@@ -46,9 +46,9 @@
   let { account, onsignin }: Props = $props();
 
   // Route-driven bucket + prefix (supports dedicated prefix segment + legacy ?prefix=).
-  const routeTarget = $derived.by(() =>
-    parseS3Route(router.parts, typeof window !== 'undefined' ? window.location.hash : undefined),
-  );
+  const awsParts = useOwnRouteParts('aws', () => router.parts);
+  const awsHash = useOwnRouteHash('aws', () => router.parts);
+  const routeTarget = $derived.by(() => parseS3Route(awsParts() as string[], awsHash()));
   const bucket = $derived(routeTarget[0]);
   const prefix = $derived(routeTarget[1]);
   $effect(() => { if (bucket) void resourceAccess.load('aws_account', account.id, `bucket:${bucket}`); });

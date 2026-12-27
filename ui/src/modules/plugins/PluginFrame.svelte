@@ -15,7 +15,8 @@
   // frame; a skeleton covers the frame until it fires `load`.
   import { untrack } from 'svelte';
   import { api, baseUrl, getToken } from '../../lib/api/client';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { reducedMotion } from '../../lib/motion';
@@ -29,6 +30,7 @@
   import { pluginContentMounted, pluginFrameAction, pluginSlugOk, postPluginInit } from './pluginFrame';
 
   let { slug }: { slug: string } = $props();
+  const pageActive = usePageActive();
 
   function resolveOrigin(raw: string): string {
     try { return new URL(raw).origin; }
@@ -154,7 +156,7 @@
   });
   $effect(() => {
     if (!slugOk || (probe !== 'ok' && probe !== 'stopped')) return;
-    const p = pollWhileVisible(
+    const p = pagePollWhileVisible(
       async (signal) => {
         await plugins.load();
         if (signal.aborted) return true;
@@ -182,6 +184,7 @@
         return true;
       },
       { ms: 15_000, immediate: false },
+      pageActive,
     );
     return () => p.stop();
   });

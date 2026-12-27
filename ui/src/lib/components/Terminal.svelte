@@ -1046,7 +1046,7 @@
 
   function confirmResizeStep(): void {
     resizeSendTimer = null;
-    if (!term || !connected) {
+    if (!term || !connected || !isPageActive()) {
       confirmGrid = null;
       resizeForcePending = false;
       return;
@@ -1117,7 +1117,7 @@
   /** Is this pane on screen, in a visible window, with a live socket? */
   let onScreen = true;
   function compactEligible(): boolean {
-    return !!term && connected && onScreen && document.visibilityState === 'visible';
+    return !!term && connected && onScreen && isPageActive() && document.visibilityState === 'visible';
   }
   /** A compact was due while the pane was hidden / off-screen. */
   let compactDeferred = false;
@@ -1208,7 +1208,7 @@
   });
 
   function sendResize(force = false): void {
-    if (!term) return;
+    if (!term || !isPageActive()) return;
     gridSync.settle();
     // Reflect the live grid on the host element — handy for debugging stale
     // grids (shows up as a too-small data-cols) and asserted by the resize E2E.
@@ -1244,7 +1244,7 @@
   function verifyFitSoon(): void {
     for (const t of verifyTimers) clearTimeout(t);
     verifyTimers = [200, 650].map((ms) => setTimeout(() => {
-      if (!term || !connected || !container) return;
+      if (!term || !connected || !container || !isPageActive()) return;
       if (measuredGrid && container.clientWidth === lastFitBoxW && container.clientHeight === lastFitBoxH && (term.options.fontSize ?? effFontSize) === lastFitFont && ui.termFontSize === lastFitZoom && viewport.navDrawer === lastFitPhone) return;
       if (safeFit()) sendResize();
     }, ms));
@@ -2590,7 +2590,7 @@
     if (!termDidInit || !term) return;
     untrack(() => {
       syncPainting();
-      if (!active) { onTermBlur(); flow.hold(true); if (webglAddon) disposeWebglAfterIdle(); return; }
+      if (!active) { for (const t of verifyTimers) clearTimeout(t); verifyTimers = []; cancelResizeTimer(); onTermBlur(); flow.hold(true); if (webglAddon) disposeWebglAfterIdle(); return; }
       syncAckHold(); cancelWebglIdle(); if (onScreen && webglWanted && !webglAddon) retryWebglNow(); onCompactWake();
       requestAnimationFrame(() => { if (!term || !isPageActive()) return; safeFit(); sendResize(); forceViewportRefresh(); syncViewportScroll(term); wheelCtl?.syncScrollbar(); });
     });

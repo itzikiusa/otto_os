@@ -22,10 +22,11 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { mcpCpApi } from '../../lib/api/mcp';
-  import { liveQuery } from '../../lib/live';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { initialSelection, rememberSelection } from '../../lib/lastSelection';
   import type { McpServerDetail } from '../../lib/api/types';
@@ -61,8 +62,11 @@
     fallbackView: 'approvals',
   } satisfies ViewCustomization;
 
+  const pageActive = usePageActive();
+  const mcpParts = useOwnRouteParts('mcp', () => router.parts, pageActive);
+
   const view = $derived.by(() => {
-    if (router.parts[1]) return mcpView(router.parts.slice(1));
+    if (mcpParts()[1]) return mcpView(mcpParts().slice(1));
     return mcpView([untrack(() => pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views))]);
   });
   const tab = $derived(view.tab);
@@ -71,7 +75,7 @@
   const wsId = $derived(ws.currentId);
   const canAdd = $derived(!!wsId && auth.isRoot);
   const rulesOpen = $derived(view.tab === 'connections' && view.rules);
-  const serverId = $derived(router.parts[0] === 'mcp' && view.tab === 'connections' ? view.server : null);
+  const serverId = $derived(mcpParts()[0] === 'mcp' && view.tab === 'connections' ? view.server : null);
   $effect(() => {
     if (serverId) mcpUiState.selectedServerId = serverId;
   });
@@ -218,9 +222,9 @@
 
   // Event-fed (`mcp_approval_changed`, every approval write); the 15 s poll
   // only while the event socket is down, paused while the page is hidden.
-  let approvalsQuery: ReturnType<typeof liveQuery> | null = null;
+  let approvalsQuery: ReturnType<typeof pageLiveQuery> | null = null;
   $effect(() => {
-    const p = liveQuery({ run: () => loadApprovals(), on: ['mcp_approval_changed'], fallbackMs: 15_000, safetyMs: EVENT_COMPLETE_SAFETY_MS });
+    const p = pageLiveQuery({ run: () => loadApprovals(), on: ['mcp_approval_changed'], fallbackMs: 15_000, safetyMs: EVENT_COMPLETE_SAFETY_MS }, pageActive);
     approvalsQuery = p;
     return () => p.stop();
   });
@@ -260,7 +264,7 @@
   const part = $derived(view.tab !== 'requests' ? null : view.part !== 'queue' ? view.part : inspection && 'server' in inspection ? 'queue' : 'all');
   function inspect(source: InspectionSource, to: 'audit' | 'approvals' = 'audit'): void {
     origin = {
-      route: router.parts.join('/'),
+      route: mcpParts().join('/'),
       top: scroller()?.scrollTop ?? 0,
       el: document.activeElement instanceof HTMLElement ? document.activeElement : null,
     };
@@ -319,8 +323,9 @@
   })));
 
   // ⌘K: the page's verbs.
-  $effect(() =>
-    registry.register('mcp', [
+  $effect(() => {
+    if (!pageActive()) return;
+    return registry.register('mcp', [
       { id: 'mcp.home', title: 'Show what waits on you in MCP', group: 'MCP', keywords: 'overview approvals requests pending summary', run: () => router.go('mcp/requests') },
       { id: 'mcp.otto', title: 'Show what agents may do with Otto’s MCP tools', group: 'MCP', keywords: 'access built-in gateway tools catalog rules auto-approve attach sessions', run: () => router.go('mcp/access') },
       { id: 'mcp.profiles', title: 'Show MCP profiles', group: 'MCP', keywords: 'profile tool set subset database issues default session connection', run: () => router.go('mcp/profiles') },
@@ -328,8 +333,8 @@
       { id: 'mcp.servers', title: 'Show external MCP servers', group: 'MCP', keywords: 'connections governed servers tools discover allowlist policy', run: () => router.go('mcp/servers') },
       { id: 'mcp.activity', title: 'Show the history of MCP calls', group: 'MCP', keywords: 'activity approvals decided audit log', run: () => router.go('mcp/audit') },
       { id: 'mcp.refresh', title: 'Refresh MCP', group: 'MCP', keywords: 'reload servers approvals audit', run: refresh },
-    ]),
-  );
+    ]);
+  });
 </script>
 
 <div class="mcp-page" bind:this={body}>

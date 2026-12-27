@@ -30,8 +30,11 @@
   import { buildSelector } from './selector';
   import { readerLinkAction } from './readerLinks';
   import { announce } from '../../lib/announce.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { scrollBehavior } from '../../lib/motion';
   import type { BrowserPage } from '../../lib/api/types';
+
+  const pageActive = usePageActive();
 
   let {
     page,
@@ -351,7 +354,7 @@
   {/if}
 </div>
 
-<svelte:window onkeydown={(e) => { if (e.key === 'Escape' && markMode && !pending) { markMode = false; onfocusmarktoggle?.(); } }} />
+<svelte:window onkeydown={(e) => { if (pageActive() && e.key === 'Escape' && markMode && !pending) { markMode = false; onfocusmarktoggle?.(); } }} />
 
 <style>
   .reader {

@@ -13,6 +13,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { skillsLabState } from '../../lib/stores/skillsLabState.svelte';
   import { router } from '../../lib/router.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { registry } from '../../lib/commands.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -99,7 +100,9 @@
     { id: 'golden', label: 'Golden tasks', icon: 'target' },
     { id: 'matrix', label: 'Matrix', icon: 'grid' },
   ];
-  const tab = $derived<Tab>(router.parts[2] === 'golden' ? 'golden' : router.parts[2] === 'matrix' ? 'matrix' : 'runs');
+  const pageActive = usePageActive();
+  const evalParts = useOwnRouteParts('skills-eval', () => router.parts, pageActive);
+  const tab = $derived<Tab>(evalParts()[2] === 'golden' ? 'golden' : evalParts()[2] === 'matrix' ? 'matrix' : 'runs');
   function setTab(t: Tab): void {
     if (t === tab) return;
     router.go(t === 'runs' ? 'skills-eval/evaluator' : `skills-eval/evaluator/${t}`);
@@ -141,13 +144,14 @@
   }
 
   // ⌘K: the Evaluator's verbs while it's on screen.
-  $effect(() =>
-    registry.register('skills-eval', [
+  $effect(() => {
+    if (!pageActive()) return;
+    return registry.register('skills-eval', [
       { id: 'skills-eval.new', title: 'New skill evaluation…', group: 'Skills Lab', keywords: 'evaluate eval start run score', run: () => { setTab('runs'); compareMode = false; newRun(); } },
       { id: 'skills-eval.golden', title: 'Open golden tasks', group: 'Skills Lab', keywords: 'regression corpus eval', run: () => setTab('golden') },
       { id: 'skills-eval.matrix', title: 'Open eval matrix', group: 'Skills Lab', keywords: 'provider skill prompt grid compare', run: () => setTab('matrix') },
-    ]),
-  );
+    ]);
+  });
 
   // Compare mode: pick 2+ runs from the list to view side by side.
   let compareMode = $state(initialEval.compareMode);
@@ -260,7 +264,7 @@
     defaultsOpen = true;
   }
   $effect(() => {
-    if (router.parts[2] !== 'defaults') return;
+    if (!pageActive() || evalParts()[2] !== 'defaults') return;
     fromSettings = true;
     defaultsOpen = true;
     router.replace('skills-eval/evaluator');

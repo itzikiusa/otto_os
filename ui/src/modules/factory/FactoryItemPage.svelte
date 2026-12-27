@@ -21,7 +21,8 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import Markdown from '../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import type { MenuItem } from '../../lib/contextmenu.svelte';
-  import { liveQuery } from '../../lib/live';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { openExternal } from '../../lib/external';
   import type { FactoryGateAction, FactoryStage } from '../../lib/api/types';
@@ -47,6 +48,7 @@
   const ThreadFlowMonitor = lazyComponent(() => import('./flows/ThreadFlowMonitor.svelte'));
 
   let { id, onback }: { id: string; onback: () => void } = $props();
+  const pageActive = usePageActive();
 
   const d = $derived(factory.details[id] ?? null);
   const error = $derived(factory.detailErrors[id] ?? null);
@@ -65,7 +67,7 @@
   $effect(() => {
     const itemId = id;
     const unwatch = factory.watch(itemId);
-    const poll = liveQuery({
+    const poll = pageLiveQuery({
       run: async () => {
         const got = await factory.loadItem(itemId);
         loading = false;
@@ -73,7 +75,7 @@
       },
       on: [],
       fallbackMs: 30_000,
-    });
+    }, pageActive);
     return () => {
       unwatch();
       poll.stop();

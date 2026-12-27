@@ -16,6 +16,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
+  import { useOwnRouteParts, usePageActive } from '../../lib/pageActive.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -53,15 +54,17 @@
   const LoginLazy = lazyComponent(() => import('./LoginSheet.svelte'));
 
   const SERVICES: readonly AwsService[] = ['s3', 'sqs', 'ec2', 'athena', 'eks', 'rds'];
+  const pageActive = usePageActive();
+  const awsParts = useOwnRouteParts('aws', () => router.parts, pageActive);
 
-  const routeAccountId = $derived(router.parts[1] ?? null);
+  const routeAccountId = $derived(awsParts()[1] ?? null);
   const routeService = $derived.by<AwsService | null>(() => {
-    const s = router.parts[2];
+    const s = awsParts()[2];
     return s && (SERVICES as readonly string[]).includes(s) ? (s as AwsService) : null;
   });
   // CloudWatch Logs is account-level (the `metrics` CloudWatch operation under
   // the `aws` feature), not one of the per-service keys.
-  const routeLogs = $derived(router.parts[2] === 'logs');
+  const routeLogs = $derived(awsParts()[2] === 'logs');
   const account = $derived(aws.account(routeAccountId));
   const logsAllowed = $derived(routeAccountId ? resourceAccess.can('aws_account', routeAccountId, 'metrics', 'aws', 'view') : false);
   const serviceFeature = $derived<Feature | null>(
@@ -140,7 +143,7 @@
     return null;
   });
   $effect(() => {
-    if (routeAccountId && account && !routeService && !routeLogs && firstService) {
+    if (pageActive() && routeAccountId && account && !routeService && !routeLogs && firstService) {
       const target = `aws/${routeAccountId}/${firstService}`;
       untrack(() => router.replace(target));
     }
@@ -149,8 +152,9 @@
   const canAdmin = $derived(auth.isRoot);
 
   // ⌘K: the module's verbs, plus one "Open AWS account …" per account.
-  $effect(() =>
-    registry.register('aws', [
+  $effect(() => {
+    if (!pageActive()) return;
+    return registry.register('aws', [
       { id: 'aws.accounts', title: 'Show AWS accounts', group: 'AWS', keywords: 'amazon cloud overview', run: () => router.go('aws') },
       { id: 'aws.add', title: 'Add an AWS account…', group: 'AWS', keywords: 'amazon sso profile keys', disabled: !canAdmin || !aws.installed, run: openCreate },
       ...(account && logsAllowed && !routeLogs
@@ -164,8 +168,8 @@
         keywords: 'amazon s3 sqs ec2 athena eks rds',
         run: () => router.go(`aws/${encodeURIComponent(a.id)}`),
       })),
-    ]),
-  );
+    ]);
+  });
   // No accounts at all → the list pane is hidden and one page-level EmptyState
   // (with the single "Add account" CTA) owns the page.
   const noAccounts = $derived(aws.accountsLoaded && aws.accounts.length === 0 && !routeAccountId);
@@ -173,9 +177,9 @@
   // opened — then the content is, with "‹ Accounts". Back keeps the route, so
   // the service stays marked in the list. Any route change opens its content.
   let phoneOpen = $state(untrack(() => !!routeAccountId));
-  let lastRoute = untrack(() => router.parts.join('/'));
+  let lastRoute = untrack(() => awsParts().join('/'));
   $effect(() => {
-    const r = router.parts.join('/');
+    const r = awsParts().join('/');
     if (r === lastRoute) return;
     lastRoute = r;
     untrack(() => (phoneOpen = !!routeAccountId));

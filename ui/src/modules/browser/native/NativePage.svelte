@@ -15,6 +15,7 @@
   import { openExternal, safeHttpUrl } from '../../../lib/external';
   import { keyContext } from '../../../lib/keys';
   import { nativeBrowser } from '../../../lib/nativeBrowser';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { ui } from '../../../lib/stores/ui.svelte';
   import FindBar from './FindBar.svelte';
   import { nativePages, type PageHost } from './pages.svelte';
@@ -37,6 +38,7 @@
   // By its value: a new title makes a new tab object, which must not end the
   // effects below (they close the find bar and take the page off screen).
   const id = $derived(given);
+  const pageActive = usePageActive();
 
   let hostEl = $state<HTMLDivElement | null>(null);
   let finding = $state(false);
@@ -46,7 +48,7 @@
   const page = $derived(nativePages.get(id));
   const problem = $derived(page?.problem ?? null);
   const words = $derived(problem && problemWords(problem));
-  const under = $derived(covered || ui.overlayOpen || ctxMenu.open);
+  const under = $derived(!pageActive() || covered || ui.overlayOpen || ctxMenu.open);
 
   export function openFind(): void {
     if (finding) findBar?.focus();
@@ -101,9 +103,9 @@
 
   $effect(() => {
     void address;
-    const tab = id, over = under, broken = !!problem;
+    const tab = id, active = pageActive(), over = under, broken = !!problem;
     if (!hostEl) return;
-    untrack(() => (over || broken ? void takeOff(tab, over && !broken) : putOn(tab)));
+    untrack(() => (over || broken ? void takeOff(tab, active && over && !broken) : putOn(tab)));
   });
   $effect(() => {
     const tab = id;
@@ -123,6 +125,7 @@
     let frame = 0, last = '';
     const move = (): void => {
       frame = 0;
+      if (!untrack(pageActive)) { last = ''; void takeOff(tab, false); return; }
       const at = rect();
       if (!at) { last = ''; void takeOff(tab, false); return; } // the pane was folded away
       const key = [at.x, at.y, at.width, at.height].map(Math.round).join();
@@ -156,7 +159,7 @@
   }));
   // ⌘F with the focus in Otto's own part of this page.
   $effect(() => {
-    if (!claimFind) return;
+    if (!claimFind || !pageActive()) return;
     const find = (): boolean => { if (problem) return false; openFind(); return true; };
     keyContext.pageFind = find;
     return () => { if (keyContext.pageFind === find) keyContext.pageFind = null; };

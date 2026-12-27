@@ -10,7 +10,8 @@
   import { awsApi } from '../../lib/api/aws';
   import { awsLoadText } from './loadText';
   import { aws } from '../../lib/stores/aws.svelte';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { toasts } from '../../lib/toast.svelte';
 
   interface Props {
@@ -19,6 +20,7 @@
     onclose: () => void;
   }
   let { accountId, sessionId, onclose }: Props = $props();
+  const pageActive = usePageActive();
 
   const account = $derived(aws.account(accountId));
   let lastMsg = $state('Waiting for the browser sign-in to complete…');
@@ -26,7 +28,7 @@
   let closeTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
 
-  const poller = pollWhileVisible(
+  const poller = pagePollWhileVisible(
     async () => {
       if (closed || done) return;
       try {
@@ -50,6 +52,7 @@
       }
     },
     { ms: 3000, immediate: false },
+    pageActive,
   );
 
   onDestroy(() => {

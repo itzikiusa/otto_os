@@ -27,7 +27,8 @@
 <script lang="ts">
   import {onMount} from 'svelte';
   import {recapStateLabel, sentenceCase} from '../../lib/labels';
-  import {pollWhileVisible} from '../../lib/poll';
+  import {pagePollWhileVisible} from '../../lib/pagePoll.svelte';
+  import {usePageActive} from '../../lib/pageActive.svelte';
   import type {RecapDetail, RecapDraft, RecapEventData, RecapRevision} from '../../lib/api/room-recap-types';
   import {recapRequest, recapExportStream} from './recap-client';
   import {confirmer} from '../../lib/confirm.svelte';
@@ -43,6 +44,7 @@
   import {announce} from '../../lib/announce.svelte';
   import {queueRecapActionThread} from './recapThreadHandoff';
   let {recapId, onstartthread}: {recapId: string; onstartthread?: () => void} = $props();
+  const pageActive = usePageActive();
   let detail = $state<RecapDetail | null>(null), error = $state(''), actionError = $state(''), loading = $state(true), busy = $state(false), copied = $state(false), cancelling = $state(false), exporting = $state(false);
   // a11y-6-01: status and error edges are announced; the visible lines are not live regions.
   const summaryRunning = $derived(['queued', 'running'].includes(detail?.metadata.summary_status ?? ''));
@@ -64,7 +66,7 @@
   let revision: RecapRevision | null = null, loadedAfter: number | null = null;
   $effect(() => { void detail?.draft; copied = false; if (copiedTimer) { clearTimeout(copiedTimer); copiedTimer = null; } });
   onMount(() => {
-    const poller = pollWhileVisible(signal => busy ? undefined : poll(signal), {ms: 4000});
+    const poller = pagePollWhileVisible(signal => busy ? undefined : poll(signal), {ms: 4000}, pageActive);
     return () => {
       live = false; request++; poller.stop();
       exportAbort?.abort(); exportAbort = null;

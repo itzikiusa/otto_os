@@ -34,7 +34,9 @@ function panel(eventCount = 100, scheduler?: (run: (signal: AbortSignal) => unkn
     // a11y-6-01 announce effects: polling is what this suite pins, not speech.
     $derived: (value: unknown) => value, $effect: () => {}, announce: () => {},
     onMount: (fn: () => () => void) => { cleanup = fn(); },
+    usePageActive: () => () => true,
     pollWhileVisible: (fn: typeof poll, opts: {ms: number}) => { poll = fn; const scheduled = scheduler?.(fn, opts); return { stop() { stopped = true; controller.abort(); scheduled?.stop(); } }; },
+    pagePollWhileVisible: (fn: typeof poll, opts: {ms: number}) => context.pollWhileVisible(fn, opts),
     loadErrorText: (e: unknown) => String(e),
     recapRequest: async (url: string) => {
       calls.push(url);

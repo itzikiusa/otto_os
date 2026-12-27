@@ -14,6 +14,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { parseRoomInvite } from './room-state';
   import { recallRoom } from './room-access';
   import { openHostedRoom } from './room-window';
@@ -22,6 +23,7 @@
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   import type { RoomSnapshot } from '../../lib/api/room-types';
   let settingsOpen = $state(false);
+  const pageActive = usePageActive();
   let rooms = $state.raw<RoomSnapshot[]>([]);
   let loading = $state(true), error = $state(''), joinOpen = $state(false), link = $state(''), joinError = $state('');
   let opening = $state(''), joining = $state(false);
@@ -49,16 +51,17 @@
     if (value && !destroyed) startFor = value;
   }
   // ⌘K verbs while the lobby is open.
-  $effect(() =>
-    registry.register('rooms', [
+  $effect(() => {
+    if (!pageActive()) return;
+    return registry.register('rooms', [
       { id: 'rooms.join', title: 'Join room…', group: 'Rooms', keywords: 'invite link connect session room', run: () => (joinOpen = true) },
       { id: 'rooms.recaps', title: 'Open recap archives', group: 'Rooms', keywords: 'room recap summary history', run: () => router.go('rooms/recaps') },
       ...(auth.isRoot ? [{ id: 'rooms.settings', title: 'Room connection settings…', group: 'Rooms', keywords: 'relay host server', run: () => (settingsOpen = true) }] : []),
       ...rooms.filter((r) => recallRoom(r.room_id)).map((r) => ({
         id: `rooms.open.${r.room_id}`, title: `Open room ${r.session_title ?? 'Session room'}`, group: 'Rooms', keywords: 'room session', run: () => void openRoom(r.room_id),
       })),
-    ]),
-  );
+    ]);
+  });
   async function load() {
     const seq = ++loadSeq;
     loading = true; error = '';
