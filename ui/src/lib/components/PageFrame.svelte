@@ -18,8 +18,26 @@
   let { src, version = null, title, origin = false, testid }: Props = $props();
 
   type Shown = { key: string; src: string };
+  type ScrollSnap = { x: number; y: number; h: string; b: [number, number, number][] };
   let front = $state.raw<Shown | null>(null);
   let back = $state.raw<Shown | null>(null);
+  const frameEls = new Map<string, HTMLIFrameElement>();
+  let lastScroll: ScrollSnap | null = null;
+  let swapTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearSwapTimer(): void {
+    if (swapTimer !== null) { clearTimeout(swapTimer); swapTimer = null; }
+  }
+  function bindFrame(el: HTMLIFrameElement, key: string) {
+    frameEls.set(key, el);
+    return { destroy() { if (frameEls.get(key) === el) frameEls.delete(key); } };
+  }
+  function commitBack(key: string): void {
+    if (back?.key !== key) return;
+    clearSwapTimer();
+    front = back;
+    back = null;
+  }
 
   function foreign(url: string): boolean {
     try {
@@ -35,23 +53,56 @@
   const sandbox = $derived(origin && foreign(src) ? 'allow-scripts allow-forms allow-same-origin' : 'allow-scripts');
 
   $effect(() => {
+    const onMessage = (ev: MessageEvent): void => {
+      const d = ev.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.__ottoPageScroll === 1 && front && ev.source === frameEls.get(front.key)?.contentWindow) {
+        const x = typeof d.x === 'number' && Number.isFinite(d.x) && d.x >= 0 ? d.x : 0;
+        const y = typeof d.y === 'number' && Number.isFinite(d.y) && d.y >= 0 ? d.y : 0;
+        const h = typeof d.h === 'string' && d.h.startsWith('#') && d.h.length <= 256 ? d.h : '';
+        const b: [number, number, number][] = Array.isArray(d.b)
+          ? d.b.slice(0, 32).filter((t: unknown): t is [number, number, number] =>
+            Array.isArray(t) && t.length === 3 && t.every((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0))
+          : [];
+        lastScroll = { x, y, h, b };
+      } else if (d.__ottoPageReady === 1 && back && ev.source === frameEls.get(back.key)?.contentWindow) {
+        commitBack(back.key);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => { window.removeEventListener('message', onMessage); clearSwapTimer(); };
+  });
+
+  $effect(() => {
     const next = { key: `${src} ${version ?? ''}`, src };
-    if (next.key === front?.key) { back = null; return; }
+    if (next.key === front?.key) { clearSwapTimer(); back = null; return; }
     if (next.key === back?.key) return;
-    // Another page replaces the frame at once; a new version waits its turn.
-    if (!front || front.src !== src) { front = next; back = null; } else back = next;
+    clearSwapTimer();
+    // Another page replaces the frame at once; a new version waits its turn
+    // and restores the current scroll position before swapping in.
+    if (!front || front.src !== src) { lastScroll = null; front = next; back = null; } else back = next;
   });
   function ready(key: string): void {
     if (back?.key !== key) return;
-    front = back;
-    back = null;
+    const snap = lastScroll;
+    const hasScroll = !!snap && (snap.x > 0 || snap.y > 0 || !!snap.h || snap.b.length > 0);
+    const targetWin = frameEls.get(key)?.contentWindow;
+    if (hasScroll && targetWin) {
+      clearSwapTimer();
+      // Target is a sandboxed opaque-origin iframe (`null` origin); only scroll
+      // coordinates are sent, never private or user data.
+      targetWin.postMessage({ __ottoPageRestore: 1, x: snap.x, y: snap.y, h: snap.h, b: snap.b }, '*');
+      swapTimer = setTimeout(() => commitBack(key), 180);
+      return;
+    }
+    commitBack(key);
   }
   const frames = $derived([front, back].filter((f): f is Shown => !!f));
 </script>
 
 <div class="page-frame">
   {#each frames as f (f.key)}
-    <iframe {sandbox} src={f.src} {title} referrerpolicy="no-referrer" class:waiting={f === back} inert={f === back} aria-hidden={f === back}
+    <iframe use:bindFrame={f.key} {sandbox} src={f.src} {title} referrerpolicy="no-referrer" class:waiting={f === back} inert={f === back} aria-hidden={f === back}
       data-testid={f === back ? undefined : testid} onload={() => ready(f.key)}></iframe>
   {/each}
 </div>

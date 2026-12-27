@@ -12,7 +12,8 @@
   import PageFrame from '../../lib/components/PageFrame.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { nativeBrowserAvailable, type FileAlone, type Rect } from '../../lib/nativeBrowser';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { localPath } from './localFile';
   import { localPages } from './localPages.svelte';
   import NativePage from './native/NativePage.svelte';
@@ -29,6 +30,7 @@
     onaddress: () => void;
   }
   let { id, path, name, revision, openFile, onclosed, onaddress }: Props = $props();
+  const pageActive = usePageActive();
 
   /** What the person said about this very file (localPages.svelte.ts). */
   const say = $derived(localPages.get(id, path));
@@ -57,21 +59,26 @@
     try { file = localPath(path); } catch (e) { error = loadErrorText(e); loading = false; return; }
     loading = true;
     // The same question again keeps the ticket alive and says whether the file
-    // changed; the daemon answers with the same address.
-    const poll = pollWhileVisible(async (signal) => {
+    // changed; the daemon answers with the same address. Pauses while the page
+    // is hidden and revalidates seamlessly on return without reloading the frame.
+    let refreshFailures = 0;
+    const poll = pagePollWhileVisible(async (signal) => {
       try {
         const next = await browserApi.fileTicket(file, folder, signal);
         if (next.url !== ticket?.url || next.version !== ticket?.version) ticket = next;
+        refreshFailures = 0;
         error = '';
         return true;
       } catch (e) {
         if (signal?.aborted) return false;
-        error = loadErrorText(e);
+        // Avoid flashing a stale-error bar (which shifts the frame down and up)
+        // on a single transient save/network hiccup once the page is already shown.
+        if (!ticket || ++refreshFailures >= 2) error = loadErrorText(e);
         return false;
       } finally {
         if (!signal?.aborted) loading = false;
       }
-    }, { ms: 3000 });
+    }, { ms: 3000 }, pageActive);
     return () => poll.stop();
   });
 </script>

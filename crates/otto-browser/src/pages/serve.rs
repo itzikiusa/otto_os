@@ -3,12 +3,13 @@
 use std::io::SeekFrom;
 use std::time::Instant;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use futures_util::stream::{self, StreamExt};
 use otto_core::domain::{Capability, Feature, User, WorkspaceRole};
 use otto_core::fs_work::{file_version, filesystem_error};
 use otto_core::Error;
@@ -31,6 +32,11 @@ pub fn file_router(ctx: Ctx) -> Router {
 /// Scripts run, in an origin that is nobody's: the page cannot read Otto's
 /// storage, call its API as the person, open windows or leave its frame.
 const PAGE_CSP: &str = "sandbox allow-scripts";
+
+/// Appended only to full iframe HTML document responses (`Sec-Fetch-Dest: iframe`) so
+/// `PageFrame` preserves scroll position, inner scrollable containers, and `#hash` across
+/// live file refreshes without relaxing the opaque-origin sandbox.
+const IFRAME_SCROLL_SCRIPT: &[u8] = br#"<script>(function(){if(window.parent===window)return;var s=function(){var e=document.scrollingElement||document.documentElement;var b=[];var q=document.querySelectorAll('*');for(var i=0;i<q.length&&b.length<32;i++){var n=q[i];if((n.scrollTop>0||n.scrollLeft>0)&&(n.scrollHeight>n.clientHeight||n.scrollWidth>n.clientWidth))b.push([i,n.scrollLeft,n.scrollTop]);}parent.postMessage({__ottoPageScroll:1,x:window.scrollX||e.scrollLeft||0,y:window.scrollY||e.scrollTop||0,h:location.hash||'',b:b},'*');};var r=0;var p=function(){if(r)return;r=requestAnimationFrame(function(){r=0;s();});};addEventListener('scroll',p,{capture:true,passive:true});addEventListener('hashchange',p,{passive:true});addEventListener('message',function(ev){if(ev.source!==window.parent||!ev.data||ev.data.__ottoPageRestore!==1)return;var d=ev.data;var apply=function(){if(d.h&&location.hash!==d.h)try{history.replaceState(null,'',d.h);}catch(_){}window.scrollTo(d.x||0,d.y||0);if(Array.isArray(d.b)){var q=document.querySelectorAll('*');for(var j=0;j<d.b.length;j++){var t=d.b[j],el=q[t[0]];if(el){el.scrollLeft=t[1]||0;el.scrollTop=t[2]||0;}}}};apply();requestAnimationFrame(function(){apply();parent.postMessage({__ottoPageReady:1},'*');});});})();</script>"#;
 
 /// One `Range: bytes=…` against `total`: `None` = send everything (no range, a
 /// form we do not serve, several ranges), `Some(Err)` = 416.
@@ -133,6 +139,7 @@ async fn file_response(
 ) -> PagesResult<Response> {
     let ticket = use_file_ticket(ticket, Instant::now()).ok_or(Error::Unauthorized)?;
     let (user, reader) = ticket_person(ctx, &ticket).await?;
+    let ticket_page = ticket.page.clone();
     let (rel, data_dir, restricted) =
         (rel.to_string(), ctx.data_dir().to_path_buf(), !user.is_root);
     let path =
@@ -152,15 +159,34 @@ async fn file_response(
         )));
     }
     let total = metadata.len();
+    let is_html_page = path == ticket_page && mime.starts_with("text/html");
+    let is_iframe_html = is_html_page
+        && headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("iframe"));
+    let asked = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
     // The version alone (time and size) is the same for two files unpacked
     // together. Nothing that keeps answers by ETag, as `compression` does for
     // whole bodies, may take one for the other.
     let name = hex::encode(&Sha256::digest(path.as_os_str().as_encoded_bytes())[..8]);
-    let etag = format!("\"{}-{name}\"", file_version(&metadata).unwrap_or_default());
-    let asked = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
-    let base = Response::builder()
+    let raw_etag = format!("\"{}-{name}\"", file_version(&metadata).unwrap_or_default());
+    let range_hdr = asked(header::RANGE);
+    let append_scroll = is_iframe_html && range_hdr.is_none();
+    let etag = if append_scroll {
+        format!(
+            "\"{}-{name}-s\"",
+            file_version(&metadata).unwrap_or_default()
+        )
+    } else {
+        raw_etag
+    };
+    let mut base = Response::builder()
         .header(header::ETAG, &etag)
         .header(header::ACCEPT_RANGES, "bytes");
+    if is_html_page {
+        base = base.header(header::VARY, "Sec-Fetch-Dest");
+    }
     let built = |r: axum::http::Result<Response>| {
         r.map_err(|e| PagesErr(Error::Internal(format!("file response: {e}"))))
     };
@@ -172,7 +198,7 @@ async fn file_response(
     }
     // A range of another version of the file would splice two files together.
     let same_file = asked(header::IF_RANGE).is_none_or(|v| v.trim() == etag);
-    let range = asked(header::RANGE)
+    let range = range_hdr
         .filter(|_| same_file)
         .and_then(|v| byte_range(v, total));
     let (status, start, len) = match range {
@@ -186,10 +212,15 @@ async fn file_response(
             )
         }
     };
+    let content_len = if append_scroll && status == StatusCode::OK {
+        len.saturating_add(IFRAME_SCROLL_SCRIPT.len() as u64)
+    } else {
+        len
+    };
     let mut resp = base
         .status(status)
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CONTENT_LENGTH, len);
+        .header(header::CONTENT_LENGTH, content_len);
     if status == StatusCode::PARTIAL_CONTENT {
         resp = resp.header(
             header::CONTENT_RANGE,
@@ -200,7 +231,14 @@ async fn file_response(
             .map_err(|e| filesystem_error("read file", &path, e))?;
     }
     let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), 64 * 1024);
-    built(resp.body(Body::from_stream(stream)))
+    if append_scroll && status == StatusCode::OK {
+        let with_scroll = stream.chain(stream::once(async {
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(IFRAME_SCROLL_SCRIPT))
+        }));
+        built(resp.body(Body::from_stream(with_scroll)))
+    } else {
+        built(resp.body(Body::from_stream(stream)))
+    }
 }
 
 #[cfg(test)]

@@ -266,6 +266,7 @@ async fn a_page_is_streamed_whole_and_in_ranges_sandboxed() {
     let (status, headers, body) = f.fetch(&url, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.len(), big.len());
+    assert_eq!(headers[header::VARY], "Sec-Fetch-Dest");
     assert_eq!(
         headers[header::CONTENT_SECURITY_POLICY],
         "sandbox allow-scripts"
@@ -273,6 +274,19 @@ async fn a_page_is_streamed_whole_and_in_ranges_sandboxed() {
     assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
     assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+    // An iframe request (`Sec-Fetch-Dest: iframe`) receives the scroll-sync bridge
+    // while keeping the exact same opaque-origin sandbox CSP and Vary header.
+    let (status, iframe_headers, iframe_body) =
+        f.fetch(&url, &[("sec-fetch-dest", "iframe")]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(iframe_body.len() > big.len());
+    assert!(String::from_utf8_lossy(&iframe_body[big.len()..]).contains("__ottoPageScroll"));
+    assert_eq!(
+        iframe_headers[header::CONTENT_SECURITY_POLICY],
+        "sandbox allow-scripts"
+    );
+    assert_ne!(iframe_headers[header::ETAG], headers[header::ETAG]);
 
     let (status, headers, body) = f.fetch(&url, &[("range", "bytes=10-19")]).await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
