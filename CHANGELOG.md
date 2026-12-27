@@ -7,6 +7,12 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.23
+
+- **Sharper SAST, SCA, and secret scanning.** Static analysis across all ten languages now models Rust cross-file path confinement (`hex::encode` path builders, `super::`/`Self::` module paths, and 1-hop transitive wrappers), Rust `if`/`match` tail expressions and match-arm guard isolation, Java PBE static-salt/low-iteration and weak-cipher checks, and Bitbucket app passwords, while keeping `src/target/` source modules scanned, deduplicating co-located JS lockfiles, and demoting synthetic Trivy test-fixture secrets without silencing live cloud keys.
+- **Every sidebar page keeps its state.** Switching between Browser, Agents, IDE, Rooms, AWS, Factory, MCP, Skills, Settings, Insights, and other sidebar views keeps each page mounted with its open file, filters, and state intact while pausing hidden-page pollers, native screen overlays, and terminal resize timers.
+- **Local HTML previews no longer jump on refresh.** When an open HTML file updates on disk in Browser, Otto captures window, hash, and inner-container scroll positions and restores them before swapping in the refreshed frame, while debouncing single transient refresh errors so the layout stays steady.
+
 #### 0.8.6-rc.22
 
 - **Control your other Mac from Rooms.** Turn on **Let my other Macs control this one** there, click **Add a Mac…** here and compare six digits. After that, one click opens it, with mouse, keyboard and copied text, on the same network or over Tailscale from anywhere else. Both Macs need macOS 14 or later and this version of Otto. The pictures go straight from one Mac to the other, encrypted, and are made for 60 frames per second.
