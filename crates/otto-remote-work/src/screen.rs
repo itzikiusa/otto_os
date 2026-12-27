@@ -928,6 +928,8 @@ impl Screens {
         #[cfg(test)]
         drop(self.pause.lock().await);
         let open = self.seal.open().await?;
+        #[cfg(test)]
+        drop(self.pause.lock().await);
         // As it is after the answer. Only what was asked for changes, and a right
         // taken meanwhile is not given back without a yes.
         let name = was.name;
@@ -935,12 +937,16 @@ impl Screens {
         if asked {
             was.name = name;
         }
+        // Whether it has the right is what was judged, not what is written now.
+        was.can_control = open.allowed().lets(&was);
+        #[cfg(test)]
+        drop(self.pause.lock().await);
         let want = next(&was);
         let changed = || Error::Conflict("this computer was changed meanwhile. Try again".into());
         if (!want.work && !want.control) || (gives(&was, want) && !asked) {
             return Err(changed());
         }
-        let op = ControlOp::Rights(id.to_string(), want);
+        let op = ControlOp::Rights(id.to_string(), want, asked);
         if !open.write(op).await?.done {
             return Err(changed());
         }

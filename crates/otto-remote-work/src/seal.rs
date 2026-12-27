@@ -21,7 +21,7 @@
 //! Keychain does not answer.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -146,7 +146,7 @@ impl Most {
                 self.stopped |= next.stopped;
             }
             ControlOp::Stopped(stopped) => self.stopped |= *stopped,
-            ControlOp::Rights(id, rights) if !rights.control => self.clients.retain(|c| c != id),
+            ControlOp::Rights(id, rights, _) if !rights.control => self.clients.retain(|c| c != id),
             ControlOp::Remove(id, _) => self.clients.retain(|c| c != id),
             _ => {}
         }
@@ -167,6 +167,9 @@ pub struct Seal {
     /// The codes, or the key in the Keychain, are behind. So they may be when
     /// Otto starts: nobody knows how it ended.
     behind: AtomicBool,
+    /// The key known here fits nothing, and is not in the Keychain yet.
+    void: AtomicBool,
+    me: Weak<Self>,
     /// The last write to the Keychain, when nobody waited for its end.
     writing: tokio::sync::Mutex<Option<JoinHandle<bool>>>,
     /// Settings are read and written under it.
@@ -222,9 +225,11 @@ fn fits(s: &ControlState, key: &str) -> Option<bool> {
 
 impl Seal {
     pub fn new(store: Store, secrets: Arc<dyn SecretStore>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             store,
             secrets,
+            void: AtomicBool::new(false),
+            me: me.clone(),
             kept: Mutex::default(),
             work_key: Mutex::default(),
             most: Mutex::default(),
@@ -342,6 +347,7 @@ impl Seal {
         if !self.put(KEY, &both.text()).await {
             return Err(no_keychain());
         }
+        self.void.store(false, Ordering::SeqCst);
         let alone = both.was.is_none();
         *lock(&self.kept) = Some(both);
         let with = With {
@@ -391,8 +397,27 @@ impl Seal {
         *most = Some(now);
     }
 
+    /// No state from before counts again, whatever is put back. The Keychain gets
+    /// that key in its own time.
+    fn end_all_codes(&self) {
+        *lock(&self.kept) = Some(Kept::only(ident::random_hex()));
+        self.void.store(true, Ordering::SeqCst);
+        if let Some(me) = self.me.upgrade() {
+            tokio::spawn(async move { me.look().await });
+        }
+    }
+
     pub async fn open(&self) -> Result<Open<'_>> {
         let one = self.one.lock().await;
+        let void = lock(&self.kept)
+            .as_ref()
+            .filter(|_| self.void.load(Ordering::SeqCst))
+            .map(Kept::text);
+        if let Some(key) = void.filter(|_| !self.is_silent()) {
+            if self.put(KEY, &key).await {
+                self.void.store(false, Ordering::SeqCst);
+            }
+        }
         let mut state = self.store.control_state().await?;
         let trust = if untouched(&state) {
             Trust::Good
@@ -455,7 +480,7 @@ impl Open<'_> {
     /// A change as it is, without new codes: they have to come later.
     async fn write_plain(&self, op: &ControlOp) -> Result<Wrote> {
         let work = match op {
-            ControlOp::Rights(_, r) if r.work => self.seal.work_key().await,
+            ControlOp::Rights(_, r, _) if r.work => self.seal.work_key().await,
             ControlOp::Allow(_) => self.seal.work_key().await,
             _ => None,
         };
@@ -473,8 +498,13 @@ impl Open<'_> {
     async fn write_less(&self, op: &ControlOp) -> Result<Wrote> {
         self.seal.behind.store(true, Ordering::SeqCst);
         let wrote = self.write_plain(op).await?;
-        if wrote.done && self.trust != Trust::Changed {
+        if wrote.done && !matches!(op, ControlOp::Allow(_)) {
             self.seal.took(op, &self.state);
+            // What something else wrote gets no new codes. So the old ones end, or
+            // they would count again once that is gone.
+            if self.trust == Trust::Changed || wrote.now.is_none() {
+                self.seal.end_all_codes();
+            }
         }
         Ok(wrote)
     }
@@ -491,7 +521,7 @@ impl Open<'_> {
                     && (&next.apps, next.relock) == (&was.apps, was.relock)
             }
             ControlOp::Stopped(stopped) => *stopped,
-            ControlOp::Rights(id, rights) => !rights.control || may_control(id),
+            ControlOp::Rights(id, rights, _) => !rights.control || may_control(id),
             ControlOp::Remove(..) => true,
             ControlOp::Allow(new) => !new.rights.control,
             ControlOp::Codes | ControlOp::Anew(_) => false,
@@ -537,7 +567,7 @@ impl Open<'_> {
             (Trust::NoKeychain, _) => Err(no_keychain()),
             // Still not as a person left it, so still off.
             (Trust::Changed, ControlOp::Set(next)) if !next.enabled => {
-                self.write_plain(&ControlOp::Set(next)).await
+                self.write_less(&ControlOp::Set(next)).await
             }
             (Trust::Good, op) | (Trust::Changed, op @ ControlOp::Anew(_)) => {
                 self.seal.write_sealed(&op, &self.state).await

@@ -277,7 +277,8 @@ pub enum ControlOp {
     Anew(ControlRow),
     Stopped(bool),
     /// Give a computer these rights instead of those it has. It keeps its token.
-    Rights(Id, Rights),
+    /// The last: the person said yes to macOS. Without that nobody gets control.
+    Rights(Id, Rights, bool),
     /// Take every right of a computer; with a token hash only the rows with that.
     Remove(Id, Option<String>),
     Allow(Box<NewClient>),
@@ -464,9 +465,9 @@ impl Store {
                 set_control(&mut tx, row).await?
             }
             ControlOp::Stopped(stopped) => set_stopped(&mut tx, *stopped).await?,
-            ControlOp::Rights(id, rights) => {
+            ControlOp::Rights(id, rights, asked) => {
                 let sealed = with.trusted && same;
-                set_client_rights(&mut tx, id, *rights, sealed, with.work).await?
+                set_client_rights(&mut tx, id, *rights, *asked, sealed, with.work).await?
             }
             ControlOp::Remove(id, token) => remove_client(&mut tx, id, token.as_deref()).await?,
             ControlOp::Allow(new) => allow_client(&mut tx, new, with.work).await?,
@@ -1056,6 +1057,7 @@ async fn set_client_rights(
     conn: &mut SqliteConnection,
     id: &str,
     rights: Rights,
+    asked: bool,
     sealed: bool,
     work_key: Option<&str>,
 ) -> Result<Wrote> {
@@ -1073,8 +1075,15 @@ async fn set_client_rights(
         if let Some(key) = work_key.filter(|_| sealed) {
             c.work_code = Some(row.work_code_with(key));
         }
-    } else if rights.control && !work_key.is_some_and(|key| row.is_known(key)) {
-        return Err(crate::seal::pair_again(&c.name));
+    } else if rights.control {
+        if !asked {
+            return Err(Error::Conflict(
+                "this computer was changed meanwhile. Try again".into(),
+            ));
+        }
+        if !work_key.is_some_and(|key| row.is_known(key)) {
+            return Err(crate::seal::pair_again(&c.name));
+        }
     }
     add_client(conn, id, rights, &c).await?;
     Ok(Wrote::yes())

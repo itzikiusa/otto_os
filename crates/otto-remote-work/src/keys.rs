@@ -46,9 +46,9 @@ pub async fn keep(
 }
 
 pub async fn forget(secrets: &Arc<dyn SecretStore>, computer: &str) -> Result<()> {
-    let token = delete_async(secrets, &token_ref(computer)).await;
-    delete_async(secrets, &key_ref(computer)).await?;
-    token
+    delete_async(secrets, &token_ref(computer)).await?;
+    // Only now: a token without it would go to whoever the row names.
+    delete_async(secrets, &key_ref(computer)).await
 }
 
 /// The way to a paired computer.

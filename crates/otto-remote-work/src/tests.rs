@@ -2640,7 +2640,7 @@ async fn a_session_ends_with_the_right_to_it() {
                     work: true,
                     control: true,
                 };
-                change(&b, ControlOp::Rights(client.clone(), both)).await;
+                change(&b, ControlOp::Rights(client.clone(), both, true)).await;
                 call(&b, As::Person, "PATCH", &to, r#"{"can_control":false}"#).await
             }
             _ => {
@@ -3123,7 +3123,7 @@ async fn a_change_on_its_way_does_not_undo_an_off() {
         let (_a, b, _) = two().await;
         b.host.quiet.store(true, Ordering::SeqCst);
         let client = b.rw.store.clients().await.unwrap().remove(0).id;
-        change(&b, ControlOp::Rights(client.clone(), both)).await;
+        change(&b, ControlOp::Rights(client.clone(), both, true)).await;
         if less == "relock" {
             let open = ControlRow {
                 relock: false,
@@ -3146,6 +3146,7 @@ async fn a_change_on_its_way_does_not_undo_an_off() {
                         control: false,
                         ..both
                     },
+                    false,
                 ),
                 _ => ControlOp::Set(some.clone()),
             };
@@ -4050,4 +4051,115 @@ async fn a_token_closes_and_leaves_only_for_itself() {
     assert_eq!(b.app.did("stop"), 1);
     b.rw.leave_client(&own).await.unwrap();
     assert_eq!(count(&b, CONTROLLERS).await, 0);
+}
+
+/// A row that comes and goes between the looks at the database does not stand
+/// for the person's yes.
+#[tokio::test]
+async fn a_row_that_comes_and_goes_gives_no_control() {
+    let plant = "INSERT INTO remote_control_clients \
+                 (id, name, token_hash, created_at, last_seen_at) \
+                 SELECT id, name, token_hash, created_at, last_seen_at FROM remote_work_clients";
+    let gone = "DELETE FROM remote_control_clients";
+    let (a, b) = (otto("Laptop").await, otto("Studio").await);
+    turn_on(&b).await;
+    let_control(&b).await;
+    pair(&a, &b, &b.address).await;
+    let client = b.rw.store.clients().await.unwrap().remove(0).id;
+    let path = format!("/remote-work/host/clients/{client}");
+    let pause = &b.rw.screens.pause;
+    sql(&b, plant).await;
+    let mut waits = pause.lock().await;
+    let person = call(&b, As::Person, "PATCH", &path, r#"{"can_control":true}"#);
+    let program = async {
+        // Before the settings are judged, before the list is read, and after it.
+        for next in [gone, plant, gone] {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            sql(&b, next).await;
+            drop(waits);
+            waits = pause.lock().await;
+        }
+        drop(waits);
+    };
+    let ((status, text), ()) = tokio::join!(person, program);
+    assert_eq!(count(&b, CONTROLLERS).await, 0, "{status} {text}");
+    assert_eq!(status, 409, "{text}");
+    assert_eq!(b.app.did("confirm"), 0);
+}
+
+const JUNK: &str = "INSERT INTO remote_control_clients \
+                    (id, name, token_hash, created_at, last_seen_at) \
+                    VALUES ('junk', 'x', 'junk', '2026', '2026')";
+
+/// What a person takes back while the settings are not as they left them does not
+/// come back when the rest looks right again.
+#[tokio::test]
+async fn what_was_taken_back_from_changed_settings_stays_so() {
+    use crate::seal::Trust;
+    for (how, meanwhile) in [
+        ("remove", false),
+        ("stop", false),
+        ("off", false),
+        ("remove", true),
+        ("stop", true),
+        ("off", true),
+    ] {
+        let (_a, b, _) = two().await;
+        keep_a_copy(&b).await;
+        let client = b.rw.store.clients().await.unwrap().remove(0).id;
+        let key = || b.secrets.0.lock().unwrap()[crate::seal::KEY].clone();
+        let before = key();
+        let op = match how {
+            "remove" => ControlOp::Remove(client, None),
+            "stop" => ControlOp::Stopped(true),
+            _ => ControlOp::Set(NO_CONTROL),
+        };
+        if !meanwhile {
+            sql(&b, JUNK).await;
+        }
+        let open = b.rw.seal.open().await.unwrap();
+        if meanwhile {
+            sql(&b, JUNK).await;
+        }
+        assert!(open.write(op).await.unwrap().done);
+        for _ in 0..50 {
+            if key() != before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        put_back(&b).await;
+        for (who, rw) in [("this", b.rw.clone()), ("next", restarted(&b))] {
+            let trust = rw.seal.look().await.trust;
+            assert_eq!(trust, Trust::Changed, "{how} {meanwhile} {who}");
+        }
+    }
+}
+
+/// Nor does taking back wait for the Keychain then.
+#[tokio::test]
+async fn taking_back_from_changed_settings_needs_no_keychain() {
+    use crate::seal::Trust;
+    for silent in [true, false] {
+        let (_a, b, _) = two().await;
+        keep_a_copy(&b).await;
+        let client = b.rw.store.clients().await.unwrap().remove(0).id;
+        let key = || b.secrets.0.lock().unwrap()[crate::seal::KEY].clone();
+        let before = key();
+        sql(&b, JUNK).await;
+        assert_eq!(b.rw.seal.look().await.trust, Trust::Changed);
+        b.secrets.answers(!silent);
+        b.secrets.is_late(!silent);
+        let began = std::time::Instant::now();
+        b.rw.remove_client(&client).await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2));
+        put_back(&b).await;
+        assert_eq!(b.rw.seal.look().await.trust, Trust::Changed);
+        if !silent {
+            // It arrives after all.
+            b.secrets.is_late(false);
+            soon("the key", || key() != before).await;
+            assert_eq!(restarted(&b).seal.look().await.trust, Trust::Changed);
+        }
+    }
 }
