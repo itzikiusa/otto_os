@@ -39,6 +39,10 @@ enum PolyglotEcosystem {
     JsTs,
     Python,
     Rust,
+    Java,
+    CSharp,
+    Ruby,
+    Php,
 }
 
 /// Summary metrics returned by [`enrich_polyglot_reachability`].
@@ -110,13 +114,21 @@ fn ecosystem_for_finding_path(norm_path: &str) -> Option<(PolyglotEcosystem, Str
         | "package-lock.json"
         | "pnpm-lock.yaml"
         | "yarn.lock"
+        | "bun.lock"
         | "npm-shrinkwrap.json" => PolyglotEcosystem::JsTs,
         "cargo.lock" | "cargo.toml" => PolyglotEcosystem::Rust,
         "poetry.lock" | "uv.lock" | "pyproject.toml" | "pipfile" | "pipfile.lock" | "setup.py"
         | "setup.cfg" => PolyglotEcosystem::Python,
+        "pom.xml" | "build.gradle" | "build.gradle.kts" | "gradle.lockfile" => {
+            PolyglotEcosystem::Java
+        }
+        "packages.lock.json" => PolyglotEcosystem::CSharp,
+        "gemfile" | "gemfile.lock" => PolyglotEcosystem::Ruby,
+        "composer.json" | "composer.lock" => PolyglotEcosystem::Php,
         other if other.starts_with("requirements") && other.ends_with(".txt") => {
             PolyglotEcosystem::Python
         }
+        other if other.ends_with(".csproj") => PolyglotEcosystem::CSharp,
         _ => return None,
     };
     let scope_rel = match norm_path.rsplit_once('/') {
@@ -188,6 +200,16 @@ fn is_test_or_non_prod_path(rel_path: &str, eco: PolyglotEcosystem) -> bool {
                 || fname == "tests.rs"
                 || fname == "build.rs"
         }
+        PolyglotEcosystem::Java => {
+            fname.ends_with("test.java")
+                || fname.ends_with("tests.java")
+                || fname.ends_with("itcase.java")
+                || fname.ends_with("ctcase.java")
+                || fname.ends_with("test.kt")
+        }
+        PolyglotEcosystem::CSharp => fname.ends_with("test.cs") || fname.ends_with("tests.cs"),
+        PolyglotEcosystem::Ruby => fname.ends_with("_spec.rb") || fname.ends_with("_test.rb"),
+        PolyglotEcosystem::Php => fname.ends_with("test.php"),
     }
 }
 
@@ -202,6 +224,12 @@ fn matches_ecosystem_extension(path: &Path, eco: PolyglotEcosystem) -> bool {
         ),
         PolyglotEcosystem::Python => ext.eq_ignore_ascii_case("py"),
         PolyglotEcosystem::Rust => ext.eq_ignore_ascii_case("rs"),
+        PolyglotEcosystem::Java => {
+            ext.eq_ignore_ascii_case("java") || ext.eq_ignore_ascii_case("kt")
+        }
+        PolyglotEcosystem::CSharp => ext.eq_ignore_ascii_case("cs"),
+        PolyglotEcosystem::Ruby => ext.eq_ignore_ascii_case("rb"),
+        PolyglotEcosystem::Php => ext.eq_ignore_ascii_case("php"),
     }
 }
 
@@ -223,6 +251,56 @@ fn normalize_pkg_keys(eco: PolyglotEcosystem, raw_pkg: &str) -> Vec<String> {
                 if alias != norm {
                     keys.push(alias.to_owned());
                 }
+            }
+            keys
+        }
+        PolyglotEcosystem::Java => {
+            let lower = trimmed.to_ascii_lowercase();
+            let mut keys = Vec::new();
+            if let Some((group, artifact)) = lower.split_once(':') {
+                if !group.is_empty() {
+                    keys.push(group.to_owned());
+                    // Also index parent group prefix for packages like
+                    // `com.fasterxml.jackson.core:jackson-databind` -> `com.fasterxml.jackson`.
+                    let parts: Vec<&str> = group.split('.').collect();
+                    if parts.len() >= 3 {
+                        keys.push(parts[..3].join("."));
+                    }
+                    if parts.len() >= 2 && !artifact.is_empty() {
+                        let art_clean = artifact.replace('-', ".");
+                        keys.push(format!("{}.{art_clean}", parts[..2].join(".")));
+                    }
+                }
+            } else {
+                keys.push(lower);
+            }
+            keys
+        }
+        PolyglotEcosystem::CSharp => {
+            let lower = trimmed.to_ascii_lowercase();
+            let mut keys = vec![lower.clone()];
+            if let Some((prefix, _)) = lower.split_once('.') {
+                if prefix.len() >= 3 && prefix != "system" && prefix != "microsoft" {
+                    keys.push(prefix.to_owned());
+                }
+            }
+            keys
+        }
+        PolyglotEcosystem::Ruby => {
+            let lower = trimmed.to_ascii_lowercase();
+            let mut keys = vec![lower.clone()];
+            if lower.contains('-') {
+                keys.push(lower.replace('-', "/"));
+                keys.push(lower.replace('-', "_"));
+            }
+            keys
+        }
+        PolyglotEcosystem::Php => {
+            let lower = trimmed.to_ascii_lowercase();
+            let mut keys = vec![lower.clone()];
+            if let Some((vendor, pkg)) = lower.split_once('/') {
+                keys.push(format!("{vendor}\\{}", pkg.replace('-', "")));
+                keys.push(vendor.to_owned());
             }
             keys
         }
@@ -1677,10 +1755,160 @@ fn build_scope_index(
             }
             PolyglotEcosystem::Python => analyze_python_file(&rel_path, &content, &mut index),
             PolyglotEcosystem::Rust => analyze_rust_file(&rel_path, &content, &mut index),
+            PolyglotEcosystem::Java => analyze_java_file(&rel_path, &content, &mut index),
+            PolyglotEcosystem::CSharp => analyze_csharp_file(&rel_path, &content, &mut index),
+            PolyglotEcosystem::Ruby => analyze_ruby_file(&rel_path, &content, &mut index),
+            PolyglotEcosystem::Php => analyze_php_file(&rel_path, &content, &mut index),
         }
     }
 
     index
+}
+
+fn analyze_java_file(rel_path: &str, content: &str, index: &mut SourceUsageIndex) {
+    for (i, raw) in content.lines().enumerate() {
+        let line_no = (i + 1) as u64;
+        let trimmed = raw.trim();
+        let Some(rest) = trimmed.strip_prefix("import ") else {
+            continue;
+        };
+        let rest = rest.trim_start_matches("static ").trim();
+        let pkg_path = rest.trim_end_matches(';').trim();
+        if pkg_path.is_empty() || pkg_path.starts_with("java.") || pkg_path.starts_with("javax.") {
+            continue;
+        }
+        let lower = pkg_path.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('.').collect();
+        // Record 2-, 3-, and 4-segment package prefixes so groupId matching hits cleanly.
+        for len in [2usize, 3, 4] {
+            if parts.len() > len {
+                let prefix = parts[..len].join(".");
+                index.record(
+                    prefix,
+                    CallSite {
+                        rel_path: rel_path.to_owned(),
+                        line: line_no,
+                        symbol: format!("import {pkg_path}"),
+                        is_call: false,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn analyze_csharp_file(rel_path: &str, content: &str, index: &mut SourceUsageIndex) {
+    for (i, raw) in content.lines().enumerate() {
+        let line_no = (i + 1) as u64;
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("global using ")
+            .or_else(|| trimmed.strip_prefix("using "));
+        let Some(rest) = rest else {
+            continue;
+        };
+        if rest.starts_with('(') {
+            continue;
+        }
+        let rest = rest.trim_start_matches("static ").trim();
+        let ns = rest
+            .split_once('=')
+            .map_or(rest, |(_, rhs)| rhs)
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        if ns.is_empty() || ns.starts_with("System") {
+            continue;
+        }
+        let lower = ns.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('.').collect();
+        for len in 1..=parts.len().min(3) {
+            let prefix = parts[..len].join(".");
+            index.record(
+                prefix,
+                CallSite {
+                    rel_path: rel_path.to_owned(),
+                    line: line_no,
+                    symbol: format!("using {ns}"),
+                    is_call: false,
+                },
+            );
+        }
+    }
+}
+
+fn analyze_ruby_file(rel_path: &str, content: &str, index: &mut SourceUsageIndex) {
+    for (i, raw) in content.lines().enumerate() {
+        let line_no = (i + 1) as u64;
+        let code = raw.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = code
+            .strip_prefix("require")
+            .filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('('))
+        {
+            if let Some((spec, _)) = extract_quoted_specifier(rest) {
+                let lower = spec.trim().to_ascii_lowercase();
+                if !lower.is_empty() && !lower.starts_with('.') {
+                    let top = lower.split('/').next().unwrap_or(&lower).to_owned();
+                    for key in [lower.clone(), top] {
+                        index.record(
+                            key,
+                            CallSite {
+                                rel_path: rel_path.to_owned(),
+                                line: line_no,
+                                symbol: format!("require '{spec}'"),
+                                is_call: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn analyze_php_file(rel_path: &str, content: &str, index: &mut SourceUsageIndex) {
+    for (i, raw) in content.lines().enumerate() {
+        let line_no = (i + 1) as u64;
+        let trimmed = raw.trim();
+        let Some(rest) = trimmed.strip_prefix("use ") else {
+            continue;
+        };
+        let ns = rest
+            .split(" as ")
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .trim_start_matches('\\')
+            .trim_end_matches(';')
+            .trim();
+        if ns.is_empty() || !ns.contains('\\') {
+            continue;
+        }
+        let lower = ns.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('\\').collect();
+        if parts.len() >= 2 {
+            let vendor = parts[0];
+            let pkg = parts[1];
+            index.record(
+                format!("{vendor}\\{pkg}"),
+                CallSite {
+                    rel_path: rel_path.to_owned(),
+                    line: line_no,
+                    symbol: format!("use {ns}"),
+                    is_call: false,
+                },
+            );
+            index.record(
+                vendor.to_owned(),
+                CallSite {
+                    rel_path: rel_path.to_owned(),
+                    line: line_no,
+                    symbol: format!("use {ns}"),
+                    is_call: false,
+                },
+            );
+        }
+    }
 }
 
 fn prepend_call_site_step(finding: &mut Finding, call_step: ReachStep) {
@@ -1705,12 +1933,73 @@ fn prepend_call_site_step(finding: &mut Finding, call_step: ReachStep) {
     }
 }
 
-/// Enrich TS/JS/Svelte, Python, and Rust SCA findings (`Check::Vulnerability`)
+fn build_scope_index_from_root_index(
+    root_idx: &crate::incremental::RootFileIndex,
+    scope_rel: &str,
+    eco: PolyglotEcosystem,
+) -> SourceUsageIndex {
+    let mut index = SourceUsageIndex::default();
+    let scope_prefix = if scope_rel.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", scope_rel.trim_end_matches('/'))
+    };
+    for f in &root_idx.files {
+        if index.files_scanned >= MAX_SOURCE_FILES_PER_SCOPE {
+            break;
+        }
+        if f.gitignored || f.in_hidden_dir || f.size == 0 || f.size > MAX_SOURCE_BYTES {
+            continue;
+        }
+        if !matches_ecosystem_extension(&f.abs_path, eco) {
+            continue;
+        }
+        let rel_path = crate::consensus::normalize_path(&f.rel_path);
+        if !scope_prefix.is_empty() && !rel_path.starts_with(&scope_prefix) {
+            continue;
+        }
+        if is_test_or_non_prod_path(&rel_path, eco) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&f.abs_path) else {
+            continue;
+        };
+        index.files_scanned += 1;
+        match eco {
+            PolyglotEcosystem::JsTs => {
+                let is_svelte = f
+                    .abs_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("svelte"));
+                analyze_js_ts_file(&rel_path, &content, is_svelte, &mut index);
+            }
+            PolyglotEcosystem::Python => analyze_python_file(&rel_path, &content, &mut index),
+            PolyglotEcosystem::Rust => analyze_rust_file(&rel_path, &content, &mut index),
+            PolyglotEcosystem::Java => analyze_java_file(&rel_path, &content, &mut index),
+            PolyglotEcosystem::CSharp => analyze_csharp_file(&rel_path, &content, &mut index),
+            PolyglotEcosystem::Ruby => analyze_ruby_file(&rel_path, &content, &mut index),
+            PolyglotEcosystem::Php => analyze_php_file(&rel_path, &content, &mut index),
+        }
+    }
+    index
+}
+
+/// Enrich TS/JS/Svelte, Python, Rust, Java, C#, Ruby, and PHP SCA findings (`Check::Vulnerability`)
 /// with production source import/call-site reachability while preserving any
 /// existing `sca_graph` lockfile dependency-chain steps and never overwriting
 /// existing `ReachState::Called` or `ReachState::FlowReported` proofs.
+#[allow(dead_code)]
 pub fn enrich_polyglot_reachability(
     roots: &[PathBuf],
+    findings: &mut [Finding],
+) -> PolyglotReachStats {
+    enrich_polyglot_reachability_with_index(roots, None, findings)
+}
+
+pub(crate) fn enrich_polyglot_reachability_with_index(
+    roots: &[PathBuf],
+    workspace_index: Option<&crate::incremental::WorkspaceFileIndex>,
     findings: &mut [Finding],
 ) -> PolyglotReachStats {
     let started = Instant::now();
@@ -1796,9 +2085,12 @@ pub fn enrich_polyglot_reachability(
             root_path.join(&scope_rel)
         };
 
-        let cache_key = (root_key, scope_rel, eco);
+        let cache_key = (root_key, scope_rel.clone(), eco);
         let index = scope_cache.entry(cache_key).or_insert_with(|| {
-            let idx = build_scope_index(&root_path, &root_canon, &scope_dir, eco);
+            let idx = match workspace_index.and_then(|wi| wi.get(&root_path)) {
+                Some(root_idx) => build_scope_index_from_root_index(root_idx, &scope_rel, eco),
+                None => build_scope_index(&root_path, &root_canon, &scope_dir, eco),
+            };
             stats.scopes_indexed += 1;
             stats.source_files_scanned += idx.files_scanned;
             idx
@@ -2307,6 +2599,69 @@ mod tests {
         assert_eq!(
             findings[1].reachability.as_ref().unwrap().steps[0].root_index,
             Some(1)
+        );
+    }
+
+    #[test]
+    fn java_csharp_ruby_and_php_import_reachability_detects_called_vs_no_call() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/App.java"),
+            "import org.apache.logging.log4j.LogManager;\nclass App {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/Program.cs"),
+            "using Newtonsoft.Json;\nclass Program {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/app.rb"), "require 'rack/utils'\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/index.php"),
+            "<?php\nuse Symfony\\Component\\HttpFoundation\\Request;\n",
+        )
+        .unwrap();
+
+        let mut findings = vec![
+            make_sca(
+                dir.path(),
+                "pom.xml",
+                "org.apache.logging.log4j:log4j-core",
+                "2.14.1",
+            ),
+            make_sca(dir.path(), "pom.xml", "junit:junit", "4.13"),
+            make_sca(dir.path(), "App.csproj", "Newtonsoft.Json", "12.0.1"),
+            make_sca(dir.path(), "Gemfile.lock", "rack", "2.2.3"),
+            make_sca(
+                dir.path(),
+                "composer.lock",
+                "symfony/http-foundation",
+                "5.4.0",
+            ),
+        ];
+        let stats = enrich_polyglot_reachability(&[dir.path().to_path_buf()], &mut findings);
+        assert_eq!(stats.findings_called, 4);
+        assert_eq!(stats.findings_no_call, 1);
+        assert_eq!(
+            findings[0].reachability.as_ref().unwrap().state,
+            ReachState::Called
+        );
+        assert_eq!(
+            findings[1].reachability.as_ref().unwrap().state,
+            ReachState::NoCallFound
+        );
+        assert_eq!(
+            findings[2].reachability.as_ref().unwrap().state,
+            ReachState::Called
+        );
+        assert_eq!(
+            findings[3].reachability.as_ref().unwrap().state,
+            ReachState::Called
+        );
+        assert_eq!(
+            findings[4].reachability.as_ref().unwrap().state,
+            ReachState::Called
         );
     }
 }

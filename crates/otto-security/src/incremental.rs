@@ -15,6 +15,7 @@ use crate::engine::{read_json, write_json, EngineKind, BASE_EXCLUDED_DIRS};
 use crate::{Finding, ScanMode, ScanSettings};
 
 type Snapshot = BTreeMap<String, String>;
+type SnapshotWithStamps = (Snapshot, HashMap<String, (u128, u64)>);
 const LINK_PREFIX: &str = "link:";
 
 #[derive(Serialize, Deserialize)]
@@ -33,8 +34,314 @@ pub(crate) enum Selection {
 pub(crate) struct Plan {
     pub(crate) selection: Selection,
     files: Option<Snapshot>,
+    stamps: HashMap<String, (u128, u64)>,
     previous: Vec<Finding>,
     mode: ScanMode,
+}
+
+/// Metadata for one regular file discovered during the single per-root workspace walk.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedFile {
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub size: u64,
+    pub mtime_nanos: Option<u128>,
+    pub safe_to_cache: bool,
+    pub gitignored: bool,
+    pub in_hidden_dir: bool,
+    pub in_pruned_build_dir: bool,
+}
+
+/// Pre-walked file inventory for one project root, shared across all scan engines
+/// (`incremental`, `sast`, `verifier`, `secrets_scanner`, `gha_scanner`, `iac_scanner`,
+/// `cve_packages`, `pnpm_dev`, `extra_scanners`, `reachability::polyglot`).
+#[derive(Debug, Clone)]
+pub(crate) struct RootFileIndex {
+    pub root_canon: PathBuf,
+    pub files: Vec<IndexedFile>,
+    pub rel_paths: Vec<String>,
+    pub symlinks: Vec<(String, PathBuf)>,
+    pub lockfiles: Vec<(String, crate::sca_graph::LockfileEcosystem)>,
+    pub go_module_dirs: Vec<PathBuf>,
+    pub has_cargo_lock: bool,
+    pub overflowed: bool,
+    snapshot: std::sync::Arc<OnceLock<Option<SnapshotWithStamps>>>,
+}
+
+impl RootFileIndex {
+    /// Lazily computes (once per root per scan) the incremental content hash snapshot
+    /// + stat stamps from this pre-walked index without re-walking the filesystem.
+    pub(crate) fn snapshot_and_stamps(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<SnapshotWithStamps> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        self.snapshot
+            .get_or_init(|| snapshot_from_index(self, cancel))
+            .clone()
+    }
+}
+
+/// Shared single-walk inventory across all roots of a scan.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorkspaceFileIndex {
+    pub by_root: HashMap<PathBuf, RootFileIndex>,
+}
+
+impl WorkspaceFileIndex {
+    pub(crate) fn build(
+        roots: &[PathBuf],
+        settings: &ScanSettings,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        if cancel.is_cancelled() {
+            return Err(crate::governor::cancelled());
+        }
+        let mut by_root = HashMap::with_capacity(roots.len());
+        if roots.len() <= 1 {
+            for root in roots {
+                if let Some(idx) = build_root_index(root, settings, cancel)? {
+                    by_root.insert(root.clone(), idx);
+                }
+            }
+        } else {
+            let results: Vec<Result<Option<(PathBuf, RootFileIndex)>>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = roots
+                        .iter()
+                        .map(|root| {
+                            scope.spawn(move || {
+                                build_root_index(root, settings, cancel)
+                                    .map(|opt| opt.map(|idx| (root.clone(), idx)))
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(Error::Internal("index worker panicked".into()))
+                            })
+                        })
+                        .collect()
+                });
+            for res in results {
+                if let Some((root, idx)) = res? {
+                    by_root.insert(root, idx);
+                }
+            }
+        }
+        Ok(Self { by_root })
+    }
+
+    pub(crate) fn get(&self, root: &Path) -> Option<&RootFileIndex> {
+        self.by_root.get(root)
+    }
+
+    pub(crate) fn lockfiles_map(
+        &self,
+    ) -> HashMap<PathBuf, Vec<(String, crate::sca_graph::LockfileEcosystem)>> {
+        self.by_root
+            .iter()
+            .map(|(root, idx)| (root.clone(), idx.lockfiles.clone()))
+            .collect()
+    }
+}
+
+fn build_root_index(
+    root: &Path,
+    settings: &ScanSettings,
+    cancel: &CancellationToken,
+) -> Result<Option<RootFileIndex>> {
+    if cancel.is_cancelled() {
+        return Err(crate::governor::cancelled());
+    }
+    let Ok(root_canon) = std::fs::canonicalize(root) else {
+        return Ok(None);
+    };
+    if !root_canon.is_dir() {
+        return Ok(None);
+    }
+    let excludes = exclude_globs_for_root(settings, root)?;
+
+    // Load root `.gitignore` + `.git/info/exclude` for fast gitignore tagging in the single walk.
+    let mut gi_builder = ignore::gitignore::GitignoreBuilder::new(&root_canon);
+    let root_gi = root_canon.join(".gitignore");
+    if root_gi.is_file() {
+        let _ = gi_builder.add(&root_gi);
+    }
+    let git_exclude = root_canon.join(".git").join("info").join("exclude");
+    if git_exclude.is_file() {
+        let _ = gi_builder.add(&git_exclude);
+    }
+    let gitignore = gi_builder.build().ok();
+
+    let mut walk = ignore::WalkBuilder::new(root);
+    walk.standard_filters(false).follow_links(false);
+    walk.filter_entry({
+        let root = root.to_path_buf();
+        let excludes = excludes.clone();
+        move |entry| {
+            let Ok(path) = entry.path().strip_prefix(&root) else {
+                return false;
+            };
+            if path.as_os_str().is_empty() {
+                return true;
+            }
+            if BASE_EXCLUDED_DIRS
+                .iter()
+                .any(|name| entry.file_name() == *name)
+            {
+                return false;
+            }
+            // Also prune additional generated/cache output directories beyond `BASE_EXCLUDED_DIRS`.
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && matches!(
+                    entry.file_name().to_str(),
+                    Some("venv" | ".m2" | "coverage")
+                )
+            {
+                return false;
+            }
+            !excludes.is_match(path)
+        }
+    });
+
+    let mut files = Vec::new();
+    let mut rel_paths = Vec::new();
+    let mut symlinks = Vec::new();
+    let mut primary_locks = Vec::new();
+    let mut fallback_manifests = Vec::new();
+    let mut go_module_dirs = Vec::new();
+    let mut go_mod_seen: HashSet<PathBuf> = HashSet::new();
+    let mut overflowed = false;
+
+    for entry in walk.build() {
+        if cancel.is_cancelled() {
+            return Err(crate::governor::cancelled());
+        }
+        let Ok(entry) = entry else {
+            overflowed = true;
+            continue;
+        };
+        let Some(kind) = entry.file_type() else {
+            overflowed = true;
+            continue;
+        };
+        if kind.is_dir() {
+            continue;
+        }
+        if files.len() + symlinks.len() >= 100_000 {
+            overflowed = true;
+            break;
+        }
+        let Ok(rel_os) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let Some(rel_str) = rel_os.to_str() else {
+            overflowed = true;
+            continue;
+        };
+        if kind.is_symlink() {
+            symlinks.push((rel_str.to_owned(), entry.path().to_path_buf()));
+            continue;
+        }
+        if !kind.is_file() {
+            overflowed = true;
+            continue;
+        }
+        let abs = entry.path().to_path_buf();
+        let (size, mtime_nanos, safe_to_cache) = match stat_stamp(&abs) {
+            Some((mt, len, safe)) => (len, Some(mt), safe),
+            None => (0, None, false),
+        };
+
+        let mut in_hidden_dir = false;
+        let mut in_pruned_build_dir = false;
+        let mut depth = 0usize;
+        for comp in rel_os.parent().into_iter().flat_map(|p| p.components()) {
+            depth += 1;
+            if let std::path::Component::Normal(seg) = comp {
+                if let Some(s) = seg.to_str() {
+                    if s.starts_with('.') {
+                        in_hidden_dir = true;
+                    }
+                    if EXTRA_PRUNED_BUILD_DIRS.contains(&s) {
+                        in_pruned_build_dir = true;
+                    }
+                }
+            }
+        }
+        let gitignored = gitignore.as_ref().is_some_and(|gi| {
+            gi.matched_path_or_any_parents(root_canon.join(rel_os), false)
+                .is_ignore()
+        });
+
+        let norm_rel = crate::consensus::normalize_path(rel_str);
+        if depth <= 12 {
+            if let Some(fname) = entry.file_name().to_str() {
+                if !fname.eq_ignore_ascii_case("go.sum") {
+                    if let Some(lock_eco) = crate::sca_graph::lockfile_kind_for_name(fname) {
+                        primary_locks.push((norm_rel.clone(), lock_eco));
+                    } else if let Some(man_eco) =
+                        crate::sca_graph::manifest_fallback_kind_for_name(fname)
+                    {
+                        fallback_manifests.push((norm_rel.clone(), man_eco));
+                    }
+                }
+                if fname == "go.mod"
+                    && depth <= 4
+                    && !in_hidden_dir
+                    && !gitignored
+                    && !rel_os.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::Normal(s)
+                                if s == "vendor" || s == "testdata" || s == "fixtures"
+                        )
+                    })
+                    && go_module_dirs.len() < 32
+                {
+                    if let Some(mod_dir) = abs.parent() {
+                        let md = mod_dir.to_path_buf();
+                        if go_mod_seen.insert(md.clone()) {
+                            go_module_dirs.push(md);
+                        }
+                    }
+                }
+            }
+        }
+
+        rel_paths.push(rel_str.to_owned());
+        files.push(IndexedFile {
+            rel_path: rel_str.to_owned(),
+            abs_path: abs,
+            size,
+            mtime_nanos,
+            safe_to_cache,
+            gitignored,
+            in_hidden_dir,
+            in_pruned_build_dir,
+        });
+    }
+
+    let lockfiles =
+        crate::cve_packages::combine_lockfiles_and_fallbacks(primary_locks, fallback_manifests);
+    let has_cargo_lock = root.join("Cargo.lock").is_file();
+
+    Ok(Some(RootFileIndex {
+        root_canon,
+        files,
+        rel_paths,
+        symlinks,
+        lockfiles,
+        go_module_dirs,
+        has_cargo_lock,
+        overflowed,
+        snapshot: std::sync::Arc::new(OnceLock::new()),
+    }))
 }
 
 pub(crate) struct CacheContext<'a> {
@@ -52,15 +359,35 @@ impl<'a> CacheContext<'a> {
         }
     }
 
-    pub(crate) async fn plan(
+    pub(crate) async fn plan_with_index(
         &self,
         root: &Path,
         kind: EngineKind,
+        index: Option<&RootFileIndex>,
         cancel: &CancellationToken,
     ) -> Result<Plan> {
-        let current = snapshot(root, self.settings, cancel).await?;
+        let (current, stamps) = if let Some(idx) = index.cloned() {
+            let cancel_c = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                let res = idx.snapshot_and_stamps(&cancel_c);
+                if cancel_c.is_cancelled() {
+                    Err(crate::governor::cancelled())
+                } else {
+                    Ok(match res {
+                        Some((s, st)) => (Some(s), st),
+                        None => (None, HashMap::new()),
+                    })
+                }
+            })
+            .await
+            .map_err(|_| Error::Internal("security snapshot worker stopped".into()))??
+        } else {
+            snapshot_with_stamps(root, self.settings, cancel).await?
+        };
         let cached: Option<Cache> = read_json(&self.path(root)).await;
-        Ok(plan(cached, current, self.key, kind, root))
+        let mut p = plan(cached, current, self.key, kind, root);
+        p.stamps = stamps;
+        Ok(p)
     }
 
     pub(crate) async fn finish(
@@ -78,7 +405,8 @@ impl<'a> CacheContext<'a> {
         findings.extend(plan.previous);
         if let Some(files) = plan.files {
             // A concurrent save must never associate new file bytes with old findings.
-            if snapshot(root, self.settings, cancel).await?.as_ref() == Some(&files) {
+            // Fast stat-stamp verification avoids re-reading & re-hashing unchanged files.
+            if verify_snapshot_unchanged(root, self.settings, &files, &plan.stamps, cancel).await? {
                 if let Err(error) = self.save(root, files, &findings).await {
                     tracing::warn!(%error, "security results were not cached");
                 }
@@ -126,6 +454,7 @@ fn plan(
             return Plan {
                 selection: Selection::Files(Vec::new()),
                 files,
+                stamps: HashMap::new(),
                 previous: cache.findings,
                 mode: ScanMode::Cached,
             };
@@ -213,6 +542,7 @@ fn plan(
                 return Plan {
                     selection: Selection::Files(changed),
                     files,
+                    stamps: HashMap::new(),
                     previous,
                     mode: ScanMode::Incremental,
                 };
@@ -222,6 +552,7 @@ fn plan(
     Plan {
         selection: Selection::Full,
         files,
+        stamps: HashMap::new(),
         previous: Vec::new(),
         mode: ScanMode::Full,
     }
@@ -259,34 +590,154 @@ pub(crate) fn exclude_globs(settings: &ScanSettings) -> Result<GlobSet> {
     exclude_globs_for_patterns(&all)
 }
 
-async fn snapshot(
+async fn snapshot_with_stamps(
     root: &Path,
     settings: &ScanSettings,
     cancel: &CancellationToken,
-) -> Result<Option<Snapshot>> {
+) -> Result<(Option<Snapshot>, HashMap<String, (u128, u64)>)> {
     let root = root.to_path_buf();
     let excludes = exclude_globs_for_root(settings, &root)?;
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
-        let result = collect(&root, excludes, &cancel);
+        let result = collect_with_stamps(&root, excludes, &cancel);
         if cancel.is_cancelled() {
             Err(crate::governor::cancelled())
         } else {
-            // Unreadable or oversized inputs are scanned without result reuse.
-            Ok(result)
+            Ok(match result {
+                Some((s, st)) => (Some(s), st),
+                None => (None, HashMap::new()),
+            })
         }
     })
     .await
     .map_err(|_| Error::Internal("security snapshot worker stopped".into()))?
 }
 
+async fn verify_snapshot_unchanged(
+    root: &Path,
+    settings: &ScanSettings,
+    expected: &Snapshot,
+    stamps: &HashMap<String, (u128, u64)>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let root = root.to_path_buf();
+    let excludes = exclude_globs_for_root(settings, &root)?;
+    let expected_len = expected.len();
+    let expected_clone = expected.clone();
+    let stamps_clone = stamps.clone();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        if cancel.is_cancelled() {
+            return Err(crate::governor::cancelled());
+        }
+        // Fast stat-pass verification: checks file count, symlink targets, and (mtime_nanos, size)
+        // for every file; only falls back to full content hashing if a file is on a coarse 1s FS
+        // with a recent mtime or if any metadata check is inconclusive.
+        let mut walk = ignore::WalkBuilder::new(&root);
+        walk.standard_filters(false).follow_links(false);
+        walk.filter_entry({
+            let root = root.clone();
+            let excludes = excludes.clone();
+            move |entry| {
+                let Ok(path) = entry.path().strip_prefix(&root) else {
+                    return false;
+                };
+                if path.as_os_str().is_empty() {
+                    return true;
+                }
+                if BASE_EXCLUDED_DIRS
+                    .iter()
+                    .any(|name| entry.file_name() == *name)
+                {
+                    return false;
+                }
+                if entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && EXTRA_PRUNED_BUILD_DIRS
+                        .iter()
+                        .any(|name| entry.file_name() == *name)
+                {
+                    return false;
+                }
+                !excludes.is_match(path)
+            }
+        });
+        let mut count = 0usize;
+        for entry in walk.build() {
+            if cancel.is_cancelled() {
+                return Err(crate::governor::cancelled());
+            }
+            let Ok(entry) = entry else {
+                return Ok(false);
+            };
+            let Some(kind) = entry.file_type() else {
+                return Ok(false);
+            };
+            if kind.is_dir() {
+                continue;
+            }
+            let Ok(rel_os) = entry.path().strip_prefix(&root) else {
+                return Ok(false);
+            };
+            let Some(rel) = rel_os.to_str() else {
+                return Ok(false);
+            };
+            count += 1;
+            let Some(prev_hash) = expected_clone.get(rel) else {
+                return Ok(false);
+            };
+            if kind.is_symlink() {
+                if !prev_hash.starts_with(LINK_PREFIX) {
+                    return Ok(false);
+                }
+                let Ok(target) = entry.path().canonicalize() else {
+                    return Ok(false);
+                };
+                let Some(name) = target.strip_prefix(&root).ok().and_then(|p| p.to_str()) else {
+                    return Ok(false);
+                };
+                let Some(target_hash) = expected_clone.get(name) else {
+                    return Ok(false);
+                };
+                if prev_hash != &format!("{LINK_PREFIX}{name}:{target_hash}") {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                return Ok(false);
+            }
+            let Some((mtime, len, safe)) = stat_stamp(entry.path()) else {
+                return Ok(false);
+            };
+            if stamps_clone.get(rel) == Some(&(mtime, len)) && safe {
+                continue;
+            }
+            // Fall back to hashing this one file.
+            let total = AtomicU64::new(0);
+            let mut buf = [0u8; 64 * 1024];
+            let Some(digest) =
+                hash_single_file(entry.path(), &mut buf, &cancel, &total, 512 * 1024 * 1024)
+            else {
+                return Ok(false);
+            };
+            if &digest != prev_hash {
+                return Ok(false);
+            }
+        }
+        Ok(count == expected_len)
+    })
+    .await
+    .map_err(|_| Error::Internal("security snapshot verify worker stopped".into()))?
+}
+
 const MAX_STAT_HASH_CACHE_ENTRIES: usize = 200_000;
 const RACY_CLEAN_MARGIN: Duration = Duration::from_secs(2);
+const APFS_SUBSEC_MARGIN: Duration = Duration::from_millis(5);
 
 /// Process-wide stat-first `(mtime_nanos, len) -> sha256` cache so repeated
 /// `snapshot()` calls across Trivy + Opengrep (`plan` + `finish`) don't re-read
-/// and re-hash unchanged files 4x. Follows Git's racy-clean rule: only reuses
-/// entries whose `mtime` is strictly older than `now - 2s`.
+/// and re-hash unchanged files 4x. Uses nanosecond mtime detection on APFS (5ms margin)
+/// and Git's 2s racy-clean rule on coarse 1-second filesystems.
 type StatStamp = (u128, u64);
 type StatHashMap = HashMap<PathBuf, (u128, u64, String)>;
 type PendingHashItem = (String, PathBuf, Option<StatStamp>);
@@ -307,8 +758,13 @@ fn stat_stamp(path: &Path) -> Option<(u128, u64, bool)> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|d| d.as_nanos())?;
+    let margin = if mtime_nanos % 1_000_000_000 != 0 {
+        APFS_SUBSEC_MARGIN
+    } else {
+        RACY_CLEAN_MARGIN
+    };
     let safe_to_cache = SystemTime::now()
-        .checked_sub(RACY_CLEAN_MARGIN)
+        .checked_sub(margin)
         .is_some_and(|cutoff| modified < cutoff);
     Some((mtime_nanos, meta.len(), safe_to_cache))
 }
@@ -319,18 +775,86 @@ pub(crate) const EXTRA_PRUNED_BUILD_DIRS: &[&str] = &[
     "build",
     ".svelte-kit",
     ".next",
+    ".nuxt",
     "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
     "venv",
     ".m2",
     "coverage",
     ".turbo",
     ".cache",
+    "playwright-report",
+    "test-results",
 ];
 
+#[cfg(test)]
 fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option<Snapshot> {
-    #[cfg(target_os = "macos")]
-    let _background = crate::download::BackgroundThread::enter();
+    collect_with_stamps(root, excludes, cancel).map(|(s, _)| s)
+}
 
+fn snapshot_from_index(
+    idx: &RootFileIndex,
+    cancel: &CancellationToken,
+) -> Option<SnapshotWithStamps> {
+    if idx.overflowed {
+        return None;
+    }
+    const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+    let mut total = 0u64;
+    let mut files = BTreeMap::new();
+    let mut stamps = HashMap::with_capacity(idx.files.len());
+    let mut to_hash: Vec<PendingHashItem> = Vec::new();
+    {
+        let cache = stat_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for f in &idx.files {
+            if f.in_pruned_build_dir {
+                continue;
+            }
+            if let Some(mtime) = f.mtime_nanos {
+                stamps.insert(f.rel_path.clone(), (mtime, f.size));
+                if f.safe_to_cache {
+                    if let Some((c_mtime, c_len, c_hash)) = cache.get(&f.abs_path) {
+                        if *c_mtime == mtime && *c_len == f.size {
+                            total = total.saturating_add(f.size);
+                            if total > MAX_TOTAL_BYTES {
+                                return None;
+                            }
+                            files.insert(f.rel_path.clone(), c_hash.clone());
+                            continue;
+                        }
+                    }
+                    to_hash.push((
+                        f.rel_path.clone(),
+                        f.abs_path.clone(),
+                        Some((mtime, f.size)),
+                    ));
+                    continue;
+                }
+            }
+            to_hash.push((f.rel_path.clone(), f.abs_path.clone(), None));
+        }
+    }
+    hash_pending_items(to_hash, total, MAX_TOTAL_BYTES, cancel, &mut files)?;
+    for (relative, link) in &idx.symlinks {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let target = link.canonicalize().ok()?;
+        let name = target.strip_prefix(&idx.root_canon).ok()?.to_str()?;
+        let hash = files.get(name)?;
+        files.insert(relative.clone(), format!("{LINK_PREFIX}{name}:{hash}"));
+    }
+    Some((files, stamps))
+}
+
+fn collect_with_stamps(
+    root: &Path,
+    excludes: GlobSet,
+    cancel: &CancellationToken,
+) -> Option<SnapshotWithStamps> {
     let mut walk = ignore::WalkBuilder::new(root);
     walk.standard_filters(false).follow_links(false);
     walk.filter_entry({
@@ -362,6 +886,7 @@ fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option
     let mut total = 0u64;
     let mut files = BTreeMap::new();
     let mut links = Vec::new();
+    let mut stamps = HashMap::new();
     struct WalkedRegular {
         relative: String,
         abs: PathBuf,
@@ -393,6 +918,9 @@ fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option
         }
         let abs = entry.path().to_path_buf();
         let stamp = stat_stamp(&abs);
+        if let Some((mtime, len, _)) = stamp {
+            stamps.insert(relative.to_owned(), (mtime, len));
+        }
         walked_regular.push(WalkedRegular {
             relative: relative.to_owned(),
             abs,
@@ -429,88 +957,7 @@ fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option
         }
     }
 
-    if !to_hash.is_empty() {
-        let total_atomic = AtomicU64::new(total);
-        let failed = AtomicBool::new(false);
-        let next = AtomicUsize::new(0);
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 6)
-            .min(to_hash.len());
-
-        let hashed: Vec<HashedItem> = if workers <= 1 || to_hash.len() < 8 {
-            let mut out = Vec::with_capacity(to_hash.len());
-            let mut buffer = [0u8; 64 * 1024];
-            for (relative, abs, stamp) in to_hash {
-                if cancel.is_cancelled() {
-                    return None;
-                }
-                let digest =
-                    hash_single_file(&abs, &mut buffer, cancel, &total_atomic, MAX_TOTAL_BYTES)?;
-                out.push((relative, abs, digest, stamp));
-            }
-            out
-        } else {
-            let to_hash_ref = &to_hash;
-            let total_ref = &total_atomic;
-            let failed_ref = &failed;
-            let next_ref = &next;
-            let chunks: Vec<Vec<HashedItem>> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::new();
-                        let mut buffer = [0u8; 64 * 1024];
-                        loop {
-                            if failed_ref.load(Ordering::Relaxed) || cancel.is_cancelled() {
-                                break;
-                            }
-                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            let Some((relative, abs, stamp)) = to_hash_ref.get(idx) else {
-                                break;
-                            };
-                            match hash_single_file(
-                                abs,
-                                &mut buffer,
-                                cancel,
-                                total_ref,
-                                MAX_TOTAL_BYTES,
-                            ) {
-                                Some(digest) => {
-                                    local.push((relative.clone(), abs.clone(), digest, *stamp));
-                                }
-                                None => {
-                                    failed_ref.store(true, Ordering::Relaxed);
-                                    break;
-                                }
-                            }
-                        }
-                        local
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
-            if failed.load(Ordering::Relaxed) || cancel.is_cancelled() {
-                return None;
-            }
-            chunks.into_iter().flatten().collect()
-        };
-
-        let mut cache = stat_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() + hashed.len() > MAX_STAT_HASH_CACHE_ENTRIES {
-            cache.clear();
-        }
-        for (relative, abs, digest, stamp) in hashed {
-            if let Some((mtime, len)) = stamp {
-                cache.insert(abs, (mtime, len, digest.clone()));
-            }
-            files.insert(relative, digest);
-        }
-    }
+    hash_pending_items(to_hash, total, MAX_TOTAL_BYTES, cancel, &mut files)?;
 
     for (relative, link) in links {
         if cancel.is_cancelled() {
@@ -523,7 +970,93 @@ fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option
         let hash = files.get(name)?;
         files.insert(relative, format!("{LINK_PREFIX}{name}:{hash}"));
     }
-    Some(files)
+    Some((files, stamps))
+}
+
+fn hash_pending_items(
+    to_hash: Vec<PendingHashItem>,
+    total: u64,
+    max_total: u64,
+    cancel: &CancellationToken,
+    files: &mut Snapshot,
+) -> Option<()> {
+    if to_hash.is_empty() {
+        return Some(());
+    }
+    let total_atomic = AtomicU64::new(total);
+    let failed = AtomicBool::new(false);
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 6)
+        .min(to_hash.len());
+
+    let hashed: Vec<HashedItem> = if workers <= 1 || to_hash.len() < 8 {
+        let mut out = Vec::with_capacity(to_hash.len());
+        let mut buffer = [0u8; 64 * 1024];
+        for (relative, abs, stamp) in to_hash {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let digest = hash_single_file(&abs, &mut buffer, cancel, &total_atomic, max_total)?;
+            out.push((relative, abs, digest, stamp));
+        }
+        out
+    } else {
+        let to_hash_ref = &to_hash;
+        let total_ref = &total_atomic;
+        let failed_ref = &failed;
+        let next_ref = &next;
+        let chunks: Vec<Vec<HashedItem>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    let mut buffer = [0u8; 64 * 1024];
+                    loop {
+                        if failed_ref.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some((relative, abs, stamp)) = to_hash_ref.get(idx) else {
+                            break;
+                        };
+                        match hash_single_file(abs, &mut buffer, cancel, total_ref, max_total) {
+                            Some(digest) => {
+                                local.push((relative.clone(), abs.clone(), digest, *stamp));
+                            }
+                            None => {
+                                failed_ref.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        if failed.load(Ordering::Relaxed) || cancel.is_cancelled() {
+            return None;
+        }
+        chunks.into_iter().flatten().collect()
+    };
+
+    let mut cache = stat_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() + hashed.len() > MAX_STAT_HASH_CACHE_ENTRIES {
+        cache.clear();
+    }
+    for (relative, abs, digest, stamp) in hashed {
+        if let Some((mtime, len)) = stamp {
+            cache.insert(abs, (mtime, len, digest.clone()));
+        }
+        files.insert(relative, digest);
+    }
+    Some(())
 }
 
 fn hash_single_file(

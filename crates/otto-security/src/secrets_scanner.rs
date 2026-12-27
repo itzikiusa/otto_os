@@ -1884,12 +1884,48 @@ pub fn scan_roots_blocking(
     settings: &ScanSettings,
     cancel: &CancellationToken,
 ) -> otto_core::Result<(EngineRun, Vec<Finding>)> {
+    scan_roots_with_index_blocking(roots, settings, None, cancel)
+}
+
+pub(crate) fn scan_roots_with_index_blocking(
+    roots: &[PathBuf],
+    settings: &ScanSettings,
+    index: Option<&crate::incremental::WorkspaceFileIndex>,
+    cancel: &CancellationToken,
+) -> otto_core::Result<(EngineRun, Vec<Finding>)> {
     let started = Instant::now();
     let mut findings = Vec::new();
 
     for root in roots {
         if cancel.is_cancelled() {
             return Err(cancelled());
+        }
+        if let Some(root_idx) = index.and_then(|idx| idx.get(root)) {
+            for f in &root_idx.files {
+                if cancel.is_cancelled() {
+                    return Err(cancelled());
+                }
+                if f.gitignored || f.size == 0 || f.size > MAX_FILE_BYTES {
+                    continue;
+                }
+                if should_skip_file(&f.abs_path) {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read(&f.abs_path) else {
+                    continue;
+                };
+                let probe_len = raw.len().min(8192);
+                if memchr::memchr(0, &raw[..probe_len]).is_some() {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&raw) else {
+                    continue;
+                };
+                let norm_rel = crate::consensus::normalize_path(&f.rel_path);
+                let mut file_findings = scan_content(root, &norm_rel, text, settings.include_tests);
+                findings.append(&mut file_findings);
+            }
+            continue;
         }
         let effective_excludes = settings.effective_excludes_for_root(root);
         let exclude_set = crate::incremental::exclude_globs_for_patterns(&effective_excludes)?;

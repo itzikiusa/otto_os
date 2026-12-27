@@ -746,57 +746,211 @@ impl SecurityScans {
     where
         Fut: Future<Output = bool> + Send,
     {
-        let planned_engines: Vec<(&Engine, ScanSettings)> =
-            [(&self.engine, false), (&self.sast, true)]
-                .into_iter()
-                .filter_map(|(engine, only_sast)| {
-                    let mut config = settings.clone();
-                    config
-                        .checks
-                        .retain(|check| (*check == crate::Check::Sast) == only_sast);
-                    (!config.checks.is_empty()).then_some((engine, config))
-                })
-                .collect();
-        if let Some(tracker) = progress {
-            tracker.set_plan(roots, planned_engines.len());
+        if cancel.is_cancelled() {
+            return Err(cancelled());
         }
-        let mut runs = Vec::new();
-        let mut findings = Vec::new();
-        let mut skipped = Vec::new();
-        let mut truncated = false;
-        for (engine, config) in planned_engines {
-            let (run, mut result, engine_truncated) = engine
-                .execute_with_progress(roots, &config, hints, progress, cancel, busy)
-                .await?;
-            runs.push(run);
-            findings.append(&mut result);
-            truncated |= engine_truncated;
-        }
-        if settings.checks.contains(&crate::Check::Secret) && !roots.is_empty() {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            if let Some(tracker) = progress {
-                tracker.add_extra_steps(1);
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    "Scanning workspace with otto-secrets",
-                    Some(crate::secrets_scanner::ENGINE_NAME),
-                    None,
-                );
-            }
+        // Build a single shared file inventory across all roots once so every scanner
+        // (incremental cache, Opengrep, Verifier, secrets, GHA, IaC, cve_packages,
+        // staged manifests, Go modules) avoids redundant filesystem walks.
+        let index: Option<Arc<crate::incremental::WorkspaceFileIndex>> = if !roots.is_empty() {
             let roots_owned = roots.to_vec();
             let settings_owned = settings.clone();
             let cancel_owned = cancel.clone();
-            let (secret_run, mut secret_findings) = tokio::task::spawn_blocking(move || {
-                crate::secrets_scanner::scan_roots_blocking(
+            let built = tokio::task::spawn_blocking(move || {
+                crate::incremental::WorkspaceFileIndex::build(
                     &roots_owned,
                     &settings_owned,
                     &cancel_owned,
                 )
             })
             .await
-            .map_err(|_| Error::Internal("native secret scanner worker stopped".into()))??;
+            .map_err(|_| Error::Internal("workspace file index worker stopped".into()))??;
+            Some(Arc::new(built))
+        } else {
+            None
+        };
+
+        let trivy_config = {
+            let mut config = settings.clone();
+            config.checks.retain(|check| *check != crate::Check::Sast);
+            (!config.checks.is_empty()).then_some(config)
+        };
+        let sast_config = {
+            let mut config = settings.clone();
+            config.checks.retain(|check| *check == crate::Check::Sast);
+            (!config.checks.is_empty()).then_some(config)
+        };
+        let planned_count =
+            usize::from(trivy_config.is_some()) + usize::from(sast_config.is_some());
+        if let Some(tracker) = progress {
+            tracker.set_plan(roots, planned_count);
+        }
+
+        let scan_cancel = cancel.child_token();
+        let want_secrets = settings.checks.contains(&crate::Check::Secret) && !roots.is_empty();
+        let want_gha = (settings.checks.contains(&crate::Check::Misconfiguration)
+            || settings.checks.contains(&crate::Check::Sast))
+            && !roots.is_empty();
+        let want_iac =
+            settings.checks.contains(&crate::Check::Misconfiguration) && !roots.is_empty();
+        let want_extra = self.extra_scanners_enabled.load(Ordering::Relaxed) && !roots.is_empty();
+
+        // Execute primary engines (Trivy || Opengrep+Verifier), fast native scanners
+        // (otto-secrets || otto-gha || otto-iac), and optional extra scanners
+        // (gosec || gitleaks || osv-scanner || cargo-audit || grype || govulncheck)
+        // CONCURRENTLY to minimize end-to-end wall-clock latency.
+        let trivy_fut = async {
+            if let Some(ref cfg) = trivy_config {
+                let res = self
+                    .engine
+                    .execute_with_index(
+                        roots,
+                        cfg,
+                        hints,
+                        index.as_deref(),
+                        progress,
+                        &scan_cancel,
+                        busy,
+                    )
+                    .await;
+                if res.is_err() {
+                    scan_cancel.cancel();
+                }
+                res.map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+
+        let sast_fut = async {
+            if let Some(ref cfg) = sast_config {
+                let res = self
+                    .sast
+                    .execute_with_index(
+                        roots,
+                        cfg,
+                        hints,
+                        index.as_deref(),
+                        progress,
+                        &scan_cancel,
+                        busy,
+                    )
+                    .await;
+                if res.is_err() {
+                    scan_cancel.cancel();
+                }
+                res.map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+
+        let native_fut = async {
+            let secrets_task = async {
+                if !want_secrets {
+                    return Ok(None);
+                }
+                let roots_owned = roots.to_vec();
+                let settings_owned = settings.clone();
+                let index_owned = index.clone();
+                let cancel_owned = scan_cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::secrets_scanner::scan_roots_with_index_blocking(
+                        &roots_owned,
+                        &settings_owned,
+                        index_owned.as_deref(),
+                        &cancel_owned,
+                    )
+                })
+                .await
+                .map_err(|_| Error::Internal("native secret scanner worker stopped".into()))?
+                .map(Some)
+            };
+            let gha_task = async {
+                if !want_gha {
+                    return Ok(None);
+                }
+                let roots_owned = roots.to_vec();
+                let settings_owned = settings.clone();
+                let index_owned = index.clone();
+                let cancel_owned = scan_cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::gha_scanner::scan_roots_with_index_blocking(
+                        &roots_owned,
+                        &settings_owned,
+                        index_owned.as_deref(),
+                        &cancel_owned,
+                    )
+                })
+                .await
+                .map_err(|_| Error::Internal("native GHA scanner worker stopped".into()))?
+            };
+            let iac_task = async {
+                if !want_iac {
+                    return Ok(None);
+                }
+                let roots_owned = roots.to_vec();
+                let settings_owned = settings.clone();
+                let index_owned = index.clone();
+                let cancel_owned = scan_cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::iac_scanner::scan_roots_with_index_blocking(
+                        &roots_owned,
+                        &settings_owned,
+                        index_owned.as_deref(),
+                        &cancel_owned,
+                    )
+                })
+                .await
+                .map_err(|_| Error::Internal("native IaC scanner worker stopped".into()))?
+            };
+            tokio::join!(secrets_task, gha_task, iac_task)
+        };
+
+        let extra_fut = async {
+            if !want_extra {
+                return Ok(crate::extra_scanners::ExtraScannersOutcome::default());
+            }
+            let extra_engines = crate::extra_scanners::ExtraScannerEngines {
+                gosec: &self.gosec,
+                gitleaks: &self.gitleaks,
+                toolchains: &self.toolchains,
+            };
+            crate::extra_scanners::run_extra_scanners_concurrent(
+                &extra_engines,
+                roots,
+                settings,
+                hints,
+                index.as_deref(),
+                &scan_cancel,
+            )
+            .await
+        };
+
+        let (trivy_res, sast_res, (secret_res, gha_res, iac_res), extra_res) =
+            tokio::join!(trivy_fut, sast_fut, native_fut, extra_fut);
+
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+
+        let mut runs = Vec::new();
+        let mut findings = Vec::new();
+        let mut skipped = Vec::new();
+        let mut truncated = false;
+
+        if let Some((run, mut result, engine_truncated)) = trivy_res? {
+            runs.push(run);
+            findings.append(&mut result);
+            truncated |= engine_truncated;
+        }
+        if let Some((run, mut result, engine_truncated)) = sast_res? {
+            runs.push(run);
+            findings.append(&mut result);
+            truncated |= engine_truncated;
+        }
+
+        if let Some((secret_run, mut secret_findings)) = secret_res? {
             crate::relevance::evaluate_relevance(&mut secret_findings, hints);
             runs.push(secret_run);
             findings.append(&mut secret_findings);
@@ -807,133 +961,91 @@ impl SecurityScans {
                 );
             }
             if let Some(tracker) = progress {
+                tracker.add_extra_steps(1);
                 tracker.record_extra_step_complete(&findings);
             }
         }
-        if (settings.checks.contains(&crate::Check::Misconfiguration)
-            || settings.checks.contains(&crate::Check::Sast))
-            && !roots.is_empty()
-            && crate::gha_scanner::has_workflow_files(roots).await
-        {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
+        if let Some((gha_run, mut gha_findings)) = gha_res? {
+            crate::relevance::evaluate_relevance(&mut gha_findings, hints);
+            runs.push(gha_run);
+            findings.append(&mut gha_findings);
+            if findings.len() > crate::report::MAX_FINDINGS * 2 {
+                truncated |= crate::report::sort_and_truncate_findings(
+                    &mut findings,
+                    crate::report::MAX_FINDINGS,
+                );
             }
             if let Some(tracker) = progress {
                 tracker.add_extra_steps(1);
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    "Scanning GitHub Actions workflows with otto-gha",
-                    Some(crate::gha_scanner::ENGINE_NAME),
-                    None,
-                );
-            }
-            let roots_owned = roots.to_vec();
-            let settings_owned = settings.clone();
-            let cancel_owned = cancel.clone();
-            if let Some((gha_run, mut gha_findings)) = tokio::task::spawn_blocking(move || {
-                crate::gha_scanner::scan_roots_blocking(
-                    &roots_owned,
-                    &settings_owned,
-                    &cancel_owned,
-                )
-            })
-            .await
-            .map_err(|_| Error::Internal("native GHA scanner worker stopped".into()))??
-            {
-                crate::relevance::evaluate_relevance(&mut gha_findings, hints);
-                runs.push(gha_run);
-                findings.append(&mut gha_findings);
-                if findings.len() > crate::report::MAX_FINDINGS * 2 {
-                    truncated |= crate::report::sort_and_truncate_findings(
-                        &mut findings,
-                        crate::report::MAX_FINDINGS,
-                    );
-                }
-            }
-            if let Some(tracker) = progress {
                 tracker.record_extra_step_complete(&findings);
             }
         }
-        if settings.checks.contains(&crate::Check::Misconfiguration)
-            && !roots.is_empty()
-            && crate::iac_scanner::has_iac_files(roots).await
-        {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
+        if let Some((iac_run, mut iac_findings)) = iac_res? {
+            crate::relevance::evaluate_relevance(&mut iac_findings, hints);
+            runs.push(iac_run);
+            findings.append(&mut iac_findings);
+            if findings.len() > crate::report::MAX_FINDINGS * 2 {
+                truncated |= crate::report::sort_and_truncate_findings(
+                    &mut findings,
+                    crate::report::MAX_FINDINGS,
+                );
             }
             if let Some(tracker) = progress {
                 tracker.add_extra_steps(1);
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    "Scanning Infrastructure-as-Code & containers with otto-iac",
-                    Some(crate::iac_scanner::ENGINE_NAME),
-                    None,
-                );
-            }
-            let roots_owned = roots.to_vec();
-            let settings_owned = settings.clone();
-            let cancel_owned = cancel.clone();
-            if let Some((iac_run, mut iac_findings)) = tokio::task::spawn_blocking(move || {
-                crate::iac_scanner::scan_roots_blocking(
-                    &roots_owned,
-                    &settings_owned,
-                    &cancel_owned,
-                )
-            })
-            .await
-            .map_err(|_| Error::Internal("native IaC scanner worker stopped".into()))??
-            {
-                crate::relevance::evaluate_relevance(&mut iac_findings, hints);
-                runs.push(iac_run);
-                findings.append(&mut iac_findings);
-                if findings.len() > crate::report::MAX_FINDINGS * 2 {
-                    truncated |= crate::report::sort_and_truncate_findings(
-                        &mut findings,
-                        crate::report::MAX_FINDINGS,
-                    );
-                }
-            }
-            if let Some(tracker) = progress {
                 tracker.record_extra_step_complete(&findings);
             }
         }
-        // Before the extra scanners, so govulncheck judges these findings too.
+
+        let mut extra_outcome = extra_res?;
+        let extra_run_count = extra_outcome.runs.len() as u32;
+        runs.append(&mut extra_outcome.runs);
+        findings.append(&mut extra_outcome.findings);
+        skipped.append(&mut extra_outcome.skipped);
+        truncated |= extra_outcome.truncated;
+
+        // Before govulncheck enrichment, so govulncheck judges bundled CVE findings too.
+        let mut parsed_lockfile_cache: HashMap<
+            (String, String),
+            Option<crate::sca_graph::LockfileGraph>,
+        > = HashMap::new();
         if settings.checks.contains(&crate::Check::Vulnerability) && !roots.is_empty() {
             let roots_owned = roots.to_vec();
             let settings_owned = settings.clone();
+            let precollected_locks = index.as_ref().map(|idx| idx.lockfiles_map());
             let mut moved_findings = std::mem::take(&mut findings);
-            let (supplemented, added) = tokio::task::spawn_blocking(move || {
-                let added = crate::cve_packages::supplement(
-                    &roots_owned,
-                    &settings_owned,
-                    &mut moved_findings,
-                );
-                (moved_findings, added)
+            let (supplemented, cache_out, added) = tokio::task::spawn_blocking(move || {
+                let mut cache = HashMap::new();
+                let added = match precollected_locks.as_ref() {
+                    Some(map) => crate::cve_packages::supplement_with_lockfiles(
+                        &roots_owned,
+                        &settings_owned,
+                        map,
+                        &mut cache,
+                        &mut moved_findings,
+                    ),
+                    None => crate::cve_packages::supplement(
+                        &roots_owned,
+                        &settings_owned,
+                        &mut moved_findings,
+                    ),
+                };
+                (moved_findings, cache, added)
             })
             .await
             .map_err(|_| Error::Internal("CVE package matching worker stopped".into()))?;
             findings = supplemented;
+            parsed_lockfile_cache = cache_out;
             crate::relevance::evaluate_relevance(&mut findings, hints);
             tracing::debug!(added, "CVE package matching complete");
         }
-        if self.extra_scanners_enabled.load(Ordering::Relaxed) {
-            let extra_engines = crate::extra_scanners::ExtraScannerEngines {
-                gosec: &self.gosec,
-                gitleaks: &self.gitleaks,
-                toolchains: &self.toolchains,
-            };
-            truncated |= crate::extra_scanners::run_extra_scanners(
-                &extra_engines,
-                roots,
-                settings,
-                hints,
-                &mut findings,
-                &mut runs,
-                &mut skipped,
-                progress,
-                cancel,
-            )
-            .await?;
+
+        // Apply pre-collected govulncheck reports onto merged SCA findings.
+        extra_outcome.apply_govulncheck_reports(&mut findings);
+        if extra_run_count > 0 {
+            if let Some(tracker) = progress {
+                tracker.add_extra_steps(extra_run_count);
+                tracker.record_extra_step_complete(&findings);
+            }
         }
         if findings
             .iter()
@@ -941,15 +1053,22 @@ impl SecurityScans {
             && !roots.is_empty()
         {
             let roots_owned = roots.to_vec();
+            let index_owned = index.clone();
             let mut moved_findings = std::mem::take(&mut findings);
+            let mut cache_moved = std::mem::take(&mut parsed_lockfile_cache);
             let (enriched_findings, sca_stats, reach_stats) =
                 tokio::task::spawn_blocking(move || {
-                    let sca_stats =
-                        crate::sca_graph::enrich_sca_findings(&roots_owned, &mut moved_findings);
-                    let reach_stats = crate::reachability::polyglot::enrich_polyglot_reachability(
+                    let sca_stats = crate::sca_graph::enrich_sca_findings_with_cache(
                         &roots_owned,
                         &mut moved_findings,
+                        &mut cache_moved,
                     );
+                    let reach_stats =
+                        crate::reachability::polyglot::enrich_polyglot_reachability_with_index(
+                            &roots_owned,
+                            index_owned.as_deref(),
+                            &mut moved_findings,
+                        );
                     (moved_findings, sca_stats, reach_stats)
                 })
                 .await

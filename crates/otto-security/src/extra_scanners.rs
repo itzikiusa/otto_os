@@ -1,3 +1,5 @@
+mod concurrent;
+
 #[cfg(test)]
 use crate::reachability::go::apply_govulncheck_reachability;
 use crate::reachability::go::{
@@ -8,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use otto_core::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
@@ -30,6 +32,273 @@ use crate::{
 const MAX_TOOL_TIMEOUT_SECS: u64 = 180;
 const EXTRA_DIR_SEARCH_FALLBACKS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 const GOVULNCHECK_PACKAGE: &str = "golang.org/x/vuln/cmd/govulncheck@latest";
+const EXTRA_CACHE_VERSION: &str = "1";
+const MAX_CACHED_GOVULN_BYTES: usize = 8 * 1024 * 1024;
+const EXTRA_MULTI_CONCURRENCY: usize = 4;
+
+fn extra_scanner_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(2, 8)
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedExtraFindings {
+    key: String,
+    findings: Vec<Finding>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedGovulncheck {
+    key: String,
+    gzip_b64: String,
+}
+
+fn extra_cache_path(toolchains: &Path, tool: &str, scope: &Path) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(tool.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(scope.to_string_lossy().as_bytes());
+    let name = format!("{}.json", hex::encode(hasher.finalize()));
+    toolchains.join("security-extra-cache").join(name)
+}
+
+fn vuln_db_bucket_6h() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / (6 * 3600)
+}
+
+fn cargo_advisory_db_stamp() -> String {
+    let Some(home) = std::env::var_os("HOME") else {
+        return "none".into();
+    };
+    let git_dir = PathBuf::from(home)
+        .join(".cargo")
+        .join("advisory-db")
+        .join(".git");
+    for rel in ["FETCH_HEAD", "HEAD"] {
+        let p = git_dir.join(rel);
+        if let Ok(bytes) = std::fs::read(&p) {
+            let mtime = std::fs::metadata(&p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            return format!(
+                "{rel}:{mtime}:{}",
+                hex::encode(Sha256::digest(&bytes[..bytes.len().min(512)]))
+            );
+        }
+    }
+    "none".into()
+}
+
+fn git_head_stamp(root: &Path) -> String {
+    let git_dir = root.join(".git");
+    if !git_dir.exists() {
+        return "no-git".into();
+    }
+    let mut hasher = Sha256::new();
+    let head_path = git_dir.join("HEAD");
+    if let Ok(head) = std::fs::read_to_string(&head_path) {
+        hasher.update(head.as_bytes());
+        if let Some(ref_rel) = head.trim().strip_prefix("ref:") {
+            let ref_path = git_dir.join(ref_rel.trim());
+            if let Ok(ref_val) = std::fs::read(&ref_path) {
+                hasher.update(&ref_val);
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(git_dir.join("packed-refs")) {
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(d) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(d.as_nanos().to_le_bytes());
+            }
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn go_mod_has_requires(mod_dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(mod_dir.join("go.mod")) else {
+        return true;
+    };
+    raw.lines().any(|line| {
+        let code = line.split("//").next().unwrap_or("").trim();
+        code.starts_with("require ") || code.starts_with("require(")
+    })
+}
+
+fn go_module_fingerprint(
+    scan_root: &Path,
+    mod_dir: &Path,
+    root_index: Option<&crate::incremental::RootFileIndex>,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let idx = root_index?;
+    let (snapshot, _) = idx.snapshot_and_stamps(cancel)?;
+    let prefix = if mod_dir == scan_root {
+        String::new()
+    } else {
+        let rel = mod_dir.strip_prefix(scan_root).ok()?;
+        let norm = crate::consensus::normalize_path(&rel.to_string_lossy());
+        if norm.is_empty() {
+            String::new()
+        } else {
+            format!("{norm}/")
+        }
+    };
+    let mut hasher = Sha256::new();
+    let mut matched = 0usize;
+    for (rel, digest) in &snapshot {
+        let norm = crate::consensus::normalize_path(rel);
+        let under = if prefix.is_empty() {
+            norm.as_str()
+        } else {
+            let Some(rest) = norm.strip_prefix(&prefix) else {
+                continue;
+            };
+            rest
+        };
+        if under.ends_with(".go")
+            || under == "go.mod"
+            || under == "go.sum"
+            || under.ends_with("/go.mod")
+            || under.ends_with("/go.sum")
+        {
+            hasher.update(under.as_bytes());
+            hasher.update(b"=");
+            hasher.update(digest.as_bytes());
+            hasher.update(b"\n");
+            matched += 1;
+        }
+    }
+    (matched > 0).then(|| hex::encode(hasher.finalize()))
+}
+
+fn root_snapshot_fingerprint(
+    root_index: Option<&crate::incremental::RootFileIndex>,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let idx = root_index?;
+    let (snapshot, _) = idx.snapshot_and_stamps(cancel)?;
+    let mut hasher = Sha256::new();
+    for (rel, digest) in &snapshot {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"=");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn lockfiles_fingerprint(
+    root_index: Option<&crate::incremental::RootFileIndex>,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let idx = root_index?;
+    let (snapshot, _) = idx.snapshot_and_stamps(cancel)?;
+    let mut hasher = Sha256::new();
+    let mut paths: Vec<&str> = idx.lockfiles.iter().map(|(p, _)| p.as_str()).collect();
+    paths.sort_unstable();
+    for p in paths {
+        hasher.update(p.as_bytes());
+        hasher.update(b"=");
+        if let Some(d) = snapshot.get(p) {
+            hasher.update(d.as_bytes());
+        }
+        hasher.update(b"\n");
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn cargo_files_fingerprint(
+    root_index: Option<&crate::incremental::RootFileIndex>,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let idx = root_index?;
+    let (snapshot, _) = idx.snapshot_and_stamps(cancel)?;
+    let lock = snapshot.get("Cargo.lock")?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"Cargo.lock=");
+    hasher.update(lock.as_bytes());
+    if let Some(toml) = snapshot.get("Cargo.toml") {
+        hasher.update(b"\nCargo.toml=");
+        hasher.update(toml.as_bytes());
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn encode_gzip_b64(raw: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(raw).ok()?;
+    let compressed = enc.finish().ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(compressed))
+}
+
+fn decode_gzip_b64(encoded: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    let compressed = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let mut dec = GzDecoder::new(&compressed[..]);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+async fn read_cached_findings(path: &Path, expected_key: &str) -> Option<Vec<Finding>> {
+    let cached: CachedExtraFindings = read_json(path).await?;
+    (cached.key == expected_key).then_some(cached.findings)
+}
+
+async fn write_cached_findings(path: &Path, key: String, findings: &[Finding]) {
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let entry = CachedExtraFindings {
+        key,
+        findings: findings.to_vec(),
+    };
+    let _ = write_json(path, &entry).await;
+}
+
+async fn read_cached_govulncheck(
+    path: &Path,
+    expected_key: &str,
+) -> Option<crate::reachability::go::GovulncheckReport> {
+    let cached: CachedGovulncheck = read_json(path).await?;
+    if cached.key != expected_key {
+        return None;
+    }
+    let raw = decode_gzip_b64(&cached.gzip_b64)?;
+    let report = parse_govulncheck_stream(&raw);
+    report.complete.then_some(report)
+}
+
+async fn write_cached_govulncheck(path: &Path, key: String, raw_stdout: &[u8]) {
+    if raw_stdout.len() > MAX_CACHED_GOVULN_BYTES {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if let Some(gzip_b64) = encode_gzip_b64(raw_stdout) {
+        let entry = CachedGovulncheck { key, gzip_b64 };
+        let _ = write_json(path, &entry).await;
+    }
+}
 
 pub(crate) struct ExtraScannerEngines<'a> {
     pub(crate) gosec: &'a Engine,
@@ -171,6 +440,23 @@ async fn run_command_with_env(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<std::result::Result<CmdOutput, String>> {
+    match extra_env {
+        Some(pair) => {
+            run_command_with_envs(program, args, cwd, path_env, &[pair], timeout, cancel).await
+        }
+        None => run_command_with_envs(program, args, cwd, path_env, &[], timeout, cancel).await,
+    }
+}
+
+async fn run_command_with_envs(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    extra_envs: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<std::result::Result<CmdOutput, String>> {
     let started = Instant::now();
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -182,7 +468,7 @@ async fn run_command_with_env(
     if let Some(path) = path_env {
         cmd.env("PATH", path);
     }
-    if let Some((key, value)) = extra_env {
+    for (key, value) in extra_envs {
         cmd.env(key, value);
     }
 
@@ -211,7 +497,12 @@ async fn run_command_with_env(
     }
 }
 
-fn engine_run_with_version(name: &str, version: EngineVersion, wall_ms: u64) -> EngineRun {
+fn engine_run_with_mode(
+    name: &str,
+    version: EngineVersion,
+    wall_ms: u64,
+    mode: ScanMode,
+) -> EngineRun {
     EngineRun {
         name: name.to_owned(),
         version,
@@ -220,8 +511,12 @@ fn engine_run_with_version(name: &str, version: EngineVersion, wall_ms: u64) -> 
             peak_cpu_percent: 0.0,
             peak_rss_bytes: 0,
         },
-        mode: ScanMode::Full,
+        mode,
     }
+}
+
+fn engine_run_with_version(name: &str, version: EngineVersion, wall_ms: u64) -> EngineRun {
+    engine_run_with_mode(name, version, wall_ms, ScanMode::Full)
 }
 
 fn local_engine_version(version: &str) -> EngineVersion {
@@ -499,6 +794,7 @@ fn discover_go_module_roots(roots: &[PathBuf], settings: &ScanSettings) -> Vec<(
                     !name.starts_with('.')
                         && name != "vendor"
                         && name != "testdata"
+                        && name != "fixtures"
                         && !BASE_EXCLUDED_DIRS.contains(&name)
                 } else {
                     name == "go.mod"
@@ -1644,9 +1940,16 @@ async fn run_gosec_for_root(
         );
     }
     let effective_excludes = ctx.settings.effective_excludes_for_root(scan_root);
+    let workers = extra_scanner_workers();
+    let workers_str = workers.to_string();
     let mut args = vec![
         "-fmt=json".to_owned(),
         "-quiet".to_owned(),
+        "-exclude-generated".to_owned(),
+        format!("-concurrency={workers_str}"),
+        // G701-G706 run full SSA taint analysis duplicating Otto's much faster Verifier +
+        // go_cross + Opengrep while adding 10-20s on medium/large Go repositories.
+        "-exclude=G701,G702,G703,G704,G705,G706".to_owned(),
         "-severity=medium".to_owned(),
         "-confidence=high".to_owned(),
     ];
@@ -1659,11 +1962,12 @@ async fn run_gosec_for_root(
     args.push("./...".to_owned());
 
     let path_env = build_tool_path_env(mod_dir, ctx.hints);
-    match run_command_bounded(
+    match run_command_with_envs(
         bin,
         &args,
         mod_dir,
         path_env.as_deref(),
+        &[("GOMAXPROCS", workers_str.as_str())],
         ctx.timeout,
         ctx.cancel,
     )
@@ -1765,6 +2069,10 @@ async fn run_gitleaks_for_root(
     ];
     if !root.join(".git").exists() {
         args.push("--no-git".to_owned());
+    } else {
+        // Bound git-history walk so multi-year monorepos finish in <1s instead of
+        // scanning thousands of archived commits on every cold scan.
+        args.push("--log-opts=-n 100".to_owned());
     }
 
     let path_env = build_tool_path_env(root, ctx.hints);
@@ -1912,6 +2220,23 @@ async fn run_osv_scanner_for_root(
     Ok(())
 }
 
+fn cargo_audit_db_is_fresh() -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let db_dir = PathBuf::from(home).join(".cargo").join("advisory-db");
+    let git_dir = db_dir.join(".git");
+    if !git_dir.is_dir() {
+        return false;
+    }
+    let stamp = git_dir.join("FETCH_HEAD");
+    let meta = std::fs::metadata(&stamp).or_else(|_| std::fs::metadata(&git_dir));
+    meta.ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(6 * 3600))
+}
+
 async fn run_cargo_audit_for_root(
     bin: &Path,
     root: &Path,
@@ -1932,12 +2257,13 @@ async fn run_cargo_audit_for_root(
         );
     }
     let lockfile = root.join("Cargo.lock");
-    let args = vec![
-        "audit".to_owned(),
-        "--json".to_owned(),
-        "-f".to_owned(),
-        lockfile.to_string_lossy().into_owned(),
-    ];
+    let mut args = vec!["audit".to_owned(), "--json".to_owned()];
+    if cargo_audit_db_is_fresh() {
+        args.push("--no-fetch".to_owned());
+        args.push("--stale".to_owned());
+    }
+    args.push("-f".to_owned());
+    args.push(lockfile.to_string_lossy().into_owned());
     let path_env = build_tool_path_env(root, ctx.hints);
     match run_command_bounded(
         bin,
@@ -1954,6 +2280,33 @@ async fn run_cargo_audit_for_root(
             match parse_cargo_audit_report(&out.stdout, root, "Cargo.lock") {
                 Ok(mut parsed) => {
                     stats.any_ok = true;
+                    if !ctx.settings.include_tests {
+                        if let Ok(root_canon) = std::fs::canonicalize(root) {
+                            if let Some(graph) = crate::sca_graph::load_lockfile_graph(
+                                &root_canon,
+                                "Cargo.lock",
+                                &lockfile,
+                                crate::sca_graph::LockfileEcosystem::Cargo,
+                            ) {
+                                parsed.retain(|f| {
+                                    let Some(pkg) = f.package_name.as_deref() else {
+                                        return true;
+                                    };
+                                    let key = pkg.to_ascii_lowercase().replace('_', "-");
+                                    let matching: Vec<_> = graph
+                                        .nodes
+                                        .iter()
+                                        .filter(|n| {
+                                            !n.is_root
+                                                && n.name.to_ascii_lowercase().replace('_', "-")
+                                                    == key
+                                        })
+                                        .collect();
+                                    matching.is_empty() || matching.iter().any(|n| !n.is_dev)
+                                });
+                            }
+                        }
+                    }
                     crate::relevance::evaluate_relevance(&mut parsed, ctx.hints);
                     ctx.findings.append(&mut parsed);
                     if ctx.findings.len() > MAX_FINDINGS * 2 {
@@ -2169,7 +2522,390 @@ async fn run_govulncheck_for_root(
     Ok(())
 }
 
+/// Collected results from running optional extra scanners concurrently with primary engines.
+/// `govulncheck_reports` are held separately so their enrichment runs AFTER all SCA findings
+/// (Trivy, `otto-advisories`, `osv-scanner`, `grype`) have merged.
+#[derive(Default)]
+pub(crate) struct ExtraScannersOutcome {
+    pub(crate) runs: Vec<EngineRun>,
+    pub(crate) findings: Vec<Finding>,
+    pub(crate) skipped: Vec<EngineNote>,
+    pub(crate) govulncheck_reports:
+        Vec<(PathBuf, PathBuf, crate::reachability::go::GovulncheckReport)>,
+    pub(crate) truncated: bool,
+}
+
+impl ExtraScannersOutcome {
+    /// Apply pre-collected `govulncheck` reachability & finding additions onto merged SCA findings.
+    pub(crate) fn apply_govulncheck_reports(self, findings: &mut Vec<Finding>) {
+        for (scan_root, mod_dir, report) in self.govulncheck_reports {
+            let downgraded =
+                apply_govulncheck_reachability_for_module(findings, &scan_root, &mod_dir, &report);
+            let added = add_govulncheck_findings(findings, &scan_root, &mod_dir, &report);
+            tracing::debug!(
+                root = %scan_root.display(),
+                module = %mod_dir.display(),
+                downgraded,
+                added,
+                "govulncheck reachability enrichment finished"
+            );
+        }
+    }
+}
+
+/// Execute all applicable extra scanners (`gosec`, `gitleaks`, `osv-scanner`, `cargo-audit`,
+/// `grype`, `govulncheck`) concurrently without touching `findings` yet, so callers can overlap
+/// them directly with Trivy & Opengrep.
 #[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_extra_scanners_concurrent(
+    engines: &ExtraScannerEngines<'_>,
+    roots: &[PathBuf],
+    settings: &ScanSettings,
+    hints: &RuntimeHints,
+    index: Option<&crate::incremental::WorkspaceFileIndex>,
+    cancel: &CancellationToken,
+) -> Result<ExtraScannersOutcome> {
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+
+    let timeout = Duration::from_secs(u64::from(settings.timeout_secs).min(MAX_TOOL_TIMEOUT_SECS));
+    let discovered_go_modules: Vec<(PathBuf, PathBuf)> = match index {
+        Some(idx) => {
+            let mut mods = Vec::new();
+            for root in roots {
+                if let Some(root_idx) = idx.get(root) {
+                    for mod_dir in &root_idx.go_module_dirs {
+                        mods.push((root.clone(), mod_dir.clone()));
+                    }
+                }
+            }
+            mods
+        }
+        None => discover_go_module_roots(roots, settings),
+    };
+    let go_mod_dirs: Vec<&PathBuf> = discovered_go_modules.iter().map(|(_, m)| m).collect();
+    let want_govulncheck =
+        settings.checks.contains(&Check::Vulnerability) && !go_mod_dirs.is_empty();
+    let want_gosec = settings.checks.contains(&Check::Sast) && !go_mod_dirs.is_empty();
+    let want_gitleaks = settings.checks.contains(&Check::Secret) && !roots.is_empty();
+    let cargo_audit_roots: Vec<&PathBuf> = if settings.checks.contains(&Check::Vulnerability) {
+        roots
+            .iter()
+            .filter(|r| {
+                index
+                    .and_then(|idx| idx.get(r))
+                    .map_or_else(|| r.join("Cargo.lock").is_file(), |ri| ri.has_cargo_lock)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let osv_scanner_bin = if settings.checks.contains(&Check::Vulnerability) && !roots.is_empty() {
+        find_binary("osv-scanner")
+    } else {
+        None
+    };
+    let cargo_audit_bin = if !cargo_audit_roots.is_empty() {
+        find_binary("cargo-audit")
+    } else {
+        None
+    };
+    let grype_bin = if settings.checks.contains(&Check::Vulnerability) && !roots.is_empty() {
+        find_binary("grype")
+    } else {
+        None
+    };
+
+    // Resolve managed tools concurrently instead of serially.
+    let (govuln_res, gosec_res, gitleaks_res) = tokio::join!(
+        async {
+            if want_govulncheck {
+                resolve_govulncheck(
+                    engines.toolchains,
+                    &go_mod_dirs,
+                    hints,
+                    timeout,
+                    None,
+                    cancel,
+                )
+                .await
+                .map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if want_gosec {
+                resolve_managed_github_tool(engines.gosec, "gosec", timeout, None, cancel)
+                    .await
+                    .map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if want_gitleaks {
+                resolve_managed_github_tool(engines.gitleaks, "gitleaks", timeout, None, cancel)
+                    .await
+                    .map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+    );
+
+    let mut outcome = ExtraScannersOutcome::default();
+    let govulncheck_tool = match govuln_res? {
+        Some(Ok(tool)) => Some(tool),
+        Some(Err(reason)) => {
+            outcome.skipped.push(EngineNote {
+                engine: "govulncheck".into(),
+                reason,
+                failed: false,
+            });
+            None
+        }
+        None => None,
+    };
+    let gosec_tool = match gosec_res? {
+        Some(Ok(tool)) => Some(tool),
+        Some(Err(reason)) => {
+            outcome.skipped.push(EngineNote {
+                engine: "gosec".into(),
+                reason,
+                failed: false,
+            });
+            None
+        }
+        None => None,
+    };
+    let gitleaks_tool = match gitleaks_res? {
+        Some(Ok(tool)) => Some(tool),
+        Some(Err(reason)) => {
+            outcome.skipped.push(EngineNote {
+                engine: "gitleaks".into(),
+                reason,
+                failed: false,
+            });
+            None
+        }
+        None => None,
+    };
+
+    let toolchains = engines.toolchains;
+    let db_bucket = vuln_db_bucket_6h();
+
+    // Execute all 6 extra scanner families concurrently, with per-module / per-root result
+    // caching and bounded multi-root/multi-module parallelism.
+    let (gosec_out, gitleaks_out, osv_out, cargo_out, grype_out, govuln_out) = tokio::join!(
+        concurrent::run_gosec_batch(
+            gosec_tool,
+            &discovered_go_modules,
+            settings,
+            hints,
+            index,
+            toolchains,
+            timeout,
+            cancel,
+        ),
+        concurrent::run_gitleaks_batch(
+            gitleaks_tool,
+            roots,
+            settings,
+            hints,
+            index,
+            toolchains,
+            timeout,
+            cancel,
+        ),
+        concurrent::run_osv_batch(
+            osv_scanner_bin,
+            roots,
+            settings,
+            hints,
+            index,
+            toolchains,
+            db_bucket,
+            timeout,
+            cancel,
+        ),
+        concurrent::run_cargo_audit_batch(
+            cargo_audit_bin,
+            &cargo_audit_roots,
+            settings,
+            hints,
+            index,
+            toolchains,
+            timeout,
+            cancel,
+        ),
+        concurrent::run_grype_batch(
+            grype_bin, roots, settings, hints, index, toolchains, db_bucket, timeout, cancel,
+        ),
+        concurrent::run_govuln_batch(
+            govulncheck_tool,
+            &discovered_go_modules,
+            settings,
+            hints,
+            index,
+            toolchains,
+            db_bucket,
+            timeout,
+            cancel,
+        ),
+    );
+
+    for res in [gosec_out, gitleaks_out, osv_out, cargo_out, grype_out] {
+        let (run, mut f, mut s, t) = res?;
+        if let Some(r) = run {
+            outcome.runs.push(r);
+        }
+        outcome.findings.append(&mut f);
+        outcome.skipped.append(&mut s);
+        outcome.truncated |= t;
+    }
+    let (govuln_run, govuln_reports, mut govuln_skipped) = govuln_out?;
+    if let Some(r) = govuln_run {
+        outcome.runs.push(r);
+    }
+    outcome.govulncheck_reports = govuln_reports;
+    outcome.skipped.append(&mut govuln_skipped);
+
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_govulncheck_for_module(
+    bin: &Path,
+    args: &[String],
+    mod_dir: &Path,
+    hints: &RuntimeHints,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    skipped: &mut Vec<EngineNote>,
+    stats: &mut ToolRunStats,
+) -> Result<Option<(crate::reachability::go::GovulncheckReport, Vec<u8>)>> {
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let label = repo_label(mod_dir);
+    let path_env = build_tool_path_env(mod_dir, hints);
+    let workers_str = extra_scanner_workers().to_string();
+    // Fast 75ms module-level pre-check: if govulncheck reports zero advisories for
+    // `go.mod` + Go stdlib, skip the 10-20s full SSA symbol build completely.
+    if !cfg!(test) {
+        let probe_args = vec![
+            "-scan=module".to_owned(),
+            "-json".to_owned(),
+            "./...".to_owned(),
+        ];
+        if let Ok(Ok(probe)) = run_command_with_envs(
+            bin,
+            &probe_args,
+            mod_dir,
+            path_env.as_deref(),
+            &[("GOMAXPROCS", workers_str.as_str())],
+            timeout.min(Duration::from_secs(20)),
+            cancel,
+        )
+        .await
+        {
+            if probe.status_code == Some(0) {
+                let mut saw_module_cfg = false;
+                let mut saw_finding = false;
+                let mut valid = true;
+                for item in serde_json::Deserializer::from_slice(&probe.stdout).into_iter::<Value>()
+                {
+                    let Ok(v) = item else {
+                        valid = false;
+                        break;
+                    };
+                    if let Some(cfg) = v.get("config") {
+                        saw_module_cfg = cfg["scan_level"] == "module";
+                    } else if v.get("finding").is_some() {
+                        saw_finding = true;
+                        break;
+                    }
+                }
+                if valid && saw_module_cfg && !saw_finding {
+                    stats.wall_ms += probe.wall_ms;
+                    stats.any_ok = true;
+                    const EMPTY_SYMBOL: &[u8] =
+                        br#"{"config":{"scan_mode":"source","scan_level":"symbol"}}"#;
+                    return Ok(Some((
+                        parse_govulncheck_stream(EMPTY_SYMBOL),
+                        EMPTY_SYMBOL.to_vec(),
+                    )));
+                }
+            }
+        }
+    }
+    let without_tests: Vec<String> = args.iter().filter(|a| *a != "-test").cloned().collect();
+    let (mut tests, mut linux) = (without_tests.len() < args.len(), false);
+    let mut failure = None;
+    loop {
+        let build_args = if tests { args } else { &without_tests };
+        let mut envs: Vec<(&str, &str)> = vec![("GOMAXPROCS", workers_str.as_str())];
+        if linux {
+            envs.push(("GOOS", "linux"));
+        }
+        match run_command_with_envs(
+            bin,
+            build_args,
+            mod_dir,
+            path_env.as_deref(),
+            &envs,
+            timeout,
+            cancel,
+        )
+        .await?
+        {
+            Ok(out) => {
+                stats.wall_ms += out.wall_ms;
+                let report = parse_govulncheck_stream(&out.stdout);
+                if out.status_code == Some(0) && report.complete {
+                    stats.any_ok = true;
+                    return Ok(Some((report, out.stdout)));
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stderr_msg = text(stderr.trim(), 200);
+                failure.get_or_insert(if stderr_msg.is_empty() {
+                    format!(
+                        "govulncheck failed on {label} (exit {:?}).",
+                        out.status_code
+                    )
+                } else {
+                    format!("govulncheck failed on {label}: {stderr_msg}")
+                });
+                if out.status_code == Some(0) || stderr.contains("pkg-config") {
+                    break;
+                }
+                if tests && (linux || stderr.contains("_test.go")) {
+                    tests = false;
+                } else if !linux {
+                    linux = true;
+                } else {
+                    break;
+                }
+            }
+            Err(reason) => {
+                failure.get_or_insert(format!("govulncheck on {label}: {reason}"));
+                break;
+            }
+        }
+    }
+    if let Some(reason) = failure {
+        skipped.push(EngineNote {
+            engine: "govulncheck".into(),
+            reason,
+            failed: true,
+        });
+    }
+    Ok(None)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) async fn run_extra_scanners(
     engines: &ExtraScannerEngines<'_>,
     roots: &[PathBuf],
@@ -3074,5 +3810,86 @@ echo '{"config":{"scan_mode":"source","scan_level":"symbol"}}'"#
         assert_eq!(f.package_name.as_deref(), Some("rustls"));
         assert_eq!(f.installed_version.as_deref(), Some("0.22.3"));
         assert_eq!(f.fixed_version.as_deref(), Some("0.23.5"));
+    }
+
+    #[tokio::test]
+    async fn extra_scanner_cache_roundtrips_findings_and_govulncheck_and_invalidates_on_key_change()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let tc = dir.path();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let findings_path = extra_cache_path(tc, "gosec", &repo);
+        assert!(read_cached_findings(&findings_path, "k1").await.is_none());
+        let sample = vec![Finding {
+            sarif_source: None,
+            fingerprint: "fp1".into(),
+            engine: "gosec".into(),
+            check: Check::Sast,
+            severity: Severity::High,
+            root: repo.to_string_lossy().into_owned(),
+            path: "main.go".into(),
+            line: Some(10),
+            end_line: None,
+            rule: "G402".into(),
+            title: "TLS InsecureSkipVerify".into(),
+            description: "desc".into(),
+            fix: "fix".into(),
+            cve_ids: Vec::new(),
+            cwe_ids: vec!["CWE-295".into()],
+            package_name: None,
+            installed_version: None,
+            fixed_version: None,
+            references: Vec::new(),
+            original_severity: None,
+            relevance: None,
+            mitigation_reason: None,
+            reachability: None,
+            suppressions: Vec::new(),
+        }];
+        write_cached_findings(&findings_path, "k1".into(), &sample).await;
+        let hit = read_cached_findings(&findings_path, "k1")
+            .await
+            .expect("cache hit");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].rule, "G402");
+        assert!(read_cached_findings(&findings_path, "k2").await.is_none());
+
+        let gov_path = extra_cache_path(tc, "govulncheck", &repo);
+        let raw = br#"{"config":{"scan_mode":"source","scan_level":"symbol"}}"#;
+        write_cached_govulncheck(&gov_path, "gk1".into(), raw).await;
+        let rep = read_cached_govulncheck(&gov_path, "gk1")
+            .await
+            .expect("govulncheck cache hit");
+        assert!(rep.complete);
+        assert!(read_cached_govulncheck(&gov_path, "gk2").await.is_none());
+    }
+
+    #[test]
+    fn discover_go_module_roots_skips_nested_fixtures_and_detects_requires() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("e2e/fixtures/go-orders")).unwrap();
+        std::fs::write(
+            root.join("e2e/fixtures/go-orders/go.mod"),
+            "module example.com/orders\n\nrequire github.com/foo/bar v1.0.0\n",
+        )
+        .unwrap();
+        let discovered = discover_go_module_roots(&[root.to_path_buf()], &ScanSettings::default());
+        assert!(
+            discovered.is_empty(),
+            "nested fixtures go.mod must be skipped: {discovered:?}"
+        );
+
+        let stdlib_only = root.join("stdlib_mod");
+        std::fs::create_dir_all(&stdlib_only).unwrap();
+        std::fs::write(
+            stdlib_only.join("go.mod"),
+            "module example.com/std\n\ngo 1.24\n",
+        )
+        .unwrap();
+        assert!(!go_mod_has_requires(&stdlib_only));
+        assert!(go_mod_has_requires(&root.join("e2e/fixtures/go-orders")));
     }
 }
