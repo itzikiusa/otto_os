@@ -575,11 +575,28 @@ API_AVAILABLE(macos(14.0))
 
 #pragma mark - The session
 
+// The key that types Q together with Command in the layout in use: a key code is
+// a place on the keyboard, and on AZERTY another one than on QWERTY.
+static CGKeyCode q_key(CGEventSourceRef source) {
+    for (int i = -1; i < 128; i++) {
+        CGKeyCode code = i < 0 ? 12 : (CGKeyCode)i; // where it mostly is
+        CGEventRef event = CGEventCreateKeyboardEvent(source, code, true);
+        if (!event) continue;
+        CGEventSetFlags(event, kCGEventFlagMaskCommand);
+        UniChar text[4] = {0};
+        UniCharCount length = 0;
+        CGEventKeyboardGetUnicodeString(event, 4, &length, text);
+        CFRelease(event);
+        if (length == 1 && (text[0] == 'q' || text[0] == 'Q')) return code;
+    }
+    return 12;
+}
 static void press_lock(void) {
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     if (source) CGEventSourceSetUserData(source, Ours);
+    CGKeyCode q = q_key(source);
     for (int down = 1; down >= 0; down--) {
-        CGEventRef event = CGEventCreateKeyboardEvent(source, 12, down != 0); // Q, on most layouts
+        CGEventRef event = CGEventCreateKeyboardEvent(source, q, down != 0);
         if (!event) continue;
         CGEventSetFlags(event, kCGEventFlagMaskControl | kCGEventFlagMaskCommand);
         CGEventPost(kCGHIDEventTap, event);
@@ -600,14 +617,17 @@ static void lock_now(void) {
 // For otto_host_quit: when a lock was asked for that nobody has seen yet, and
 // until when an unlock from afar may still come. 0: none.
 static _Atomic uint64_t lockAsked, unlockUntil;
+// Once it was seen locked, this is over: someone may open it again at once.
+static void see_lock(uint64_t until) {
+    if (screen_locked()) atomic_store(&lockAsked, 0);
+    else if (now_ns() >= until) press_lock();
+    else later(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), 100 * Millisecond, ^{ see_lock(until); });
+}
 static void lock_mac(void) {
     if (screen_locked()) return;
     atomic_store(&lockAsked, now_ns());
     lock_now();
-    later(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), 1200 * Millisecond, ^{
-        if (screen_locked()) atomic_store(&lockAsked, 0);
-        else press_lock();
-    });
+    see_lock(now_ns() + 1200 * Millisecond);
 }
 
 // The lock a session leaves to the next one of the same computer: 0 for none,
@@ -728,7 +748,10 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
 
     // read and written by several queues
     atomic_bool _behind, _mayControl, _isLocked, _unlockedFromAfar, _tookOver, _cursorBusy;
-    atomic_uint _applied, _lockedKeys;
+    atomic_uint _applied;
+    // On the lock screen: when the password was sent from afar, 0 for never. After
+    // an unlock in doubt: until when an act of the person here shows it was theirs.
+    _Atomic uint64_t _sentAt, _doubtUntil;
     _Atomic uint64_t _pausedUntil, _personAt, _inputAt;
     atomic_int _front;
     atomic_uint _stopAsked;      // the display of a Stop Sharing that is being checked
@@ -793,11 +816,13 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     atomic_store(&_tookOver, false);
     atomic_store(&_unlockedFromAfar, false);
 }
-- (BOOL)typedPassword { return atomic_load(&_lockedKeys) > 0 && now_ns() - atomic_load(&_personAt) > 5 * Second; }
+// Return, Enter and a click send the password. Other keys only wake the screen.
+- (void)sentPassword { if (atomic_load(&_isLocked)) atomic_store(&_sentAt, now_ns()); }
 // Also in the moment before the control queue has seen it.
 - (BOOL)owesLock {
     if (screen_locked()) return NO;
-    return atomic_load(&_unlockedFromAfar) || (atomic_load(&_isLocked) && self.typedPassword);
+    return atomic_load(&_unlockedFromAfar) ||
+        (atomic_load(&_isLocked) && otto_unlock_who(atomic_load(&_sentAt), atomic_load(&_personAt), now_ns()) == 1);
 }
 
 // relock: see screen.h.
@@ -806,7 +831,8 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
     // A lock taken over is not lost with a session that has none of its own.
     if (relock == 0 && atomic_load(&_tookOver)) relock = 2;
     BOOL owes = relock != 0 && self.owesLock;
-    if (relock != 0 && !owes && atomic_load(&_isLocked) && self.typedPassword) watch_unlock(relock == 2, now_ns() + 3 * Second);
+    uint64_t until = atomic_load(&_isLocked) ? otto_unlock_until(atomic_load(&_sentAt), atomic_load(&_personAt), now_ns()) : 0;
+    if (relock != 0 && !owes && until) watch_unlock(relock == 2, until);
     // Before this returns, as the next session opens right after.
     if (owes && relock == 2) owe_lock();
     // The app may be quitting: what is held is let go of before this returns.
@@ -1014,11 +1040,13 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
         _locked = locked;
         _retryAt = 0;
         atomic_store(&_isLocked, locked);
-        if (locked) {
-            atomic_store(&_lockedKeys, 0);
-            [self forgetLock];
-        } else if (self.typedPassword) {
-            atomic_store(&_unlockedFromAfar, true);
+        uint64_t sent = atomic_exchange(&_sentAt, 0), now = now_ns();
+        atomic_store(&_doubtUntil, 0);
+        if (locked) [self forgetLock];
+        else {
+            int32_t who = otto_unlock_who(sent, atomic_load(&_personAt), now);
+            if (who) atomic_store(&_unlockedFromAfar, true);
+            if (who == 2) atomic_store(&_doubtUntil, now + 10 * Second);
         }
     }
     // A display that sleeps, or a macOS that hangs, gives no first picture. The
@@ -1547,6 +1575,8 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
 - (void)personActed {
     uint64_t now = now_ns();
     atomic_store(&_personAt, now);
+    atomic_store(&_sentAt, 0);
+    if (now < atomic_exchange(&_doubtUntil, 0)) [self forgetLock];
     BOOL first = atomic_exchange(&_pausedUntil, now + Second) < now;
     if (!first) return;
     run_on(_input, ^{ [self letGo]; });
@@ -1607,6 +1637,7 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
             if (!self.holding) _drags = drag_count();
             _owned = p;
             _buttons[a] = true;
+            if (a == 0) [self sentPassword];
             [self mouse:a == 0 ? kCGEventLeftMouseDown : a == 1 ? kCGEventRightMouseDown : kCGEventOtherMouseDown at:p button:a clicks:MIN(MAX(b, 1), 10) flags:keys];
             break;
         case OTTO_IN_UP:
@@ -1638,14 +1669,12 @@ static void displays_changed(__unused CGDirectDisplayID display, CGDisplayChange
         case OTTO_IN_KEY:
             if (a < 0 || a > 255) return;
             if (b) {
-                // Lock Screen, whatever letter this Mac's layout has on that key.
-                if (a == 12 && !_allowed && (keys & (kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand)) ==
-                        (kCGEventFlagMaskControl | kCGEventFlagMaskCommand)) {
-                    if (!c) lock_mac();
+                if (d) { // Lock Screen. Not for a viewer of only some apps.
+                    if (!c && !_allowed) lock_mac();
                     return;
                 }
                 if (![self reachKeys]) return;
-                if (atomic_load(&_isLocked)) atomic_fetch_add(&_lockedKeys, 1);
+                if (!c && (a == 36 || a == 76)) [self sentPassword];
                 _keys[a] = true;
             } else if (!_keys[a]) return;
             else _keys[a] = false;

@@ -274,9 +274,22 @@ pub fn stop_all(why: &str) {
 
 /// Stop in Otto's menu: nobody gets back in until a person here allows it.
 pub fn stop_by_person() {
-    if let Some(session) = current() {
-        session.stopped();
+    refuse_all(current());
+}
+
+/// While the same Mac opens its next session there is none for a moment. The
+/// daemon then ends the one on its way, whatever its name is.
+fn refuse_all(running: Option<Arc<Session>>) {
+    match running {
+        Some(session) => session.stopped(),
+        None => said_no(String::new()),
     }
+}
+
+fn said_no(session: String) {
+    // Whoever is let in again after this is news.
+    lock(&ANNOUNCED).0.clear();
+    daemon::tell(FromApp::Stopped { session });
 }
 
 pub fn shutdown() {
@@ -337,11 +350,7 @@ impl Session {
 
     fn refuse(&self) {
         if !self.refused.swap(true, Ordering::SeqCst) {
-            // Whoever is let in again after this is news.
-            lock(&ANNOUNCED).0.clear();
-            daemon::tell(FromApp::Stopped {
-                session: self.name.clone(),
-            });
+            said_no(self.name.clone());
         }
     }
 
@@ -721,6 +730,22 @@ mod tests {
         otto_host_copied(running.id, c"late".as_ptr());
         assert!(super::session(running.id).is_none());
         lock(&CURRENT).forget(running.id);
+    }
+
+    #[test]
+    fn a_stop_between_two_sessions_reaches_the_daemon() {
+        let mut heard = daemon::listen();
+        refuse_all(None);
+        // Other tests may talk too, but never without a name.
+        let end = SystemTime::now() + Duration::from_secs(20);
+        while SystemTime::now() < end {
+            if let Ok(FromApp::Stopped { session }) = heard.try_recv() {
+                if session.is_empty() {
+                    return;
+                }
+            }
+        }
+        panic!("the Stop was lost");
     }
 
     #[test]

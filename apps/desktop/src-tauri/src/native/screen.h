@@ -13,7 +13,8 @@ enum { OTTO_PIC_KEY = 1, OTTO_PIC_HEVC = 2, OTTO_PIC_REFINED = 4 };
 
 // Input kinds. x, y: 0..1 within the picture. flags: CGEventFlags.
 //   MOVE; DOWN/UP a=button b=clicks; SCROLL a=dy b=dx c=phase d=momentum;
-//   KEY a=code b=1 down, 0 up, c=1 repeat; FLAGS a=code b=1 down, 0 up.
+//   KEY a=code b=1 down, 0 up, c=1 repeat, d=1 Lock Screen, whatever the code is;
+//   FLAGS a=code b=1 down, 0 up.
 enum { OTTO_IN_MOVE = 1, OTTO_IN_DOWN, OTTO_IN_UP, OTTO_IN_SCROLL, OTTO_IN_KEY, OTTO_IN_FLAGS };
 
 // ---- the controlled Mac (screen_host.m) -------------------------------------
@@ -51,6 +52,10 @@ extern void otto_host_copied(uint64_t session, const char *text);
 extern void otto_host_confirmed(uint64_t id, bool ok, const char *error);
 // The person used macOS's own Stop Sharing: the same as Stop in Otto's menu.
 extern void otto_host_stopped(uint64_t session);
+// unlock.rs: who unlocked this Mac. 0 the person here, 1 the viewer, 2 the viewer
+// unless the person here does something now.
+extern int32_t otto_unlock_who(uint64_t sent, uint64_t person, uint64_t now);
+extern uint64_t otto_unlock_until(uint64_t sent, uint64_t person, uint64_t now);
 
 // ---- the viewing Mac (screen_view.m) ----------------------------------------
 // Main thread only, except otto_view_picture.

@@ -159,6 +159,14 @@ static const struct { uint16_t code; uint64_t side; uint64_t any; } Modifiers[] 
 };
 static const uint64_t Sides = 0x207F;
 
+// Control-Command-Q by its letter, as macOS reads it: a key code is a place, and
+// the layouts of the two Macs can differ.
+static BOOL locks(CGEventRef event) {
+    const uint64_t all = kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
+    if ((CGEventGetFlags(event) & all) != (kCGEventFlagMaskControl | kCGEventFlagMaskCommand)) return NO;
+    NSString *letter = [[NSEvent eventWithCGEvent:event] charactersByApplyingModifiers:NSEventModifierFlagCommand];
+    return [letter.lowercaseString isEqual:@"q"];
+}
 // Shortcuts that stay with this Mac: exactly Control and Option with a key.
 static NSString *chord_of(CGEventRef event) {
     const uint64_t all = kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
@@ -1060,7 +1068,7 @@ static void listen_to_keys(void) {
         }
         if (self.blocked) return NO;
         _keys[code] = true;
-        [self send:OTTO_IN_KEY a:(int32_t)code b:1 c:again ? 1 : 0 d:0 flags:flags];
+        [self send:OTTO_IN_KEY a:(int32_t)code b:1 c:again ? 1 : 0 d:locks(event) ? 1 : 0 flags:flags];
         return YES;
     }
     if (type == kCGEventKeyUp) {

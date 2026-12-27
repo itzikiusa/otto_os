@@ -41,6 +41,14 @@ pub fn tell(message: FromApp) {
     }
 }
 
+/// What the daemon would hear. For one test: there is one connection.
+#[cfg(test)]
+pub fn listen() -> UnboundedReceiver<FromApp> {
+    let (out, messages) = unbounded_channel();
+    assert!(OUT.set(out).is_ok());
+    messages
+}
+
 pub fn start() {
     let (out, messages) = unbounded_channel();
     if OUT.set(out).is_ok() {

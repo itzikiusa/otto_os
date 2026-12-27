@@ -12,6 +12,7 @@ mod network;
 mod peer;
 pub mod probe;
 mod udp;
+mod unlock;
 mod viewer;
 
 pub use host::{controller, stop_by_person};

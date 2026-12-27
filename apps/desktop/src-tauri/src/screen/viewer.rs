@@ -538,7 +538,11 @@ fn keys_for(shortcut: &str) -> Option<Vec<Input>> {
         flags |= flag;
         keys.push(press(IN_FLAGS, code, true, flags));
     }
-    keys.push(press(IN_KEY, key, true, flags | extra));
+    keys.push(Input {
+        // Lock Screen by name: key 12 is Q on some keyboards only.
+        d: i32::from(shortcut == "lock"),
+        ..press(IN_KEY, key, true, flags | extra)
+    });
     keys.push(press(IN_KEY, key, false, flags | extra));
     for &(code, flag) in held.iter().rev() {
         flags &= !flag;
@@ -860,7 +864,9 @@ impl Line {
                 self.way.connected = true;
                 self.way.silent = None;
                 self.way.refused = None;
-                network::worked(self.to);
+                if let Some(from) = self.socket.as_ref().and_then(|s| s.local_addr().ok()) {
+                    network::worked(from, self.to);
+                }
                 self.expect(udp::now());
                 self.viewer.live.store(true, Ordering::SeqCst);
                 if !self.waiting {
@@ -1236,6 +1242,11 @@ mod tests {
             }
             assert!(held.is_empty(), "{shortcut}");
             assert_eq!(typed(shortcut).last().unwrap().3, 0, "{shortcut}");
+            // Only one key asks to lock that Mac, and only when it goes down.
+            let marked: Vec<_> = keys_for(shortcut).unwrap();
+            let marked: Vec<_> = marked.iter().filter(|k| k.d != 0).collect();
+            assert_eq!(marked.len(), usize::from(shortcut == "lock"), "{shortcut}");
+            assert!(marked.iter().all(|k| (k.kind, k.b, k.d) == (IN_KEY, 1, 1)));
         }
     }
 

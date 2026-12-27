@@ -6,6 +6,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -69,9 +70,9 @@ pub fn refused(to: SocketAddr, error: &io::Error) -> bool {
     no
 }
 
-/// A connection to `to` stands.
-pub fn worked(to: SocketAddr) {
-    if known() != Some(true) && local(to) {
+/// A connection from `from` to `to` stands.
+pub fn worked(from: SocketAddr, to: SocketAddr) {
+    if known() != Some(true) && direct(from.ip(), to.ip(), &networks()) {
         note(YES);
     }
 }
@@ -94,16 +95,47 @@ fn attempt() {
     if apart() {
         return;
     }
-    for to in networks().iter().filter_map(Network::neighbour) {
+    for network in networks() {
+        let Some(to) = network.neighbour() else {
+            continue;
+        };
         let to = SocketAddr::new(to, DISCARD);
-        let sent = super::udp::connect(to).and_then(|s: UdpSocket| s.send(&[0]).map(|_| ()));
-        match sent {
-            Ok(()) => return note(YES),
+        match bound(network.interface, to).and_then(|s| s.send(&[0])) {
+            Ok(_) => return note(YES),
             Err(e) if is_no(&e) => return note(NO),
             // This network is on its way out. Another may do.
             Err(_) => {}
         }
     }
+}
+
+/// A socket that uses this interface only. A VPN or Tailscale can have a route for
+/// the same addresses, and what goes that way needs no permission.
+fn bound(interface: u32, to: SocketAddr) -> io::Result<UdpSocket> {
+    let (any, level, option): (IpAddr, _, _) = if to.is_ipv4() {
+        let any = Ipv4Addr::UNSPECIFIED.into();
+        (any, libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    } else {
+        let any = Ipv6Addr::UNSPECIFIED.into();
+        (any, libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    };
+    let socket = UdpSocket::bind((any, 0))?;
+    // SAFETY: an open socket and an int that lives through the call.
+    let done = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            option,
+            std::ptr::from_ref(&interface).cast(),
+            size_of_val(&interface) as libc::socklen_t,
+        )
+    };
+    if done != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    socket.set_nonblocking(true)?;
+    socket.connect(to)?;
+    Ok(socket)
 }
 
 // ---- asked before -----------------------------------------------------------
@@ -143,6 +175,8 @@ struct Network {
     own: IpAddr,
     /// Bits of the address that name the network.
     prefix: u32,
+    /// The number macOS has for the interface.
+    interface: u32,
 }
 
 /// As a number with its first bit on top, whichever family.
@@ -192,6 +226,13 @@ fn is_local(ip: IpAddr, networks: &[Network]) -> bool {
     let ip = ip.to_canonical();
     matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
         || networks.iter().any(|n| n.holds(ip))
+}
+
+/// Whether that goes over a local network itself. Through a VPN it would come from
+/// the address this Mac has there.
+fn direct(from: IpAddr, to: IpAddr, networks: &[Network]) -> bool {
+    let (from, to) = (from.to_canonical(), to.to_canonical());
+    networks.iter().any(|n| n.own == from && n.holds(to))
 }
 
 /// On this Mac's own network, so its permission counts.
@@ -249,7 +290,15 @@ fn networks() -> Vec<Network> {
                 continue;
             };
             let prefix = bits(mask).leading_ones();
-            all.push(Network { own, prefix });
+            let interface = libc::if_nametoindex(one.ifa_name);
+            // 0: gone since. It would stand for any interface.
+            if interface != 0 {
+                all.push(Network {
+                    own,
+                    prefix,
+                    interface,
+                });
+            }
         }
         libc::freeifaddrs(first);
     }
@@ -262,8 +311,11 @@ mod tests {
     use super::*;
 
     fn network(own: &str, prefix: u32) -> Network {
-        let own = own.parse().unwrap();
-        Network { own, prefix }
+        Network {
+            own: own.parse().unwrap(),
+            prefix,
+            interface: 1,
+        }
     }
 
     #[test]
@@ -292,6 +344,41 @@ mod tests {
             assert!(!is_local(other.parse().unwrap(), &home), "{other}");
         }
         assert!(!is_local("192.168.1.1".parse().unwrap(), &[]));
+    }
+
+    #[test]
+    fn a_way_through_a_vpn_is_no_yes_for_the_local_network() {
+        let home = [network("192.168.1.20", 24), network("10.0.0.5", 24)];
+        let direct = |from: &str, to: &str| {
+            let [from, to] = [from, to].map(|ip| ip.parse().unwrap());
+            super::direct(from, to, &home)
+        };
+        assert!(direct("192.168.1.20", "192.168.1.7"));
+        // Tailscale with a route for the network at home.
+        assert!(!direct("100.101.102.103", "192.168.1.7"));
+        assert!(!direct("10.0.0.5", "192.168.1.7"));
+        assert!(!direct("192.168.1.20", "100.101.102.104"));
+    }
+
+    #[test]
+    fn the_test_socket_stays_on_its_interface() {
+        // SAFETY: a string that lives through the call.
+        let loopback = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        assert_ne!(loopback, 0);
+        for (to, level, option) in [
+            ("127.0.0.1:9", libc::IPPROTO_IP, libc::IP_BOUND_IF),
+            ("[::1]:9", libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF),
+        ] {
+            let socket = bound(loopback, to.parse().unwrap()).unwrap();
+            let mut is = 0_u32;
+            let mut size = size_of_val(&is) as libc::socklen_t;
+            let out = std::ptr::from_mut(&mut is).cast();
+            // SAFETY: room for the int that is asked for.
+            let done =
+                unsafe { libc::getsockopt(socket.as_raw_fd(), level, option, out, &mut size) };
+            assert_eq!((done, is), (0, loopback), "{to}");
+        }
+        assert!(bound(u32::MAX, "127.0.0.1:9".parse().unwrap()).is_err());
     }
 
     #[test]
@@ -341,7 +428,7 @@ mod tests {
         }
         for n in networks() {
             assert!(n.prefix <= 128 && !n.own.is_loopback(), "{n:?}");
-            assert!(n.holds(n.own), "{n:?}");
+            assert!(n.holds(n.own) && n.interface != 0, "{n:?}");
             assert!(
                 n.neighbour().is_none_or(|to| to != n.own && n.holds(to)),
                 "{n:?}"
