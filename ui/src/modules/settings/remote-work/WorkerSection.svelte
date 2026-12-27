@@ -7,9 +7,9 @@
   import RelTime from '../../../lib/components/RelTime.svelte';
   import Switch from '../../../lib/components/Switch.svelte';
   import SettingsGroup from '../SettingsGroup.svelte';
+  import PairingRequest from '../../../lib/remoteWork/PairingRequest.svelte';
   import { remoteWorkApi } from '../../../lib/api/remoteWork';
   import type { RemoteAllowedClient, RemoteHost, RemoteHostJob, RemotePendingClient } from '../../../lib/api/types';
-  import { announceShown } from '../../../lib/announce.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { loadErrorText } from '../../../lib/loadError';
@@ -30,6 +30,9 @@
   let seq = 0;
 
   const onPhone = $derived(phoneDevice.isPairedPhone);
+  const workers = $derived(host?.clients.filter((c) => c.can_work) ?? []);
+  /** They may only control this Mac: here a person can also let them run work. */
+  const others = $derived(host?.enabled ? host.clients.filter((c) => !c.can_work) : []);
   const jobLimits = [1, 2, 3, 4, 5, 6, 7, 8];
   const cpuLimits = $derived.by(() => {
     const cores = host?.cores ?? 0;
@@ -93,21 +96,31 @@
   const limit = (patch: { max_jobs?: number; cpu_limit?: number }) =>
     act('limits', 'Couldn’t change the limit', async () => { host = await remoteWorkApi.setHost(patch); });
 
-  async function decide(p: RemotePendingClient, yes: boolean): Promise<void> {
-    const done = await act(p.id, yes ? 'Couldn’t approve the computer' : 'Couldn’t refuse the computer',
-      () => (yes ? remoteWorkApi.approve(p.id) : remoteWorkApi.deny(p.id)));
-    if (done && yes) toasts.success('Computer approved', `${p.name} can run work on this Mac.`);
+  async function decide(p: RemotePendingClient, rights: { control: boolean; commands: boolean } | null): Promise<void> {
+    const done = await act(p.id, rights ? 'Couldn’t approve the computer' : 'Couldn’t refuse the computer',
+      () => (rights ? remoteWorkApi.approve(p.id, rights) : remoteWorkApi.deny(p.id)));
+    if (!done || !rights) return;
+    const may = rights.control && rights.commands ? 'control this Mac and run commands here' : rights.control ? 'control this Mac' : 'run commands on this Mac';
+    toasts.success('Computer approved', `${p.name} may ${may}.`);
   }
 
   async function remove(c: RemoteAllowedClient): Promise<void> {
     const ok = await confirmer.ask(
-      `${c.name} can’t run anything here any more. What it runs now ends, and its folders on this Mac are deleted.`,
+      `${c.name} can’t run anything here any more. What it runs now ends, and its folders on this Mac are deleted.${c.can_control ? ' It can still control this Mac. Change that in Rooms.' : ''}`,
       { title: `Remove ${c.name}?`, confirmLabel: 'Remove', danger: true });
     if (!ok) return;
-    if (await act(c.id, 'Couldn’t remove the computer', () => remoteWorkApi.removeClient(c.id))) {
+    // One that may also control this Mac keeps that right.
+    if (await act(c.id, 'Couldn’t remove the computer', () => (c.can_control ? remoteWorkApi.setClient(c.id, { can_work: false }) : remoteWorkApi.removeClient(c.id)))) {
       toasts.success('Computer removed', c.name);
       onremoved();
     }
+  }
+
+  async function allow(c: RemoteAllowedClient): Promise<void> {
+    const ok = await confirmer.ask(
+      `${c.name} can then run any command on this Mac, with your user account. A command can write only to its own folder, and can’t read your keys, the Keychain or Otto’s data. It can read your other files and use the network.`,
+      { title: `Let ${c.name} run commands here?`, confirmLabel: 'Allow' });
+    if (ok) await act(c.id, `Couldn’t allow ${c.name}`, () => remoteWorkApi.setClient(c.id, { can_work: true }));
   }
 
   async function stop(j: RemoteHostJob): Promise<void> {
@@ -131,7 +144,7 @@
             {:else if !host.enabled}
               Builds and tests of your other Mac, in a folder of their own. Each Mac needs your approval here.
             {:else}
-              {host.name} accepts work from {host.clients.length ? 'the computers below' : 'computers you approve'}.
+              {host.name} accepts work from {workers.length ? 'the computers below' : 'computers you approve'}.
             {/if}
           </span>
         </div>
@@ -142,21 +155,7 @@
       </div>
 
       {#each host.pending as p (p.id)}
-        <div class="rw-ask" data-testid="remote-ask" use:announceShown={{ text: `${p.name} asks to run work on this Mac. Code ${p.code.split('').join(' ')}.` }}>
-          <div class="rw-askbody">
-            <span class="rw-name">{p.name} wants to run commands on this Mac</span>
-            <span class="rw-dim">From <bdi dir="ltr">{p.peer_ip}</bdi>, expires <RelTime iso={p.expires_at} long />. Approve only if that Mac shows this code:</span>
-            <span class="rw-code" dir="ltr" role="img" aria-label="Code {p.code.split('').join(' ')}">{p.code.slice(0, 3)} {p.code.slice(3)}</span>
-          </div>
-          {#if host.can_manage}
-            <div class="rw-actions">
-              <button class="btn" disabled={!!busy} onclick={() => void decide(p, false)}>Refuse</button>
-              <button class="btn primary" disabled={!!busy} onclick={() => void decide(p, true)}>The codes match, approve</button>
-            </div>
-          {:else}
-            <span class="rw-dim">Approve or refuse it at this Mac.</span>
-          {/if}
-        </div>
+        <PairingRequest request={p} {host} busy={!!busy} ondecide={(rights) => void decide(p, rights)} />
       {/each}
 
       {#if host.enabled}
@@ -208,9 +207,9 @@
         </div>
       {/if}
 
-      {#if host.clients.length}
+      {#if workers.length}
         <div role="list" aria-label="Computers that may run work here">
-          {#each host.clients as c (c.id)}
+          {#each workers as c (c.id)}
             <div class="rw-row rw-item" role="listitem">
               <div class="rw-main">
                 <span class="rw-name">{c.name}</span>
@@ -220,8 +219,22 @@
             </div>
           {/each}
         </div>
-      {:else if host.enabled && !host.pending.length}
+      {:else if host.enabled && !host.pending.length && !others.length}
         <p class="rw-dim rw-p">No computer is approved yet. On your other Mac, open Settings → Remote computers and choose Add computer.</p>
+      {/if}
+
+      {#if others.length}
+        <div role="list" aria-label="Computers that may only control this Mac">
+          {#each others as c (c.id)}
+            <div class="rw-row rw-item" role="listitem">
+              <div class="rw-main">
+                <span class="rw-name">{c.name}</span>
+                <span class="rw-dim">May control this Mac, runs no commands here</span>
+              </div>
+              {#if host.can_manage && !onPhone}<button class="btn small" disabled={!!busy} onclick={() => void allow(c)} aria-label="Allow {c.name} to run commands">Allow…</button>{/if}
+            </div>
+          {/each}
+        </div>
       {/if}
 
       {#if host.jobs.length}
@@ -244,15 +257,5 @@
 
 <style>
   .rw-warn { color: var(--warning); }
-  .rw-ask {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 12px;
-    border-radius: var(--radius-m);
-    background: var(--warning-soft);
-  }
-  .rw-askbody { display: flex; flex-direction: column; gap: 4px; min-inline-size: 0; overflow-wrap: anywhere; }
-  .rw-code { font-family: var(--font-mono); font-size: var(--fs-hero); letter-spacing: 0.06em; }
   .rw-fp { font-size: var(--fs-xs); }
 </style>

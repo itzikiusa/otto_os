@@ -31,9 +31,12 @@ On the Mac, **Settings → Phone access** contains the Tailscale and Cloudflare 
 - **Settings → Phone access → Cloudflare tunnel → Set up…** takes a hostname and the token of a tunnel in your own Cloudflare account. Install `cloudflared` on the Mac first.
 - It stays off until you choose **Turn on…**, which says what becomes reachable from the internet: the pairing page and Otto's version. Everything else needs a phone you approved on this Mac, and a password is not accepted there.
 
+**See and control another Mac**
+- That is in [Rooms](#/walkthroughs/rooms), under **My computers**: its screens, its apps, your mouse and keyboard.
+
 **Run a command on another Mac**
 - On the other Mac, turn on **Settings → Remote computers → Let this Mac run work**. It needs the network listener (**Settings → Daemon**).
-- On this Mac, choose **Add computer…** in the same place. Both Macs show a 6-digit code. Compare them, choose **The codes match** here and approve it on the other Mac. If they differ, choose **They differ**: nothing is set up.
+- On this Mac, choose **Add computer…** in the same place. Both Macs show a 6-digit code. Compare them, choose **The codes match** here, and on the other Mac tick **Run commands** and approve. If they differ, choose **They differ**: nothing is set up. A Mac that so far only controls the other one needs no new code: choose **Allow…** next to it there.
 - Then use **Run on another Mac…** in the IDE's run menu, or **Run a command…** in Settings. The form lists what is sent. Files git ignores and `.env` files never are.
 - Build caches stay on the other Mac, so later runs are faster. Closing the window or losing the connection doesn't end a run: Otto finds it again and never runs it twice.
 - A paired phone can follow and cancel runs. It can't start them or approve a computer.

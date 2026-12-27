@@ -202,7 +202,7 @@ On a provider card, `↑` and `↓` also move between available providers. Use `
 ## Clipboard History (desktop app)
 
 - **Default global shortcut:** `⌘⌃⇧V` opens the floating Clipboard History panel over any app (customizable in **Settings → Clipboard history**).
-- **Keyboard-first flow:** type immediately to filter text, links, files, and images; use `↑` / `↓` to move selection, `↵` to paste into the active app (or copy if Accessibility isn’t granted), and `⌘K` for **Copy to Clipboard**, **Pin/Unpin**, **Delete Entry**, **Pause Capture**, or **Clear History**.
+- **Keyboard-first flow:** type immediately to filter text, links, files, and images; use `↑` / `↓` to move selection, `↵` to paste into the active app (or copy, until you let Otto press keys in System Settings), and `⌘K` for **Copy to Clipboard**, **Pin/Unpin**, **Delete Entry**, **Pause Capture**, or **Clear History**.
 
 ## Related
 

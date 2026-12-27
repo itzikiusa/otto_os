@@ -159,6 +159,35 @@ test('Run stays off while nothing answers, and a folder that can’t be read say
   expect(w.calls.filter((c) => c.path === '/remote-work/runs')).toEqual([]);
 });
 
+test('a Mac that may only be controlled is not offered for a command, and the form says why', async ({ page }) => {
+  const only = computer({ id: 'c2', name: 'Mini', least_busy: false, status: { ...computer().status!, name: 'Mini', max_jobs: 0 } });
+  const w = await standIn(page, { computers: [computer(), only] });
+  await page.goto('/#/settings/remote-computers');
+  await expect(page.getByTestId('remote-computers-list')).toContainText('Runs no commands for this Mac');
+  await page.getByRole('button', { name: 'Run a command…' }).click();
+  const form = page.getByRole('dialog', { name: 'Run on another Mac' });
+  await expect(form.getByRole('option', { name: 'Studio', exact: true })).toHaveCount(1);
+  await expect(form.getByRole('option', { name: /Mini/ })).toHaveCount(0);
+  await form.getByRole('button', { name: 'Cancel' }).click();
+  w.computers = [only];
+  await page.getByRole('button', { name: 'Run a command…' }).click();
+  await expect(form).toContainText('Mini runs no commands for this Mac');
+  await expect(form).toContainText('turn on “Let this Mac run work”');
+  await expect(form.getByRole('button', { name: /^Run/ })).toHaveCount(0);
+  await shot(page, 'run-control-only');
+});
+
+test('a Mac that only controls this one is let run commands after a yes', async ({ page }) => {
+  const w = await standIn(page);
+  w.host = { ...w.host, enabled: true, clients: [{ id: 'k9', name: 'Laptop', created_at: w.computers[0].created_at, last_seen_at: w.computers[0].created_at, last_ip: null, can_work: false, can_control: true }] };
+  await page.goto('/#/settings/remote-computers');
+  await page.getByRole('button', { name: 'Allow Laptop to run commands' }).click();
+  expect(w.calls).toEqual([]);
+  await page.getByRole('dialog', { name: 'Let Laptop run commands here?' }).getByRole('button', { name: 'Allow', exact: true }).click();
+  await expect.poll(() => w.calls.at(-1)).toEqual({ method: 'PATCH', path: '/remote-work/host/clients/k9', body: { can_work: true } });
+  await expect(page.getByRole('list', { name: 'Computers that may run work here' })).toContainText('Laptop');
+});
+
 test('a failed run that was refused something links to what the sandbox stops', async ({ page }) => {
   const said = 'xcrun: error: couldn\'t create cache file\nsandbox-exec: sandbox_apply: Operation not permitted\n';
   await standIn(page, {
@@ -231,9 +260,13 @@ test('this Mac runs work only after the person agrees, and each computer by its 
   await expect(request).toContainText('042 917');
   await request.scrollIntoViewIfNeeded();
   await shot(page, 'worker-ask');
+  // Nothing is chosen beforehand: a person says what the computer may do.
+  await expect(request.getByRole('button', { name: 'The codes match, approve' })).toBeDisabled();
+  await request.getByRole('checkbox', { name: /Run commands/ }).check();
   await request.getByRole('button', { name: 'The codes match, approve' }).click();
   await expect(group.getByRole('list', { name: 'Computers that may run work here' })).toContainText('Laptop');
   expect(w.calls.map((c) => c.path)).toEqual(['/remote-work/host', '/remote-work/host/pairings/q1/approve']);
+  expect(w.calls.at(-1)?.body).toEqual({ control: false, commands: true });
   await group.getByRole('button', { name: 'Remove Laptop' }).click();
   await page.getByRole('dialog', { name: 'Remove Laptop?' }).getByRole('button', { name: 'Remove' }).click();
   await expect(group.getByRole('list', { name: 'Computers that may run work here' })).toHaveCount(0);

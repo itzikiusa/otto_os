@@ -1,10 +1,10 @@
-// Remote work API (docs/contracts/api.md "Remote work"): this Mac as a worker,
-// the computers it may send work to, and the runs. The other Mac is asked by
+// Remote work API (docs/contracts/api.md "Remote work"): this Mac as a worker
+// and as one that others control, the computers it may use, and the runs. The other Mac is asked by
 // the daemon, never by this page.
 import { api, authedBlob } from './client';
 import type {
-  RemoteAsking, RemoteComputer, RemoteHost, RemoteHostFolder, RemoteHostPatch, RemoteNearby,
-  RemoteOutputPiece, RemoteRun, RemoteRunState, RemoteSendPreview, RemoteStartRun,
+  RemoteAsking, RemoteClientPatch, RemoteComputer, RemoteHost, RemoteHostApp, RemoteHostFolder, RemoteHostPatch, RemoteNearby,
+  RemoteOutputPiece, RemoteRights, RemoteRun, RemoteRunState, RemoteSendPreview, RemoteStartRun, ScreenSession,
 } from './types';
 
 const seg = encodeURIComponent;
@@ -12,12 +12,27 @@ const seg = encodeURIComponent;
 /** Seconds one output request waits for news (the daemon allows up to 25). */
 export const OUTPUT_WAIT = 15;
 
+// setHost, approve, setClient and allowControl can wait up to 120 s for the
+// person at this Mac to say yes to macOS. Writes have no deadline in the client
+// (unit/remoteScreen.test.ts holds them to that).
 export const remoteWorkApi = {
   host: () => api.get<RemoteHost>('/remote-work/host'),
   setHost: (patch: RemoteHostPatch) => api.put<RemoteHost>('/remote-work/host', patch),
-  approve: (id: string) => api.post<unknown>(`/remote-work/host/pairings/${seg(id)}/approve`),
+  /** What the computer may do here: at least one of the two. */
+  approve: (id: string, rights: RemoteRights) =>
+    api.post<unknown>(`/remote-work/host/pairings/${seg(id)}/approve`, rights),
   deny: (id: string) => api.post<unknown>(`/remote-work/host/pairings/${seg(id)}/deny`),
   removeClient: (id: string) => api.del<unknown>(`/remote-work/host/clients/${seg(id)}`),
+  setClient: (id: string, patch: RemoteClientPatch) =>
+    api.patch<unknown>(`/remote-work/host/clients/${seg(id)}`, patch),
+  /** Ends the control of this Mac. Nobody controls it until `allowControl`. */
+  stopControl: () => api.post<unknown>('/remote-work/host/control/stop'),
+  allowControl: () => api.post<unknown>('/remote-work/host/control/allow'),
+  /** The apps installed here, by name. */
+  hostApps: () => api.long.get<RemoteHostApp[]>('/remote-work/host/apps'),
+  /** Opens the place in System Settings, or keeps this Mac awake. */
+  askControl: (what: 'capture' | 'control' | 'stay_awake') =>
+    api.post<unknown>('/remote-work/host/control/ask', { what }),
   stopJob: (id: string) => api.post<unknown>(`/remote-work/host/jobs/${seg(id)}/stop`),
   /** Measures the folders: slow with many files. */
   disk: () => api.long.get<RemoteHostFolder[]>('/remote-work/host/disk'),
@@ -42,6 +57,12 @@ export const remoteWorkApi = {
   changeComputer: (id: string, patch: { name?: string; address?: string }) =>
     api.patch<unknown>(`/remote-work/computers/${seg(id)}`, patch),
   removeComputer: (id: string) => api.del<unknown>(`/remote-work/computers/${seg(id)}`),
+  /** Ask a computer for its screen. Its Otto may have to open first, so there
+   *  is no deadline. `takeOver`: end whoever controls it now. */
+  openScreen: (id: string, takeOver = false) =>
+    api.long.post<ScreenSession>(`/remote-work/computers/${seg(id)}/screen`, { take_over: takeOver }),
+  closeScreen: (id: string, session: string) =>
+    api.del<unknown>(`/remote-work/computers/${seg(id)}/screen/${seg(session)}`),
 
   preview: (folder: string, signal?: AbortSignal) =>
     api.long.post<RemoteSendPreview>('/remote-work/preview', { folder }, signal),

@@ -25,8 +25,9 @@ On your own Mac:
    LAN name, or its Tailscale IP address with the listener's port. The
    `https://….ts.net` address of `tailscale serve` does not work here (§4).
 4. Both Macs show the same 6-digit code. Compare them, and say so **on both**:
-   **The codes match, approve** on the Mac that will run the work, and **The codes
-   match** on yours. Until you did, your Mac does not keep the other one and sends
+   tick **Run commands** and press **The codes match, approve** on the Mac that will
+   run the work, and **The codes match** on yours. (**Control this Mac** is another
+   right: see [Rooms](./session-rooms.md).) Until you did, your Mac does not keep the other one and sends
    it nothing, even when it says that it was approved. If the codes differ, press
    **They differ**: another computer answered.
 
@@ -41,7 +42,9 @@ installed on the other Mac.
 
 The form shows what will be sent and what stays here, file by file, before
 anything leaves this Mac. Choose a computer or **Least busy**: the one with the
-fewest running and waiting commands and the lowest load for its cores.
+fewest running and waiting commands and the lowest load for its cores. A Mac that
+lets this one only control it is not in the list. To let it run commands too, turn
+on **Let this Mac run work** there and choose **Allow…** next to this Mac.
 
 **Files to bring back** are names from the project's top folder, such as
 `dist/app.zip` or `coverage/*.xml` (`*` stays within one folder; `**` is not
@@ -121,7 +124,8 @@ press **Stop waiting…**: the command may still run there.
 
 ## 4. Security
 
-Pairing gives the other Mac the right to **run any command** on this one, as you.
+Approving a Mac with **Run commands** gives it the right to **run any command** on
+this one, as you.
 
 | Layer | What it does |
 |---|---|

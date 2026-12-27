@@ -14,7 +14,7 @@
   import { router } from '../router.svelte';
   import { lsGet, lsSet } from '../storage';
   import { phoneDevice } from '../stores/phoneDevice.svelte';
-  import { computerWord, countFiles, loadLine, parseLastCommands, rememberCommand, resultNames } from './model';
+  import { computerWord, countFiles, loadLine, parseLastCommands, rememberCommand, resultNames, runComputers } from './model';
 
   export interface RunSeed { folder?: string; command?: string; results?: string; computer?: string }
   interface Props {
@@ -48,8 +48,10 @@
   let starting = $state(false);
   let error = $state('');
 
-  const online = $derived(computers.filter((c) => c.state === 'online'));
-  const chosen = $derived(computers.find((c) => c.id === computer) ?? null);
+  /** A Mac that may only be controlled from here is not offered. */
+  const offered = $derived(runComputers(computers));
+  const online = $derived(offered.filter((c) => c.state === 'online'));
+  const chosen = $derived(offered.find((c) => c.id === computer) ?? null);
   const target = $derived(chosen ?? online.find((c) => c.least_busy) ?? online[0] ?? null);
   const ready = $derived(!!command.trim() && !!preview && previewed === folder.trim() && !!target && target.state === 'online');
 
@@ -58,7 +60,7 @@
     loadError = '';
     try {
       computers = await remoteWorkApi.computers();
-      if (computer && !computers.some((c) => c.id === computer)) computer = '';
+      if (computer && !offered.some((c) => c.id === computer)) computer = '';
     } catch (e) {
       loadError = loadErrorText(e);
     } finally {
@@ -119,6 +121,10 @@
           <button class="btn primary" onclick={openSettings}>Open Remote computers</button>
         </EmptyState>
       {/snippet}
+      {#if !offered.length}
+        <EmptyState icon="play" variant="panel" title={computers.length === 1 ? `${computers[0].name} runs no commands for this Mac` : 'None of your other Macs runs commands for this one'}
+          body="To change that, open Settings → Remote computers in Otto on the other Mac and turn on “Let this Mac run work”. If this Mac has an “Allow…” button there, choose it too." />
+      {:else}
       <form id="run-on-mac" onsubmit={(e) => { e.preventDefault(); void start(); }}>
         <div class="field">
           <label for="rf-folder">Project folder</label>
@@ -134,7 +140,7 @@
           <label for="rf-computer">Computer</label>
           <select id="rf-computer" class="input" bind:value={computer}>
             <option value="">Least busy{online.length ? ` (now ${(online.find((c) => c.least_busy) ?? online[0]).name})` : ''}</option>
-            {#each computers as c (c.id)}
+            {#each offered as c (c.id)}
               <option value={c.id} disabled={c.state !== 'online'}>{c.name}{c.state === 'online' ? '' : ` · ${computerWord(c).label.toLowerCase()}`}</option>
             {/each}
           </select>
@@ -181,11 +187,12 @@
         {/if}
       </section>
       {#if error}<p class="problem" data-testid="run-error"><Icon name="warning" size={13} /> <span>{error}</span></p>{/if}
+      {/if}
     </LoadState>
   {/if}
   {#snippet footer()}
     <button class="btn" disabled={starting} onclick={onclose}>Cancel</button>
-    {#if !onPhone && computers.length}
+    {#if !onPhone && offered.length}
       <button class="btn primary" type="submit" form="run-on-mac" disabled={!ready || starting}>
         <Icon name="play" size={12} /> {starting ? 'Starting…' : target?.state === 'online' ? `Run on ${target.name}` : 'Run'}
       </button>

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   addOutput, computerWord, folderText, groupedFingerprint, loadLine, parseLastCommands, plainOutput,
-  rememberCommand, resultNames, runEnded, runSeconds, runWord, SANDBOX_GUIDE, sandboxMayBeWhy, sentLine,
+  rememberCommand, resultNames, runComputers, runEnded, runSeconds, runWord, SANDBOX_GUIDE, sandboxMayBeWhy, sentLine,
 } from '../src/lib/remoteWork/model.ts';
 import { configCommand } from '../src/lib/remoteWork/runCommand.ts';
 
@@ -76,6 +76,14 @@ test('the numbers of a computer and of a run', () => {
   assert.equal(sentLine({ sent_files: 1204, transfer_bytes: 2048 }), '1,204 files · 2 KB sent');
   assert.equal(sentLine({ sent_files: 0, transfer_bytes: 0 }), '');
   assert.equal(computerWord({ state: 'identity_changed' }).tone, 'bad');
+});
+
+test('a Mac that may only be controlled is offered for no command, one that does not answer still is', () => {
+  const mac = (id: string, max_jobs: number | null) => ({ id, status: max_jobs === null ? null : { max_jobs } });
+  assert.deepEqual(runComputers([mac('control', 0), mac('works', 2), mac('asleep', null)]).map((c) => c.id), ['works', 'asleep']);
+  assert.deepEqual(runComputers([mac('control', 0)]), []);
+  const load = { cores: 12, load1: null, memory_pressure: null, ram_bytes: null, disk_free_bytes: null };
+  assert.match(loadLine({ name: 'Studio', os: 'macos', arch: 'aarch64', running: 0, queued: 0, max_jobs: 0, cpu_limit: 0, load }), /^Runs no commands for this Mac\. Allow it there/);
 });
 
 test('result files by line or comma, once each', () => {
