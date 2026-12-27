@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { computer, FINGERPRINT, remoteRun, shot, standIn } from './remote-work-fixture';
+import { computer, FINGERPRINT, PAIR_AGAIN, remoteRun, saysInFull, shot, standIn } from './remote-work-fixture';
 
 // Running work on another Mac (Settings → Remote computers) and the phone's
 // Cloudflare tunnel (Settings → Phone access), against a stand-in. The rules a
@@ -186,6 +186,26 @@ test('a Mac that only controls this one is let run commands after a yes', async 
   await page.getByRole('dialog', { name: 'Let Laptop run commands here?' }).getByRole('button', { name: 'Allow', exact: true }).click();
   await expect.poll(() => w.calls.at(-1)).toEqual({ method: 'PATCH', path: '/remote-work/host/clients/k9', body: { can_work: true } });
   await expect(page.getByRole('list', { name: 'Computers that may run work here' })).toContainText('Laptop');
+});
+
+test('why a Mac could not be approved stays in its request, in full', async ({ page }) => {
+  await page.clock.install();
+  const w = await standIn(page);
+  w.host = { ...w.host, enabled: true, pending: [{ id: 'q1', name: 'Laptop', peer_ip: '192.168.1.7', code: '042917', expires_at: new Date(Date.now() + 200_000).toISOString() }] };
+  w.fail['POST /remote-work/host/pairings/'] = { status: 409, message: PAIR_AGAIN };
+  await page.goto('/#/settings/remote-computers');
+  const request = page.getByTestId('remote-ask');
+  await request.getByRole('checkbox', { name: /Control this Mac/ }).check({ timeout: 20_000 });
+  await request.getByRole('button', { name: 'The codes match, approve' }).click();
+  await saysInFull(page, request, 'Couldn’t approve Laptop');
+  await shot(page, 'worker-pair-again');
+  // The request ends: what to do is still said, until it is dismissed.
+  w.host = { ...w.host, pending: [] };
+  await page.clock.fastForward(31_000);
+  await expect(request).toHaveCount(0);
+  await expect(page.getByTestId('mac-problem')).toContainText(PAIR_AGAIN);
+  await page.getByRole('button', { name: 'Dismiss the message about Laptop' }).click();
+  await expect(page.getByTestId('mac-problem')).toHaveCount(0);
 });
 
 test('a failed run that was refused something links to what the sandbox stops', async ({ page }) => {

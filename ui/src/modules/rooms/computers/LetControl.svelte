@@ -14,7 +14,9 @@
   import { usePagePoll } from '../../../lib/pagePoll.svelte';
   import { pollWhileVisible } from '../../../lib/poll';
   import { CANT_SHARE, CONFIRM_HERE } from '../../../lib/remoteWork/model';
+  import MacProblem from '../../../lib/remoteWork/MacProblem.svelte';
   import PairingRequest from '../../../lib/remoteWork/PairingRequest.svelte';
+  import { looseProblems, settledMac, withoutProblem, type MacProblems } from '../../../lib/remoteWork/problems';
   import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { router } from '../../../lib/router.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
@@ -66,6 +68,21 @@
     return !why;
   }
 
+  let problems = $state.raw<MacProblems>({});
+  const loose = $derived(host ? looseProblems(problems,
+    [...host.pending, ...(c?.enabled ? host.clients : [])].map((x) => x.id),
+    host.clients.filter((x) => !x.can_control).map((x) => x.id)) : []);
+  const dismiss = (id: string): void => { problems = withoutProblem(problems, id); };
+
+  /** As `act`, but what went wrong stays beside that Mac. */
+  async function answer(x: { id: string; name: string }, title: string, asking: boolean, run: () => Promise<unknown>): Promise<boolean> {
+    if (computers.busy) return false;
+    dismiss(x.id);
+    const text = await computers.change(x.id, run);
+    if (text) problems = { ...problems, [x.id]: { name: x.name, title, text, asking } };
+    return !text;
+  }
+
   async function turn(on: boolean): Promise<void> {
     if (!c) return;
     if (on) {
@@ -105,13 +122,15 @@
   }
 
   async function decide(p: RemotePendingClient, rights: { control: boolean; commands: boolean } | null): Promise<void> {
-    const done = await act(p.id, rights ? 'Couldn’t approve the computer' : 'Couldn’t refuse the computer',
-      () => computers.change(p.id, () => (rights ? remoteWorkApi.approve(p.id, rights) : remoteWorkApi.deny(p.id))));
-    if (done && rights) toasts.success('Computer approved', p.name);
+    const done = await answer(p, `Couldn’t ${rights ? 'approve' : 'refuse'} ${p.name}`, true,
+      () => (rights ? remoteWorkApi.approve(p.id, rights) : remoteWorkApi.deny(p.id)));
+    if (!done || !rights) return;
+    problems = settledMac(problems, p.name);
+    toasts.success('Computer approved', p.name);
   }
 
   const allow = (x: RemoteAllowedClient): Promise<boolean> =>
-    act(x.id, `Couldn’t allow ${x.name}`, () => computers.change(x.id, () => remoteWorkApi.setClient(x.id, { can_control: true })));
+    answer(x, `Couldn’t allow ${x.name}`, false, () => remoteWorkApi.setClient(x.id, { can_control: true }));
 
   async function remove(x: RemoteAllowedClient): Promise<void> {
     const ok = await confirmer.ask(
@@ -163,8 +182,9 @@
       {/if}
 
       {#each host.pending as p (p.id)}
-        <PairingRequest request={p} {host} {busy} ondecide={(rights) => void decide(p, rights)} />
+        <PairingRequest request={p} {host} {busy} ondecide={(rights) => void decide(p, rights)} problem={problems[p.id]} ondismiss={() => dismiss(p.id)} />
       {/each}
+      {#each loose as [id, problem] (id)}<MacProblem {problem} ondismiss={() => dismiss(id)} />{/each}
 
       {#snippet checks(list: CheckLine[], label: string)}
         <ul class="checks" aria-label={label}>
@@ -192,6 +212,7 @@
               {:else if here}
                 <button type="button" class="btn small" disabled={busy} onclick={() => void allow(x)} aria-label="Allow {x.name}">Allow</button>
               {/if}
+              {#if !x.can_control && problems[x.id]}<MacProblem problem={problems[x.id]} ondismiss={() => dismiss(x.id)} />{/if}
             </li>
           {/each}
         </ul>

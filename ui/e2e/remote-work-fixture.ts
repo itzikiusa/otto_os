@@ -2,7 +2,7 @@
 // /phone/** call is answered here (docs/contracts/api.md "Remote work" and
 // "Phone access"), and every write is kept in `calls` so a spec can say what
 // was sent, and that nothing was before a person said so.
-import type { Page, Route } from '@playwright/test';
+import { expect, type Locator, type Page, type Route } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -192,6 +192,24 @@ export async function standIn(page: Page, over: Partial<World> = {}): Promise<Wo
   };
   await page.route(/\/api\/v1\/(remote-work|phone)\//, answer);
   return w;
+}
+
+/** The daemon's answer about a Mac allowed by an older Otto (seal.rs, `pair_again`). */
+export const PAIR_AGAIN = 'Otto can\'t be sure that Laptop is still the Mac you allowed. On Laptop, remove this Mac from the list and add it again, then tick "Control this Mac" here';
+
+/** It is the only advice there is: whole, beside that Mac, and still there when every toast is gone. */
+export async function saysInFull(page: Page, beside: Locator, title: string): Promise<void> {
+  const said = beside.getByTestId('mac-problem');
+  await expect(said).toContainText(title);
+  await expect(said).toContainText(PAIR_AGAIN);
+  await page.clock.fastForward(60_000);
+  await expect(said).toContainText(PAIR_AGAIN);
+  await expect(page.locator('.toast')).toHaveCount(0);
+  await expect(page.getByTestId('mac-problem')).toHaveCount(1);
+  expect(await said.evaluate((el) => {
+    const text = el.querySelector('p')!;
+    return text.scrollWidth <= text.clientWidth && text.scrollHeight <= text.clientHeight && el.getBoundingClientRect().height <= el.parentElement!.getBoundingClientRect().height + 1;
+  })).toBe(true);
 }
 
 const SHOTS = process.env.OTTO_E2E_SHOTS ?? '';

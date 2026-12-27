@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { holdPicture, mockNativeScreen, macSays, screenCalls } from './native-screen-mock';
-import { computer, control, shot, standIn } from './remote-work-fixture';
+import { computer, control, PAIR_AGAIN, saysInFull, shot, standIn } from './remote-work-fixture';
 
 // Rooms → My computers and another Mac open in a window, with the shell and the
 // other Mac acted out. The rules a person relies on: every screen is one click
@@ -328,6 +328,29 @@ test('this Mac is controlled only after a yes, a checklist and a compared code',
   await mine.getByRole('button', { name: 'Allow again' }).click();
   await expect(mine.getByRole('button', { name: 'Allow again' })).toHaveCount(0);
   expect(w.calls.slice(-2).map((c) => c.path)).toEqual(['/remote-work/host/control/stop', '/remote-work/host/control/allow']);
+});
+
+test('why a Mac can\'t be allowed yet stays beside it, in full', async ({ page }) => {
+  await page.clock.install();
+  await mockNativeScreen(page);
+  const w = await standIn(page, { computers: [] });
+  const seen = new Date().toISOString();
+  const client = { created_at: seen, last_seen_at: seen, last_ip: null, can_work: true, can_control: false };
+  w.host = { ...w.host, control: control({ enabled: true }), clients: [{ id: 'k1', name: 'Laptop', ...client }, { id: 'k2', name: 'Mini', ...client }] };
+  w.fail['PATCH /remote-work/host/clients/k1'] = { status: 409, message: PAIR_AGAIN };
+  await page.goto('/#/rooms');
+  const rows = page.getByRole('list', { name: 'Macs allowed here' }).getByRole('listitem');
+  await rows.getByRole('button', { name: 'Allow Laptop' }).click({ timeout: 20_000 });
+  await saysInFull(page, rows.filter({ hasText: 'Laptop' }), 'Couldn’t allow Laptop');
+  await shot(page, 'rooms-pair-again');
+  // Another Mac is allowed meanwhile: this advice is not about that one.
+  await rows.getByRole('button', { name: 'Allow Mini' }).click();
+  await expect(rows.filter({ hasText: 'Mini' })).toContainText('May control this Mac');
+  await expect(page.getByTestId('mac-problem')).toContainText(PAIR_AGAIN);
+  w.fail = {};
+  await rows.getByRole('button', { name: 'Allow Laptop' }).click();
+  await expect(rows.filter({ hasText: 'Laptop' })).toContainText('May control this Mac');
+  await expect(page.getByTestId('mac-problem')).toHaveCount(0);
 });
 
 test('control is limited to chosen apps in one step, and never to none', async ({ page }) => {

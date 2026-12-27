@@ -2,8 +2,10 @@
   // Another Mac asks this one. The person here compares the code and says what
   // that Mac may do: nothing is chosen for them.
   import RelTime from '../components/RelTime.svelte';
+  import MacProblem from './MacProblem.svelte';
   import { announceShown } from '../announce.svelte';
   import { CANT_SHARE, CONFIRM_HERE } from './model';
+  import type { MacProblem as Problem } from './problems';
   import type { RemoteHost, RemotePendingClient, RemoteRights } from '../api/types';
 
   interface Props {
@@ -12,8 +14,11 @@
     busy: boolean;
     /** Null: refuse. */
     ondecide: (rights: RemoteRights | null) => void;
+    /** Why the last answer was not taken. */
+    problem?: Problem;
+    ondismiss: () => void;
   }
-  let { request: p, host, busy, ondecide }: Props = $props();
+  let { request: p, host, busy, ondecide, problem, ondismiss }: Props = $props();
 
   let control = $state(false);
   let commands = $state(false);
@@ -55,6 +60,7 @@
   {:else}
     <span class="about">Approve or refuse it at this Mac.</span>
   {/if}
+  {#if problem}<MacProblem {problem} {ondismiss} />{/if}
 </div>
 
 <style>

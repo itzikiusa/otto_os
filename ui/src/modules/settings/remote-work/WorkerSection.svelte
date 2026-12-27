@@ -7,6 +7,7 @@
   import RelTime from '../../../lib/components/RelTime.svelte';
   import Switch from '../../../lib/components/Switch.svelte';
   import SettingsGroup from '../SettingsGroup.svelte';
+  import MacProblem from '../../../lib/remoteWork/MacProblem.svelte';
   import PairingRequest from '../../../lib/remoteWork/PairingRequest.svelte';
   import { remoteWorkApi } from '../../../lib/api/remoteWork';
   import type { RemoteAllowedClient, RemoteHost, RemoteHostJob, RemotePendingClient } from '../../../lib/api/types';
@@ -19,6 +20,7 @@
   import { phoneDevice } from '../../../lib/stores/phoneDevice.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { groupedFingerprint } from '../../../lib/remoteWork/model';
+  import { looseProblems, settledMac, withoutProblem, type MacProblems } from '../../../lib/remoteWork/problems';
 
   /** `onremoved`: a computer's folders are being deleted. */
   let { onremoved }: { onremoved: () => void } = $props();
@@ -62,19 +64,32 @@
   useResourceSync({ kinds: ['remote_work'], refetch: refresh });
   usePagePoll(refresh, 30_000);
 
-  async function act(id: string, failed: string, run: () => Promise<unknown>): Promise<boolean> {
+  async function act(id: string, failed: string, run: () => Promise<unknown>, say = (why: string): void => { toasts.error(failed, why); }): Promise<boolean> {
     if (busy) return false;
     busy = id;
     try {
       await run();
       return true;
     } catch (e) {
-      toasts.error(failed, loadErrorText(e));
+      say(loadErrorText(e));
       return false;
     } finally {
       busy = '';
       await load(true);
     }
+  }
+
+  let problems = $state.raw<MacProblems>({});
+  const loose = $derived(host ? looseProblems(problems,
+    [...host.pending, ...others].map((x) => x.id),
+    host.clients.filter((x) => !x.can_work).map((x) => x.id)) : []);
+  const dismiss = (id: string): void => { problems = withoutProblem(problems, id); };
+
+  /** As `act`, but what went wrong stays beside that Mac. */
+  async function answer(x: { id: string; name: string }, title: string, asking: boolean, run: () => Promise<unknown>): Promise<boolean> {
+    if (busy) return false;
+    dismiss(x.id);
+    return act(x.id, title, run, (text) => { problems = { ...problems, [x.id]: { name: x.name, title, text, asking } }; });
   }
 
   async function turn(on: boolean): Promise<void> {
@@ -97,9 +112,10 @@
     act('limits', 'Couldn’t change the limit', async () => { host = await remoteWorkApi.setHost(patch); });
 
   async function decide(p: RemotePendingClient, rights: { control: boolean; commands: boolean } | null): Promise<void> {
-    const done = await act(p.id, rights ? 'Couldn’t approve the computer' : 'Couldn’t refuse the computer',
+    const done = await answer(p, `Couldn’t ${rights ? 'approve' : 'refuse'} ${p.name}`, true,
       () => (rights ? remoteWorkApi.approve(p.id, rights) : remoteWorkApi.deny(p.id)));
     if (!done || !rights) return;
+    problems = settledMac(problems, p.name);
     const may = rights.control && rights.commands ? 'control this Mac and run commands here' : rights.control ? 'control this Mac' : 'run commands on this Mac';
     toasts.success('Computer approved', `${p.name} may ${may}.`);
   }
@@ -120,7 +136,7 @@
     const ok = await confirmer.ask(
       `${c.name} can then run any command on this Mac, with your user account. A command can write only to its own folder, and can’t read your keys, the Keychain or Otto’s data. It can read your other files and use the network.`,
       { title: `Let ${c.name} run commands here?`, confirmLabel: 'Allow' });
-    if (ok) await act(c.id, `Couldn’t allow ${c.name}`, () => remoteWorkApi.setClient(c.id, { can_work: true }));
+    if (ok) await answer(c, `Couldn’t allow ${c.name}`, false, () => remoteWorkApi.setClient(c.id, { can_work: true }));
   }
 
   async function stop(j: RemoteHostJob): Promise<void> {
@@ -155,8 +171,9 @@
       </div>
 
       {#each host.pending as p (p.id)}
-        <PairingRequest request={p} {host} busy={!!busy} ondecide={(rights) => void decide(p, rights)} />
+        <PairingRequest request={p} {host} busy={!!busy} ondecide={(rights) => void decide(p, rights)} problem={problems[p.id]} ondismiss={() => dismiss(p.id)} />
       {/each}
+      {#each loose as [id, problem] (id)}<MacProblem {problem} ondismiss={() => dismiss(id)} />{/each}
 
       {#if host.enabled}
         {#if host.addresses.length}
@@ -232,6 +249,7 @@
                 <span class="rw-dim">May control this Mac, runs no commands here</span>
               </div>
               {#if host.can_manage && !onPhone}<button class="btn small" disabled={!!busy} onclick={() => void allow(c)} aria-label="Allow {c.name} to run commands">Allow…</button>{/if}
+              {#if problems[c.id]}<MacProblem problem={problems[c.id]} ondismiss={() => dismiss(c.id)} />{/if}
             </div>
           {/each}
         </div>
