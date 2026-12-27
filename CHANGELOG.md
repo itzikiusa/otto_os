@@ -13,6 +13,7 @@ from this file (`packaging/release-manifest.py notes`).
 - **Broader dependency scanning across twelve ecosystems.** Dependency checks now cover Maven (including properties, dependency management, and test scope), Gradle, NuGet, Ruby, PHP, Bun, Python (`Pipfile.lock`, `pyproject.toml`, and ranged `requirements.txt`), and lockfile-less `package.json`, with full transitive upgrade paths, canonical advisory aliases, and production CVE matching even when tests are excluded.
 - **Much faster SAST and SCA scans.** Scanners now run in parallel across roots and engines on full CPU cores, share one workspace file walk, prune unrelated generic and framework rules before starting Opengrep, and cache unchanged extra-scanner results (`gosec`, `govulncheck`, `gitleaks`, `cargo-audit`) locally — cutting cold scans up to 10× and repeat scans to milliseconds.
 - **Cleaner GitHub security alerts.** Dependabot and CodeQL now exclude intentional API conformance and security test fixtures.
+- **Export and import Kafka connections.** Otto JSON and CSV connection exports now include saved Kafka clusters (`kind: "kafka"`) alongside SSH and database profiles, and the Connections import flow imports them cleanly into the Message Brokers store. Password export/import respects the same `include_passwords` toggle for both SASL and Schema Registry credentials.
 
 #### 0.8.6-rc.20
 
