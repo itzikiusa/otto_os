@@ -517,7 +517,9 @@ impl<'s, 'a> Scope<'s, 'a> {
                 (true, "mux") => {
                     project::cleans_routes(self.src, &self.path).then_some(CLEANED_PATH)
                 }
-                (true, _) => Some(HANDED_ON),
+                // `chi.URLParam` and `httprouter.ParamsFromContext` do not clean URL-decoded
+                // path traversal segments (`..%2f` or wildcard `*`), so they remain direct input.
+                (true, _) => None,
             };
         }
         let is_own = !callee.contains('.') || self.function.receiver() == Some(owner);

@@ -226,6 +226,7 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
             facts::writes_json(&Function::around(src, path, line)?).then_some(JSON_INPUT)
         }
         "math-random-used" => (!random::makes_secret(src, path, line)).then_some(PLAIN_NUMBERS),
+        "weak-random" => (!random::call_makes_secret(src, path, line)).then_some(PLAIN_NUMBERS),
         rule @ ("cookie-missing-secure" | "cookie-missing-httponly" | "G124") => {
             if is_in_client_list(src, path, line) {
                 return Some(COOKIE_LIST);
@@ -430,6 +431,34 @@ pub(super) fn hash_note(src: &mut Sources<'_>, path: &str, line: u64) -> Option<
         || names_any(name, &[SECRET_NAMES, &["session"]])
     {
         return None;
+    }
+    // Check if the hash output variable (e.g. `expected := md5.Sum(...)`) is compared against
+    // a secret/token/auth variable on subsequent lines (e.g. `hex.EncodeToString(expected[:]) == token`).
+    let result_var = code[at]
+        .split_once(":=")
+        .or_else(|| code[at].split_once('='))
+        .map(|(lhs, _)| {
+            lhs.trim()
+                .trim_start_matches("var ")
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+        })
+        .filter(|v| !v.is_empty() && *v != "_");
+    if let Some(rv) = result_var {
+        let compares = |l: &str| {
+            l.contains("==")
+                || l.contains("!=")
+                || l.contains("Equal(")
+                || l.contains("EqualFold(")
+                || l.contains("ConstantTimeCompare(")
+        };
+        if code[at + 1..]
+            .iter()
+            .any(|l| uses(l, rv) && compares(l) && names_any(l, &[SECRET_NAMES, ACCESS_NAMES]))
+        {
+            return None;
+        }
     }
     // The hash is part of a signature.
     let signature = ["hmac.New(", "PKCS1v15(", "SignPSS(", "VerifyPSS(", "ecdsa."];
@@ -2206,5 +2235,16 @@ func sign(path string, key []byte) []byte {
         assert!(!run(rule, "\tserve(&http.Server{Addr: a})"));
         assert!(run("G402", "\t\ttls.TLS_RSA_WITH_AES_128_GCM_SHA256,"));
         assert!(!run("G402", "\t\ttls.TLS_RSA_WITH_RC4_128_SHA,"));
+    }
+
+    #[test]
+    fn md5_used_to_validate_auth_token_is_not_demoted_as_checksum() {
+        let body = "\texpected := md5.Sum([]byte(strconv.Itoa(brandID) + \"_\" + playerID))\n\treturn hex.EncodeToString(expected[:]) == token";
+        assert!(!is_note_in(
+            "go.lang.security.audit.crypto.use_of_weak_crypto.use-of-md5",
+            "",
+            "func (m *Auth) isTokenValid(brandID int, playerID, token string) bool",
+            body,
+        ));
     }
 }

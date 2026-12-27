@@ -552,14 +552,21 @@ impl<'a> PolyEvaluator<'a> {
         }
     }
 
-    /// Public methods of a controller, page handlers and web methods take their parameters from
-    /// the request.
+    /// Public methods of a controller, page handlers, Minimal API lambdas (`app.MapGet(...)`),
+    /// `[HttpGet]`/`[HttpPost]` actions, and web methods take their parameters from the request.
     pub(super) fn cs_is_action(&self, fn_node: Node<'a>) -> bool {
+        if matches!(
+            fn_node.kind(),
+            "lambda_expression" | "anonymous_method_expression"
+        ) {
+            return self.cs_is_minimal_api_handler(fn_node);
+        }
         if fn_node.kind() != "method_declaration" {
             return false;
         }
         let mut public = false;
         let mut web_method = false;
+        let mut http_attr = false;
         for ch in fn_node.children(&mut fn_node.walk()) {
             match ch.kind() {
                 "modifier" => match self.text(ch) {
@@ -573,6 +580,17 @@ impl<'a> PolyEvaluator<'a> {
                         return false;
                     }
                     web_method |= text.contains("WebMethod");
+                    http_attr |= [
+                        "HttpGet",
+                        "HttpPost",
+                        "HttpPut",
+                        "HttpDelete",
+                        "HttpPatch",
+                        "HttpHead",
+                        "Route(",
+                    ]
+                    .iter()
+                    .any(|a| text.contains(a));
                 }
                 _ => {}
             }
@@ -580,7 +598,7 @@ impl<'a> PolyEvaluator<'a> {
         if !public {
             return false;
         }
-        if web_method {
+        if web_method || http_attr {
             return true;
         }
         let Some(class) = fn_node.parent().and_then(|list| list.parent()) else {
@@ -604,6 +622,26 @@ impl<'a> PolyEvaluator<'a> {
             .any(|t| self.source.contains(t));
         (mvc && base(&["Controller", "ControllerBase"]))
             || (base(&["PageModel"]) && (name.starts_with("OnGet") || name.starts_with("OnPost")))
+    }
+
+    /// `app.MapGet("/search", (string q, SqlConnection db) => ...)` Minimal API route handler.
+    fn cs_is_minimal_api_handler(&self, fn_node: Node<'a>) -> bool {
+        let mut cur = fn_node.parent();
+        for _ in 0..4 {
+            let Some(node) = cur else { break };
+            if node.kind() == "invocation_expression" {
+                let callee = node
+                    .child_by_field_name("function")
+                    .map_or("", |n| self.text(n));
+                let method = callee.rsplit('.').next().unwrap_or(callee).trim();
+                return matches!(
+                    method,
+                    "MapGet" | "MapPost" | "MapPut" | "MapDelete" | "MapPatch" | "MapMethods"
+                );
+            }
+            cur = node.parent();
+        }
+        false
     }
 
     /// `box.Text`, `reader["name"]`, `entry.FullName`, `upload.FileName`
@@ -717,6 +755,8 @@ impl<'a> PolyEvaluator<'a> {
         let text = value.map_or("", |n| self.text(n)).trim();
         let ty = if text.contains(".ExecuteReader(") || text.contains(".ExecuteReaderAsync(") {
             "DbDataReader"
+        } else if text.contains(".CreateClient(") {
+            "HttpClient"
         } else if text.starts_with("XmlWriter.Create(") {
             "XmlWriter"
         } else if ["Path.", "string.", "String.", "$\"", "\"", "@\""]
@@ -1072,10 +1112,13 @@ impl<'a> PolyEvaluator<'a> {
                 };
                 let value = self.eval_expr(r, env);
                 let at = self.line_of(ch);
-                if self.text(l) == "Key" && csharp::is_symmetric_cipher(ty) {
-                    self.check_key(self.text(r), &value, at);
+                let prop_name = self.text(l);
+                let rhs_txt = self.text(r);
+                if prop_name == "Key" && csharp::is_symmetric_cipher(ty) {
+                    self.check_key(rhs_txt, &value, at);
                 }
-                self.check_cs_property(ty, "", self.text(l), &value, at);
+                self.check_cs_security_option(ty, prop_name, rhs_txt, &value, Some(init), at);
+                self.check_cs_property(ty, "", prop_name, &value, at);
             }
             let text = self.text(init);
             if ty == "XmlTextReader"
@@ -1099,6 +1142,17 @@ impl<'a> PolyEvaluator<'a> {
             "RSACryptoServiceProvider" | "RSACng" | "DSACryptoServiceProvider"
         ) {
             self.check_key_size(Some(first), line);
+        }
+        if ty == "SymmetricSecurityKey"
+            && (matches!(first, AbstractValue::ConstStr(s) if !s.is_empty())
+                || self.is_fixed_key(raw))
+        {
+            self.cs_report(
+                line,
+                "CWE-798",
+                "otto.verifier.csharp.hardcoded-jwt-secret",
+                "Hardcoded JWT signing key passed to SymmetricSecurityKey.",
+            );
         }
         self.check_cs_new_password(ty, args, raw_args.len(), line);
         if csharp::is_db_connection_type(ty) && Self::cs_reaches(first, "CWE-99", 0) {
@@ -1316,7 +1370,68 @@ impl<'a> PolyEvaluator<'a> {
         if prop == "Key" && (created || csharp::is_symmetric_cipher(&ty)) {
             self.check_key(self.text(right), value, line);
         }
+        self.check_cs_security_option(&ty, prop, self.text(right), value, None, line);
         self.check_cs_property(&ty, owner, prop, value, line);
+    }
+
+    /// Json.NET `TypeNameHandling` != `None` and JWT `TokenValidationParameters` bypasses.
+    fn check_cs_security_option(
+        &mut self,
+        ty: &str,
+        prop: &str,
+        rhs_txt: &str,
+        value: &AbstractValue,
+        init: Option<Node<'a>>,
+        line: u64,
+    ) {
+        if prop == "TypeNameHandling" {
+            let unsafe_mode = [
+                "TypeNameHandling.All",
+                "TypeNameHandling.Auto",
+                "TypeNameHandling.Objects",
+                "TypeNameHandling.Arrays",
+            ]
+            .iter()
+            .any(|m| rhs_txt.contains(m));
+            let has_binder = init.is_some_and(|n| self.text(n).contains("SerializationBinder"))
+                || self.fn_text.contains("SerializationBinder");
+            if unsafe_mode && !has_binder {
+                self.cs_report(
+                    line,
+                    "CWE-502",
+                    "otto.verifier.csharp.unsafe-deserialization",
+                    "Json.NET TypeNameHandling other than None enables polymorphic gadget deserialization.",
+                );
+            }
+            return;
+        }
+        let jwt_params =
+            ty == "TokenValidationParameters" || self.fn_text.contains("TokenValidationParameters");
+        if !jwt_params || !matches!(value, AbstractValue::ConstBool(false)) {
+            return;
+        }
+        match prop {
+            "ValidateIssuerSigningKey" | "RequireSignedTokens" => {
+                self.cs_report(
+                    line,
+                    "CWE-347",
+                    "otto.verifier.csharp.jwt-validation-disabled",
+                    "JWT cryptographic signature validation is disabled in TokenValidationParameters.",
+                );
+            }
+            "ValidateLifetime" => {
+                let lower = self.fn_text.to_ascii_lowercase();
+                if !lower.contains("refresh") && !lower.contains("expired") {
+                    self.cs_report(
+                        line,
+                        "CWE-347",
+                        "otto.verifier.csharp.jwt-lifetime-disabled",
+                        "JWT token expiry validation (ValidateLifetime) is disabled in TokenValidationParameters.",
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 
     fn check_cs_property(

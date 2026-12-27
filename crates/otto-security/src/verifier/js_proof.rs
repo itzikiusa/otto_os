@@ -1639,6 +1639,10 @@ impl<'a> Look<'a> {
             return Seen::Nothing;
         };
         let key = self.text(key);
+        // Angular `@Input()` / signal `input()` component properties (`this.rawBanner`).
+        if unwrapped(object).kind() == "this" && self.is_angular_input_field(node, key) {
+            return self.unless_checked(&text, node, at);
+        }
         // The name of a file as an archive gives it.
         if self.kind == Kind::Path && key == "entryName" {
             return self.unless_checked(&text, node, at);
@@ -1663,6 +1667,57 @@ impl<'a> Look<'a> {
             return Seen::Unclear(CHECKED);
         }
         seen.part(key)
+    }
+
+    /// True when `field` is declared with Angular `@Input(...)` or signal `input(...)` /
+    /// `input.required(...)` on the enclosing class.
+    fn is_angular_input_field(&self, node: Node<'a>, field: &str) -> bool {
+        let mut cur = node.parent();
+        while let Some(n) = cur {
+            if matches!(n.kind(), "class_declaration" | "class") {
+                let Some(body) = n.child_by_field_name("body") else {
+                    return false;
+                };
+                let mut c = body.walk();
+                for member in body.named_children(&mut c) {
+                    if !matches!(
+                        member.kind(),
+                        "public_field_definition" | "field_definition"
+                    ) {
+                        continue;
+                    }
+                    let Some(name_n) = member.child_by_field_name("name") else {
+                        continue;
+                    };
+                    if self.text(name_n).trim() != field {
+                        continue;
+                    }
+                    let mut mc = member.walk();
+                    let has_input_dec = member.named_children(&mut mc).any(|ch| {
+                        ch.kind() == "decorator" && self.text(ch).trim_start().starts_with("@Input")
+                    });
+                    if has_input_dec {
+                        return true;
+                    }
+                    if let Some(val) = member
+                        .child_by_field_name("value")
+                        .filter(|v| v.kind() == "call_expression")
+                    {
+                        let callee = val
+                            .child_by_field_name("function")
+                            .map(|f| self.text(f).trim())
+                            .unwrap_or("");
+                        let bare = callee.split('<').next().unwrap_or(callee).trim();
+                        if matches!(bare, "input" | "input.required") {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            cur = n.parent();
+        }
+        false
     }
 
     /// `list[0]`, `req.query['next']` or `TARGETS[name]`.
@@ -1732,6 +1787,13 @@ impl<'a> Look<'a> {
         }
         let args = arguments(node);
         let receiver = callee.child_by_field_name("object");
+        // Angular 17+ signal input read (`this.rawBanner()`).
+        if args.is_empty()
+            && receiver.is_some_and(|r| unwrapped(r).kind() == "this")
+            && self.is_angular_input_field(node, name)
+        {
+            return self.unless_checked(&self.plain(node), node, at);
+        }
         if self.is_pasted_markup(name, receiver, &args) {
             return self.unless_checked(&self.plain(node), node, at);
         }
@@ -2920,6 +2982,33 @@ app.get('/b', (req, res) => {
 ";
         assert_eq!(gap_in("a.svelte", "xss", source, 5), None);
         assert_eq!(gap_in("a.svelte", "xss", source, 6), Some(super::NO_INPUT));
+    }
+
+    #[test]
+    fn angular_input_fields_prove_external_input_while_plain_fields_stay_notes() {
+        let source = r#"import { Component, Input, input } from "@angular/core";
+import { DomSanitizer, SafeHtml } from "@angular/platform-browser";
+
+@Component({ selector: "app-banner", template: "<div [innerHTML]='trusted'></div>" })
+export class BannerComponent {
+    @Input() rawBanner = "";
+    signalBanner = input.required<string>();
+    internalLabel = "hello";
+    trusted: SafeHtml = "";
+    constructor(private sanitizer: DomSanitizer) {}
+    ngOnInit() {
+        this.trusted = this.sanitizer.bypassSecurityTrustHtml(this.rawBanner);
+        this.trusted = this.sanitizer.bypassSecurityTrustHtml(this.signalBanner());
+        this.trusted = this.sanitizer.bypassSecurityTrustHtml(this.internalLabel);
+    }
+}
+"#;
+        assert_eq!(gap_in("banner.tsx", "xss", source, 12), None);
+        assert_eq!(gap_in("banner.tsx", "xss", source, 13), None);
+        assert_eq!(
+            gap_in("banner.tsx", "xss", source, 14),
+            Some(super::NO_INPUT)
+        );
     }
 
     #[test]

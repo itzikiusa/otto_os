@@ -192,6 +192,18 @@ impl<'a> PolyEvaluator<'a> {
             "comment" | "line_comment" | "block_comment" | "empty_statement"
             | "import_statement" | "import_declaration" | "package_clause" | "use_declaration"
             | "using_directive" | "preproc_include" => FlowAction::Continue,
+            "unsafe_block" if self.lang == PolyLang::Rust => {
+                self.analysis.incomplete = true;
+                if let Some(inner) = node.named_child(0) {
+                    self.exec_stmt(inner, env)
+                } else {
+                    FlowAction::Continue
+                }
+            }
+            "match_expression" if self.lang == PolyLang::Rust => {
+                let _ = self.eval_rust_match_expr(node, env);
+                FlowAction::Continue
+            }
             "call_expression"
             | "macro_invocation"
             | "try_expression"
@@ -225,6 +237,23 @@ impl<'a> PolyEvaluator<'a> {
             "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" if self.is_c() => {
                 self.exec_c_preproc(node, env);
                 FlowAction::Continue
+            }
+            // Svelte reactive statements (`$: cleanBio = DOMPurify.sanitize(data.bio);`).
+            "labeled_statement"
+                if self.lang == PolyLang::Svelte
+                    && node
+                        .child_by_field_name("label")
+                        .or_else(|| node.named_child(0))
+                        .is_some_and(|l| self.text(l).trim() == "$") =>
+            {
+                self.mark_line(node);
+                let body = node
+                    .child_by_field_name("body")
+                    .or_else(|| node.named_child(1));
+                match body {
+                    Some(inner) => self.exec_stmt(inner, env),
+                    None => FlowAction::Continue,
+                }
             }
             // Other ways to the label are not followed.
             "labeled_statement" if self.is_c() => {
@@ -706,9 +735,30 @@ impl<'a> PolyEvaluator<'a> {
             }
         }
         let cond_node = node.child_by_field_name("condition");
-        let cond_val = cond_node
-            .map(|c| self.eval_expr(c, env))
-            .unwrap_or(AbstractValue::Unknown);
+        // Rust `if let Some(x) = expr { ... }`: evaluate `expr` and remember pattern bindings for `env_then`.
+        let rust_let_bindings: Option<(Vec<String>, AbstractValue)> = if self.lang == PolyLang::Rust
+            && cond_node.is_some_and(|c| c.kind() == "let_condition")
+        {
+            let lc = cond_node.expect("checked");
+            let rhs_val = lc
+                .child_by_field_name("value")
+                .map(|v| self.eval_expr(v, env))
+                .unwrap_or(AbstractValue::Unknown);
+            let mut names = Vec::new();
+            if let Some(pat) = lc.child_by_field_name("pattern") {
+                self.collect_rust_pattern_bindings(pat, &mut names);
+            }
+            Some((names, rhs_val))
+        } else {
+            None
+        };
+        let cond_val = if rust_let_bindings.is_some() {
+            AbstractValue::Unknown
+        } else {
+            cond_node
+                .map(|c| self.eval_expr(c, env))
+                .unwrap_or(AbstractValue::Unknown)
+        };
         let cons = node.child_by_field_name("consequence");
         let alt = node.child_by_field_name("alternative");
 
@@ -757,7 +807,11 @@ impl<'a> PolyEvaluator<'a> {
                     self.branch_depth += 1;
                     let mut env_then = env.clone();
                     let mut env_else = env.clone();
-                    if let Some(cn) = cond_node {
+                    if let Some((ref names, ref rhs_val)) = rust_let_bindings {
+                        for name in names {
+                            env_then.vars.insert(name.clone(), rhs_val.clone());
+                        }
+                    } else if let Some(cn) = cond_node {
                         self.apply_guard_refinements(cn, true, &mut env_then, 0);
                         self.apply_guard_refinements(cn, false, &mut env_else, 0);
                     }
@@ -842,7 +896,16 @@ impl<'a> PolyEvaluator<'a> {
                             .unwrap_or("");
                         if matches!(
                             field,
-                            "unwrap" | "expect" | "unwrap_or_default" | "as_path" | "to_path_buf"
+                            "unwrap"
+                                | "expect"
+                                | "unwrap_or_default"
+                                | "unwrap_or"
+                                | "unwrap_or_else"
+                                | "ok"
+                                | "ok_or"
+                                | "ok_or_else"
+                                | "as_path"
+                                | "to_path_buf"
                         ) {
                             if let Some(recv) = fn_n.child_by_field_name("value") {
                                 node = recv;
@@ -912,7 +975,9 @@ impl<'a> PolyEvaluator<'a> {
         }
         let is_path_base = !val.is_any_tainted()
             && rhs_node.is_some_and(|n| match self.lang {
-                PolyLang::Rust => unconditional && is_nontrivial_rust_path_base_expr(self.text(n)),
+                PolyLang::Rust => {
+                    self.in_loop_depth == 0 && is_nontrivial_rust_path_base_expr(self.text(n))
+                }
                 PolyLang::CSharp => cs_flow::ends_with_separator(self.text(n)),
                 _ => false,
             });
@@ -1254,5 +1319,138 @@ impl<'a> PolyEvaluator<'a> {
                 self.assign_go_target(*l, v, Some(*r), is_compound, env);
             }
         }
+    }
+
+    /// Evaluates a Rust `block` as an expression, returning the value of its trailing expression.
+    pub(super) fn eval_rust_block_expr(&mut self, block: Node<'a>, env: &mut Env) -> AbstractValue {
+        let mut c = block.walk();
+        let children: Vec<Node<'a>> = block
+            .named_children(&mut c)
+            .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+            .collect();
+        let mut last_val = AbstractValue::Unknown;
+        for (idx, ch) in children.iter().enumerate() {
+            let is_last = idx + 1 == children.len();
+            if is_last && !is_statement_node(ch.kind()) && ch.kind() != "let_declaration" {
+                self.mark_line(*ch);
+                last_val = self.eval_expr(*ch, env);
+            } else {
+                let act = self.exec_stmt(*ch, env);
+                if act != FlowAction::Continue {
+                    break;
+                }
+            }
+        }
+        last_val
+    }
+
+    /// Evaluates a Rust `if` / `if let` expression, returning the joined value of its branches.
+    pub(super) fn eval_rust_if_expr(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
+        let cond_node = node.child_by_field_name("condition");
+        let rust_let_bindings: Option<(Vec<String>, AbstractValue)> =
+            if cond_node.is_some_and(|c| c.kind() == "let_condition") {
+                let lc = cond_node.expect("checked");
+                let rhs_val = lc
+                    .child_by_field_name("value")
+                    .map(|v| self.eval_expr(v, env))
+                    .unwrap_or(AbstractValue::Unknown);
+                let mut names = Vec::new();
+                if let Some(pat) = lc.child_by_field_name("pattern") {
+                    self.collect_rust_pattern_bindings(pat, &mut names);
+                }
+                Some((names, rhs_val))
+            } else {
+                None
+            };
+        if rust_let_bindings.is_none() {
+            if let Some(cn) = cond_node {
+                let _ = self.eval_expr(cn, env);
+            }
+        }
+        let mut env_then = env.clone();
+        let mut env_else = env.clone();
+        if let Some((names, rhs_val)) = rust_let_bindings {
+            for name in names {
+                env_then.vars.insert(name, rhs_val.clone());
+            }
+        } else if let Some(cn) = cond_node {
+            self.apply_guard_refinements(cn, true, &mut env_then, 0);
+            self.apply_guard_refinements(cn, false, &mut env_else, 0);
+        }
+        let v_then = node
+            .child_by_field_name("consequence")
+            .map(|c| self.eval_rust_block_expr(c, &mut env_then))
+            .unwrap_or(AbstractValue::Unknown);
+        let v_else = node
+            .child_by_field_name("alternative")
+            .map(|a| {
+                let inner = if a.kind() == "else_clause" {
+                    a.named_child(0).unwrap_or(a)
+                } else {
+                    a
+                };
+                if inner.kind() == "if_expression" {
+                    self.eval_rust_if_expr(inner, &mut env_else)
+                } else {
+                    self.eval_rust_block_expr(inner, &mut env_else)
+                }
+            })
+            .unwrap_or(AbstractValue::Unknown);
+        *env = env_then.join(&env_else);
+        v_then.join(&v_else)
+    }
+
+    /// Evaluates a Rust `match expr { pat => body, ... }` binding arm pattern identifiers to
+    /// the scrutinee's abstract value and joining arm environments & values.
+    pub(super) fn eval_rust_match_expr(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
+        self.analysis.incomplete = true;
+        let scrutinee = node
+            .child_by_field_name("value")
+            .map(|v| self.eval_expr(v, env))
+            .unwrap_or(AbstractValue::Unknown);
+        let Some(body) = node.child_by_field_name("body") else {
+            return AbstractValue::Unknown;
+        };
+        let base = env.clone();
+        let mut out_val: Option<AbstractValue> = None;
+        let mut out_env: Option<Env> = None;
+        let mut c = body.walk();
+        for arm in body.named_children(&mut c) {
+            if arm.kind() != "match_arm" {
+                continue;
+            }
+            let mut arm_env = base.clone();
+            if let Some(pat) = arm.child_by_field_name("pattern") {
+                let mut names = Vec::new();
+                self.collect_rust_pattern_bindings(pat, &mut names);
+                for name in names {
+                    arm_env.vars.insert(name, scrutinee.clone());
+                }
+            }
+            let val = if let Some(v) = arm.child_by_field_name("value") {
+                if v.kind() == "block" {
+                    self.eval_rust_block_expr(v, &mut arm_env)
+                } else if is_statement_node(v.kind()) {
+                    let _ = self.exec_stmt(v, &mut arm_env);
+                    AbstractValue::Unknown
+                } else {
+                    self.eval_expr(v, &mut arm_env)
+                }
+            } else {
+                AbstractValue::Unknown
+            };
+            out_val = Some(match out_val {
+                Some(prev) => prev.join(&val),
+                None => val,
+            });
+            out_env = Some(match out_env {
+                Some(prev) => prev.join(&arm_env),
+                None => arm_env,
+            });
+        }
+        if let Some(joined) = out_env {
+            *env = base.join(&joined);
+        }
+        out_val.unwrap_or(AbstractValue::Unknown)
     }
 }

@@ -233,7 +233,8 @@ pub(super) fn note(src: &mut Sources<'_>, f: &Finding, line: u64) -> Option<&'st
         "reflected-data-httpresponse" => cleaned_text_note(src, &f.path, line),
         "use-defused-xml" | "use-defused-xml-parse" => Some(SAFE_PARSER),
         "csv-writer-injection" => csv_note(src, &f.path, line),
-        "ssrf-requests" | "ssrf-injection-requests" => set_server_note(&src.call(&f.path, line)),
+        "ssrf-requests" | "ssrf-injection-requests" => set_server_note(&src.call(&f.path, line))
+            .or_else(|| ssrf_host_checked_note(src, &f.path, line)),
         "jwt-python-none-alg" => {
             let writes = src.call(&f.path, line).contains(".encode(");
             let reads = src.lines(&f.path).iter().any(|l| l.contains("jwt.decode("));
@@ -1579,6 +1580,25 @@ fn markup_note(src: &mut Sources<'_>, path: &str, line: u64) -> Option<&'static 
             .is_some_and(|value| cleaned.iter().any(|w| value.contains(w)))
     });
     (!written || made_safe).then_some(MARKUP_REVIEW)
+}
+
+/// `parsed = urlparse(raw); if parsed.hostname not in ALLOWED_HOSTS: return ...` before
+/// `requests.get(raw)`: the destination host is validated against an allowlist.
+fn ssrf_host_checked_note(src: &mut Sources<'_>, path: &str, line: u64) -> Option<&'static str> {
+    let scope = definition_text(src.lines(path), line);
+    let parses_url = scope.contains("urlparse(") || scope.contains("urlsplit(");
+    let checks_host = scope.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("if ")
+            && (t.contains(".hostname") || t.contains(".netloc"))
+            && (t.contains(" not in ")
+                || t.contains(" in ")
+                || t.contains(" == ")
+                || t.contains(" != "))
+    });
+    let exits_on_fail =
+        scope.contains("return ") || scope.contains("raise ") || scope.contains("abort(");
+    (parses_url && checks_host && exits_on_fail).then_some(CHECKED_TARGET)
 }
 
 /// `os.chmod(path, 0o755)`: others can read the file but not change it.

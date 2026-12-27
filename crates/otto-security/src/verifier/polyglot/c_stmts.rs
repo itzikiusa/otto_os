@@ -317,4 +317,90 @@ impl<'a> PolyEvaluator<'a> {
             message: found.2,
         });
     }
+
+    /// Flags weak PRNGs (`rand()`, `std::rand()`, `random()`, `std::mt19937`) when used to
+    /// generate a security secret (token, key, nonce, salt, password, session ID, OTP).
+    pub(super) fn check_c_weak_random(&mut self, fn_node: Node<'a>) {
+        if !(self.fn_text.contains("rand(")
+            || self.fn_text.contains("random(")
+            || self.fn_text.contains("mt19937"))
+        {
+            return;
+        }
+        let is_secret = |s: &str| {
+            let l = s.to_ascii_lowercase();
+            let about = ["count", "len", "size", "index", "test", "mock", "dummy"]
+                .iter()
+                .any(|w| l.contains(w));
+            !about
+                && [
+                    "token", "secret", "password", "passwd", "nonce", "salt", "otp", "api_key",
+                    "apikey", "session", "csrf", "auth", "key", "pin",
+                ]
+                .iter()
+                .any(|w| l.contains(w))
+        };
+        let fn_decl_name = fn_node
+            .child_by_field_name("declarator")
+            .and_then(|d| extract_c_declarator_ident(d, self.source.as_bytes()))
+            .unwrap_or_default();
+        let fn_is_secret = is_secret(&fn_decl_name);
+        let mut stack = vec![fn_node];
+        while let Some(node) = stack.pop() {
+            let hit_line = match node.kind() {
+                "call_expression" => {
+                    let callee = node
+                        .child_by_field_name("function")
+                        .map_or("", |n| self.text(n).trim());
+                    let weak = matches!(callee, "rand" | "std::rand" | "random");
+                    weak.then(|| self.line_of(node))
+                }
+                "declaration" if self.lang == PolyLang::Cpp => {
+                    let ty = node
+                        .child_by_field_name("type")
+                        .map_or("", |n| self.text(n));
+                    ty.contains("mt19937").then(|| self.line_of(node))
+                }
+                _ => None,
+            };
+            if let Some(line) = hit_line {
+                let var_is_secret = {
+                    let mut found = false;
+                    let mut at = Some(node);
+                    while let Some(cur) = at {
+                        if matches!(
+                            cur.kind(),
+                            "init_declarator" | "assignment_expression" | "declaration"
+                        ) {
+                            let target = cur
+                                .child_by_field_name("declarator")
+                                .or_else(|| cur.child_by_field_name("left"))
+                                .map_or("", |n| self.text(n));
+                            if is_secret(target) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        at = cur.parent().filter(|_| cur.id() != fn_node.id());
+                    }
+                    found
+                };
+                if (fn_is_secret || var_is_secret)
+                    && !self
+                        .analysis
+                        .detected_sinks
+                        .iter()
+                        .any(|s| s.line == line && s.cwe == "CWE-338")
+                {
+                    self.analysis.detected_sinks.push(SinkObservation {
+                        line,
+                        cwe: "CWE-338",
+                        rule_id: "otto.verifier.c.weak-random",
+                        message: "Weak predictable PRNG (rand/mt19937) used for security-sensitive value; use CSPRNG (RAND_bytes/getrandom/arc4random).",
+                    });
+                }
+            }
+            stack.extend(node.named_children(&mut node.walk()));
+        }
+    }
 }

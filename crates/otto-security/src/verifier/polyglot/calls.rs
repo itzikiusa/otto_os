@@ -308,6 +308,29 @@ impl<'a> PolyEvaluator<'a> {
 
         self.widen_receiver(recv_node, mname, &args, env);
 
+        // Record cross-file tainted call sites when running under `sys_project`.
+        if self.taint_calls.is_some() && !is_macro {
+            let tainted_args: Vec<usize> = args
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.is_unprotected().then_some(i))
+                .collect();
+            if !tainted_args.is_empty() {
+                if let Some((qualifier, method)) =
+                    sys_project::classify_taint_call(self.lang, func_txt, mname, &self.var_types)
+                {
+                    if let Some(ref mut log) = self.taint_calls {
+                        log.push(sys_project::TaintCall {
+                            qualifier,
+                            method,
+                            tainted_args,
+                            arg_count: args.len(),
+                        });
+                    }
+                }
+            }
+        }
+
         if self.lang == PolyLang::CSharp {
             if let Some(value) = self.run_cs_method(node, func_txt, &args, &raw_args, env) {
                 return value;
@@ -403,6 +426,12 @@ impl<'a> PolyEvaluator<'a> {
             return value;
         }
 
+        // Angular signal input call: `this.rawBanner()` where `this.rawBanner` is seeded Tainted.
+        if self.is_js() && args.is_empty() {
+            if let Some(v) = env.vars.get(func_txt).filter(|v| v.is_any_tainted()) {
+                return v.clone();
+            }
+        }
         // 3. Language-specific external input sources.
         if self.is_source_call(func_txt, mname, &raw_args) {
             if self.lang == PolyLang::CSharp {
@@ -539,6 +568,7 @@ impl<'a> PolyEvaluator<'a> {
                 && matches!(
                     mname,
                     "push"
+                        | "push_str"
                         | "pop"
                         | "clear"
                         | "assign"
@@ -1128,9 +1158,27 @@ impl<'a> PolyEvaluator<'a> {
                     frameworks::js_ts::match_jsts_sink(func_txt, mname, args, raw_call_txt)
                 }
             }
-            PolyLang::Rust => {
-                frameworks::rust::match_rust_sink(func_txt, mname, raw_args, is_macro)
-            }
+            PolyLang::Rust => frameworks::rust::match_rust_sink(
+                func_txt, mname, raw_args, is_macro,
+            )
+            .or_else(|| {
+                let recv_ident = func_txt
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches('&')
+                    .trim();
+                (matches!(mname, "arg" | "args") && self.rust_shell_cmds.contains(recv_ident))
+                    .then_some(frameworks::FrameworkSinkHit {
+                        cwe: "CWE-78",
+                        mask: CWE_MASK_CMDI,
+                        rule_id: "otto.verifier.rust.command-injection",
+                        message:
+                            "Tainted shell argument reaches Rust Command::new shell invocation.",
+                        scope: frameworks::SinkArgScope::All,
+                    })
+            }),
             PolyLang::CSharp => {
                 if matches!(mname, "LoadXml" | "Load") {
                     let root = func_txt.split('.').next().unwrap_or("").trim();

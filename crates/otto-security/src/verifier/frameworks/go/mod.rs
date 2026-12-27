@@ -430,6 +430,12 @@ const GO_SINK_TOKENS: &[&str] = &[
     "blowfish.New",
     "InsecureSkipVerify",
     "InsecureIgnoreHostKey",
+    "SigningMethodNone",
+    "UnsafeAllowNoneSignatureType",
+    "WithoutClaimsValidation",
+    "rand.Int",
+    "rand.Uint",
+    "rand.Float",
     // LDAP, XPath, XML/XXE & scripting eval
     "ldap.NewSearchRequest",
     "xmlquery.",

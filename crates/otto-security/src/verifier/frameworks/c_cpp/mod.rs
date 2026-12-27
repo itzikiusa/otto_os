@@ -69,7 +69,7 @@ pub(crate) fn match_c_sink(
     };
     if let Some(free) = helpers::free_name(func_txt) {
         if let Some(h) = c_libc_io::match_c_libc_io(free, args, raw_args)
-            .or_else(|| c_db_net::match_c_db_net(free, raw_args))
+            .or_else(|| c_db_net::match_c_db_net(free, args, raw_args))
             .or_else(|| c_web_xml_crypto::match_c_web_xml_crypto(free, args, raw_args))
             .or_else(|| c_extra::match_c_extra(free, args, raw_args))
         {

@@ -491,6 +491,11 @@ impl<'a> MethodEvaluator<'a> {
         if renders(&parts.settings).or(declared.flatten()) == Some(false) {
             return;
         }
+        // In JAX-RS / Quarkus RESTEasy Reactive, a plain `String` endpoint with no `@Produces`
+        // annotation defaults to `text/plain` unless it builds HTML markup.
+        if jax_rs && returns == "String" && declared.is_none() && !self.text(expr).contains('<') {
+            return;
+        }
         let mut scratch = env.clone();
         let direct = returns == "String";
         for body in parts.bodies {
@@ -736,6 +741,11 @@ impl<'a> MethodEvaluator<'a> {
                 };
                 let object_text = self.text(object);
                 let class = self.resolve_receiver_class(object, env);
+                // Database rows (`ResultSet.getString(...)`) are stored query results, not
+                // reflected HTTP request parameters.
+                if class.as_deref() == Some("ResultSet") {
+                    return false;
+                }
                 if crate::verifier::frameworks::java::is_external_source_call(
                     class.as_deref(),
                     object_text,

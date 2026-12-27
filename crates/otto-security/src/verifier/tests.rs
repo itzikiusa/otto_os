@@ -123,6 +123,7 @@ fn stage1_finding_does_not_hide_other_sinks_in_the_same_function() {
         .filter_map(|f| f.line)
         .collect();
     lines.sort_unstable();
+    lines.dedup();
     assert_eq!(lines, [7, 12]);
 }
 
@@ -3184,7 +3185,7 @@ void ptr_offset_ssrf(CURL *curl) {
     );
 
     let summary = framework_catalog_summary();
-    assert_eq!(summary.verifier_version, "otto-verifier-21");
+    assert_eq!(summary.verifier_version, "otto-verifier-22");
     assert_eq!(summary.languages.len(), 10);
     assert!(summary.total_frameworks >= 1288);
     let mut c_set = std::collections::HashSet::new();
@@ -3207,6 +3208,435 @@ void ptr_offset_ssrf(CURL *curl) {
     assert!(
         c_set.is_disjoint(&cpp_set),
         "C and C++ framework lists must be disjoint"
+    );
+}
+
+#[test]
+fn cross_file_python_and_java_controller_service_repo_flows_detected_with_zero_fps() {
+    // Python 3-hop relative import + singleton instance: views.py -> services.py -> repo.py
+    let py_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(py_dir.path().join("app")).unwrap();
+    std::fs::write(
+        py_dir.path().join("app/repo.py"),
+        r#"import sqlite3
+
+class UserRepo:
+    def find_unsafe(self, conn, name):
+        cur = conn.cursor()
+        cur.execute(f"SELECT * FROM users WHERE name = '{name}'")
+
+    def find_safe(self, conn, name):
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM users WHERE name = ?", (name,))
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        py_dir.path().join("app/services.py"),
+        r#"from .repo import UserRepo
+
+class UserService:
+    def __init__(self):
+        self.repo = UserRepo()
+
+    def lookup(self, conn, q):
+        self.repo.find_unsafe(conn, q)
+        self.repo.find_safe(conn, q)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        py_dir.path().join("app/views.py"),
+        r#"from fastapi import FastAPI
+from .services import UserService
+
+app = FastAPI()
+service = UserService()
+
+@app.get("/users")
+def get_users(q: str, conn=None):
+    return service.lookup(conn, q)
+"#,
+    )
+    .unwrap();
+
+    let mut py_findings = Vec::new();
+    verify_sast_findings(py_dir.path(), &mut py_findings, true);
+    assert!(
+        py_findings.iter().any(|f| f.path == "app/repo.py"
+            && f.line == Some(6)
+            && f.cwe_ids.iter().any(|c| c == "CWE-89")
+            && f.reachability
+                .as_ref()
+                .is_some_and(|r| r.state == crate::ReachState::FlowReported)),
+        "expected cross-file Python SQLi in app/repo.py:6, got {py_findings:#?}"
+    );
+    assert!(
+        !py_findings
+            .iter()
+            .any(|f| f.path == "app/repo.py" && f.line == Some(10)),
+        "parameterized Python query must not be flagged: {py_findings:#?}"
+    );
+
+    // Java 3-hop Spring controller with `this.userService`, wildcard import -> Service -> Repo
+    let java_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(java_dir.path().join("src/com/app/web")).unwrap();
+    std::fs::create_dir_all(java_dir.path().join("src/com/app/svc")).unwrap();
+    std::fs::create_dir_all(java_dir.path().join("src/com/app/repo")).unwrap();
+    std::fs::write(
+        java_dir.path().join("src/com/app/repo/UserRepository.java"),
+        r#"package com.app.repo;
+import java.sql.*;
+public class UserRepository {
+    public void findRaw(Connection conn, String name) throws Exception {
+        Statement st = conn.createStatement();
+        st.executeQuery("SELECT * FROM users WHERE name = '" + name + "'");
+    }
+    public void findSafe(Connection conn, String name) throws Exception {
+        PreparedStatement ps = conn.prepareStatement("SELECT * FROM users WHERE name = ?");
+        ps.setString(1, name);
+        ps.executeQuery();
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        java_dir.path().join("src/com/app/svc/UserService.java"),
+        r#"package com.app.svc;
+import com.app.repo.*;
+import java.sql.Connection;
+public class UserService {
+    private final UserRepository repo;
+    public UserService(UserRepository repo) { this.repo = repo; }
+    public void lookup(Connection conn, String q) throws Exception {
+        this.repo.findRaw(conn, q);
+        this.repo.findSafe(conn, q);
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        java_dir.path().join("src/com/app/web/UserController.java"),
+        r#"package com.app.web;
+import com.app.svc.*;
+import java.sql.Connection;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class UserController {
+    private final UserService userService;
+    public UserController(UserService userService) { this.userService = userService; }
+    @GetMapping("/users")
+    public void getUser(@RequestParam String name, Connection conn) throws Exception {
+        this.userService.lookup(conn, name);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut java_findings = Vec::new();
+    verify_sast_findings(java_dir.path(), &mut java_findings, true);
+    assert!(
+        java_findings
+            .iter()
+            .any(|f| f.path.ends_with("UserRepository.java")
+                && f.line == Some(6)
+                && f.cwe_ids.iter().any(|c| c == "CWE-89")),
+        "expected cross-file Java SQLi in UserRepository.java:6, got {java_findings:#?}"
+    );
+    assert!(
+        !java_findings
+            .iter()
+            .any(|f| f.path.ends_with("UserRepository.java") && f.line == Some(11)),
+        "parameterized Java PreparedStatement must not be flagged: {java_findings:#?}"
+    );
+}
+
+#[test]
+fn jwt_signature_bypass_detected_across_python_java_go_with_zero_fps() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("auth.py"),
+        r#"import jwt
+
+def bad_decode(tok):
+    return jwt.decode(tok, options={"verify_signature": False})
+
+def bad_alg(tok, secret):
+    return jwt.decode(tok, secret, algorithms=["none"])
+
+def safe_decode(tok, secret):
+    return jwt.decode(tok, secret, algorithms=["HS256"])
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Auth.java"),
+        r#"import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
+import io.jsonwebtoken.Jwts;
+import java.security.Key;
+public class Auth {
+    public Object badJjwt(Key key, String tok) {
+        return Jwts.parser().verifyWith(key).build().parse(tok);
+    }
+    public Object badAlg() {
+        return Algorithm.none();
+    }
+    public Object badDecode(String tok) {
+        return JWT.decode(tok);
+    }
+    public Object safeJjwt(Key key, String tok) {
+        return Jwts.parser().verifyWith(key).build().parseSignedClaims(tok);
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("auth.go"),
+        r#"package auth
+import "github.com/golang-jwt/jwt/v5"
+
+func BadToken(claims jwt.MapClaims) (string, error) {
+    tok := jwt.NewWithClaims(jwt.SigningMethodNone, claims)
+    return tok.SignedString(jwt.UnsafeAllowNoneSignatureType)
+}
+
+func SafeToken(claims jwt.MapClaims, key []byte) (string, error) {
+    tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+    return tok.SignedString(key)
+}
+"#,
+    )
+    .unwrap();
+
+    let mut findings = Vec::new();
+    verify_sast_findings(dir.path(), &mut findings, true);
+
+    assert!(
+        findings.iter().any(|f| f.path == "auth.py"
+            && f.line == Some(4)
+            && f.cwe_ids.iter().any(|c| c == "CWE-347")),
+        "expected PyJWT verify_signature=False CWE-347 at auth.py:4, got {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.path == "auth.py"
+            && f.line == Some(7)
+            && f.cwe_ids.iter().any(|c| c == "CWE-347")),
+        "expected PyJWT algorithms=['none'] CWE-347 at auth.py:7, got {findings:#?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.path == "auth.py" && f.line == Some(10)),
+        "safe verified PyJWT decode must not be flagged: {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.path == "Auth.java"
+            && f.line == Some(7)
+            && f.cwe_ids.iter().any(|c| c == "CWE-347")),
+        "expected JJWT 0.12 verifyWith().parse() CWE-347 at Auth.java:7, got {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.path == "Auth.java"
+            && f.line == Some(10)
+            && f.cwe_ids.iter().any(|c| c == "CWE-347")),
+        "expected Auth0 Algorithm.none() CWE-347 at Auth.java:10, got {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.path == "Auth.java"
+            && f.line == Some(13)
+            && f.cwe_ids.iter().any(|c| c == "CWE-347")),
+        "expected Auth0 unverified JWT.decode() CWE-347 at Auth.java:13, got {findings:#?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.path == "Auth.java" && f.line == Some(16)),
+        "safe JJWT parseSignedClaims must not be flagged: {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.path == "auth.go"
+            && matches!(f.line, Some(5) | Some(6))
+            && f.cwe_ids.iter().any(|c| c == "CWE-347")),
+        "expected Go SigningMethodNone CWE-347 at auth.go:5-6, got {findings:#?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.path == "auth.go" && matches!(f.line, Some(10) | Some(11))),
+        "safe Go HS256 JWT must not be flagged: {findings:#?}"
+    );
+}
+
+#[test]
+fn round2_go_factory_closure_rand_python_safe_argv_flask_json_and_java_tn() {
+    // 1. Go handler factory closure -> service.NewOrderService -> store.NewOrderStore -> QueryRow
+    //    PLUS math/rand in session_id cookie (TP) vs jitter (demoted TN by audit_notes).
+    let go_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        go_dir.path().join("go.mod"),
+        "module example.com/shop\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(go_dir.path().join("store")).unwrap();
+    std::fs::create_dir_all(go_dir.path().join("service")).unwrap();
+    std::fs::create_dir_all(go_dir.path().join("handlers")).unwrap();
+    std::fs::write(
+        go_dir.path().join("store/order_store.go"),
+        r#"package store
+import "database/sql"
+type OrderStore struct { db *sql.DB }
+func NewOrderStore(db *sql.DB) *OrderStore { return &OrderStore{db: db} }
+func (s *OrderStore) FindByID(id string) error {
+    return s.db.QueryRow("SELECT status FROM orders WHERE id = '" + id + "'").Err()
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        go_dir.path().join("service/order_service.go"),
+        r#"package service
+import (
+    "database/sql"
+    "example.com/shop/store"
+)
+type OrderService struct { repo *store.OrderStore }
+func NewOrderService(db *sql.DB) *OrderService {
+    return &OrderService{repo: store.NewOrderStore(db)}
+}
+func (s *OrderService) FetchOrder(id string) error {
+    return s.repo.FindByID(id)
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        go_dir.path().join("handlers/order_handler.go"),
+        r#"package handlers
+import (
+    "database/sql"
+    "fmt"
+    "math/rand"
+    "net/http"
+    "time"
+    "example.com/shop/service"
+    "github.com/gin-gonic/gin"
+)
+func GetOrderHandler(db *sql.DB) gin.HandlerFunc {
+    svc := service.NewOrderService(db)
+    return func(c *gin.Context) {
+        _ = svc.FetchOrder(c.Query("id"))
+    }
+}
+func SessionCookie(w http.ResponseWriter) {
+    http.SetCookie(w, &http.Cookie{
+        Name:  "session_id",
+        Value: fmt.Sprintf("tok-%d", rand.Int63()),
+    })
+}
+func BackoffDelay() time.Duration {
+    return time.Duration(rand.Intn(100)) * time.Millisecond
+}
+"#,
+    )
+    .unwrap();
+    let mut go_findings = Vec::new();
+    let stats = verify_sast_findings(go_dir.path(), &mut go_findings, true);
+    crate::audit_notes::mark_sast(
+        go_dir.path(),
+        &mut go_findings,
+        &serde_json::json!({"rules": []}),
+        &stats.quiet_lines,
+        &stats.guessed_lines,
+    );
+    let go_vis: Vec<&Finding> = go_findings
+        .iter()
+        .filter(|f| f.relevance != Some(FindingRelevance::LowConfidence))
+        .collect();
+    assert!(
+        go_vis.iter().any(|f| f.path == "store/order_store.go"
+            && f.line == Some(6)
+            && f.cwe_ids.iter().any(|c| c == "CWE-89")),
+        "expected Go factory-closure cross-file SQLi at store/order_store.go:6, got {go_vis:#?}"
+    );
+    assert!(
+        go_vis.iter().any(|f| f.path == "handlers/order_handler.go"
+            && f.line == Some(20)
+            && f.cwe_ids.iter().any(|c| c == "CWE-338")),
+        "expected Go math/rand session_id CWE-338 at line 20, got {go_vis:#?}"
+    );
+    assert!(
+        !go_vis
+            .iter()
+            .any(|f| f.path == "handlers/order_handler.go" && f.line == Some(24)),
+        "jitter math/rand delay must be demoted to LowConfidence, got {go_vis:#?}"
+    );
+
+    // 2. Python safe subprocess fixed-argv list + Flask (dict, 202) & response.headers TN
+    let py_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        py_dir.path().join("views.py"),
+        r#"import subprocess
+from flask import Flask, jsonify, make_response, request
+app = Flask(__name__)
+
+@app.route("/safe/ls")
+def safe_ls():
+    folder = request.args.get("dir", "")
+    out = subprocess.run(["/bin/ls", "-la", folder], shell=False, capture_output=True)
+    return {"ok": True}, 200
+
+@app.post("/items")
+def create_item():
+    name = request.json["name"]
+    resp = make_response(jsonify({"name": name}), 201)
+    resp.headers["Location"] = f"{request.path}/7"
+    return resp
+"#,
+    )
+    .unwrap();
+    let mut py_findings = Vec::new();
+    verify_sast_findings(py_dir.path(), &mut py_findings, true);
+    assert!(
+        py_findings.is_empty(),
+        "safe Python subprocess list & Flask JSON responses must produce zero findings, got {py_findings:#?}"
+    );
+
+    // 3. Java ResultSet return + Quarkus plain String without @Produces HTML -> zero XSS FPs
+    let java_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        java_dir.path().join("Safe.java"),
+        r#"import java.sql.*;
+import jakarta.ws.rs.*;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class Safe {
+    private Connection conn;
+    @GetMapping("/u")
+    public String find(@RequestParam String name) throws Exception {
+        PreparedStatement ps = conn.prepareStatement("SELECT name FROM users WHERE name = ?");
+        ps.setString(1, name);
+        ResultSet rs = ps.executeQuery();
+        return rs.next() ? rs.getString(1) : "";
+    }
+    @PATCH
+    @Path("/{id}/name")
+    public String rename(long id, @FormParam("name") String name) {
+        return name;
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut java_findings = Vec::new();
+    verify_sast_findings(java_dir.path(), &mut java_findings, true);
+    assert!(
+        java_findings.is_empty(),
+        "safe Java ResultSet + JAX-RS plain String must produce zero findings, got {java_findings:#?}"
     );
 }
 

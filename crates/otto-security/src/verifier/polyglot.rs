@@ -48,8 +48,10 @@ mod cs_services;
 mod cs_settings;
 mod guards;
 mod stmts;
+mod sys_project;
 
 pub(crate) use cs_flow::holds_own_copy;
+pub(super) use sys_project::sys_cross_file_sinks;
 
 const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
 const MAX_POLY_EVAL_DEPTH: u16 = 160;
@@ -770,6 +772,8 @@ pub(super) struct PolyEvaluator<'a> {
     pub(super) probing: bool,
     /// The code being read is the handler of an MCP tool.
     pub(super) tool_input: bool,
+    /// When `Some`, records calls whose arguments carry unprotected taint for cross-file propagation.
+    taint_calls: Option<Vec<sys_project::TaintCall>>,
 }
 
 impl<'a> PolyEvaluator<'a> {
@@ -810,11 +814,50 @@ impl<'a> PolyEvaluator<'a> {
             closure_depth: 0,
             tool_input: false,
             probing: false,
+            taint_calls: None,
         }
     }
 
     pub(super) fn analyze_fn(self, fn_node: Node<'a>) -> MethodAnalysis {
         self.analyze_fn_with_env(fn_node, Env::default())
+    }
+
+    /// Evaluates `fn_node` with externally propagated tainted parameters, recording any
+    /// further tainted calls made inside the body for multi-hop cross-file propagation.
+    fn analyze_fn_with_seeded_params(
+        mut self,
+        fn_node: Node<'a>,
+        seeded_params: HashMap<String, AbstractValue>,
+    ) -> (MethodAnalysis, Vec<sys_project::TaintCall>) {
+        self.taint_calls = Some(Vec::new());
+        self.fn_text = self.text(fn_node);
+        self.fn_name = fn_node
+            .child_by_field_name("name")
+            .map(|n| self.text(n))
+            .unwrap_or("");
+        let mut env = Env::default();
+        self.seed_params(fn_node, &mut env);
+        self.seed_flows(fn_node, &mut env);
+        if self.lang == PolyLang::Rust {
+            self.seed_warp_handler(fn_node, &mut env);
+            self.seed_rust_route_handler(fn_node, &mut env);
+        }
+        self.seed_constants(fn_node, &mut env);
+        if self.lang == PolyLang::CSharp {
+            self.seed_cs_fields(fn_node, &mut env);
+        }
+        if self.is_c() {
+            self.seed_c_function(fn_node, &mut env);
+        }
+        for (k, v) in seeded_params {
+            env.vars.insert(k, v);
+        }
+        if let Some(body) = fn_node.child_by_field_name("body") {
+            self.exec_fn_body(body, &mut env);
+        }
+        self.flush_pending_rust_sql_sinks();
+        let calls = self.taint_calls.take().unwrap_or_default();
+        (self.analysis, calls)
     }
 
     pub(super) fn analyze_fn_with_env(mut self, fn_node: Node<'a>, mut env: Env) -> MethodAnalysis {
@@ -828,9 +871,12 @@ impl<'a> PolyEvaluator<'a> {
         if self.is_js() {
             self.seed_js_message(fn_node, &mut env);
             self.seed_js_callback(fn_node, &mut env);
+            self.seed_angular_inputs(fn_node, &mut env);
         }
         if self.lang == PolyLang::Rust {
             self.seed_warp_handler(fn_node, &mut env);
+            self.seed_rust_route_handler(fn_node, &mut env);
+            self.check_rust_weak_random(fn_node);
         }
         self.seed_constants(fn_node, &mut env);
         if self.lang == PolyLang::CSharp {
@@ -840,6 +886,7 @@ impl<'a> PolyEvaluator<'a> {
         }
         if self.is_c() {
             self.seed_c_function(fn_node, &mut env);
+            self.check_c_weak_random(fn_node);
         }
         if let Some(body) = fn_node.child_by_field_name("body") {
             self.exec_fn_body(body, &mut env);
@@ -1089,6 +1136,55 @@ impl<'a> PolyEvaluator<'a> {
                     for ch in cur.named_children(&mut c) {
                         stack.push(ch);
                     }
+                }
+            }
+        }
+    }
+
+    /// Seeds Angular `@Input()` and signal `input()`/`input.required()` class fields as
+    /// `this.<field> = Tainted` inside class methods so `bypassSecurityTrustHtml(this.<field>)`
+    /// and similar DOM sinks catch attacker-controlled component inputs.
+    fn seed_angular_inputs(&self, fn_node: Node<'a>, env: &mut Env) {
+        if fn_node.kind() != "method_definition" {
+            return;
+        }
+        let Some(class_body) = fn_node.parent().filter(|p| p.kind() == "class_body") else {
+            return;
+        };
+        let has_angular = self
+            .file_ctx
+            .imports
+            .iter()
+            .any(|i| i.starts_with("@angular/"))
+            || self.source.contains("@angular/");
+        let mut c = class_body.walk();
+        for ch in class_body.named_children(&mut c) {
+            if !matches!(ch.kind(), "public_field_definition" | "field_definition") {
+                continue;
+            }
+            let has_input_decorator = {
+                let mut dc = ch.walk();
+                let found = ch
+                    .named_children(&mut dc)
+                    .any(|n| n.kind() == "decorator" && self.text(n).contains("Input"));
+                found
+            };
+            let has_signal_input = has_angular
+                && ch.child_by_field_name("value").is_some_and(|v| {
+                    let vt = self.text(v).trim();
+                    vt.starts_with("input(")
+                        || vt.starts_with("input<")
+                        || vt.starts_with("input.required(")
+                        || vt.starts_with("input.required<")
+                });
+            if !has_input_decorator && !has_signal_input {
+                continue;
+            }
+            if let Some(name_n) = ch.child_by_field_name("name") {
+                let name = self.text(name_n).trim();
+                if is_plain_ident(name) {
+                    env.vars
+                        .insert(format!("this.{name}"), AbstractValue::Tainted);
                 }
             }
         }
@@ -1626,6 +1722,16 @@ impl<'a> PolyEvaluator<'a> {
                 let _ = self.exec_loop(node, env);
                 AbstractValue::Unknown
             }
+            "unsafe_block" if self.lang == PolyLang::Rust => {
+                self.analysis.incomplete = true;
+                let inner = node.named_child(0).unwrap_or(node);
+                self.eval_rust_block_expr(inner, env)
+            }
+            "block" if self.lang == PolyLang::Rust => self.eval_rust_block_expr(node, env),
+            "if_expression" if self.lang == PolyLang::Rust => self.eval_rust_if_expr(node, env),
+            "match_expression" if self.lang == PolyLang::Rust => {
+                self.eval_rust_match_expr(node, env)
+            }
             "binary_expression" => self.eval_binary_expr(node, env),
             "ternary_expression" | "conditional_expression" => {
                 let cond = node
@@ -1935,13 +2041,46 @@ impl<'a> PolyEvaluator<'a> {
             }
         }
         let rv = self.eval_expr(r, env);
-        // C++ stream insertion sinks (e.g. SOCI `sql.once << query` vs parameterized `sql.prepare << "LITERAL"`).
+        // C++ stream insertion sinks (e.g. SOCI `sql.once << query` vs parameterized `sql.prepare << "LITERAL"`,
+        // and `std::ostringstream ss; ss << "SELECT ... " << user;` string building).
         if self.lang == PolyLang::Cpp && op == "<<" {
             if self.text(l).trim_start_matches("std::").starts_with("cout") {
                 self.note_c_html(&rv, self.line_of(node));
             }
             let ltxt = self.text(l).trim();
             let rtxt = self.text(r).trim();
+            // Propagate taint into stringstream buffers (`oss << "SELECT ... " << user`).
+            if rv.is_any_tainted() || lv.is_any_tainted() {
+                let mut root_l = l;
+                while root_l.kind() == "binary_expression"
+                    && root_l
+                        .child_by_field_name("operator")
+                        .is_some_and(|o| self.text(o) == "<<")
+                {
+                    if let Some(ll) = root_l.child_by_field_name("left") {
+                        root_l = ll;
+                    } else {
+                        break;
+                    }
+                }
+                if root_l.kind() == "identifier" {
+                    let sname = self.text(root_l);
+                    let is_sstream = self
+                        .var_types
+                        .get(sname)
+                        .is_some_and(|t| t.contains("stringstream"))
+                        || matches!(
+                            sname,
+                            "ss" | "oss" | "stream" | "buf" | "query_ss" | "sql_ss"
+                        );
+                    if is_sstream {
+                        let cur = env.get_var(sname);
+                        let piece = if rv.is_any_tainted() { &rv } else { &lv };
+                        let next = c_flow::after_concat(&cur, piece, eval_binary("+", &cur, piece));
+                        env.vars.insert(sname.to_owned(), next);
+                    }
+                }
+            }
             let synth = format!("{ltxt}.operator<<");
             if let Some(hit) = super::frameworks::c_cpp::match_c_sink(
                 &synth,
@@ -1967,7 +2106,7 @@ impl<'a> PolyEvaluator<'a> {
         if self.lang == PolyLang::C && norm_op == "+" {
             return lv.join(&rv);
         }
-        if self.lang == PolyLang::Cpp && norm_op == "+" {
+        if self.lang == PolyLang::Cpp && matches!(norm_op, "+" | "/") {
             return c_flow::after_concat(&lv, &rv, eval_binary(norm_op, &lv, &rv));
         }
         if self.is_c() && norm_op == "|" {
@@ -2067,6 +2206,19 @@ impl<'a> PolyEvaluator<'a> {
                     }
                 }
             }
+        }
+        if self.lang == PolyLang::Cpp
+            && (ltxt.ends_with(".body()") || ltxt.ends_with("->body()"))
+            && rhs.is_tainted_for(super::eval::CWE_MASK_XSS)
+            && !self.fn_text.contains("application/json")
+            && !self.fn_text.contains("text/plain")
+        {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: "CWE-79",
+                rule_id: "otto.verifier.cpp.xss",
+                message: "Tainted value assigned directly to Boost.Beast HTTP response body.",
+            });
         }
         if self.lang == PolyLang::CSharp {
             let adds = node
@@ -2330,6 +2482,9 @@ impl<'a> PolyEvaluator<'a> {
                     let v = cs_flow::file_part(self.text(obj), prop, v);
                     return cs_flow::checked(env, txt, v);
                 }
+                if let Some(&mask) = env.field_checks.get(txt) {
+                    return v.with_sanitized(mask);
+                }
                 return v;
             }
         }
@@ -2413,7 +2568,15 @@ impl<'a> PolyEvaluator<'a> {
                 super::frameworks::csharp::is_cs_source_member(txt)
                     && !self.cs_is_own_request_path(txt)
             }
-            PolyLang::C | PolyLang::Cpp | PolyLang::Rust | PolyLang::Zig => false,
+            PolyLang::Cpp => {
+                let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
+                compact.ends_with(".matches")
+                    || compact.contains(".matches[")
+                        && (compact.starts_with("req.")
+                            || compact.starts_with("request.")
+                            || compact.starts_with("req->"))
+            }
+            PolyLang::C | PolyLang::Rust | PolyLang::Zig => false,
         }
     }
 
@@ -2460,6 +2623,10 @@ mod c_free_tests;
 
 #[cfg(test)]
 mod c_stmts_tests;
+
+#[cfg(test)]
+#[path = "polyglot/sys_project_tests.rs"]
+mod sys_project_tests;
 
 #[cfg(test)]
 mod tests;

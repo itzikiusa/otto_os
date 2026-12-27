@@ -358,7 +358,11 @@ impl<'a> MethodEvaluator<'a> {
                     );
                 }
             }
-            ("parse", _) if nodes.len() == 1 && self.source.contains("setSigningKey(") => {
+            ("parse", _)
+                if nodes.len() == 1
+                    && (self.source.contains("setSigningKey(")
+                        || self.source.contains("verifyWith(")) =>
+            {
                 let Some(object) = object else {
                     return;
                 };
@@ -368,16 +372,31 @@ impl<'a> MethodEvaluator<'a> {
                     .and_then(|c| c.parent())
                     .is_some_and(|p| p.kind() == "cast_expression");
                 if !is_cast
-                    && parser.contains("setSigningKey(")
+                    && (parser.contains("setSigningKey(") || parser.contains("verifyWith("))
                     && (parser.contains("Jwts.parser") || parser.contains("new DefaultJwtParser("))
                 {
                     self.report(
                         line,
                         "CWE-347",
                         "otto.verifier.java.jwt-unsigned-accepted",
-                        "parse() accepts tokens without a signature. Use parseClaimsJws().",
+                        "parse() accepts tokens without a signature. Use parseClaimsJws() / parseSignedClaims().",
                     );
                 }
+            }
+            ("decode", _)
+                if nodes.len() == 1
+                    && object.is_some_and(|o| {
+                        matches!(self.text(o).trim(), "JWT" | "com.auth0.jwt.JWT")
+                    })
+                    && !self.source.contains(".verify(")
+                    && !self.source.contains("JWTVerifier") =>
+            {
+                self.report(
+                    line,
+                    "CWE-347",
+                    "otto.verifier.java.jwt-unverified-decode",
+                    "JWT.decode() parses JWT claims without verifying the signature. Use JWT.require(alg).build().verify(token).",
+                );
             }
             ("addCookie", _) if nodes.len() == 1 => self.check_cookie_flags(line, nodes[0]),
             ("csrf" | "disable", _) => self.check_csrf_off(method, list),

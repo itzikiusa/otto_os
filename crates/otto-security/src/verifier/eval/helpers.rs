@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use tree_sitter::Node;
 
-use super::{is_numeric_type, AbstractValue, Env, CWE_MASK_CRLF, CWE_MASK_XSS, MAX_PREPASS_NODES};
+use super::{AbstractValue, Env, CWE_MASK_CRLF, CWE_MASK_XSS, MAX_PREPASS_NODES};
 
 /// Tracks per-method OWASP-sound XXE hardening state on JDK XML factories
 /// (`DocumentBuilderFactory`, `SAXParserFactory`, `XMLInputFactory`) and derived parsers.
@@ -469,6 +469,17 @@ pub(super) fn imports_conflict_with_class(
     extract_java_package(caller_src) != target_pkg
 }
 
+/// True when `caller_src` explicitly wildcard-imports `target_src`'s package (`import pkg.*;`).
+/// Used only for cross-file taint propagation (never for refutation, since an unindexed
+/// same-package class could shadow a wildcard import).
+pub(super) fn has_matching_wildcard_import(caller_src: &str, target_src: &str) -> bool {
+    let Some(target_pkg) = extract_java_package(target_src) else {
+        return false;
+    };
+    let needle = format!("import {target_pkg}.*;");
+    caller_src.lines().take(120).any(|l| l.trim() == needle)
+}
+
 /// Declarations of `kind` called `name` below `root`, last one first. Goes from the places where the
 /// text has the name: walking the whole tree for every call took most of the time on large files.
 fn declarations_named<'a, 'n>(
@@ -817,4 +828,127 @@ pub(crate) fn parse_java_string(raw: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+pub(super) fn switch_values_equal(a: &AbstractValue, b: &AbstractValue) -> bool {
+    match (a, b) {
+        (AbstractValue::ConstChar(x), AbstractValue::ConstChar(y)) => x == y,
+        (AbstractValue::ConstInt(x), AbstractValue::ConstInt(y)) => x == y,
+        (AbstractValue::ConstChar(x), AbstractValue::ConstInt(y))
+        | (AbstractValue::ConstInt(y), AbstractValue::ConstChar(x)) => (*x as i64) == *y,
+        (AbstractValue::ConstStr(x), AbstractValue::ConstStr(y)) => x == y,
+        _ => false,
+    }
+}
+
+pub(crate) fn eval_binary(op: &str, left: &AbstractValue, right: &AbstractValue) -> AbstractValue {
+    let op = match op {
+        "===" => "==",
+        "!==" => "!=",
+        other => other,
+    };
+    if op == "+"
+        && (matches!(left, AbstractValue::ConstStr(_))
+            || matches!(right, AbstractValue::ConstStr(_)))
+    {
+        return eval_string_concat(left, right);
+    }
+    match (op, left.as_const_int(), right.as_const_int()) {
+        ("+", Some(a), Some(b)) => return checked_int32_fold(a, b, i32::checked_add),
+        ("-", Some(a), Some(b)) => return checked_int32_fold(a, b, i32::checked_sub),
+        ("*", Some(a), Some(b)) => return checked_int32_fold(a, b, i32::checked_mul),
+        ("/", Some(a), Some(b)) if b != 0 => return checked_int32_fold(a, b, i32::checked_div),
+        // Avoid folding `%` on negative operands because Java/C use truncated remainder while
+        // Python uses floor modulo.
+        ("%", Some(a), Some(b)) if a >= 0 && b > 0 => {
+            return checked_int32_fold(a, b, i32::checked_rem);
+        }
+        ("%", Some(_), Some(b)) if b != 0 => return AbstractValue::Clean,
+        ("<<", Some(a), Some(b)) if (0..32).contains(&b) => {
+            if let Ok(a32) = i32::try_from(a) {
+                return AbstractValue::ConstInt(i64::from(a32.wrapping_shl(b as u32)));
+            }
+            return AbstractValue::Clean;
+        }
+        (">>", Some(a), Some(b)) if (0..32).contains(&b) => {
+            if let Ok(a32) = i32::try_from(a) {
+                return AbstractValue::ConstInt(i64::from(a32.wrapping_shr(b as u32)));
+            }
+            return AbstractValue::Clean;
+        }
+        ("&", Some(a), Some(b)) => return AbstractValue::ConstInt(a & b),
+        ("|", Some(a), Some(b)) => return AbstractValue::ConstInt(a | b),
+        ("^", Some(a), Some(b)) => return AbstractValue::ConstInt(a ^ b),
+        ("==", Some(a), Some(b)) => return AbstractValue::ConstBool(a == b),
+        ("!=", Some(a), Some(b)) => return AbstractValue::ConstBool(a != b),
+        ("<", Some(a), Some(b)) => return AbstractValue::ConstBool(a < b),
+        ("<=", Some(a), Some(b)) => return AbstractValue::ConstBool(a <= b),
+        (">", Some(a), Some(b)) => return AbstractValue::ConstBool(a > b),
+        (">=", Some(a), Some(b)) => return AbstractValue::ConstBool(a >= b),
+        _ => {}
+    }
+    match (op, left, right) {
+        ("&&", AbstractValue::ConstBool(false), _) | ("&&", _, AbstractValue::ConstBool(false)) => {
+            AbstractValue::ConstBool(false)
+        }
+        ("&&", AbstractValue::ConstBool(true), r) => r.clone(),
+        ("&&", l, AbstractValue::ConstBool(true)) => l.clone(),
+        ("||", AbstractValue::ConstBool(true), _) | ("||", _, AbstractValue::ConstBool(true)) => {
+            AbstractValue::ConstBool(true)
+        }
+        ("||", AbstractValue::ConstBool(false), r) => r.clone(),
+        ("||", l, AbstractValue::ConstBool(false)) => l.clone(),
+        ("==", AbstractValue::ConstBool(a), AbstractValue::ConstBool(b)) => {
+            AbstractValue::ConstBool(a == b)
+        }
+        ("!=", AbstractValue::ConstBool(a), AbstractValue::ConstBool(b)) => {
+            AbstractValue::ConstBool(a != b)
+        }
+        ("+", _, _) => eval_string_concat(left, right),
+        ("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||", _, _) => AbstractValue::Unknown,
+        _ => left.join(right),
+    }
+}
+
+pub(super) fn eval_string_concat(left: &AbstractValue, right: &AbstractValue) -> AbstractValue {
+    if let (Some(a), Some(b)) = (left.as_const_str(), right.as_const_str()) {
+        return AbstractValue::ConstStr(format!("{a}{b}"));
+    }
+    super::super::url_safety::concat_origin(left, right, left.join(right))
+}
+
+fn checked_int32_fold(a: i64, b: i64, op: fn(i32, i32) -> Option<i32>) -> AbstractValue {
+    match (i32::try_from(a), i32::try_from(b)) {
+        (Ok(x), Ok(y)) => op(x, y)
+            .map(|r| AbstractValue::ConstInt(i64::from(r)))
+            .unwrap_or(AbstractValue::Clean),
+        _ => AbstractValue::Clean,
+    }
+}
+
+/// A number or boolean holds no text an attacker could shape into code.
+pub(super) fn is_numeric_type(ty: &str) -> bool {
+    matches!(
+        ty.trim().strip_prefix("java.lang.").unwrap_or(ty.trim()),
+        "int"
+            | "long"
+            | "short"
+            | "byte"
+            | "double"
+            | "float"
+            | "boolean"
+            | "Integer"
+            | "Long"
+            | "Short"
+            | "Byte"
+            | "Double"
+            | "Float"
+            | "Boolean"
+    )
+}
+
+/// `SecureDocumentBuilderFactory.newInstance()` and its siblings return hardened factories.
+pub(super) fn is_secure_xml_factory(expr: &str) -> bool {
+    let class = expr.trim().split(['.', '(']).next().unwrap_or("");
+    class.starts_with("Secure") && class.ends_with("Factory") && expr.contains(".new")
 }

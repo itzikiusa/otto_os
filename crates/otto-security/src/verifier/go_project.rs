@@ -116,7 +116,7 @@ pub(super) fn answers(
     }
     let everything = opts
         .selected_files
-        .map(|_| super::collect_target_files(root, None, excludes, opts.cancel));
+        .map(|_| super::collect_target_files(root, None, None, excludes, opts.cancel));
     let names: Vec<&str> = asked
         .iter()
         .filter_map(|(_, _, question)| match question {

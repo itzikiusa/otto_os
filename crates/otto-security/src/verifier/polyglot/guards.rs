@@ -26,6 +26,18 @@ impl<'a> PolyEvaluator<'a> {
                         return;
                     }
                 }
+                "condition_clause"
+                    if cur.named_child_count() == 1
+                        && cur
+                            .named_child(0)
+                            .is_some_and(|n| n.kind() != "declaration") =>
+                {
+                    if let Some(inner) = cur.named_child(0) {
+                        cur = inner;
+                    } else {
+                        return;
+                    }
+                }
                 "unary_expression" | "prefix_unary_expression"
                     if self.text(cur).trim_start().starts_with('!') =>
                 {
@@ -161,26 +173,55 @@ impl<'a> PolyEvaluator<'a> {
                         self.apply_guard_refinements(l, holds, env, 1);
                     }
                 }
-                // JS/TS same-origin relative redirect guard:
-                // `url.startsWith('/') && !url.startsWith('//')`
-                // A browser reads `/\host` as `//host`, a server often escapes the backslash.
+                // Same-origin relative redirect guard:
+                // - JS/TS: `url.startsWith('/') && !url.startsWith('//')`
+                // - Rust:  `p.next.starts_with('/') && !p.next.starts_with("//")`
+                // - C#:    `url.StartsWith("/") && !url.StartsWith("//")`
+                // - C++:   `url.starts_with('/') && !url.starts_with("//")`
+                // Also handles early-return negation: `if (!x.starts_with('/') || x.starts_with("//")) return`.
                 let escapes = self.fn_text.contains(r"\\") || self.fn_text.contains("new URL(");
-                if holds && op == "&&" && self.is_js() && (escapes || !self.is_browser_code()) {
+                let allow_rel_redirect = match self.lang {
+                    PolyLang::JavaScript
+                    | PolyLang::TypeScript
+                    | PolyLang::Tsx
+                    | PolyLang::Svelte => escapes || !self.is_browser_code(),
+                    PolyLang::Rust | PolyLang::CSharp | PolyLang::Cpp => true,
+                    _ => false,
+                };
+                if allow_rel_redirect {
                     let ctxt = self.text(cur).replace(' ', "");
-                    if (ctxt.contains(".startsWith('/')") || ctxt.contains(".startsWith(\"/\")"))
-                        && (ctxt.contains("!.startsWith")
-                            || ctxt.contains(".startsWith('//')")
-                            || ctxt.contains(".startsWith(\"//\")"))
-                    {
-                        if let Some(var) = ctxt
-                            .split(".startsWith(")
-                            .next()
-                            .map(|s| s.trim_start_matches(['(', '!']))
-                            .filter(|s| is_plain_ident(s))
+                    let sep = [".startsWith(", ".StartsWith(", ".starts_with("]
+                        .into_iter()
+                        .find(|s| ctxt.contains(s));
+                    if let Some(sep) = sep {
+                        let checks_single_slash = ctxt.contains(&format!("{sep}'/')"))
+                            || ctxt.contains(&format!("{sep}\"/\")"));
+                        let checks_double_slash = ctxt.contains(&format!("{sep}'//')"))
+                            || ctxt.contains(&format!("{sep}\"//\")"));
+                        let negated_double = (holds && op == "&&")
+                            && (ctxt.contains("&&!") || ctxt.contains("!.starts"));
+                        let early_return_or = (!holds && op == "||")
+                            && (ctxt.starts_with('!') || ctxt.starts_with("(!"));
+                        if checks_single_slash
+                            && checks_double_slash
+                            && (negated_double || early_return_or)
                         {
-                            let v = env.get_var(var);
-                            env.vars
-                                .insert(var.to_owned(), v.with_sanitized(CWE_MASK_REDIRECT));
+                            if let Some(target) = ctxt
+                                .split(sep)
+                                .next()
+                                .map(|s| s.trim_start_matches(['(', '!']))
+                                .filter(|s| !s.is_empty() && s.split('.').all(is_plain_ident))
+                            {
+                                if is_plain_ident(target) {
+                                    let v = env.get_var(target);
+                                    env.vars.insert(
+                                        target.to_owned(),
+                                        v.with_sanitized(CWE_MASK_REDIRECT),
+                                    );
+                                } else {
+                                    env.mark_passed_check(target, CWE_MASK_REDIRECT);
+                                }
+                            }
                         }
                     }
                 }

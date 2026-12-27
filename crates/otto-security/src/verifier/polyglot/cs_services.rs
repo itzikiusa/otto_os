@@ -90,7 +90,8 @@ fn names_a_secret(name: &str) -> bool {
         "dummy",
     ]);
     let secret = has(&[
-        "token", "password", "passwd", "passcode", "secret", "otp", "salt", "apikey",
+        "token", "password", "passwd", "passcode", "secret", "otp", "salt", "apikey", "nonce",
+        "csrf", "session", "crypto", "cipher", "hmac", "iv",
     ]);
     let code = has(&["code", "key", "pin"])
         && has(&[
@@ -250,6 +251,15 @@ impl<'a> PolyEvaluator<'a> {
             }
             at = node.parent().filter(|_| node.id() != method.id());
         }
-        false
+        // Using System.Random inside a method that directly hashes or derives cryptographic material.
+        [
+            "ComputeHash(",
+            "HashData(",
+            "Rfc2898",
+            "DeriveBytes",
+            "CreateEncryptor(",
+        ]
+        .iter()
+        .any(|c| self.fn_text.contains(c))
     }
 }

@@ -18,6 +18,8 @@ use super::super::eval::MethodAnalysis;
 use analyzer::Analyzer;
 use scanner::{split_statements, StmtKind};
 
+pub(crate) use analyzer::analyze_zig_cross_file;
+
 /// Every genuine Zig stdlib module and ecosystem package/wrapper modeled in this catalog.
 /// Every entry corresponds to active source, sink, safe-exemption, or CWE-typed sanitizer logic.
 #[allow(dead_code)]
@@ -154,6 +156,11 @@ const SINK_TOKENS: &[&str] = &[
     "hash.Ripemd160",
     "HmacMd5",
     "HmacSha1",
+    "DefaultPrng",
+    "Xoshiro256",
+    "Pcg",
+    "Sfc64",
+    "Xoroshiro128",
     "EVP_md5",
     "EVP_sha1",
     "DES_ecb_encrypt",
@@ -244,6 +251,11 @@ const SINK_TOKENS: &[&str] = &[
     "writeHtml",
     "sendHtml",
     "rawHtml",
+    "<html",
+    "<body",
+    "<h1",
+    "<div",
+    "<script",
     "respond(",
     ".body",
     ".html(",
@@ -334,7 +346,7 @@ const SINK_TOKENS: &[&str] = &[
 pub(crate) fn analyze_zig_framework_source(source: &str) -> Vec<((u64, u64), MethodAnalysis)> {
     let total_lines = source.lines().count().max(1) as u64;
     let (stmts, balanced) = split_statements(source);
-    let mut an = Analyzer::new();
+    let mut an = Analyzer::for_single_file(&stmts);
     for stmt in &stmts {
         match stmt.kind {
             StmtKind::Open => an.open_block(stmt),

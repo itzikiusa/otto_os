@@ -73,6 +73,8 @@ pub(super) struct CFile {
     open_parsers: HashSet<String>,
     /// Functions that read input or create a parser, themselves or through a function they call.
     inputs: HashSet<String>,
+    /// Functions called by at least one other function in the same file.
+    called: HashSet<String>,
     /// The program answers web requests on standard output.
     prints_html: bool,
 }
@@ -96,6 +98,11 @@ pub(super) struct CState<'a> {
     argv: Option<String>,
     /// References and function pointers, and what they stand for.
     pub(super) other_names: HashMap<String, String>,
+    /// Variables holding attacker-controlled integer values (e.g. `atoi(req)`, `scanf("%d", &n)`),
+    /// safe for injection CWEs but dangerous in `malloc(n * ...)` (CWE-190) and `memcpy(buf, s, n)` (CWE-120).
+    pub(super) tainted_ints: HashSet<String>,
+    /// Fixed-size stack arrays (`char buf[64]`) or constant-size heap buffers (`malloc(64)`).
+    pub(super) fixed_buffers: HashSet<String>,
 }
 
 impl CFile {
@@ -204,6 +211,9 @@ pub(super) fn collect_c_file(
                 .unwrap_or("");
             if let Some((callee, _)) = functions.get_key_value(callee) {
                 callers.entry(callee).or_default().push(name);
+                if callee != name {
+                    file.called.insert((*callee).to_owned());
+                }
             }
         }
     }
@@ -601,8 +611,76 @@ impl<'a> PolyEvaluator<'a> {
         if let Some((param, _)) = self.c_params(fn_node).into_iter().nth(position) {
             env.vars.insert(param.clone(), operator_input());
             self.c.argv = Some(param);
+        } else if !self.in_helper()
+            && self.taint_calls.is_none()
+            && !self.c_is_static_fn(fn_node)
+            && !self.file_ctx.c.called.contains(&name)
+            && !self.file_ctx.c.inputs.contains(&name)
+            && !self.c_has_http_request_param(fn_node)
+        {
+            // Standalone exported C / C++ API functions taking string parameters (`const char *`,
+            // `const wchar_t *`, `std::string`, `std::string_view`) receive caller-supplied text.
+            // Marking them as `operator_input()` catches memory safety (strcpy/sprintf/format
+            // string), SQLi, and joined CMDi/path traversal while keeping whole-path helpers
+            // (`open_file(const char *path)`) FP-free.
+            for param in self.c_input_string_params(fn_node) {
+                env.vars.entry(param).or_insert_with(operator_input);
+            }
         }
         self.c.stack.push(name);
+    }
+
+    fn c_is_static_fn(&self, fn_node: Node<'a>) -> bool {
+        let mut c = fn_node.walk();
+        let found = fn_node
+            .children(&mut c)
+            .any(|ch| ch.kind() == "storage_class_specifier" && self.text(ch).trim() == "static");
+        found
+    }
+
+    fn c_has_http_request_param(&self, fn_node: Node<'a>) -> bool {
+        let Some(list) = self.c_param_list(fn_node) else {
+            return false;
+        };
+        let txt = self.text(list).to_ascii_lowercase();
+        txt.contains("request") || txt.contains("httpreq") || txt.contains("crow::req")
+    }
+
+    /// Input string parameters (`const char *`, `const wchar_t *`, `std::string`, `std::string_view`,
+    /// `std::wstring`) excluding mutable output buffers (`char *buf`) and handles (`sqlite3 *`).
+    fn c_input_string_params(&self, fn_node: Node<'a>) -> Vec<String> {
+        let Some(list) = self.c_param_list(fn_node) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for p in list.named_children(&mut list.walk()) {
+            if !p.kind().contains("parameter_declaration") {
+                continue;
+            }
+            let raw = self.text(p).trim();
+            let Some(ty_n) = p.child_by_field_name("type") else {
+                continue;
+            };
+            let Some(decl_n) = p.child_by_field_name("declarator") else {
+                continue;
+            };
+            let Some(name) = extract_c_declarator_ident(decl_n, self.source.as_bytes()) else {
+                continue;
+            };
+            let ty = self.text(ty_n).trim();
+            let is_const_char_ptr = raw.contains("const")
+                && matches!(ty, "char" | "wchar_t")
+                && !raw.contains("unsigned")
+                && matches!(decl_n.kind(), "pointer_declarator" | "array_declarator");
+            let is_cpp_string = matches!(
+                ty.rsplit("::").next().unwrap_or(ty),
+                "string" | "wstring" | "string_view" | "wstring_view" | "QString"
+            );
+            if is_const_char_ptr || is_cpp_string {
+                out.push(name);
+            }
+        }
+        out
     }
 
     /// `w.exec1` as `work.exec1` when `w` is a `pqxx::work`: the catalog knows receivers by name.
@@ -762,6 +840,7 @@ impl<'a> PolyEvaluator<'a> {
         };
         self.check_c_output(name, args, raw_args, line);
         self.check_c_crypto(name, args, raw_args, line);
+        self.check_c_memory_safety(name, args, raw_args, line);
         let shadowed = self.file_ctx.defined_fns.contains(name);
         if !shadowed {
             if let Some(result) = self.c_library_call(name, &nodes, args, raw_args, env) {
@@ -854,6 +933,10 @@ impl<'a> PolyEvaluator<'a> {
                     if kind == 's' && takes == 1 {
                         if let Some((target, _)) = node(next).and_then(|n| self.c_target(n)) {
                             self.c_store(target, value.clone(), env);
+                        }
+                    } else if matches!(kind, 'd' | 'i' | 'u' | 'x' | 'X' | 'o') && takes == 1 {
+                        if let Some((target, _)) = node(next).and_then(|n| self.c_target(n)) {
+                            self.c.tainted_ints.insert(target.to_owned());
                         }
                     }
                     next += takes;
@@ -1026,19 +1109,140 @@ impl<'a> PolyEvaluator<'a> {
         {
             return false;
         }
-        // The copy overflows an array of a fixed size, unless the length was looked at.
+        // The copy overflows an array or constant-size heap buffer, unless the length was bounded.
         let fixed = raw_args.first().is_some_and(|dst| {
-            self.var_types
-                .get(dst.trim())
-                .is_some_and(|ty| ty.ends_with("[]"))
+            let d = dst.trim();
+            self.var_types.get(d).is_some_and(|ty| ty.ends_with("[]"))
+                || self.c.fixed_buffers.contains(d)
         });
         let measured = raw_args.iter().skip(1).any(|src| {
-            is_plain_ident(src.trim())
-                && ["strlen", "strnlen", "wcslen"]
-                    .iter()
-                    .any(|f| self.fn_text.contains(&format!("{f}({}", src.trim())))
+            let s = src.trim();
+            is_plain_ident(s)
+                && ["strlen", "strnlen", "wcslen"].iter().any(|f| {
+                    let call = format!("{f}({s})");
+                    self.fn_text.lines().any(|l| {
+                        l.contains(&call)
+                            && (l.contains('<')
+                                || l.contains('>')
+                                || l.contains("malloc(")
+                                || l.contains("calloc(")
+                                || l.contains("realloc("))
+                    })
+                })
         });
         !fixed || measured
+    }
+
+    /// Checks `memcpy`/`memmove` with untrusted length into a fixed buffer (CWE-120) and
+    /// unchecked integer arithmetic on untrusted sizes before `malloc`/`calloc`/`realloc` (CWE-190).
+    fn check_c_memory_safety(
+        &mut self,
+        name: &str,
+        args: &[AbstractValue],
+        raw_args: &[&str],
+        line: u64,
+    ) {
+        if self.file_ctx.defined_fns.contains(name) {
+            return;
+        }
+        let expr_uses_tainted_int = |expr: &str| -> bool {
+            self.c.tainted_ints.iter().any(|var| {
+                expr.match_indices(var.as_str()).any(|(at, _)| {
+                    !expr[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                        && !expr[at + var.len()..]
+                            .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                })
+            })
+        };
+        let has_size_bound_for = |expr: &str, allow_sizeof_bound: bool| -> bool {
+            if (allow_sizeof_bound && expr.contains("sizeof"))
+                || expr.contains("min(")
+                || expr.contains("MIN(")
+            {
+                return true;
+            }
+            let vars: Vec<&str> = self
+                .c
+                .tainted_ints
+                .iter()
+                .map(String::as_str)
+                .filter(|v| expr.contains(v))
+                .collect();
+            let has_builtin = self.fn_text.contains("__builtin_mul_overflow")
+                || self.fn_text.contains("__builtin_add_overflow")
+                || self.fn_text.contains("SIZE_MAX")
+                || self.fn_text.contains("INT_MAX")
+                || self.fn_text.contains("UINT_MAX")
+                || self.fn_text.contains("MAX_");
+            if has_builtin {
+                return true;
+            }
+            let check_ident = |ident: &str| {
+                self.fn_text.lines().any(|l| {
+                    let t = l.trim();
+                    (t.starts_with("if") || t.contains('?'))
+                        && t.contains(ident)
+                        && (t.contains('<') || t.contains('>'))
+                })
+            };
+            if vars.is_empty() {
+                let trim = expr.trim();
+                is_plain_ident(trim) && check_ident(trim)
+            } else {
+                vars.iter().any(|v| check_ident(v))
+            }
+        };
+        match name {
+            "memcpy" | "memmove" => {
+                let Some(dst_raw) = raw_args.first().map(|s| s.trim()) else {
+                    return;
+                };
+                let Some(len_raw) = raw_args.get(2).map(|s| s.trim()) else {
+                    return;
+                };
+                let dst_fixed = self
+                    .var_types
+                    .get(dst_raw)
+                    .is_some_and(|ty| ty.ends_with("[]"))
+                    || self.c.fixed_buffers.contains(dst_raw);
+                let len_tainted = args.get(2).is_some_and(AbstractValue::is_any_tainted)
+                    || expr_uses_tainted_int(len_raw)
+                    || (len_raw.contains("strlen(")
+                        && args.get(1).is_some_and(AbstractValue::is_any_tainted));
+                if dst_fixed && len_tainted && !has_size_bound_for(len_raw, true) {
+                    self.analysis.detected_sinks.push(SinkObservation {
+                        line,
+                        cwe: "CWE-120",
+                        rule_id: "otto.verifier.c.buffer-overflow",
+                        message: "Untrusted length passed to memcpy/memmove on a fixed-size buffer without bounds check.",
+                    });
+                }
+            }
+            "malloc" | "realloc" | "calloc" => {
+                let size_idx = if name == "realloc" { 1 } else { 0 };
+                let Some(size_raw) = raw_args.get(size_idx).map(|s| s.trim()) else {
+                    return;
+                };
+                let has_arith =
+                    size_raw.contains('*') || (name != "calloc" && size_raw.contains('+'));
+                if !has_arith {
+                    return;
+                }
+                let tainted = args
+                    .get(size_idx)
+                    .is_some_and(AbstractValue::is_any_tainted)
+                    || expr_uses_tainted_int(size_raw);
+                if tainted && !has_size_bound_for(size_raw, false) {
+                    self.analysis.detected_sinks.push(SinkObservation {
+                        line,
+                        cwe: "CWE-190",
+                        rule_id: "otto.verifier.c.integer-overflow",
+                        message: "Unchecked integer arithmetic on untrusted size before heap allocation (integer overflow).",
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Runs the body of `callee` with `inner` as its variables. Returns what it returned and
@@ -1226,6 +1430,11 @@ impl<'a> PolyEvaluator<'a> {
         if is_text_view(mname) && args.is_empty() {
             return recv.clone();
         }
+        if super::super::frameworks::c_cpp::is_c_path_normalizer(func_txt, mname) {
+            if let Some(first) = args.first() {
+                return first.clone();
+            }
+        }
         if free_name(func_txt).is_some_and(|name| !returns_its_text(name)) {
             return AbstractValue::Unknown;
         }
@@ -1320,7 +1529,11 @@ impl<'a> PolyEvaluator<'a> {
             return;
         };
         if let Some((target, _)) = self.c_target(right) {
-            if !self.c_is_number(target) {
+            if self.c_is_number(target) {
+                if value.is_any_tainted() {
+                    self.c.tainted_ints.insert(target.to_owned());
+                }
+            } else {
                 self.c_store(target, value, env);
             }
         }
@@ -1397,6 +1610,25 @@ impl<'a> PolyEvaluator<'a> {
                 AbstractValue::Unknown
             };
             self.var_types.insert(name.clone(), kind);
+            // Track fixed-size stack arrays (`char buf[64]`) and constant-size heap buffers (`malloc(64)`).
+            if (is_array && target.child_by_field_name("size").is_some())
+                || value.is_some_and(|v| self.is_const_heap_alloc(v))
+            {
+                self.c.fixed_buffers.insert(name.clone());
+            } else {
+                self.c.fixed_buffers.remove(&name);
+            }
+            // Track attacker-controlled integer values (`int n = atoi(req)`, `size_t sz = n * 4`).
+            if is_plain && is_numeric_cpp_type(ty) {
+                let rhs_txt = value.map_or("", |v| self.text(v));
+                let from_tainted_parse = self.expr_parses_tainted_int(rhs_txt, env)
+                    || self.expr_mentions_tainted_int(rhs_txt);
+                if from_tainted_parse {
+                    self.c.tainted_ints.insert(name.clone());
+                } else {
+                    self.c.tainted_ints.remove(&name);
+                }
+            }
             self.bind_var(env, name.clone(), result, value);
             self.note_c_binding(&name, value, env);
             if value.is_none_or(|v| v.kind() == "argument_list")
@@ -1651,8 +1883,128 @@ impl<'a> PolyEvaluator<'a> {
                 }
                 true
             }
+            // C++ `canonical.string().rfind(base, 0) == 0` / `canonical.rfind(base, 0) == 0`
+            _ if method == "rfind" && !found && raw.len() == 2 && raw[1] == "0" => {
+                let base = raw[0];
+                let path = method_recv
+                    .strip_suffix(".string()")
+                    .or_else(|| method_recv.strip_suffix(".native()"))
+                    .unwrap_or(method_recv)
+                    .trim();
+                let (base_var, folder) = if base.starts_with('"') {
+                    (
+                        "",
+                        parse_poly_string(base)
+                            .map_or(AbstractValue::Unknown, AbstractValue::ConstStr),
+                    )
+                } else {
+                    let b = base
+                        .strip_suffix(".string()")
+                        .or_else(|| base.strip_suffix(".native()"))
+                        .unwrap_or(base)
+                        .trim();
+                    (b, env.get_var(b))
+                };
+                let canonical_base = !base_var.is_empty()
+                    && env.normalized_vars.contains(base_var)
+                    && matches!(&folder, AbstractValue::ConstStr(s)
+                        if s.len() > 1 && s.starts_with(['/', '\\']) && !s.starts_with("//") && !s.contains(".."));
+                if (is_nontrivial_base_prefix(&folder, base) || canonical_base)
+                    && (env.normalized_vars.contains(path) || env.has_no_parent_step(path))
+                {
+                    let value = env.get_var(path).with_sanitized(CWE_MASK_PATH);
+                    env.vars.insert(path.to_owned(), value);
+                }
+                true
+            }
             _ => false,
         }
+    }
+
+    /// True when `node` is `malloc(CONST)` or `calloc(CONST, CONST)` (fixed-size heap allocation).
+    fn is_const_heap_alloc(&self, mut node: Node<'a>) -> bool {
+        for _ in 0..4 {
+            match node.kind() {
+                "cast_expression" => {
+                    if let Some(v) = node.child_by_field_name("value") {
+                        node = v;
+                    } else {
+                        return false;
+                    }
+                }
+                "parenthesized_expression" => {
+                    if let Some(v) = node.named_child(0) {
+                        node = v;
+                    } else {
+                        return false;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if node.kind() != "call_expression" {
+            return false;
+        }
+        let callee = node
+            .child_by_field_name("function")
+            .map_or("", |n| self.text(n));
+        let Some(name) = free_name(callee) else {
+            return false;
+        };
+        let Some(al) = node.child_by_field_name("arguments") else {
+            return false;
+        };
+        let args: Vec<Node<'a>> = al.named_children(&mut al.walk()).collect();
+        match name {
+            "malloc" => args.first().is_some_and(|a| a.kind() == "number_literal"),
+            "calloc" => {
+                args.len() >= 2
+                    && args[0].kind() == "number_literal"
+                    && (args[1].kind() == "number_literal" || args[1].kind() == "sizeof_expression")
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_parses_tainted_int(&self, rhs_txt: &str, env: &Env) -> bool {
+        let parsers = [
+            "atoi(",
+            "atol(",
+            "atoll(",
+            "strtol(",
+            "strtoul(",
+            "strtoll(",
+            "strtoull(",
+            "std::stoi(",
+            "std::stol(",
+            "std::stoul(",
+            "stoi(",
+            "stol(",
+        ];
+        if !parsers.iter().any(|p| rhs_txt.contains(p)) {
+            return false;
+        }
+        if rhs_txt.contains("getenv(")
+            || rhs_txt.contains("argv[")
+            || rhs_txt.contains("get_param")
+            || rhs_txt.contains("getParameter")
+            || rhs_txt.contains("url_params")
+        {
+            return true;
+        }
+        env.vars
+            .iter()
+            .any(|(k, v)| v.is_any_tainted() && rhs_txt.contains(k.as_str()))
+    }
+
+    fn expr_mentions_tainted_int(&self, rhs_txt: &str) -> bool {
+        self.c.tainted_ints.iter().any(|var| {
+            rhs_txt.match_indices(var.as_str()).any(|(at, _)| {
+                !rhs_txt[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    && !rhs_txt[at + var.len()..]
+                        .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        })
     }
 }
 

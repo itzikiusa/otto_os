@@ -323,6 +323,17 @@ const RUST_SINK_TOKENS: &[&str] = &[
     "ssl_verify_peer",
     "ssl_verify_host",
     "SslVerifyMode::NONE",
+    // ReDoS, JWT, weak PRNG
+    "Regex::new",
+    "RegexBuilder::new",
+    "RegexSet::new",
+    "fancy_regex::",
+    "dangerous_insecure_decode",
+    "insecure_decode",
+    "insecure_disable_signature_validation",
+    "EncodingKey::from_secret",
+    "SmallRng",
+    "seed_from_u64",
     // Templates & embedded scripting / WASM eval
     "Tera::one_off",
     "render_str",
