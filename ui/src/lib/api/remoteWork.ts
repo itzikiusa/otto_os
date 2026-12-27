@@ -31,7 +31,7 @@ export const remoteWorkApi = {
   /** The apps installed here, by name. */
   hostApps: () => api.long.get<RemoteHostApp[]>('/remote-work/host/apps'),
   /** Opens the place in System Settings, or keeps this Mac awake. */
-  askControl: (what: 'capture' | 'control' | 'stay_awake') =>
+  askControl: (what: 'capture' | 'control' | 'stay_awake' | 'network') =>
     api.post<unknown>('/remote-work/host/control/ask', { what }),
   stopJob: (id: string) => api.post<unknown>(`/remote-work/host/jobs/${seg(id)}/stop`),
   /** Measures the folders: slow with many files. */

@@ -17,6 +17,8 @@ const START: HostState = {
   showing: 'screen:1', width: 2560, height: 1662, locked: false, can_control: true, can_capture: true, paused: false, note: null, encoder: 'HEVC',
 };
 
+/** A session starts as the real one does: a first state with nothing on show and
+ *  no note, then `start`. */
 export async function mockNativeScreen(page: Page, start: Partial<HostState> = {}): Promise<void> {
   await page.addInitScript((first) => {
     if (window.top !== window) return;
@@ -24,11 +26,14 @@ export async function mockNativeScreen(page: Page, start: Partial<HostState> = {
     const callbacks = new Map<number, (value: unknown) => void>();
     const listeners = new Map<number, { event: string; handler: number }>();
     const calls: { command: string; args: Record<string, unknown> }[] = [];
-    const world = { calls, state: { ...first } as Record<string, unknown>, session: '', say };
+    const world = { calls, state: { ...first } as Record<string, unknown>, session: '', say, hold: false };
     function say(event: Record<string, unknown>): void {
       const { kind, ...rest } = event;
       if (kind === 'state') world.state = { ...world.state, ...rest };
-      const payload = [world.session, kind === 'state' ? { kind, ...world.state } : event];
+      tell(kind === 'state' ? { kind, ...world.state } : event);
+    }
+    function tell(event: Record<string, unknown>): void {
+      const payload = [world.session, event];
       for (const [id, l] of listeners) if (l.event === 'otto://screen') callbacks.get(l.handler)?.({ id, event: l.event, payload });
     }
     Object.assign(window, {
@@ -43,16 +48,20 @@ export async function mockNativeScreen(page: Page, start: Partial<HostState> = {
           if (command === 'plugin:event|listen') { listeners.set(++seq, { event: String(args.event), handler: Number(args.handler) }); return seq; }
           if (command === 'keep_awake_state') return { active: false, until_ms: null };
           if (command === 'windows_registry') return ['main'];
-          if (command === 'open_popout') calls.push({ command, args: { ...args } });
+          if (command === 'open_popout' || command === 'window_close') calls.push({ command, args: { ...args } });
           if (!command.startsWith('screen_')) return null;
           calls.push({ command, args: { ...args } });
           if (command === 'screen_open') {
             world.session = String(args.session);
             setTimeout(() => {
-              say({ kind: 'link', phase: 'connecting', why: null });
-              say({ kind: 'link', phase: 'connected', why: null });
-              say({ kind: 'state' });
-              say({ kind: 'stats', fps: 60, delay_ms: 35, slow_ms: 48, link_ms: 4, mbps: 18.2, loss: 0.004 });
+              say({ kind: 'link', phase: 'connecting', why: null, code: null });
+              say({ kind: 'link', phase: 'connected', why: null, code: null });
+              tell({ kind: 'state', ...world.state, showing: '', width: 0, height: 0, note: null });
+              setTimeout(() => {
+                if (world.hold) return;
+                say({ kind: 'state' });
+                say({ kind: 'stats', fps: 60, delay_ms: 35, slow_ms: 48, link_ms: 4, mbps: 18.2, loss: 0.004 });
+              }, 50);
             }, 0);
           }
           if (command === 'screen_show') setTimeout(() => say({ kind: 'state', showing: args.target, note: null }), 0);
@@ -64,7 +73,11 @@ export async function mockNativeScreen(page: Page, start: Partial<HostState> = {
   }, { ...START, ...start });
 }
 
-type Fixture = Window & { __nativeScreen: { calls: ScreenCall[]; say(event: Record<string, unknown>): void } };
+type Fixture = Window & { __nativeScreen: { calls: ScreenCall[]; hold: boolean; say(event: Record<string, unknown>): void } };
+
+/** Sessions opened from now on stay at their first, empty state. */
+export const holdPicture = (page: Page, on: boolean): Promise<void> =>
+  page.evaluate((h) => { (window as unknown as Fixture).__nativeScreen.hold = h; }, on);
 
 export const screenCalls = (page: Page, command: string): Promise<ScreenCall['args'][]> =>
   page.evaluate((c) => (window as unknown as Fixture).__nativeScreen.calls.filter((x) => x.command === c).map((x) => x.args), command);

@@ -22,7 +22,7 @@
   import { toasts } from '../../../lib/toast.svelte';
   import AppLimit from './AppLimit.svelte';
   import { computers } from './computers.svelte';
-  import { checklist, LET_CONTROL, type CheckLine } from './model';
+  import { checklist, LET_CONTROL, offText, openChecks, type CheckId, type CheckLine } from './model';
 
   const refresh = (): Promise<boolean> => computers.loadHost();
   // Not an effect: loadHost() reads what it then replaces.
@@ -36,17 +36,23 @@
   const here = $derived(!!host?.can_manage && !phoneDevice.isPairedPhone);
   const cannot = $derived(c?.permissions?.supported === false);
   const lines = $derived(c?.enabled && !cannot ? checklist(c, isDesktopApp) : []);
-  const left = $derived(lines.filter((l) => !l.done).length);
+  const left = $derived(lines.filter((l) => !l.done && !l.optional).length);
+  const shown = $derived(openChecks(lines));
+  /** Not needed, so it does not stand in the way. */
+  const later = $derived(left ? [] : lines.filter((l) => !l.done && !shown.includes(l)));
+  /** The line whose button was pressed last. */
+  let trying = $state<CheckId | ''>('');
   const allowed = $derived(host?.clients.filter((x) => x.can_control).length ?? 0);
 
   /** The apps being saved are more than before: macOS asks. Fewer: it does not. */
   let wider = $state(false);
   /** A change that macOS asks the person here about. */
-  const confirming = $derived(busy && ((computers.busy === 'control' && !c?.enabled) || computers.busy === 'allow' || (computers.busy === 'apps' && wider)
+  const confirming = $derived(busy && ((computers.busy === 'control' && !c?.enabled) || computers.busy === 'allow' || (computers.busy === 'apps' && wider) || (computers.busy === 'relock' && !!c?.relock)
     || !!host?.clients.some((x) => x.id === computers.busy && !x.can_control)));
 
-  // While something is still to do, the list turns green by itself.
-  const watching = $derived(left > 0 || !!host?.pending.length);
+  // While something is still to do, the list turns green by itself. What works
+  // without it is only waited for once a person started it.
+  const watching = $derived(left > 0 || !!host?.pending.length || lines.some((l) => l.id === trying && !l.done));
   $effect(() => {
     if (!watching) return;
     const poll = pollWhileVisible(refresh, { ms: 2000, immediate: false });
@@ -93,7 +99,8 @@
       else router.go('settings/daemon');
       return;
     }
-    const what = line.id === 'awake' ? 'stay_awake' : line.id === 'capture' ? 'capture' : 'control';
+    trying = line.id;
+    const what = line.id === 'awake' ? 'stay_awake' : line.id === 'capture' || line.id === 'network' ? line.id : 'control';
     void act(line.id, 'Couldn’t open System Settings', () => computers.change(line.id, () => remoteWorkApi.askControl(what)));
   }
 
@@ -132,17 +139,19 @@
           <span class="about">
             {#if cannot}{CANT_SHARE}
             {:else if confirming}<span use:announceShown={{ text: CONFIRM_HERE }}>{CONFIRM_HERE}</span>
-            {:else if !c.enabled}{here ? 'Off. You approve each Mac with a code.' : 'Turn it on at this Mac.'}
+            {:else if !c.enabled || c.no_keychain}{offText(c, here)}
             {:else if c.stopped}Stopped. Nobody can control this Mac until you allow it again.
             {:else if left}{left === 1 ? 'One more step' : `${left} more steps`} on this Mac.
+            {:else if shown.length}Ready over Tailscale. On the same network, one thing is missing.
             {:else if allowed}Ready. {allowed === 1 ? 'One Mac' : `${allowed} Macs`} can control this one.
+            {:else if host.clients.length && here}Ready. Choose Allow next to a Mac below, or add another one from Rooms there.
             {:else}Ready. On your other Mac, open Rooms and choose Add a Mac.{/if}
           </span>
         </div>
         {#if c.enabled && c.stopped && here}
           <button type="button" class="btn" disabled={busy} onclick={() => void act('allow', 'Couldn’t allow it again', () => computers.change('allow', () => remoteWorkApi.allowControl()))}>Allow again</button>
         {/if}
-        <Switch checked={c.enabled} label={LET_CONTROL} disabled={busy || (!c.enabled && (cannot || !here))}
+        <Switch checked={c.enabled} label={LET_CONTROL} disabled={busy || (!c.enabled && (cannot || !here || c.no_keychain))}
           title={!c.enabled && !here ? 'Turn it on at this Mac' : undefined} onchange={(on) => void turn(on)} />
       </div>
 
@@ -157,19 +166,20 @@
         <PairingRequest request={p} {host} {busy} ondecide={(rights) => void decide(p, rights)} />
       {/each}
 
-      {#if c.enabled && left}
-        <ul class="checks" aria-label="What this Mac needs">
-          {#each lines as l (l.id)}
+      {#snippet checks(list: CheckLine[], label: string)}
+        <ul class="checks" aria-label={label}>
+          {#each list as l (l.id)}
             <li data-testid="check-{l.id}" data-done={l.done}>
               <span class="mark" class:done={l.done}><Icon name={l.done ? 'check' : 'dot'} size={14} /></span>
-              <span class="text"><span class="name">{l.title}{#if l.done}<span class="sr-only"> (done)</span>{/if}</span>{#if !l.done}<span class="about">{l.hint}</span>{/if}</span>
+              <span class="text"><span class="name">{l.title}{#if l.optional && !l.done}<span class="about"> · Optional</span>{/if}{#if l.done}<span class="sr-only"> (done)</span>{/if}</span>{#if !l.done}<span class="about">{l.hint}</span>{/if}</span>
               {#if !l.done && l.button && (here || l.id === 'reach')}
                 <button type="button" class="btn small" disabled={busy} onclick={() => fix(l)} aria-label="{l.button} ({l.title})">{l.button}</button>
               {/if}
             </li>
           {/each}
         </ul>
-      {/if}
+      {/snippet}
+      {#if c.enabled && shown.length}{@render checks(shown, 'What this Mac needs')}{/if}
 
       {#if c.enabled && host.clients.length}
         <ul aria-label="Macs allowed here">
@@ -191,6 +201,7 @@
         <details ontoggle={(e) => { if (e.currentTarget.open) opened = true; }}>
           <summary>More options</summary>
           <div class="more">
+            {#if later.length}{@render checks(later, 'Worth turning on')}{/if}
             <div class="line">
               <span class="text"><span class="name">Lock again afterwards</span><span class="about">When you unlocked this Mac from afar, it locks as you disconnect.</span></span>
               <Switch checked={c.relock} label="Lock again afterwards" disabled={busy} onchange={(on) => void act('relock', 'Couldn’t change it', () => computers.setHost('relock', { control_relock: on }))} />

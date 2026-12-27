@@ -33,8 +33,8 @@
       onchange={pick} testid="computer-screens" />
   {/if}
   {#if apps.length}
-    <Tabs size="s" label="Apps of {room.name}" tabs={apps} value={apps.some((a) => a.id === room.tab) ? room.tab : null}
-      onchange={pick} onclose={(id) => { room.closeApp(id); onpick(); }} testid="computer-apps" />
+    <Tabs size="s" variant="pill" label="Apps of {room.name}" tabs={apps} value={apps.some((a) => a.id === room.tab) ? room.tab : null}
+      onchange={pick} onclose={room.closable ? (id) => { room.closeApp(id); onpick(); } : undefined} testid="computer-apps" />
   {/if}
   {#if room.state}
     <button type="button" class="icon-btn" aria-label="Show one app" title="Show one app" aria-haspopup="menu" onclick={more}><Icon name="plus" size={14} /></button>

@@ -30,7 +30,8 @@ export interface HostApp {
 export interface HostState {
   screens: HostScreen[];
   apps: HostApp[];
-  /** `screen:<id>` or `app:<bundle id>`. */
+  /** `screen:<id>` or `app:<bundle id>`. Empty while there is no picture: each
+   *  session starts so, and `note` says why when it stays so. */
   showing: string;
   /** Of the picture, in pixels. */
   width: number;
@@ -64,7 +65,13 @@ export type ScreenChord = string;
 
 export type ScreenEvent =
   | ({ kind: 'state' } & HostState)
-  | { kind: 'link'; phase: LinkPhase; why: string | null }
+  /** `code`: `replaced` with `ended`, when this Mac opened the same computer in
+   *  another window. `network` while macOS on this Mac keeps Otto off the local
+   *  network: it goes on trying for a minute. */
+  | { kind: 'link'; phase: LinkPhase; why: string | null; code: string | null }
+  /** Whether ⌘Tab and the like really reach the other Mac, when that was asked
+   *  for: macOS on this Mac has to let Otto take them. */
+  | { kind: 'grab'; on: boolean }
   | ({ kind: 'stats' } & ScreenStats)
   | { kind: 'chord'; chord: ScreenChord };
 
@@ -107,6 +114,9 @@ export const nativeScreen = {
   options: (session: string, o: ScreenOptions) => call('screen_options', { session, ...o }),
   /** Rejects with the reason: a person asked for it. */
   send: (session: string, shortcut: SentShortcut) => invoke<void>('screen_send', { session, shortcut }),
+  /** Open the page of System Settings that lets Otto take ⌘Tab and the like on
+   *  this Mac. Rejects with the reason. */
+  askShortcuts: () => invoke<void>('screen_ask_shortcuts'),
   /** The last picture as a data URL, or undefined. */
   snapshot: (session: string) => call<string>('screen_snapshot', { session }),
   /** Switch this window's full screen. Rejects with the reason. */

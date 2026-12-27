@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { mockNativeScreen, macSays, screenCalls } from './native-screen-mock';
+import { holdPicture, mockNativeScreen, macSays, screenCalls } from './native-screen-mock';
 import { computer, control, shot, standIn } from './remote-work-fixture';
 
 // Rooms → My computers and another Mac open in a window, with the shell and the
@@ -96,7 +96,7 @@ test('Stop on the other Mac is not answered by asking again and again', async ({
   const asks = (): number => w.calls.filter((c) => c.method === 'POST' && c.path === SCREEN).length;
   w.fail[`POST ${SCREEN}`] = { status: 409, message: 'Stopped on Studio' };
   w.computers = [computer({ control: { allowed: true, state: 'stopped', used_by: null, view_only: false, screens: 3 } })];
-  await macSays(page, { kind: 'link', phase: 'ended', why: 'Stopped on Studio' });
+  await macSays(page, { kind: 'link', phase: 'ended', why: 'Stopped on Studio', code: null });
   const card = page.getByTestId('computer-problem');
   await expect(card).toContainText('Stopped there');
   await expect(card).toContainText('Allow again');
@@ -109,6 +109,139 @@ test('Stop on the other Mac is not answered by asking again and again', async ({
   w.computers = [computer()];
   await card.getByRole('button', { name: 'Connect again' }).click();
   await expect(page.getByTestId('computer-status')).toContainText('60 fps');
+});
+
+test('until there is a picture it connects; a reason instead of one is said once, with what helps', async ({ page }) => {
+  await mockNativeScreen(page, { screens: [], showing: 'app:com.google.Chrome' });
+  await standIn(page);
+  await page.goto('/#/rooms');
+  await expect(page.getByTestId('computer-row')).toBeVisible({ timeout: 20_000 });
+  await holdPicture(page, true);
+  await page.evaluate(() => { location.hash = '#/rooms/computer/c1'; });
+  await expect.poll(async () => (await screenCalls(page, 'screen_open')).length).toBe(1);
+  await expect(page.getByText('Connecting to Studio…')).toBeVisible();
+  const blank = page.getByTestId('computer-blank');
+  await page.waitForTimeout(300); // ui-guards: allow — the first, empty state has long been heard
+  await expect(page.getByText('Connecting to Studio…')).toBeVisible();
+  await expect(blank).toHaveCount(0);
+
+  const NONE = 'None of the apps you may use is open on that Mac.';
+  await macSays(page, { kind: 'state', showing: '', note: NONE });
+  await expect(blank).toContainText('Choose an app');
+  await expect(blank).toContainText(NONE);
+  await expect(page.getByTestId('computer-note'), 'said once').toHaveCount(0);
+  await shot(page, 'rooms-computer-choose');
+  await blank.getByRole('button', { name: 'GoLand' }).click();
+  await expect.poll(() => screenCalls(page, 'screen_show')).toEqual([{ session: 's1', target: 'app:com.jetbrains.goland' }]);
+  await expect(blank).toHaveCount(0);
+  await expect.poll(async () => (await screenCalls(page, 'screen_visible')).at(-1)?.visible).toBe(true);
+
+  await expect(page.getByRole('button', { name: 'Send…' }), 'that Mac would ignore them').toHaveCount(0);
+
+  // Locked with that limit: its lock screen is not shown either.
+  await macSays(page, { kind: 'state', showing: '', locked: true, note: 'That Mac is locked. Someone has to unlock it there.' });
+  await expect(blank).toContainText('Studio is locked');
+  await expect(blank.getByRole('button')).toHaveCount(0);
+  await expect(page.getByText(/Type (its|the) password/)).toHaveCount(0);
+  await expect(page.getByTestId('computer-status')).toHaveText('Locked');
+});
+
+test('two windows never fight: the one that lost it waits for a person', async ({ page, context }) => {
+  await mockNativeScreen(page);
+  const w = await standIn(page);
+  await page.goto('/#/rooms/computer/c1');
+  await expect(page.getByTestId('computer-status')).toContainText('60 fps', { timeout: 20_000 });
+  const asks = (): number => w.calls.filter((c) => c.method === 'POST' && c.path === SCREEN).length;
+  await macSays(page, { kind: 'link', phase: 'ended', why: 'Opened again.', code: 'replaced' });
+  const card = page.getByTestId('computer-problem');
+  await expect(card).toContainText('Open in another window');
+  await shot(page, 'rooms-computer-elsewhere');
+  await page.waitForTimeout(2500); // ui-guards: allow — a second try by itself would have been sent by now
+  expect(asks()).toBe(1);
+  await card.getByRole('button', { name: 'Show it here' }).click();
+  await expect(page.getByTestId('computer-status')).toContainText('60 fps');
+  expect(asks()).toBe(2);
+
+  // Opened in the page of another window: this one gives it up at once.
+  const other = await context.newPage();
+  await other.route('**/api/v1/rooms', (r) => r.fulfill({ json: [] }));
+  await mockNativeScreen(other);
+  await standIn(other);
+  await other.goto('/#/rooms');
+  await other.getByRole('button', { name: 'More for Studio' }).click({ timeout: 20_000 });
+  await other.getByRole('menuitem', { name: 'Open in this window' }).click();
+  await expect(card).toContainText('Open in another window');
+  await expect(other.getByTestId('computer-status')).toContainText('60 fps');
+  await other.close();
+});
+
+test('a window of its own closes when the Mac moves to the main one', async ({ page, context }) => {
+  await mockNativeScreen(page);
+  const w = await standIn(page);
+  await page.goto('/?popout=1#/rooms/computer/c1');
+  await expect(page.getByTestId('computer-status')).toContainText('60 fps', { timeout: 20_000 });
+  const main = await context.newPage();
+  await main.route('**/api/v1/rooms', (r) => r.fulfill({ json: [] }));
+  await mockNativeScreen(main);
+  await standIn(main);
+  await main.goto('/#/rooms');
+  await main.getByRole('button', { name: 'More for Studio' }).click({ timeout: 20_000 });
+  await main.getByRole('menuitem', { name: 'Open in this window' }).click();
+  await expect.poll(async () => (await screenCalls(page, 'window_close')).length).toBe(1);
+  await expect.poll(() => w.calls.at(-1)).toMatchObject({ method: 'DELETE', path: `${SCREEN}/s1` });
+  await main.close();
+});
+
+test('settings changed outside Otto: control is off, and the switch is the way back', async ({ page }) => {
+  await mockNativeScreen(page);
+  const w = await standIn(page);
+  w.host = { ...w.host, control: control({ changed_outside: true }) };
+  await page.goto('/#/rooms');
+  const mine = page.getByTestId('let-control');
+  await expect(mine).toContainText('something other than Otto changed these settings', { timeout: 20_000 });
+  await expect(mine.getByRole('switch', { name: 'Let my other Macs control this one' })).toBeEnabled();
+  // Staying awake is no step, so it does not stand in the way of "Ready".
+  w.host = { ...w.host, control: control({ enabled: true, permissions: { ...w.host.control.permissions!, capture: true, control: true, network: false } }) };
+  await page.reload();
+  await expect(mine).toContainText('Ready over Tailscale', { timeout: 20_000 });
+  await expect(mine.getByTestId('check-network')).toBeVisible();
+  await expect(mine.getByTestId('check-awake')).toBeHidden();
+  await mine.getByText('More options').click();
+  await expect(mine.getByTestId('check-awake')).toContainText('Optional');
+});
+
+test('macOS here keeps Otto off the network: the page says where to allow it, and goes on by itself', async ({ page }) => {
+  await mockNativeScreen(page);
+  const w = await standIn(page);
+  await page.goto('/#/rooms/computer/c1');
+  await expect(page.getByTestId('computer-status')).toContainText('60 fps', { timeout: 20_000 });
+  await macSays(page, { kind: 'link', phase: 'reconnecting', why: null, code: 'network' });
+  const said = page.getByTestId('computer-no-network');
+  await expect(said).toContainText('macOS keeps Otto off your network');
+  await expect.poll(async () => (await screenCalls(page, 'screen_visible')).at(-1)?.visible).toBe(false);
+  await said.getByRole('button', { name: 'Allow…' }).click();
+  await expect.poll(() => w.calls.at(-1)).toEqual({ method: 'POST', path: '/remote-work/host/control/ask', body: { what: 'network' } });
+  await macSays(page, { kind: 'link', phase: 'connected', why: null, code: null });
+  await expect(said).toHaveCount(0);
+  await expect.poll(async () => (await screenCalls(page, 'screen_visible')).at(-1)?.visible).toBe(true);
+});
+
+test('what this Mac has to say stands above the picture, not behind it', async ({ page }) => {
+  await mockNativeScreen(page);
+  await standIn(page);
+  await page.goto('/#/rooms/computer/c1');
+  await expect(page.getByTestId('computer-status')).toContainText('60 fps', { timeout: 20_000 });
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'Send all shortcuts' }).click();
+  await macSays(page, { kind: 'grab', on: false });
+  const notice = page.getByTestId('computer-no-grab');
+  await expect(notice).toContainText('stay on this Mac');
+  await expect.poll(async () => (await screenCalls(page, 'screen_options')).at(-1)?.all_shortcuts).toBe(false);
+  await shot(page, 'rooms-computer-no-grab');
+  await notice.getByRole('button', { name: 'Allow…' }).click();
+  await expect.poll(async () => (await screenCalls(page, 'screen_ask_shortcuts')).length).toBe(1);
+  const box = (await notice.boundingBox())!, picture = (await page.getByTestId('computer-screen').boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(picture.y + 1);
 });
 
 test('a Mac in use is taken over only after a yes', async ({ page }) => {

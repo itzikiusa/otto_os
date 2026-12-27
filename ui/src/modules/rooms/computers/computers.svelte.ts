@@ -10,13 +10,15 @@ import { router } from '../../../lib/router.svelte';
 import { safeJsonParse } from '../../../lib/safeJson';
 import { lsGet, lsRemove, lsSet } from '../../../lib/storage';
 import {
-  afterClose, appTabs, chordTab, comesBack, computerLine, firstTarget, maxSide, parseRemembered, reconnectWait,
+  afterClose, appTabs, chordTab, comesBack, computerLine, ELSEWHERE, firstTarget, maxSide, NO_NETWORK, parseRemembered, reconnectWait,
   rememberShown, screenTabs, type ComputerLine, type Remembered, type Shown,
 } from './model';
 
 const rememberedKey = (id: string): string => `otto.computer.${id}`;
 /** Written to ask a window that already shows the computer for another tab. */
 export const askKey = (id: string): string => `otto.computer.${id}.show`;
+/** Written to ask any other window that shows the computer to give it up. */
+export const moveKey = (id: string): string => `otto.computer.${id}.move`;
 
 export function remembered(id: string): Remembered {
   return parseRemembered(lsGet(rememberedKey(id)));
@@ -97,6 +99,7 @@ class Computers {
     await remoteWorkApi.removeComputer(id);
     lsRemove(rememberedKey(id));
     lsRemove(askKey(id));
+    lsRemove(moveKey(id));
     this.list = this.list.filter((c) => c.id !== id);
     await this.load();
   }
@@ -117,8 +120,15 @@ export async function openComputer(id: string, name: string, target?: Shown): Pr
   if (!(await openPopout(computerRoute(id), name))) router.go(computerRoute(id));
 }
 
+/** Show it in this window. One that shows it already gives it up first. */
+export function openHere(id: string): void {
+  lsSet(moveKey(id), String(Date.now()));
+  router.go(computerRoute(id));
+}
+
 /** `opening`: nothing was shown yet. `waiting`: it was, and Otto connects again
- *  by itself. `closed`: a person has to decide (`problem` says about what). */
+ *  by itself. `live`: there is a picture, or the reason why not (`blank`).
+ *  `closed`: a person has to decide (`problem` says about what). */
 export type RoomPhase = 'opening' | 'live' | 'waiting' | 'closed';
 
 const NOWHERE: Rect = { x: 0, y: 0, width: 1, height: 1 };
@@ -138,13 +148,21 @@ export class OpenComputer {
   pending = $state('');
   /** A sentence from the other Mac about what it could not show. */
   note = $state('');
+  /** Connected, and nothing to see there: the other Mac's sentence about why.
+   *  Stays until there is a picture. */
+  blank = $state('');
   /** Why it is closed, and the way on. */
   problem = $state.raw<ComputerLine | null>(null);
   /** The picture, for while the native view is off screen. */
   picture = $state('');
-  /** The other Mac's own limit, and the choice made here. */
-  lookOnly = $state(false);
+  /** What was known when it was opened, until its first state says how it is. */
+  private lookOnly = $state(false);
+  /** The choice made here. */
   viewOnly = $state(false);
+  /** macOS on this Mac keeps ⌘Tab and the like from Otto. */
+  noGrab = $state(false);
+  /** macOS on this Mac keeps Otto off the local network; it goes on trying. */
+  noNetwork = $state(false);
   kept = $state.raw<Remembered>(parseRemembered(null));
   /** Give the keyboard to the other Mac as soon as its view is on screen. */
   wantsKeyboard = false;
@@ -153,12 +171,12 @@ export class OpenComputer {
   private readonly rect: () => Rect | null;
   private readonly onleave: (chord: 'leave' | 'fullscreen') => void;
   private session = '';
-  /** The next state is the first of its session. */
+  /** No state of this session said yet what there is to show. */
   private fresh = true;
   private turn = 0;
   private tries = 0;
   private wasLive = false;
-  /** When the session's picture first came; 0 = it never did. */
+  /** When the session first reached the other Mac; 0 = it never did. */
   private liveAt = 0;
   private lastNote = '';
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -178,7 +196,24 @@ export class OpenComputer {
   get tabs(): string[] { return [...this.screens, ...this.apps].map((t) => t.id); }
   /** The tab that is, or is about to be, on screen. */
   get tab(): string { return this.pending || (this.state?.showing ?? ''); }
-  get looking(): boolean { return this.lookOnly || this.viewOnly || this.state?.can_control === false; }
+  /** With a limit to chosen apps no screen is listed. While that Mac is locked
+   *  nothing at all is shown then, so there is nothing to choose either. */
+  get choices(): Shown[] {
+    return this.blank && this.state && !this.state.screens.length && !this.state.locked ? this.state.apps : [];
+  }
+  /** Its lock screen is on view and takes the password. */
+  get canUnlock(): boolean {
+    return !!this.state?.locked && !this.blank && this.state.screens.length > 0 && !this.looking;
+  }
+  /** No screen is listed: only chosen apps are shown there, and the shortcuts
+   *  for the whole Mac are ignored. */
+  get limited(): boolean { return !!this.state && !this.state.screens.length; }
+  /** Closing a tab has to lead somewhere: with a limit to chosen apps the last
+   *  one stays. */
+  get closable(): boolean { return this.screens.length > 0 || this.apps.length > 1; }
+  /** The other Mac lets this one only look. It may allow more at any time. */
+  get barred(): boolean { return this.state ? !this.state.can_control : this.lookOnly; }
+  get looking(): boolean { return this.barred || this.viewOnly; }
 
   private keep(change: Partial<Remembered>): void {
     // Another window may have written its own part meanwhile.
@@ -190,6 +225,7 @@ export class OpenComputer {
     const mine = ++this.turn;
     clearTimeout(this.timer);
     this.phase = this.wasLive ? 'waiting' : 'opening';
+    this.noNetwork = false;
     this.problem = null;
     let session = '';
     try {
@@ -199,6 +235,8 @@ export class OpenComputer {
       this.name = s.name;
       this.keep({ name: s.name });
       this.lookOnly = s.view_only;
+      // The tabs of the connection before stay; whether it may control is news.
+      if (this.state) this.state = { ...this.state, can_control: !s.view_only };
       this.fresh = true;
       this.stats = null;
       this.lastNote = '';
@@ -252,6 +290,25 @@ export class OpenComputer {
     this.timer = setTimeout(() => void this.connect(), reconnectWait(this.tries++) * 1000);
   }
 
+  /** Another window has it now. Only a person moves it back: two windows that
+   *  connect by themselves would end each other for ever. */
+  async replaced(): Promise<void> {
+    if (this.phase !== 'closed') await this.stopFor(ELSEWHERE);
+  }
+
+  /** Over, until a person does something about it here. */
+  private async stopFor(line: ComputerLine): Promise<void> {
+    clearTimeout(this.timer);
+    this.close(line);
+    await this.letGo();
+  }
+
+  /** The person wants it in this window. */
+  async bringHere(): Promise<void> {
+    lsSet(moveKey(this.id), String(Date.now()));
+    await this.connect();
+  }
+
   /** Nothing can be shown in this window at all. */
   broken(why: string): void {
     this.close({ key: 'failed', label: `Couldn’t open ${this.name || 'this Mac'}`, tone: 'bad', hint: why, action: 'again' });
@@ -276,11 +333,13 @@ export class OpenComputer {
     if (e.kind === 'state') this.heardState(e);
     else if (e.kind === 'stats') this.stats = e;
     else if (e.kind === 'chord') this.chord(e.chord);
-    else if (e.phase === 'ended') void this.ended(e.why ?? '');
+    else if (e.kind === 'grab') this.grabbed(e.on);
+    else if (e.phase === 'ended') void (e.code === 'replaced' ? this.replaced() : e.code === 'network' ? this.stopFor(NO_NETWORK) : this.ended(e.why ?? ''));
     else {
+      this.noNetwork = e.code === 'network';
       this.silent = e.phase === 'reconnecting';
+      // Reached; it is live once there is something to see or to say.
       if (e.phase === 'connected') {
-        this.phase = 'live';
         this.wasLive = true;
         this.liveAt ||= Date.now();
       }
@@ -288,10 +347,17 @@ export class OpenComputer {
   }
 
   private heardState(next: HostState): void {
-    const first = this.fresh;
-    this.fresh = false;
-    this.state = next;
     const note = next.note ?? '';
+    const first = this.fresh && !!(next.screens.length || next.apps.length || note);
+    if (first) this.fresh = false;
+    const barred = this.barred;
+    this.state = next;
+    if (barred !== this.barred) this.sendOptions();
+    // Neither a picture nor a reason: it is on its way. What is here stays.
+    if (next.showing || note) {
+      this.blank = next.showing ? '' : note;
+      this.phase = 'live';
+    }
     if (note !== this.lastNote) {
       this.lastNote = note;
       this.note = note;
@@ -306,6 +372,15 @@ export class OpenComputer {
     if (!this.pending) this.used(next.showing);
   }
 
+  /** Ticked, and macOS on this Mac says no: a tick that does nothing misleads. */
+  private grabbed(on: boolean): void {
+    if (on) this.noGrab = false;
+    else if (this.kept.allShortcuts) {
+      this.noGrab = true;
+      this.set({ allShortcuts: false });
+    }
+  }
+
   private used(id: string): void {
     if (!id || this.kept.recent[0]?.id === id) return;
     const t = [...this.screens, ...this.apps].find((x) => x.id === id);
@@ -314,26 +389,35 @@ export class OpenComputer {
 
   /** The session is over. What was on screen stays, dimmed, until it is back. */
   private async ended(why: string): Promise<void> {
-    const session = this.session;
-    const mine = ++this.turn;
-    this.session = '';
     this.phase = this.wasLive ? 'waiting' : 'opening';
-    const shot = this.picture ? undefined : await nativeScreen.snapshot(session);
-    if (shot && mine === this.turn) this.picture = shot;
-    void nativeScreen.close(session);
-    this.giveBack(session);
-    if (mine !== this.turn) return;
-    this.view = '';
-    this.silent = false;
-    this.stats = null;
-    this.pending = '';
-    if (!this.liveAt) return this.failed(mine, why || 'The two Macs could not reach each other directly. Check that both are online.');
+    if (!(await this.letGo())) return;
+    if (!this.liveAt) return this.failed(this.turn, why || 'The two Macs could not reach each other directly. Check that both are online.');
     // Asking again is safe: after Stop, or when somebody took over, the other
     // Mac refuses, and the refusal says so here. A session that ended as soon as
     // it began is not asked for in a tight circle.
     if (Date.now() - this.liveAt < 10_000) return this.later();
     this.tries = 0;
     await this.connect();
+  }
+
+  /** Give the session back and keep its last picture. False: it was opened or
+   *  left meanwhile. */
+  private async letGo(): Promise<boolean> {
+    const session = this.session;
+    const mine = ++this.turn;
+    this.session = '';
+    if (session) {
+      const shot = this.picture ? undefined : await nativeScreen.snapshot(session);
+      if (shot && mine === this.turn) this.picture = shot;
+      void nativeScreen.close(session);
+      this.giveBack(session);
+    }
+    if (mine !== this.turn) return false;
+    this.view = '';
+    this.silent = false;
+    this.stats = null;
+    this.pending = '';
+    return true;
   }
 
   show(target: string): void {
@@ -360,6 +444,7 @@ export class OpenComputer {
   }
 
   closeApp(id: string): void {
+    if (!this.closable) return;
     const next = this.tab === id ? afterClose(id, this.tabs, this.state?.screens ?? []) : null;
     this.keep({ apps: this.kept.apps.filter((a) => a !== id) });
     if (next) this.show(next);
@@ -373,6 +458,7 @@ export class OpenComputer {
 
   /** Change what is remembered for this computer, and apply it. */
   set(change: Partial<Pick<Remembered, 'sharpness' | 'actual' | 'allShortcuts' | 'clipboard'>>): void {
+    if (change.allShortcuts) this.noGrab = false;
     this.keep(change);
     this.sendOptions();
   }
@@ -385,11 +471,11 @@ export class OpenComputer {
   private sendOptions(): void {
     if (!this.session) return;
     void nativeScreen.options(this.session, {
-      view_only: this.lookOnly || this.viewOnly,
+      view_only: this.looking,
       all_shortcuts: this.kept.allShortcuts,
       actual: this.kept.actual,
       max_side: maxSide(this.kept.sharpness),
-      clipboard: this.kept.clipboard && !this.lookOnly && !this.viewOnly,
+      clipboard: this.kept.clipboard && !this.looking,
     });
   }
 

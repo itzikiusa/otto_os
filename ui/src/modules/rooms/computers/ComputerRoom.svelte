@@ -13,14 +13,16 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { closePopoutWindow, isDesktopApp, isPopout } from '../../../lib/desktop';
   import { loadErrorText } from '../../../lib/loadError';
+  import { remoteWorkApi } from '../../../lib/api/remoteWork';
   import { nativeScreen, nativeScreenAvailable, type SentShortcut } from '../../../lib/nativeScreen';
   import { router } from '../../../lib/router.svelte';
   import { ui } from '../../../lib/stores/ui.svelte';
+  import { toasts } from '../../../lib/toast.svelte';
   import AddMac from './AddMac.svelte';
   import ComputerDetails from './ComputerDetails.svelte';
   import ComputerTabs from './ComputerTabs.svelte';
-  import { askKey, computerRoute, OpenComputer, openComputer } from './computers.svelte';
-  import { keyChord, SHARPNESS, statsLine, viewOnlyHint } from './model';
+  import { askKey, computerRoute, moveKey, OpenComputer, openComputer } from './computers.svelte';
+  import { keyChord, NO_NETWORK, overlaps, SHARPNESS, statsLine, viewOnlyHint } from './model';
   import ScreenPlace from './ScreenPlace.svelte';
 
   /** Mounted anew for each computer. */
@@ -40,10 +42,12 @@
 
   const name = $derived(room.name || 'your other Mac');
   const live = $derived(room.phase === 'live');
-  /** Only chosen apps may be shown there, and none is. */
-  const nothing = $derived(live && !!room.state && !room.state.showing);
+  /** Connected, and the other Mac says why it shows nothing. */
+  const blank = $derived(live && !!room.blank);
+  const blankTitle = $derived(
+    room.state?.locked ? `${name} is locked` : room.choices.length ? 'Choose an app' : `No picture from ${name}`);
   /** Until the first picture, and while it is gone, the words here are on top. */
-  const covered = $derived(ui.overlayOpen || ctxMenu.open || nothing || !live);
+  const covered = $derived(ui.overlayOpen || ctxMenu.open || blank || room.noNetwork || !live);
   const tabName = $derived([...room.screens, ...room.apps].find((t) => t.id === room.tab)?.name ?? '');
   const status = $derived.by(() => {
     if (!nativeScreenAvailable || room.phase === 'closed') return '';
@@ -51,6 +55,7 @@
     if (!live || !room.state) return 'Connecting…';
     if (room.state.paused) return 'Paused while someone uses it there';
     if (room.state.locked) return 'Locked';
+    if (blank) return 'No picture';
     return statsLine(room.stats, room.path) || 'Connected';
   });
 
@@ -67,7 +72,10 @@
       },
       (e: unknown) => { if (!gone) room.broken(loadErrorText(e)); },
     );
-    const asked = (e: StorageEvent): void => { if (e.key === askKey(room.id)) room.asked(e.newValue); };
+    const asked = (e: StorageEvent): void => {
+      if (e.key === askKey(room.id)) room.asked(e.newValue);
+      else if (e.key === moveKey(room.id) && e.newValue) void giveUp();
+    };
     const bye = (): void => room.leave();
     window.addEventListener('storage', asked);
     window.addEventListener('pagehide', bye);
@@ -82,6 +90,38 @@
     };
   });
 
+  // A toast stands in the corner of the window, where the picture paints over
+  // it. Then its words come above the picture, which does not stop for them.
+  const toast = $derived(toasts.toasts.at(-1));
+  let behind = $state(false);
+  $effect(() => {
+    if (!toast) { behind = false; return; }
+    if (covered) return; // seen where it is
+    let gone = false;
+    void tick().then(() => {
+      const corner = document.querySelector('.toasts')?.getBoundingClientRect(), picture = rootEl?.querySelector('.stage')?.getBoundingClientRect();
+      if (!gone) behind = !!corner && !!picture && overlaps(corner, picture);
+    });
+    return () => { gone = true; };
+  });
+
+  async function allowGrab(): Promise<void> {
+    failure = '';
+    try {
+      await nativeScreen.askShortcuts();
+    } catch (e) {
+      failure = `Couldn’t open System Settings. ${loadErrorText(e)}`;
+    }
+  }
+  async function allowNetwork(): Promise<void> {
+    failure = '';
+    try {
+      await remoteWorkApi.askControl('network');
+    } catch (e) {
+      failure = `Couldn’t open System Settings. ${loadErrorText(e)}`;
+    }
+  }
+
   // Its Otto may have to open first: say so when it takes a moment.
   $effect(() => {
     if (room.phase !== 'opening') { slow = false; return; }
@@ -91,9 +131,11 @@
 
   const say = announceEdge();
   $effect(() => {
-    if (room.phase === 'waiting' || room.silent) say(`Reconnecting to ${name}`);
+    if (room.noNetwork && room.phase !== 'closed') say(`${NO_NETWORK.label}. ${NO_NETWORK.hint}`);
+    else if (room.phase === 'waiting' || room.silent) say(`Reconnecting to ${name}`);
     // An error card speaks for itself.
     else if (room.phase === 'closed' && room.problem) { if (room.problem.tone !== 'bad') say(`${room.problem.label}. ${room.problem.hint}`); }
+    else if (blank) say(`${blankTitle}. ${room.blank}`);
     else if (live && tabName) say(`Showing ${tabName} of ${name}`);
   });
 
@@ -162,7 +204,7 @@
       })) },
       { label: 'Actual size', checked: k.actual, title: 'One pixel there is one pixel here',
         action: () => { room.set({ actual: !k.actual }); keyboard(); } },
-      { label: 'View only', checked: room.looking, disabled: room.lookOnly || room.state?.can_control === false,
+      { label: 'View only', checked: room.looking, disabled: room.barred,
         action: () => { room.setViewOnly(!room.viewOnly); keyboard(); } },
       { label: 'Copy here, paste there', checked: k.clipboard, disabled: room.looking,
         title: 'Copied text goes both ways while you use the other Mac. Passwords marked as such stay where they are.',
@@ -181,10 +223,21 @@
     else router.go('rooms');
   }
 
-  const WAY_ON = { open: 'Connect again', again: 'Connect again', take_over: 'Take over…', add: 'Add it again…' } as const;
+  /** Another window shows it from now on. A window that was only for it goes. */
+  async function giveUp(): Promise<void> {
+    if (isPopout) {
+      room.leave();
+      if (await closePopoutWindow()) return;
+    }
+    await room.replaced();
+  }
+
+  const WAY_ON = { network: 'Allow…', here: 'Show it here', open: 'Connect again', again: 'Connect again', take_over: 'Take over…', add: 'Add it again…' } as const;
   async function goOn(): Promise<void> {
     const p = room.problem;
     if (p?.action === 'add') { adding = true; return; }
+    if (p?.action === 'network') { void allowNetwork(); void room.connect(); return; }
+    if (p?.action === 'here') { void room.bringHere(); return; }
     if (p?.action !== 'take_over') { void room.connect(); return; }
     const ok = await confirmer.ask(
       `${p.label}. Their connection to ${name} ends, and yours opens.`,
@@ -207,7 +260,7 @@
   }
 
   const PROBLEM_ICON: Record<string, IconName> = {
-    offline: 'cloud', in_use: 'people', stopped: 'hand', off: 'lock', not_allowed: 'lock', update: 'download', no_capture: 'eyeOff', failed: 'warning',
+    offline: 'cloud', no_network: 'cloud', replaced: 'external', in_use: 'people', stopped: 'hand', off: 'lock', not_allowed: 'lock', update: 'download', no_capture: 'eyeOff', failed: 'warning',
   };
 </script>
 
@@ -222,8 +275,8 @@
     {#snippet tabs()}<ComputerTabs {room} onpick={picked} />{/snippet}
     {#snippet actions()}
       <span class="status" data-testid="computer-status">{status}</span>
-      {#if nativeScreenAvailable}
-        <button type="button" class="btn small" data-keep disabled={!live || room.looking} aria-haspopup="menu"
+      {#if nativeScreenAvailable && !room.limited}
+        <button type="button" class="btn small" data-keep disabled={!live || blank || room.looking} aria-haspopup="menu"
           title={room.looking ? 'You can only look' : 'Shortcuts macOS keeps for the Mac you sit at'} onclick={sendMenu}>Send…</button>
       {/if}
     {/snippet}
@@ -232,19 +285,31 @@
   {#if failure}
     <Notice tone="danger" title={failure} ondismiss={() => (failure = '')} testid="computer-failure" />
   {/if}
-  {#if live && room.state}
-    {#if room.note}
+  {#if toast && behind}
+    <!-- The toast itself was read out already. -->
+    <Notice tone={toast.level === 'error' ? 'danger' : toast.level === 'warn' ? 'warn' : 'info'} title={toast.title} announce="" testid="computer-toast"
+      action={toast.action ? { label: toast.action.label, onclick: () => void toasts.runAction(toast.id) } : undefined}
+      ondismiss={() => toasts.dismiss(toast.id)}>{toast.body ?? ''}</Notice>
+  {/if}
+  {#if live && room.noGrab}
+    <Notice tone="warn" title="⌘Tab and ⌘Space stay on this Mac" testid="computer-no-grab"
+      action={{ label: 'Allow…', onclick: () => void allowGrab() }} ondismiss={() => (room.noGrab = false)}>
+      macOS here does not let Otto send them yet. Allow it, then turn on “Send all shortcuts” again.
+    </Notice>
+  {/if}
+  {#if live && !blank && room.state}
+    {#if room.note && !room.state.locked}
       <Notice tone="info" title={room.note} ondismiss={() => (room.note = '')} testid="computer-note" />
     {/if}
     {#if !room.state.can_capture}
       <Notice tone="warn" title="{name} can’t show its screen" testid="computer-no-capture">On {name}, open Rooms and allow Screen Recording.</Notice>
     {:else if room.state.locked}
       <Notice tone="info" icon="lock" title="{name} is locked" testid="computer-locked"
-        action={room.looking ? undefined : { label: 'Type the password', onclick: keyboard }}>
-        {room.looking ? 'Unlock it there.' : 'Type its password in the picture to unlock it.'}
+        action={room.canUnlock ? { label: 'Type the password', onclick: keyboard } : undefined}>
+        {room.canUnlock ? 'Type its password in the picture to unlock it.' : 'Unlock it there.'}
       </Notice>
     {/if}
-    {#if (room.lookOnly || !room.state.can_control) && !lookNoticed}
+    {#if room.barred && !lookNoticed}
       <Notice tone="warn" title="View only" ondismiss={() => (lookNoticed = true)} testid="computer-view-only">{viewOnlyHint(name)}</Notice>
     {/if}
   {/if}
@@ -270,6 +335,15 @@
             <button type="button" class="btn ghost" onclick={disconnect}>{isPopout ? 'Close window' : 'Back to Rooms'}</button>
           </EmptyState>
         </div>
+      {:else if room.noNetwork}
+        <div class="over mid" class:veil={!!room.picture} data-testid="computer-no-network">
+          <p class="lead">{NO_NETWORK.label}</p>
+          <p class="about">On this Mac, turn on Otto under Local Network. {name} then opens by itself.</p>
+          <div class="apps">
+            <button type="button" class="btn primary" onclick={() => void allowNetwork()}>Allow…</button>
+            <button type="button" class="btn" onclick={disconnect}>{room.phase === 'waiting' ? 'Disconnect' : 'Cancel'}</button>
+          </div>
+        </div>
       {:else if room.phase === 'opening'}
         <div class="over mid">
           <span class="spinner" aria-hidden="true"></span>
@@ -284,16 +358,14 @@
           <p class="about">It comes back by itself. A Mac that sleeps has to be woken first.</p>
           <button type="button" class="btn small" onclick={disconnect}>Disconnect</button>
         </div>
-      {:else if nothing}
-        <div class="over mid">
-          <p class="lead">Choose an app</p>
-          {#if room.state?.apps.length}
-            <p class="about">{name} shows only these apps.</p>
+      {:else if blank}
+        <div class="over mid" data-testid="computer-blank">
+          <p class="lead">{blankTitle}</p>
+          <p class="about">{room.blank}</p>
+          {#if room.choices.length}
             <div class="apps">
-              {#each room.state.apps as a (a.id)}<button type="button" class="btn" onclick={() => { room.openApp(a.id); keyboard(); }}>{a.name}</button>{/each}
+              {#each room.choices as a (a.id)}<button type="button" class="btn" onclick={() => { room.openApp(a.id); keyboard(); }}>{a.name}</button>{/each}
             </div>
-          {:else}
-            <p class="about">{name} shows only chosen apps, and none of them is open there.</p>
           {/if}
         </div>
       {/if}

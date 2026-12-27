@@ -16,28 +16,35 @@ one, and **Rooms with people**, to meet and work in one session.
    | Other Macs can reach this one | Otto's network listener; one restart of Otto |
    | Show this Mac's screen | Privacy & Security → Screen Recording |
    | Use the mouse and keyboard | Privacy & Security → Accessibility; from macOS 27.3 **System & App Protection Override** |
-   | Stay awake while plugged in | Not in macOS: Otto's menu bar item, **Keep Awake → Always While on Power** |
+   | Talk to Macs on the same network | Privacy & Security → Local Network. Over Tailscale it works without this |
+   | Stay awake while plugged in (optional) | Not in macOS: Otto's menu bar item, **Keep Awake → Always While on Power** |
 
    If Otto is not in macOS's list, add it there with **+**.
 2. On this Mac: **Add a Mac…**, pick it, compare the six digits on both, and
    approve on the other one with **Control this Mac** ticked. Nothing is ticked
    beforehand, and **Run commands** ([Remote work](./remote-work.md)) is a
    separate right. A Mac that was only allowed to run commands gets **Allow**.
-3. Away from home both Macs need Tailscale. Its address goes under **Not in the
-   list?** if the Mac is not found by itself.
+3. Away from home both Macs need Tailscale. A Mac added at home opens from
+   afar too: Otto keeps all its addresses and uses the one that answers. If it is not
+   found by itself, its Tailscale address goes under **Not in the list?**. A computer that is
+   in the list already gets a new address with **⋯ → Change address…**.
 
 ### Use
 
 - **Open** shows the Mac in a window of its own; **⋯ → Open in this window** shows
-  it in the page, with agents beside it in the Side panel. The buttons next to
+  it in the page, with agents beside it in the Side panel. One window at a time
+  shows a Mac: opening it here closes its own window, and a window that lost it
+  says **Open in another window** with **Show it here**. The buttons next to
   **Open** lead to the last three screens or apps.
 - Every connected display is a tab, left to right as they stand there. **+** adds
   one running app as a tab. When a display is unplugged, the main one is shown
   with a note.
 - `⌃⌥←` / `⌃⌥→` and `⌃⌥1`–`⌃⌥9` switch tabs, `⌃⌥F` full screen, `⌃⌥Esc` gives
   the keyboard back to Otto. These four never reach the other Mac.
-- **Send…**: Lock Screen, Spotlight, Switch App, Mission Control, Force Quit.
-- **⋯**: Send all shortcuts, Sharpness (Automatic, Sharp, Light), Actual size, View
+- **Send…**: Lock Screen, Spotlight, Switch App, Mission Control, Force Quit. It is
+  not there when that Mac shows only chosen apps.
+- **⋯**: Send all shortcuts (macOS on the Mac you sit at has to allow Otto under
+  Accessibility; Otto unticks it and offers **Allow…** when it does not), Sharpness (Automatic, Sharp, Light), Actual size, View
   only, Copy here paste there, Full screen, Details, Disconnect. These choices are
   kept for each computer, on this Mac, except View only.
 - Copied text goes both ways while the window is open. Copies that an app marks as
@@ -48,13 +55,13 @@ one, and **Rooms with people**, to meet and work in one session.
 | Line | What to do |
 |---|---|
 | On this network, Direct, Relayed | Open it. Relayed goes through a Tailscale server and is a little slower |
-| Locked | Open it and type its password |
+| Locked | Open it and type its password. With **Only these apps** there, unlock it on that Mac |
 | In use by … | **Open**, then **Take over…** ends their connection |
 | Stopped there | Someone pressed Stop. They choose **Allow again** in Rooms on that Mac |
 | Control is off there, Not allowed yet | Rooms on that Mac |
 | Can't show its screen | Allow Screen Recording there |
 | Needs an update | Update Otto on that Mac |
-| Not reachable | Wake it; check that it is online and Otto is open |
+| Not reachable | Wake it; check that it is online and Otto is open. With a new address: **⋯ → Change address…** |
 | Another computer answered | Nothing was sent. If you installed Otto again there, remove it and add it again |
 
 ### Rules
@@ -65,6 +72,9 @@ one, and **Rooms with people**, to meet and work in one session.
   **Only these apps**, tick them in the list of installed apps, and **Save**. Nothing
   else is shown then, and nothing at all while that Mac is locked. The same place
   locks it again after a session that unlocked it.
+- If something other than Otto changes these settings, control is off until a person
+  at that Mac turns it on and allows the other Macs again. Nobody gets in while Otto
+  can't read the Keychain there.
 - Pictures, keys and copied text go straight between the two apps, encrypted. They
   are not in a log, the audit or a web page.
 - macOS 14 or later and the Otto app on both Macs. The controlled one also needs a
@@ -89,8 +99,11 @@ terminal input, presenting permissions and moderation.
    in its own tab); your workspace and sidebar stay where they are. **Open room**
    on the Rooms page focuses that window again. A view-only invitation is already
    copied, with one line saying who can open it: only this Mac, your network, your
-   Tailscale network, or anyone with the link. **Copy again** copies it once more
-   (**Copy invitation** when copying failed). If the invitation could not be made,
+   Tailscale network, or anyone with the link. When this Mac is on a local network
+   and in Tailscale, **Who is it for?** offers **People on this network** and
+   **People in my Tailscale**. Changing it copies the new link; it is still the same
+   invitation. **Copy again** copies it once more (**Copy invitation** when copying
+   failed). If the invitation could not be made,
    the room is open all the same: choose **Invite someone…** in it.
 3. Send the invitation. For another person, or for one who may control the
    terminal, choose **Invite someone…** in the room, set **Maximum access** to
@@ -175,16 +188,19 @@ that line scrolls away.
 The daemon remains loopback-only by default. Starting a room does not enable a
 network listener, create a tunnel, or publish the host's machine. Remote guests
 need an address where they reach the host's Otto UI, HTTP routes and
-WebSocket routes. Otto picks the first of these that exists:
+WebSocket routes. An invitation points at:
 
 1. **Address for invitations** from Connection settings, when one is saved (an
    address of this computer itself, such as `localhost`, counts as empty);
-2. this Mac's Tailscale address, while the network listener runs and Tailscale is
-   connected;
-3. this Mac's address on the local network, while the network listener runs;
-4. this Mac only.
+2. otherwise, while the network listener runs, this Mac's address on the local
+   network or its Tailscale address. With both, the local network comes first, and
+   **Who is it for?** in the start sheet and in **Invite someone…** changes it. Otto
+   remembers the last choice on this computer for the next room;
+3. otherwise this Mac only.
 
-The invitation says which kind it got. For **Only this Mac can open this link**,
+People on the same network who are not in your Tailscale can open only the local
+network link. People elsewhere who are in your Tailscale can open only the
+Tailscale one. The invitation says which kind it is. For **Only this Mac can open this link**,
 a root administrator also gets **Make it reachable…**, which leads to the network
 listener in Settings → Daemon. Turning it on asks first and restarts Otto, which
 ends open rooms.
@@ -208,7 +224,7 @@ no pin) opens in the default browser instead of a blank native window.
 
 A root administrator opens **Rooms → Connection settings…** to set the **Address
 for invitations** and, under **Advanced**, the STUN and TURN servers. Leave the
-address empty to let Otto choose; fill it in only for a public HTTPS address you
+address empty to use this Mac's own addresses; fill it in only for a public HTTPS address you
 gave Otto yourself. These settings describe existing network
 infrastructure; they do not provision a certificate, reverse proxy or relay.
 The TURN shared secret is saved in the host Keychain and is never returned by
@@ -296,6 +312,9 @@ only to the shared session, and *My computers* only to your own Macs.
   participant to make room.
 - **Cannot type:** view-only access cannot receive control. Editors must be the
   current driver. Reconnects and permission changes invalidate old input.
+- **A guest's link does not open:** check who it was made for. Under **Who is it
+  for?**, **People on this network** is for the same Wi-Fi or office network, and
+  **People in my Tailscale** for people in your Tailscale network.
 - **"Only this Mac can open this link":** as root administrator, choose **Make it
   reachable…**, turn on the network listener, then start the room again. Anyone else
   asks the administrator of this Otto.

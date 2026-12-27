@@ -1,6 +1,7 @@
 // The words and the rules of another Mac in Rooms, pure
 // (unit/remoteScreen.test.ts).
 import type { RemoteComputer, RemoteHost } from '../../../lib/api/types';
+import type { Rect } from '../../../lib/nativeBrowser';
 import type { HostApp, HostScreen, HostState, ScreenStats } from '../../../lib/nativeScreen';
 import { safeJsonParse } from '../../../lib/safeJson.ts';
 import type { BadgeTone } from '../../../lib/status';
@@ -9,7 +10,7 @@ export type ControlView = RemoteHost['control'];
 type ComputerLike = Pick<RemoteComputer, 'name' | 'state' | 'detail' | 'control' | 'path'>;
 
 /** What the one button of a computer does. */
-export type ComputerAction = 'open' | 'take_over' | 'again' | 'add';
+export type ComputerAction = 'open' | 'take_over' | 'again' | 'add' | 'here' | 'network';
 
 export interface ComputerLine {
   /** Stable, for tests and styles. */
@@ -47,7 +48,7 @@ export function computerLine(c: ComputerLike): ComputerLine {
     };
     case 'offline': return {
       key: 'offline', label: 'Not reachable', tone: 'neutral', action: 'again',
-      hint: 'Wake it, and check that it is online and Otto is open there.',
+      hint: 'Wake it, and check that it is online and Otto is open there. If it has a new address, use “Change address…” in My computers.',
     };
   }
   const control = c.control;
@@ -90,6 +91,18 @@ export function computerLine(c: ComputerLike): ComputerLine {
   }
 }
 
+/** Two windows that both connect by themselves would end each other for ever. */
+export const ELSEWHERE: ComputerLine = {
+  key: 'replaced', label: 'Open in another window', tone: 'neutral', action: 'here',
+  hint: 'One window at a time shows this Mac.',
+};
+
+/** macOS on this Mac, not on the other one. */
+export const NO_NETWORK: ComputerLine = {
+  key: 'no_network', label: 'macOS keeps Otto off your network', tone: 'warn', action: 'network',
+  hint: 'On this Mac, turn on Otto under Local Network. Then it connects.',
+};
+
 export function viewOnlyHint(name: string): string {
   return `You can look but not control. On ${name}, open Rooms and allow the mouse and keyboard.`;
 }
@@ -102,6 +115,11 @@ export function comesBack(line: ComputerLine): boolean {
 /** Seconds before try `n` (from 0) to connect again. */
 export function reconnectWait(n: number): number {
   return [1, 2, 4, 8, 15][n] ?? 30;
+}
+
+/** Does `a` cover a part of `b`? */
+export function overlaps(a: Rect, b: Rect): boolean {
+  return a.width > 0 && a.height > 0 && a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 }
 
 // ── Tabs ────────────────────────────────────────────────────────────────────
@@ -214,23 +232,6 @@ export function rememberShown(recent: readonly Shown[], next: Shown): Shown[] {
   return [{ id: next.id, name: next.name }, ...recent.filter((r) => r.id !== next.id)].slice(0, 3);
 }
 
-// ── Adding a Mac ────────────────────────────────────────────────────────────
-
-export interface FoundMac {
-  name: string;
-  address: string;
-  fingerprint: string | null;
-  added: boolean;
-}
-
-/** One list of the Macs on this network and those in Tailscale. A Mac found both
- *  ways is listed once, by its nearer address. */
-export function foundMacs(nearby: readonly FoundMac[], tailnet: readonly FoundMac[]): FoundMac[] {
-  const key = (n: string): string => n.toLowerCase().replace(/[^a-z0-9]/g, '');
-  const near = new Set(nearby.map((n) => key(n.name)));
-  return [...nearby, ...tailnet.filter((t) => !near.has(key(t.name)))];
-}
-
 // ── Numbers ─────────────────────────────────────────────────────────────────
 
 /** "60 fps · 35 ms · Direct" */
@@ -246,7 +247,15 @@ export function statsLine(s: Pick<ScreenStats, 'fps' | 'delay_ms'> | null, path:
 
 // ── This Mac, controlled by others ──────────────────────────────────────────
 
-export type CheckId = 'app' | 'reach' | 'capture' | 'control' | 'awake';
+/** Why nobody can control this Mac now, and what to do. `here`: a person sits
+ *  at it. */
+export function offText(v: Pick<NonNullable<ControlView>, 'changed_outside' | 'no_keychain'>, here: boolean): string {
+  if (v.no_keychain) return 'Nobody can control this Mac now, because Otto can’t read its Keychain. Unlock the Keychain, and it works again.';
+  if (v.changed_outside) return `Off, because something other than Otto changed these settings. ${here ? 'Turn it on again, then allow your Macs again.' : 'Turn it on again at this Mac.'}`;
+  return here ? 'Off. You approve each Mac with a code.' : 'Turn it on at this Mac.';
+}
+
+export type CheckId = 'app' | 'reach' | 'capture' | 'control' | 'network' | 'awake';
 
 export interface CheckLine {
   id: CheckId;
@@ -255,16 +264,19 @@ export interface CheckLine {
   /** While it is not done: why, and what the button does. */
   hint: string;
   button: string;
+  /** Works without it, only less well: it is no step, and nobody waits for it.
+   *  `nearby`: without it only the way over Tailscale works. */
+  optional?: 'nearby' | 'comfort';
 }
 
 /** What this Mac still needs, in the order to do it. `restart`: this window
- *  can restart Otto itself. */
+ *  can restart Otto itself. Quitting the app would not: Otto runs on behind it. */
 export function checklist(v: NonNullable<ControlView>, restart: boolean): CheckLine[] {
   const p = v.permissions;
   const lines: CheckLine[] = [{
     id: 'reach', done: v.reachable && !v.restart_needed, title: 'Other Macs can reach this one',
     ...(v.restart_needed
-      ? { hint: restart ? 'Otto has to restart once.' : 'Quit Otto on this Mac and open it again, once.', button: restart ? 'Restart Otto…' : '' }
+      ? { hint: restart ? 'Otto has to restart once.' : 'In the Otto app on this Mac, open Rooms and choose “Restart Otto…”, once.', button: restart ? 'Restart Otto…' : '' }
       : { hint: 'Otto answers only on this Mac. Turn on its network access in Settings.', button: 'Open settings' }),
   }];
   if (!v.app_running || !p) {
@@ -280,10 +292,22 @@ export function checklist(v: NonNullable<ControlView>, restart: boolean): CheckL
       ? 'Turn on Otto under System & App Protection Override. macOS warns first, because this lets your other Mac press keys here. If Otto is not in the list, add it with +.'
       : 'Turn on Otto under Accessibility. If it is not in the list, add it with +.',
   }, {
-    id: 'awake', done: p.stays_awake, title: 'Stay awake while plugged in', button: 'Keep awake',
+    id: 'awake', done: p.stays_awake, title: 'Stay awake while plugged in', button: 'Keep awake', optional: 'comfort',
     hint: 'A sleeping Mac can’t be reached.',
   });
+  // Null: macOS did not say. Then there is nothing to ask a person for.
+  if (p.network !== null) lines.splice(-1, 0, {
+    id: 'network', done: p.network, title: 'Talk to Macs on the same network', button: 'Allow…', optional: 'nearby',
+    hint: 'macOS asks once; after that, turn on Otto under Local Network. Over Tailscale it works without this.',
+  });
   return lines;
+}
+
+/** The lines on show: all of them while a step is left, then only what still
+ *  keeps the Macs at home apart. The rest waits under More options. */
+export function openChecks(lines: readonly CheckLine[]): CheckLine[] {
+  if (lines.some((l) => !l.done && !l.optional)) return [...lines];
+  return lines.filter((l) => !l.done && l.optional === 'nearby');
 }
 
 export interface AppChoice {

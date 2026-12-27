@@ -12,19 +12,20 @@ Rooms shows your other Macs under **My computers**. Open one and use it as if yo
 
 **Set it up, once**
 
-1. On the other Mac, open **Rooms** in Otto and turn on **Let my other Macs control this one**. Otto lists what macOS still has to allow, each with a button: showing the screen, using the mouse and keyboard, and staying awake.
+1. On the other Mac, open **Rooms** in Otto and turn on **Let my other Macs control this one**. Otto lists what macOS still has to allow, each with a button: showing the screen, and using the mouse and keyboard. **Talk to Macs on the same network** is only needed without Tailscale. Staying awake is optional.
 2. On this Mac, choose **Add a Mac…** and pick it. Both Macs show six digits. Compare them, choose **The codes match** here and, on the other Mac, tick **Control this Mac** and approve.
 3. Choose **Open**.
 
-Away from home, both Macs need Tailscale. Under **Not in the list?** enter the other Mac's Tailscale address.
+Away from home, both Macs need Tailscale. A Mac you added at home then opens from afar too: Otto remembers its addresses. If yours is not found, enter its Tailscale address under **Not in the list?**. For a computer you added already, **⋯ → Change address…** sets a new address.
 
 **While it is open**
 
 - Click a tab for another screen or app, or press `⌃⌥←` / `⌃⌥→`, or `⌃⌥1` to `⌃⌥9`. Otto opens it next time on what you used last.
 - `⌃⌥Esc` gives the keyboard back to Otto. Click the picture to use the other Mac again. `⌃⌥F` switches full screen.
-- **Send…** has the shortcuts macOS keeps for the Mac you sit at: Lock Screen, Spotlight, Switch App, Mission Control and Force Quit. **⋯ → Send all shortcuts** sends them as you press them.
+- **Send…** has the shortcuts macOS keeps for the Mac you sit at: Lock Screen, Spotlight, Switch App, Mission Control and Force Quit. **⋯ → Send all shortcuts** sends them as you press them. For that, macOS on this Mac has to allow Otto too; if it does not, Otto says so and offers **Allow…**.
 - **⋯** also has **Sharpness**, **Actual size**, **View only**, **Copy here, paste there** and **Details** with the measured speed and delay. Copied passwords stay where they are, when the password app marks them.
-- A locked Mac shows its lock screen. Type its password in the picture.
+- A locked Mac shows its lock screen. Type its password in the picture. A Mac that shows only chosen apps has to be unlocked there.
+- One window at a time shows a Mac. **⋯ → Open in this window** moves it, and a window that lost it has **Show it here**.
 - If the connection drops, the last picture stays, dimmed, and Otto connects again by itself.
 
 **On the Mac that is controlled**
@@ -38,7 +39,7 @@ Both Macs need macOS 14 or later and the Otto app. The controlled one also needs
 ## Start a room with people
 
 1. In **Rooms**, choose **Start a room**. To share a session right away, open a running local agent or shell session and choose **Start room…** from its More menu.
-2. Check your display name and choose **Start room**. The room opens in its own window, and an invitation is already copied. Otto says who can open it: only this Mac, your network, your Tailscale network or anyone with the link.
+2. Check your display name and choose **Start room**. The room opens in its own window, and an invitation is already copied. Otto says who can open it: only this Mac, your network, your Tailscale network or anyone with the link. If it asks **Who is it for?**, choose **People on this network** or **People in my Tailscale**: the link changes, is copied again, and Otto remembers your choice for the next room.
 3. Send the invitation. One person can use it, within ten minutes, and can only look. For more people, or for someone who may type in the session, choose **Invite someone…** in the room. **Maximum access** has **View only** and **May be granted control**.
 4. Your teammate opens **Rooms → Join room…**, pastes the invitation and requests entry. Nobody comes in until you admit them.
 
@@ -73,7 +74,7 @@ The full accepted archive stays on the host and can be exported. Screen images a
 
 ## Connecting other computers
 
-This part is about rooms with people. Starting a room does not open your Mac to other computers. If Otto says **Only this Mac can open this link**, the administrator of this Otto can turn on **Settings → Daemon → Network listener**. Otto then puts your Tailscale address in invitations, or your address on the local network. Otto restarts for this and an open room ends, so start it again afterwards.
+This part is about rooms with people. Starting a room does not open your Mac to other computers. If Otto says **Only this Mac can open this link**, the administrator of this Otto can turn on **Settings → Daemon → Network listener**. Invitations then work for people on your local network or, if you choose that, for people in your Tailscale network. Otto restarts for this and an open room ends, so start it again afterwards.
 
 For the administrator, **Rooms → Connection settings… → Check connection** says who can open your invitations and whether voice and screens will work, with the one thing to change if they won't. It checks from this Mac, so a guest's own network can still block them. Then add a relay server under **Advanced**. Chat and the session work even when voice and screens can't connect.
 

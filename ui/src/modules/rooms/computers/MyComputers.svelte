@@ -14,11 +14,10 @@
   import { nativeScreenAvailable } from '../../../lib/nativeScreen';
   import { usePagePoll } from '../../../lib/pagePoll.svelte';
   import { useResourceSync } from '../../../lib/resourceSync.svelte';
-  import { router } from '../../../lib/router.svelte';
   import { phoneDevice } from '../../../lib/stores/phoneDevice.svelte';
   import { toastError } from '../../../lib/toastError';
   import AddMac from './AddMac.svelte';
-  import { computerRoute, computers, openComputer, remembered } from './computers.svelte';
+  import { computers, openComputer, openHere, remembered } from './computers.svelte';
   import { computerLine, type Shown } from './model';
 
   let adding = $state(false);
@@ -76,7 +75,7 @@
   function menu(e: MouseEvent, c: RemoteComputer, openable: boolean): void {
     const items: MenuItem[] = [];
     if (isDesktopApp && openable && nativeScreenAvailable) {
-      items.push({ label: 'Open in this window', icon: 'ide', action: () => router.go(computerRoute(c.id)) }, { separator: true });
+      items.push({ label: 'Open in this window', icon: 'ide', action: () => openHere(c.id) }, { separator: true });
     }
     items.push(
       { label: 'Rename…', icon: 'edit', action: () => void change(c, 'name') },

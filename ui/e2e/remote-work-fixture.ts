@@ -14,7 +14,7 @@ export const FINGERPRINT = 'AB12CD34EF56'.repeat(5) + 'AB12';
 
 export function computer(over: Partial<RemoteComputer> = {}): RemoteComputer {
   return {
-    id: 'c1', name: 'Studio', address: 'https://studio.local:7701', fingerprint: FINGERPRINT, created_at: ago(90_000), last_seen_at: ago(5),
+    id: 'c1', name: 'Studio', address: 'https://studio.local:7701', addresses: ['https://studio.local:7701'], fingerprint: FINGERPRINT, created_at: ago(90_000), last_seen_at: ago(5),
     state: 'online', detail: null, least_busy: true, path: 'direct',
     control: { allowed: true, state: 'ready', used_by: null, view_only: false, screens: 3 },
     status: { name: 'Studio', os: 'macos', arch: 'aarch64', running: 0, queued: 0, max_jobs: 2, cpu_limit: 0,
@@ -34,8 +34,8 @@ export function remoteRun(over: Partial<RemoteRun> = {}): RemoteRun {
 
 /** This Mac as one that others control; off, with nothing allowed by macOS. */
 export const control = (over: Partial<RemoteHost['control']> = {}): RemoteHost['control'] => ({
-  enabled: false, apps: null, relock: true, app_running: true, reachable: true, restart_needed: false, stopped: false, session: null,
-  permissions: { capture: false, control: false, control_place: 'override', stays_awake: false, locked: false, screens: 1, supported: true },
+  enabled: false, apps: null, relock: true, app_running: true, reachable: true, restart_needed: false, stopped: false, session: null, changed_outside: false, no_keychain: false,
+  permissions: { capture: false, control: false, control_place: 'override', stays_awake: false, locked: false, screens: 1, supported: true, network: null },
   ...over,
 });
 
@@ -134,7 +134,7 @@ export async function standIn(page: Page, over: Partial<World> = {}): Promise<Wo
     if (is('DELETE', /^\/remote-work\/computers\/[^/]+\/screen\/[^/]+$/)) return json(route, { ok: true });
     if (is('DELETE', /^\/remote-work\/host\/clients\//)) { w.host = { ...w.host, clients: [] }; return json(route, { ok: true }); }
     if (is('POST', /^\/remote-work\/host\/jobs\//)) { w.host = { ...w.host, jobs: [] }; return json(route, { ok: true }); }
-    if (is('GET', '/remote-work/nearby')) return json(route, [{ name: 'Studio', address: 'https://studio.local:7701', fingerprint: FINGERPRINT, paired: w.computers.some((c) => c.name === 'Studio') }]);
+    if (is('GET', '/remote-work/nearby')) return json(route, [{ name: 'Studio', address: 'https://studio.local:7701', addresses: ['https://studio.local:7701', 'https://100.64.0.7:7701'], fingerprint: FINGERPRINT, paired: w.computers.some((c) => c.name === 'Studio') }]);
     if (is('GET', '/remote-work/computers')) return json(route, w.computers);
     if (is('POST', '/remote-work/computers')) {
       await new Promise((r) => setTimeout(r, w.askDelay));

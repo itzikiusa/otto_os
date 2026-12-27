@@ -6,17 +6,13 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import { announce, announceShown } from '../../../lib/announce.svelte';
-  import { daemonOrigin } from '../../../lib/api/client';
-  import { phoneApi } from '../../../lib/api/phone';
   import { remoteWorkApi } from '../../../lib/api/remoteWork';
-  import type { RemoteAsking } from '../../../lib/api/types';
+  import type { RemoteAsking, RemoteNearby } from '../../../lib/api/types';
   import { loadErrorText } from '../../../lib/loadError';
   import { secondsLeft } from '../../../lib/phonePair';
   import { pollWhileVisible } from '../../../lib/poll';
-  import { tailnetDirect } from '../../../lib/remoteComputer';
   import { now } from '../../../lib/stores/now.svelte';
-  import { computers } from './computers.svelte';
-  import { foundMacs, LET_CONTROL, type FoundMac } from './model';
+  import { LET_CONTROL } from './model';
 
   interface Props {
     onclose: () => void;
@@ -25,8 +21,8 @@
   }
   let { onclose, onadded }: Props = $props();
 
-  let nearby = $state.raw<FoundMac[]>([]);
-  let tailnet = $state.raw<FoundMac[]>([]);
+  /** On this network and in Tailscale: one entry for each Mac, whichever way. */
+  let found = $state.raw<RemoteNearby[]>([]);
   let looking = $state(true);
   let lookError = $state('');
   let address = $state('');
@@ -40,19 +36,12 @@
   /** Counts answers given here: a poll that began before one is out of date. */
   let answers = 0;
 
-  const found = $derived(foundMacs(nearby, tailnet));
-
   async function look(): Promise<void> {
     looking = true;
     lookError = '';
-    // Tailscale is one more way to find a Mac; without it there is nothing to add.
-    const away = phoneApi.status()
-      .then((s) => { if (!closed) tailnet = s.logged_in ? tailnetDirect(s, daemonOrigin()).map((t) => ({ name: t.name, address: t.origin, fingerprint: null, added: computers.list.some((c) => c.address === t.origin) })) : []; })
-      .catch(() => {});
     try {
       const list = await remoteWorkApi.nearby();
-      await away;
-      if (!closed) nearby = list.map((n) => ({ name: n.name, address: n.address, fingerprint: n.fingerprint, added: n.paired }));
+      if (!closed) found = list;
     } catch (e) {
       if (!closed) lookError = loadErrorText(e);
     } finally {
@@ -149,8 +138,8 @@
           {#each found as m (m.address)}
             <li>
               <Icon name="ide" size={16} />
-              <span class="who">{m.name}</span>
-              {#if m.added}<span class="about">Added</span>
+              <span class="who">{m.name}{#if found.some((o) => o !== m && o.name === m.name)}<bdi class="about" dir="ltr">{m.address}</bdi>{/if}</span>
+              {#if m.paired}<span class="about">Added</span>
               {:else}<button type="button" class="btn" disabled={!!starting} onclick={() => void ask(m.address, m.fingerprint, m.name)} aria-label="Add {m.name}">{starting === m.address ? 'Asking…' : 'Add'}</button>{/if}
             </li>
           {/each}
@@ -216,8 +205,8 @@
   .add { display: flex; flex-direction: column; gap: var(--sp-6); }
   ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-4); }
   li { display: flex; align-items: center; gap: var(--sp-4); min-inline-size: 0; }
-  .who { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; font-size: var(--fs-m); font-weight: 500; }
-  .about { margin: 0; font-size: var(--fs-s); line-height: 1.45; color: var(--text-dim); }
+  .who { flex: 1; display: flex; flex-direction: column; min-inline-size: 0; overflow-wrap: anywhere; font-size: var(--fs-m); font-weight: 500; }
+  .about { margin: 0; font-size: var(--fs-s); font-weight: 400; line-height: 1.45; color: var(--text-dim); }
   details { font-size: var(--fs-s); }
   summary { cursor: pointer; color: var(--text-dim); }
   form { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-4); padding-block-start: var(--sp-5); }
