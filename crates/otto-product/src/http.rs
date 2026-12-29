@@ -1945,7 +1945,7 @@ mod tests {
         let outbound_path = if mode == "story" {
             "/rest/api/3/issue"
         } else {
-            "/wiki/rest/api/content"
+            "/wiki/api/v2/pages"
         };
         Mock::given(method("POST"))
             .and(path(outbound_path))
@@ -1954,6 +1954,13 @@ mod tests {
                 "self": format!("{}/rest/api/3/issue/101", remote.uri()),
                 "space": {"key": "TEST"}, "version": {"number": 1},
                 "_links": {"webui": "/spaces/TEST/pages/101"}
+            })))
+            .mount(&remote)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{ "id": "7", "key": "TEST" }]
             })))
             .mount(&remote)
             .await;
@@ -2107,10 +2114,10 @@ mod tests {
         } else {
             assert_eq!(sent["title"], "Reviewed title");
             assert_eq!(
-                sent["body"]["storage"]["value"],
+                sent["body"]["value"],
                 otto_issues::md_storage::markdown_to_storage(original_body).unwrap()
             );
-            assert_eq!(sent["ancestors"][0]["id"], "42");
+            assert_eq!(sent["parentId"], "42");
         }
     }
 

@@ -17,7 +17,7 @@ stories to Jira and acceptance criteria to Confluence) is a separate feature —
 > `https://id.atlassian.com/manage-profile/security/api-tokens`. There is **no
 > OAuth flow** and **no separate Confluence credential** — the same
 > email + token pair is reused for both Jira (`/rest/api/3/…`) and Confluence
-> (`/wiki/rest/api/…`) on the same site. Jira Server / Data Center **Personal
+> (`/wiki/api/v2/…`) on the same site. Jira Server / Data Center **Personal
 > Access Tokens (bearer PATs) are not supported**; only the Basic
 > `email:token` scheme is sent (see [§10 Cloud vs Server](#10-cloud-vs-server-pats-2fasso)).
 
@@ -30,7 +30,7 @@ Otto treats two kinds of Atlassian content as **importable artifacts**:
 | Artifact | Source | Identified by | Imported as |
 |---|---|---|---|
 | **Jira issue** | `https://your-domain.atlassian.net/rest/api/3` | Issue key (`PROJ-123`) | Summary, status, type, assignee, description (ADF → Markdown), plus a full view: comments, changelog, attachments, links, story-point/time estimate, all non-empty custom fields |
-| **Confluence page** | `https://your-domain.atlassian.net/wiki/rest/api` | Numeric page id | Title, space key, body (storage XHTML → Markdown), version, browser URL |
+| **Confluence page** | `https://your-domain.atlassian.net/wiki/api/v2` | Numeric page id | Title, space key, body (storage XHTML → Markdown), version, browser URL |
 
 You find an artifact by **searching its container** — a Jira **project** or a
 Confluence **space** — so you never have to type a key prefix by hand. Otto's
@@ -249,7 +249,7 @@ The integration can **write comments**:
 - **Confluence:** `POST /api/v1/issue/confluence/pages/{page_id}/comments?account_id=`
   with `{"body_md": "…"}` (or well-formed storage `body_html`). The Markdown is
   converted to validated storage XHTML (see *Markdown → Confluence storage*
-  below) and `POST`ed as `comment`-type content to `/wiki/rest/api/content`;
+  below) and `POST`ed as a footer comment to `/wiki/api/v2/footer-comments`;
   the comment is then read back and returned with a `verification`.
 
 Typical uses for write-back are posting **open questions** or **generated test
@@ -474,9 +474,13 @@ section **## Issue trackers (Jira / Confluence)**.
   `issue/{key}/assignee`, `attachment/content/{id}`, `project/{key}`, `issue`
   (create), with `?expand=changelog,names,renderedFields&fields=*all` on the full
   fetch.
-- **Confluence REST v1** (`{base_url}/wiki/rest/api/…`): `space`,
-  `content/search` (CQL), `content/{id}`, `content` (create page / comment),
-  `content/{id}/child/comment`.
+- **Confluence REST v2** (`{base_url}/wiki/api/v2/…`): `spaces`,
+  `spaces/{id}`, `pages` (create), `pages/{id}` (→ `blogposts/{id}` when no
+  page has that id), `pages/{id}/properties`, `pages/{id}/footer-comments`,
+  `footer-comments` (create), `footer-comments/{id}` and its `versions/1`,
+  `users-bulk` (comment authors). Only the CQL search stays on v1
+  (`/wiki/rest/api/content/search`): it has no v2 counterpart, and Atlassian
+  answers `410 Gone` for the v1 content endpoints.
 
 Every upstream request carries `Authorization: Basic base64(email:token)` and
 `Accept: application/json`. Connection timeout is 10s; total per-request timeout
@@ -592,7 +596,7 @@ on an account that already has the project/space access you need.
 ### Cloud vs Server (PATs, 2FA/SSO)
 
 Otto's clients are built for **Atlassian Cloud** and send **Basic
-`email:token`** to Jira `/rest/api/3` and Confluence `/wiki/rest/api`. They do
+`email:token`** to Jira `/rest/api/3` and Confluence `/wiki/api/v2`. They do
 **not** send a **bearer Personal Access Token**, so Jira **Server / Data Center**
 PATs (which use `Authorization: Bearer <PAT>`) are **not supported**. If you are on
 Server/DC, there is no supported path today. For Cloud, an **API token** is the

@@ -1,6 +1,6 @@
 [package]
 name = "otto-desktop"
-version = "0.8.6-rc.23"
+version = "0.8.6"
 edition = "2021"
 license = "MIT"
 

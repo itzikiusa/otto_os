@@ -1052,59 +1052,88 @@ struct FakeWiki {
     tamper: bool,
 }
 
+impl FakeWiki {
+    fn read(&self, id: &str) -> Value {
+        let mut c = self.content.get(id).cloned().unwrap_or(Value::Null);
+        if self.tamper {
+            if let Some(v) = c["body"]["storage"]["value"].as_str() {
+                let cut = v.rfind("<tr>").map_or(v.to_string(), |n| {
+                    let end = v[n..].find("</tr>").unwrap() + n + 5;
+                    format!("{}{}", &v[..n], &v[end..])
+                });
+                c["body"]["storage"]["value"] = json!(cut);
+            }
+            if c["title"].is_string() {
+                c["title"] = json!("Someone else's title");
+            }
+        }
+        c
+    }
+}
+
 async fn fake_confluence() -> (String, Arc<Mutex<FakeWiki>>) {
-    use axum::extract::{Path as P, State as St};
+    use axum::extract::{Path as P, Query, State as St};
     use axum::routing::{get, post};
     type S = Arc<Mutex<FakeWiki>>;
     let state: S = Arc::default();
     let app = Router::new()
         .route(
-            "/wiki/rest/api/content",
+            "/wiki/api/v2/spaces",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                axum::Json(json!({"results": [{"id": "7", "key": q["keys"]}], "_links": {}}))
+            }),
+        )
+        .route(
+            "/wiki/api/v2/spaces/{id}",
+            get(|| async { axum::Json(json!({"id": "7", "key": "ENG"})) }),
+        )
+        .route(
+            "/wiki/api/v2/pages",
             post(|St(st): St<S>, axum::Json(b): axum::Json<Value>| async move {
                 let mut st = st.lock().unwrap();
                 st.writes += 1;
                 let id = format!("{}", 100 + st.content.len());
-                let stored = if b["type"] == "comment" {
-                    json!({"id": id, "type": "comment", "container": {"id": b["container"]["id"]},
-                           "body": b["body"], "_links": {"self": format!("/rest/api/content/{id}")}})
-                } else {
-                    json!({"id": id, "type": "page", "title": b["title"], "space": {"key": b["space"]["key"]},
-                           "version": {"number": 1}, "ancestors": b.get("ancestors").cloned().unwrap_or(json!([])),
-                           "body": b["body"], "_links": {"webui": format!("/spaces/X/pages/{id}")}})
-                };
+                let stored = json!({
+                    "id": id, "title": b["title"], "spaceId": b["spaceId"], "parentId": b["parentId"],
+                    "version": {"number": 1}, "body": {"storage": b["body"]},
+                    "_links": {"webui": format!("/spaces/X/pages/{id}")}
+                });
                 st.content.insert(id, stored.clone());
                 axum::Json(stored)
             }),
         )
         .route(
-            "/wiki/rest/api/content/{id}/property",
+            "/wiki/api/v2/footer-comments",
+            post(|St(st): St<S>, axum::Json(b): axum::Json<Value>| async move {
+                let mut st = st.lock().unwrap();
+                st.writes += 1;
+                let id = format!("{}", 100 + st.content.len());
+                let stored = json!({"id": id, "pageId": b["pageId"], "body": {"storage": b["body"]}});
+                st.content.insert(id, stored.clone());
+                axum::Json(stored)
+            }),
+        )
+        .route(
+            "/wiki/api/v2/footer-comments/{id}",
+            get(|St(st): St<S>, P(id): P<String>| async move {
+                axum::Json(st.lock().unwrap().read(&id))
+            }),
+        )
+        .route(
+            "/wiki/api/v2/pages/{id}/properties",
             post(|| async { axum::Json(json!({})) }),
         )
         .route(
-            "/wiki/rest/api/content/{id}",
+            "/wiki/api/v2/pages/{id}",
             get(|St(st): St<S>, P(id): P<String>| async move {
-                let st = st.lock().unwrap();
-                let mut c = st.content.get(&id).cloned().unwrap_or(Value::Null);
-                if st.tamper {
-                    if let Some(v) = c["body"]["storage"]["value"].as_str() {
-                        let cut = v.rfind("<tr>").map_or(v.to_string(), |n| {
-                            let end = v[n..].find("</tr>").unwrap() + n + 5;
-                            format!("{}{}", &v[..n], &v[end..])
-                        });
-                        c["body"]["storage"]["value"] = json!(cut);
-                    }
-                    if c["type"] == "page" {
-                        c["title"] = json!("Someone else's title");
-                    }
-                }
-                axum::Json(c)
+                axum::Json(st.lock().unwrap().read(&id))
             })
             .put(|St(st): St<S>, P(id): P<String>, axum::Json(b): axum::Json<Value>| async move {
                 let mut st = st.lock().unwrap();
                 st.writes += 1;
                 let page = st.content.get_mut(&id).unwrap();
                 page["title"] = b["title"].clone();
-                page["body"] = b["body"].clone();
+                page["body"] = json!({"storage": b["body"]});
                 page["version"] = b["version"].clone();
                 axum::Json(page.clone())
             }),

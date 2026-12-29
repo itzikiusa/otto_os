@@ -1,4 +1,7 @@
-//! Confluence Cloud REST API v1 client (storage-format XHTML ↔ Markdown helpers included).
+//! Confluence Cloud REST client (storage-format XHTML ↔ Markdown helpers included).
+//!
+//! Pages, comments and spaces use REST API v2 (see [`v2`]); CQL search is the
+//! one call that stays on v1.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -54,6 +57,7 @@ fn spaces_cache_put(key: u64, value: (Vec<ConfluenceSpace>, bool)) {
     map.insert(key, (Instant::now(), value));
 }
 
+mod v2;
 mod verify;
 pub use verify::{CommentWriteResp, PageExpect, PageWriteResp};
 
@@ -133,7 +137,7 @@ impl ConfluenceClient {
     /// Construct a new client.
     ///
     /// `site_base` may end with `/wiki` or `/` — both are stripped so that
-    /// the REST root becomes `{site_base}/wiki/rest/api`.
+    /// the REST roots become `{site_base}/wiki/api/v2` and `…/wiki/rest/api`.
     pub fn new(site_base: &str, email: &str, token: &str) -> Self {
         // Strip trailing "/" first, then "/wiki" if present, then "/" again.
         let site_base = site_base.trim_end_matches('/');
@@ -145,7 +149,7 @@ impl ConfluenceClient {
         }
     }
 
-    /// Convenience: build the Confluence REST API root.
+    /// Build a REST v1 URL (CQL search only; the rest of v1 is gone).
     fn api(&self, path: &str) -> String {
         format!("{}/wiki/rest/api{}", self.t.base, path)
     }
@@ -157,9 +161,9 @@ impl ConfluenceClient {
         self.t.ensure_tls()
     }
 
-    /// Resolve a v1 collection's `_links.next` against this site. Confluence
-    /// returns it relative to the context path (`/rest/api/...?start=25&...`,
-    /// sometimes with the `/wiki` prefix); an absolute link is followed only
+    /// Resolve a collection's `_links.next` against this site. v2 returns it
+    /// relative to the host (`/wiki/api/v2/...?cursor=...`), v1 search relative
+    /// to the context path (`/rest/api/...`); an absolute link is followed only
     /// when it stays on this site (the auth header must never leave it).
     fn next_link(&self, body: &serde_json::Value) -> Option<String> {
         let next = body.get("_links")?.get("next")?.as_str()?;
@@ -181,7 +185,7 @@ impl ConfluenceClient {
         }
     }
 
-    /// GET a v1 collection, following `_links.next` until it is absent (or a
+    /// GET a collection, following `_links.next` until it is absent (or a
     /// page comes back empty), at most `max_pages` pages. The page size is a
     /// REQUEST — Cloud lowers the effective limit (notably with `body.*`
     /// expands) — so a short page is NOT the end; only a missing `next` is.
@@ -212,7 +216,7 @@ impl ConfluenceClient {
         let mut next: Option<String> = None;
         for _ in 0..max_pages {
             let req = match &next {
-                // The next link already carries start/limit/expand.
+                // The next link already carries the cursor and the query.
                 Some(n) => self.t.http()?.get(n),
                 None => self.t.http()?.get(url).query(query),
             };
@@ -251,70 +255,34 @@ impl ConfluenceClient {
     /// `body.storage` payload — used by `update_page_cf` for optimistic
     /// concurrency checks and fallback title/space resolution.
     pub async fn get_page_meta(&self, id: &str) -> Result<ConfluencePageMeta> {
-        self.ensure_tls()?;
-        let url = self.api(&format!("/content/{}", crate::jira::path_seg(id)));
-        let req = self
-            .t
-            .http()?
-            .get(&url)
-            .header("Authorization", &self.t.auth_header)
-            .header("Accept", "application/json")
-            .query(&[("expand", "version,space")]);
-        let resp = self
-            .t
-            .send(req, &format!("confluence get_page_meta {id}"))
+        let body = self
+            .get_page_json(id, &[], &format!("confluence get_page_meta {id}"))
             .await?;
-
-        let body: serde_json::Value =
-            crate::atlassian::read_json_capped(resp, "confluence get_page_meta").await?;
-
+        let space_key = self.space_key_of(&body).await;
+        let page = parse_page(&self.t.base, &body, space_key);
         Ok(ConfluencePageMeta {
-            id: body
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or(id)
-                .to_string(),
-            title: body
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            version: body
-                .get("version")
-                .and_then(|v| v.get("number"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(1),
-            space_key: body
-                .get("space")
-                .and_then(|s| s.get("key"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
+            id: if page.id.is_empty() {
+                id.to_string()
+            } else {
+                page.id
+            },
+            title: page.title,
+            version: page.version,
+            space_key: page.space_key,
         })
     }
 
-    /// Fetch a page by its numeric ID.
-    ///
-    /// Uses `?expand=body.storage,version,space`.
+    /// Fetch a page (or blog post) by its numeric ID, with its storage body.
     pub async fn get_page(&self, id: &str) -> Result<ConfluencePage> {
-        self.ensure_tls()?;
-        let url = self.api(&format!("/content/{}", crate::jira::path_seg(id)));
-        let req = self
-            .t
-            .http()?
-            .get(&url)
-            .header("Authorization", &self.t.auth_header)
-            .header("Accept", "application/json")
-            .query(&[("expand", "body.storage,version,space")]);
-        let resp = self
-            .t
-            .send(req, &format!("confluence get_page {id}"))
+        let body = self
+            .get_page_json(
+                id,
+                &[("body-format", "storage")],
+                &format!("confluence get_page {id}"),
+            )
             .await?;
-
-        let body: serde_json::Value =
-            crate::atlassian::read_json_capped(resp, "confluence get_page").await?;
-
-        parse_page(&self.t.base, &body)
+        let space_key = self.space_key_of(&body).await;
+        Ok(parse_page(&self.t.base, &body, space_key))
     }
 
     /// Create a new page in `space_key` with the given Confluence storage-format body.
@@ -327,39 +295,24 @@ impl ConfluenceClient {
         body_storage: &str,
         parent_id: Option<&str>,
     ) -> Result<ConfluencePage> {
-        self.ensure_tls()?;
-        let url = self.api("/content");
-
+        let space_id = self.space_id_of(space_key).await?;
         let mut payload = serde_json::json!({
-            "type": "page",
+            "spaceId": space_id,
+            "status": "current",
             "title": title,
-            "space": { "key": space_key },
-            "body": {
-                "storage": {
-                    "value": body_storage,
-                    "representation": "storage"
-                }
-            }
+            "body": { "representation": "storage", "value": body_storage }
         });
-
         if let Some(pid) = parent_id {
-            payload["ancestors"] = serde_json::json!([{ "id": pid }]);
+            payload["parentId"] = serde_json::json!(pid);
         }
 
-        let req = self
-            .t
-            .http()?
-            .post(&url)
-            .header("Authorization", &self.t.auth_header)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .json(&payload);
-        let resp = self.t.send(req, "confluence create_page").await?;
-
-        let body: serde_json::Value =
-            crate::atlassian::read_json_capped(resp, "confluence create_page").await?;
-
-        let page = parse_page(&self.t.base, &body)?;
+        let body = self
+            .post_v2("/pages", &payload, "confluence create_page")
+            .await?;
+        let mut page = parse_page(&self.t.base, &body, space_key.to_string());
+        if page.body_storage.is_empty() {
+            page.body_storage = body_storage.to_string();
+        }
         // Confluence defaults new pages to the NARROW fixed-width column, which
         // makes a table-heavy page (test-case matrices, coverage grids) close to
         // unreadable. Width is a content PROPERTY, invisible to the storage body,
@@ -373,18 +326,11 @@ impl ConfluenceClient {
     /// Mark a page full-width (`content-appearance-published`/`-draft`).
     /// Best-effort and silent: never fails the caller's publish.
     async fn set_full_width(&self, page_id: &str) {
-        let Ok(http) = self.t.http() else { return };
+        let path = format!("/pages/{}/properties", crate::jira::path_seg(page_id));
         for key in ["content-appearance-published", "content-appearance-draft"] {
-            let url = self.api(&format!(
-                "/content/{}/property",
-                crate::jira::path_seg(page_id)
-            ));
-            let _ = http
-                .post(&url)
-                .header("Authorization", &self.t.auth_header)
-                .header("Content-Type", "application/json")
-                .json(&serde_json::json!({ "key": key, "value": "full-width" }))
-                .send()
+            let payload = serde_json::json!({ "key": key, "value": "full-width" });
+            let _ = self
+                .post_v2(&path, &payload, "confluence set_full_width")
                 .await;
         }
     }
@@ -398,29 +344,20 @@ impl ConfluenceClient {
         body_storage: &str,
         version: i64,
     ) -> Result<ConfluencePage> {
-        self.ensure_tls()?;
-        let url = self.api(&format!("/content/{}", crate::jira::path_seg(id)));
         let payload = serde_json::json!({
-            "version": { "number": version + 1 },
-            "type": "page",
+            "id": id,
+            "status": "current",
             "title": title,
-            "body": {
-                "storage": {
-                    "value": body_storage,
-                    "representation": "storage"
-                }
-            }
+            "body": { "representation": "storage", "value": body_storage },
+            "version": { "number": version + 1 }
         });
-
-        let req = self
-            .t
-            .http()?
-            .put(&url)
-            .header("Authorization", &self.t.auth_header)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .json(&payload);
-        let resp = self.t.send_raw(req, "confluence update_page").await?;
+        let resp = self
+            .put_v2_raw(
+                &format!("/pages/{}", crate::jira::path_seg(id)),
+                &payload,
+                "confluence update_page",
+            )
+            .await?;
 
         if resp.status() == reqwest::StatusCode::CONFLICT {
             let body =
@@ -441,59 +378,36 @@ impl ConfluenceClient {
         let body: serde_json::Value =
             crate::atlassian::read_json_capped(resp, "confluence update_page").await?;
 
-        parse_page(&self.t.base, &body)
+        let space_key = self.space_key_of(&body).await;
+        let mut page = parse_page(&self.t.base, &body, space_key);
+        if page.body_storage.is_empty() {
+            page.body_storage = body_storage.to_string();
+        }
+        Ok(page)
     }
 
     /// Add a footer comment to a page.  Returns a [`CommentRef`] (reused from Jira).
     pub async fn add_comment(&self, page_id: &str, body_storage: &str) -> Result<CommentRef> {
-        self.ensure_tls()?;
-        let url = self.api("/content");
         let payload = serde_json::json!({
-            "type": "comment",
-            "container": { "id": page_id, "type": "page" },
-            "body": {
-                "storage": {
-                    "value": body_storage,
-                    "representation": "storage"
-                }
-            }
+            "pageId": page_id,
+            "body": { "representation": "storage", "value": body_storage }
         });
-
-        let req = self
-            .t
-            .http()?
-            .post(&url)
-            .header("Authorization", &self.t.auth_header)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .json(&payload);
-        let resp = self
-            .t
-            .send(req, &format!("confluence add_comment page {page_id}"))
+        let body = self
+            .post_v2(
+                "/footer-comments",
+                &payload,
+                &format!("confluence add_comment page {page_id}"),
+            )
             .await?;
 
-        let body: serde_json::Value =
-            crate::atlassian::read_json_capped(resp, "confluence add_comment").await?;
-
-        let id = body
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let comment_url = body
-            .get("_links")
-            .and_then(|l| l.get("self"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
         Ok(CommentRef {
-            id,
-            url: comment_url,
+            id: body["id"].as_str().unwrap_or("").to_string(),
+            url: web_url(&self.t.base, &body),
         })
     }
 
     /// List all current Confluence spaces, following `_links.next` (capped
-    /// at 20 pages — 4000 spaces at the requested size).
+    /// at 20 pages — 5000 spaces at the requested size).
     pub async fn list_spaces(&self) -> Result<Vec<ConfluenceSpace>> {
         Ok(self.list_spaces_paged().await?.0)
     }
@@ -523,11 +437,11 @@ impl ConfluenceClient {
                 return Ok(hit);
             }
         }
-        let url = self.api("/space");
+        let url = self.api_v2("/spaces");
         let (all, truncated) = self
             .get_all_pages(
                 &url,
-                &[("limit", "200"), ("status", "current")],
+                &[("limit", "250"), ("status", "current")],
                 20,
                 "list_spaces",
             )
@@ -688,10 +602,9 @@ impl ConfluenceClient {
     }
 
     /// Footer comments created at or after `since` (the story watcher's cursor
-    /// timestamp). SE-13: the v1 `child/comment` endpoint has no reverse
-    /// order, so the page walk is unchanged, but only the NEW comments' storage
-    /// bodies are converted to Markdown (the old ones were converted, then
-    /// filtered out by the caller, every tick).
+    /// timestamp). SE-13: only the NEW comments' storage bodies are converted
+    /// to Markdown (the old ones were converted, then filtered out by the
+    /// caller, every tick).
     pub async fn list_comments_since(
         &self,
         page_id: &str,
@@ -701,67 +614,80 @@ impl ConfluenceClient {
     }
 
     async fn walk_comments(&self, page_id: &str, since: Option<&str>) -> Result<Vec<PageComment>> {
-        self.ensure_tls()?;
-        let url = self.api(&format!(
-            "/content/{}/child/comment",
-            crate::jira::path_seg(page_id)
-        ));
+        let query = [
+            ("body-format", "storage"),
+            ("sort", "created-date"),
+            ("limit", "100"),
+        ];
+        let what = format!("list_comments page {page_id}");
+        let id = crate::jira::path_seg(page_id);
+        // Follow `_links.next` to the last page: stopping on the first short
+        // page left later comments invisible to the story watcher. Capped at
+        // 40 pages.
+        let pages_url = self.api_v2(&format!("/pages/{id}/footer-comments"));
+        let all = match self.get_all_pages(&pages_url, &query, 40, &what).await {
+            Ok((all, _)) => all,
+            // A blog post's comments have their own collection; when that
+            // fails too, the page's error is the one to report.
+            Err(page_err) => {
+                if !v2::is_not_found(&page_err) {
+                    return Err(page_err);
+                }
+                let blog_url = self.api_v2(&format!("/blogposts/{id}/footer-comments"));
+                match self.get_all_pages(&blog_url, &query, 40, &what).await {
+                    Ok((all, _)) => all,
+                    Err(_) => return Err(page_err),
+                }
+            }
+        };
 
-        // Follow `_links.next` to the last page: the endpoint returns one
-        // default-sized page, and Cloud lowers the effective limit below the
-        // requested 100 when `body.storage` is expanded — stopping on the
-        // first short page left later comments invisible to the story
-        // watcher. Capped at 40 pages.
-        let (all, _) = self
-            .get_all_pages(
-                &url,
-                &[("expand", "body.storage,version,history"), ("limit", "100")],
-                40,
-                &format!("list_comments page {page_id}"),
-            )
-            .await?;
-
-        let results_arr = all.as_slice();
-
-        let mut comments = Vec::with_capacity(results_arr.len());
-        for c in results_arr {
-            let id = c
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let author = c
-                .get("history")
-                .and_then(|h| h.get("createdBy"))
-                .and_then(|u| u.get("displayName"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let created = c
-                .get("history")
-                .and_then(|h| h.get("createdDate"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if since.is_some_and(|ts| crate::jira::cmp_created(&created, ts).is_lt()) {
+        let older = |ts: &str| since.is_some_and(|s| crate::jira::cmp_created(ts, s).is_lt());
+        // (id, author account id, created, storage body)
+        let mut kept: Vec<(&str, String, String, &str)> = Vec::with_capacity(all.len());
+        for c in &all {
+            let id = c["id"].as_str().unwrap_or("");
+            // A comment carries its LATEST version, never younger than the
+            // comment itself: older than the cursor means nothing new here.
+            let latest = &c["version"];
+            if older(latest["createdAt"].as_str().unwrap_or("")) {
                 continue;
             }
-            let storage_xhtml = c
-                .get("body")
-                .and_then(|b| b.get("storage"))
-                .and_then(|s| s.get("value"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let body_md = storage_to_markdown(storage_xhtml);
-
-            comments.push(PageComment {
+            // An edited comment's author and date are those of the edit; the
+            // comment's own are on its first version.
+            let first = if latest["number"].as_i64().unwrap_or(1) > 1 {
+                let path = format!("/footer-comments/{}/versions/1", crate::jira::path_seg(id));
+                self.get_v2(&path, &[], "confluence comment version")
+                    .await
+                    .ok()
+                    .filter(|v| v["createdAt"].is_string())
+            } else {
+                None
+            };
+            let origin = first.as_ref().unwrap_or(latest);
+            let created = origin["createdAt"].as_str().unwrap_or("").to_string();
+            if older(&created) {
+                continue;
+            }
+            kept.push((
                 id,
-                author,
-                body_md,
+                origin["authorId"].as_str().unwrap_or("").to_string(),
                 created,
-            });
+                c["body"]["storage"]["value"].as_str().unwrap_or(""),
+            ));
         }
-        Ok(comments)
+
+        let names = self
+            .display_names(kept.iter().map(|(_, author, ..)| author.clone()).collect())
+            .await;
+        Ok(kept
+            .into_iter()
+            .map(|(id, author, created, storage)| PageComment {
+                id: id.to_string(),
+                author: names.get(&author).cloned().unwrap_or(author),
+                body_md: storage_to_markdown(storage),
+                created,
+            })
+            .collect())
     }
 }
 
@@ -826,71 +752,31 @@ pub fn build_page_text_cql(space_key: Option<&str>, query: &str) -> String {
 // Internal helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Parse a Confluence API content response into a [`ConfluencePage`].
-fn parse_page(site_base: &str, body: &serde_json::Value) -> Result<ConfluencePage> {
-    let id = body
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+/// The browser URL of a v2 entity: `_links.base` (or the site) + `_links.webui`.
+fn web_url(site_base: &str, body: &serde_json::Value) -> Option<String> {
+    let links = &body["_links"];
+    let webui = links["webui"].as_str().filter(|w| !w.is_empty())?;
+    Some(match links["base"].as_str().filter(|b| !b.is_empty()) {
+        Some(base) => format!("{}{webui}", base.trim_end_matches('/')),
+        None => format!("{site_base}/wiki{webui}"),
+    })
+}
 
-    let title = body
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let body_storage = body
-        .get("body")
-        .and_then(|b| b.get("storage"))
-        .and_then(|s| s.get("value"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let version = body
-        .get("version")
-        .and_then(|v| v.get("number"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(1);
-
-    let space_key = body
-        .get("space")
-        .and_then(|s| s.get("key"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    // Try _links.base + _links.webui; fall back to constructing a reasonable URL.
-    let url = {
-        let links_base = body
-            .get("_links")
-            .and_then(|l| l.get("base"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let webui = body
-            .get("_links")
-            .and_then(|l| l.get("webui"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        if !links_base.is_empty() && !webui.is_empty() {
-            format!("{}{}", links_base.trim_end_matches('/'), webui)
-        } else if !webui.is_empty() {
-            format!("{}/wiki{}", site_base, webui)
-        } else {
-            format!("{}/wiki/spaces/{}/pages/{}", site_base, space_key, id)
-        }
-    };
-
-    Ok(ConfluencePage {
+/// Parse a v2 page / blog post into a [`ConfluencePage`]. The payload names its
+/// space by id, so the caller supplies the key.
+fn parse_page(site_base: &str, body: &serde_json::Value, space_key: String) -> ConfluencePage {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let id = text(&body["id"]);
+    let url = web_url(site_base, body)
+        .unwrap_or_else(|| format!("{site_base}/wiki/spaces/{space_key}/pages/{id}"));
+    ConfluencePage {
+        title: text(&body["title"]),
+        body_storage: text(&body["body"]["storage"]["value"]),
+        version: body["version"]["number"].as_i64().unwrap_or(1),
         id,
-        title,
-        body_storage,
-        version,
         space_key,
         url,
-    })
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -2472,7 +2358,7 @@ mod tests {
         serde_json::json!({
             "id": format!("c{i}"),
             "body": {"storage": {"value": format!("<p>n{i}</p>")}},
-            "history": {"createdBy": {"displayName": "A"}, "createdDate": "2026-01-01T00:00:00Z"},
+            "version": {"number": 1, "authorId": "a1", "createdAt": "2026-01-01T00:00:00Z"},
         })
     }
 
@@ -2480,21 +2366,23 @@ mod tests {
     async fn comment_walk_follows_next_past_a_short_page() {
         use axum::extract::Query;
         use std::collections::HashMap;
-        // Cloud lowers the effective limit to 25 with `body.storage` expanded:
-        // the first page is SHORT yet more follow. Only a missing
+        // The first page is SHORT yet more follow: only a missing
         // `_links.next` ends the walk.
         let router = axum::Router::new().route(
-            "/wiki/rest/api/content/P1/child/comment",
+            "/wiki/api/v2/pages/P1/footer-comments",
             axum::routing::get(|Query(q): Query<HashMap<String, String>>| async move {
-                let start: usize = q.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
-                let (results, next) = match start {
-                    0 => (
+                let (results, next) = match q.get("cursor").map(String::as_str) {
+                    None => (
                         (0..25).map(comment).collect::<Vec<_>>(),
-                        Some("/rest/api/content/P1/child/comment?start=25&limit=25&expand=body.storage"),
+                        Some(
+                            "/wiki/api/v2/pages/P1/footer-comments?cursor=c25&body-format=storage",
+                        ),
                     ),
-                    25 => (
+                    Some("c25") => (
                         (25..50).map(comment).collect(),
-                        Some("/wiki/rest/api/content/P1/child/comment?start=50&limit=25"),
+                        Some(
+                            "/wiki/api/v2/pages/P1/footer-comments?cursor=c50&body-format=storage",
+                        ),
                     ),
                     _ => ((50..53).map(comment).collect(), None),
                 };
@@ -2502,7 +2390,7 @@ mod tests {
                 if let Some(n) = next {
                     links["next"] = serde_json::json!(n);
                 }
-                axum::Json(serde_json::json!({"results": results, "size": results.len(), "_links": links}))
+                axum::Json(serde_json::json!({"results": results, "_links": links}))
             }),
         );
         let base = fixture(router).await;
@@ -2529,16 +2417,16 @@ mod tests {
         use axum::extract::Query;
         use std::collections::HashMap;
         let router = axum::Router::new().route(
-            "/wiki/rest/api/space",
+            "/wiki/api/v2/spaces",
             axum::routing::get(|Query(q): Query<HashMap<String, String>>| async move {
-                if q.get("start").map(String::as_str) == Some("2") {
+                if q.get("cursor").map(String::as_str) == Some("c2") {
                     axum::Json(
                         serde_json::json!({"results": [{"key": "C", "name": "c"}], "_links": {}}),
                     )
                 } else {
                     axum::Json(serde_json::json!({
                         "results": [{"key": "A", "name": "a"}, {"key": "B", "name": "b"}],
-                        "_links": {"next": "/rest/api/space?start=2&limit=2&status=current"}
+                        "_links": {"next": "/wiki/api/v2/spaces?cursor=c2&limit=2&status=current"}
                     }))
                 }
             }),
@@ -2562,11 +2450,11 @@ mod tests {
     #[tokio::test]
     async fn list_spaces_reports_truncation_at_the_cap() {
         let router = axum::Router::new().route(
-            "/wiki/rest/api/space",
+            "/wiki/api/v2/spaces",
             axum::routing::get(|| async {
                 axum::Json(serde_json::json!({
                     "results": [{"key": "A", "name": "a"}],
-                    "_links": {"next": "/rest/api/space?start=1&limit=1&status=current"}
+                    "_links": {"next": "/wiki/api/v2/spaces?cursor=c1&limit=1&status=current"}
                 }))
             }),
         );
@@ -2587,7 +2475,7 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let h = Arc::clone(&hits);
         let router = axum::Router::new().route(
-            "/wiki/rest/api/space",
+            "/wiki/api/v2/spaces",
             axum::routing::get(move || {
                 let h = Arc::clone(&h);
                 async move {
