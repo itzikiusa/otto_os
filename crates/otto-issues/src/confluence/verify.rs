@@ -44,48 +44,24 @@ pub struct CommentWriteResp {
 }
 
 impl ConfluenceClient {
-    /// `GET /content/{id}?expand=…` as raw JSON (errors as text for a check).
-    async fn read_back(&self, id: &str, expand: &str) -> Result<Value, String> {
-        // Refuse a cleartext site before the Authorization header is attached
-        // (`http()` checks too; this keeps the gate visible at the header).
-        self.ensure_tls().map_err(|e| e.to_string())?;
-        let resp = self
-            .t
-            .http()
-            .map_err(|e| e.to_string())?
-            .get(self.api(&format!("/content/{}", path_seg(id))))
-            .header("Authorization", &self.t.auth_header)
-            .header("Accept", "application/json")
-            .query(&[("expand", expand)])
-            .send()
-            .await
-            .map_err(|e| format!("request failed: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text =
-                crate::atlassian::read_text_capped(resp, crate::atlassian::ERROR_BODY_CAP).await;
-            return Err(format!(
-                "answered {status}: {}",
-                text.chars().take(300).collect::<String>()
-            ));
-        }
-        let text = otto_netguard::read_text_capped(resp, crate::atlassian::JSON_BODY_CAP)
-            .await
-            .map_err(|e| format!("response unreadable or too large: {e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("unreadable JSON: {e}"))
-    }
-
     /// Read a written page back and compare it with `exp`.
     pub async fn verify_page(&self, id: &str, exp: &PageExpect<'_>) -> IssueVerification {
-        match self
-            .read_back(id, "body.storage,version,space,ancestors")
-            .await
-        {
-            Ok(body) => IssueVerification::from_checks(compare_page(exp, &body)),
+        let read = self
+            .get_page_json(
+                id,
+                &[("body-format", "storage")],
+                &format!("confluence read_back page {id}"),
+            )
+            .await;
+        match read {
+            Ok(body) => {
+                let space_key = self.space_key_of(&body).await;
+                IssueVerification::from_checks(compare_page(exp, &space_key, &body))
+            }
             Err(e) => IssueVerification::from_checks(vec![check(
                 "read_back",
                 false,
-                format!("the page was written but reading it back {e}"),
+                format!("the page was written but reading it back failed: {e}"),
             )]),
         }
     }
@@ -97,12 +73,19 @@ impl ConfluenceClient {
         page_id: &str,
         storage: &str,
     ) -> IssueVerification {
-        match self.read_back(comment_id, "body.storage,container").await {
+        let read = self
+            .get_v2(
+                &format!("/footer-comments/{}", path_seg(comment_id)),
+                &[("body-format", "storage")],
+                &format!("confluence read_back comment {comment_id}"),
+            )
+            .await;
+        match read {
             Ok(body) => IssueVerification::from_checks(compare_comment(page_id, storage, &body)),
             Err(e) => IssueVerification::from_checks(vec![check(
                 "read_back",
                 false,
-                format!("the comment was posted but reading it back {e}"),
+                format!("the comment was posted but reading it back failed: {e}"),
             )]),
         }
     }
@@ -131,7 +114,11 @@ fn body_checks(sent: &str, body: &Value, out: &mut Vec<VerificationCheck>) {
 }
 
 /// The page read-back checks (pure, unit-tested).
-pub(crate) fn compare_page(exp: &PageExpect<'_>, body: &Value) -> Vec<VerificationCheck> {
+pub(crate) fn compare_page(
+    exp: &PageExpect<'_>,
+    space_key: &str,
+    body: &Value,
+) -> Vec<VerificationCheck> {
     let mut out = Vec::new();
     let title = s(&body["title"]);
     out.push(check(
@@ -140,18 +127,14 @@ pub(crate) fn compare_page(exp: &PageExpect<'_>, body: &Value) -> Vec<Verificati
         format!("expected {:?}, got {title:?}", exp.title),
     ));
     if let Some(space) = exp.space_key {
-        let got = s(&body["space"]["key"]);
         out.push(check(
             "space",
-            got.eq_ignore_ascii_case(space),
-            format!("expected {space}, got {got}"),
+            space_key.eq_ignore_ascii_case(space),
+            format!("expected {space}, got {space_key}"),
         ));
     }
     if let Some(parent) = exp.parent_id {
-        let got = body["ancestors"]
-            .as_array()
-            .and_then(|a| a.last())
-            .map_or("(none)".to_string(), |a| s(&a["id"]));
+        let got = s(&body["parentId"]);
         out.push(check(
             "parent",
             got == parent,
@@ -178,7 +161,10 @@ pub(crate) fn compare_comment(
     storage: &str,
     body: &Value,
 ) -> Vec<VerificationCheck> {
-    let container = s(&body["container"]["id"]);
+    let container = s(match &body["pageId"] {
+        Value::Null => &body["blogPostId"],
+        id => id,
+    });
     let mut out = vec![check(
         "container",
         container == page_id,
@@ -206,8 +192,7 @@ mod tests {
     }
 
     fn page(storage: &str) -> Value {
-        json!({"title": "Plan", "space": {"key": "ENG"}, "version": {"number": 3},
-               "ancestors": [{"id": "1"}, {"id": "42"}],
+        json!({"title": "Plan", "spaceId": "9", "version": {"number": 3}, "parentId": "42",
                "body": {"storage": {"value": storage}}})
     }
 
@@ -220,7 +205,7 @@ mod tests {
                 "ac:name=\"code\"",
                 "ac:name=\"code\" ac:schema-version=\"1\" ac:macro-id=\"x\"",
             );
-        let checks = compare_page(&exp(), &page(&stored));
+        let checks = compare_page(&exp(), "ENG", &page(&stored));
         let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             names,
@@ -243,8 +228,8 @@ mod tests {
             .replace(">sql<", ">text<");
         let mut body = page(&stored);
         body["version"]["number"] = json!(2);
-        body["ancestors"] = json!([]);
-        let v = IssueVerification::from_checks(compare_page(&exp(), &body));
+        body["parentId"] = json!(null);
+        let v = IssueVerification::from_checks(compare_page(&exp(), "ENG", &body));
         assert!(!v.ok);
         let bad: Vec<(&str, &str)> = v
             .checks
@@ -267,7 +252,7 @@ mod tests {
 
     #[test]
     fn a_comment_on_another_page_fails_the_container_check() {
-        let body = json!({"container": {"id": "7"}, "body": {"storage": {"value": "<p>hi</p>"}}});
+        let body = json!({"pageId": "7", "body": {"storage": {"value": "<p>hi</p>"}}});
         let checks = compare_comment("7", "<p>hi</p>", &body);
         assert!(checks.iter().all(|c| c.ok), "{checks:?}");
         let checks = compare_comment("8", "<p>hi</p>", &body);

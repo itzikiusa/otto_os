@@ -22,7 +22,7 @@ fn publication_payload(requests: &[wiremock::Request], kind: &str) -> Value {
     let publish_path = if kind == "jira" {
         "/rest/api/3/issue"
     } else {
-        "/wiki/rest/api/content"
+        "/wiki/api/v2/pages"
     };
     let publications: Vec<_> = requests
         .iter()
@@ -38,10 +38,17 @@ fn publication_payload(requests: &[wiremock::Request], kind: &str) -> Value {
         if request.method.as_str() == "POST" && request.url.path() == publish_path {
             continue;
         }
+        // v2 creates a page by space id, so the key is looked up first.
+        if kind == "rfc"
+            && request.method.as_str() == "GET"
+            && request.url.path() == "/wiki/api/v2/spaces"
+        {
+            continue;
+        }
         assert!(
             kind == "rfc"
                 && request.method.as_str() == "POST"
-                && request.url.path() == "/wiki/rest/api/content/101/property",
+                && request.url.path() == "/wiki/api/v2/pages/101/properties",
             "unexpected outbound request: {observed:#?}"
         );
         let payload: Value = serde_json::from_slice(&request.body).unwrap();
@@ -94,12 +101,20 @@ impl Fixture {
             .await
             .unwrap();
         let remote = MockServer::start().await;
-        for endpoint in ["/rest/api/3/issue", "/wiki/rest/api/content"] {
+        for endpoint in ["/rest/api/3/issue", "/wiki/api/v2/pages"] {
             Mock::given(method("POST")).and(mock_path(endpoint)).respond_with(ResponseTemplate::new(201).set_body_json(json!({
                 "id":"101","key":"PRJ-1","title":"Reviewed title", "space":{"key":"RFC"},"version":{"number":1},
                 "self":format!("{}/rest/api/3/issue/101",remote.uri()),"_links":{"webui":"/spaces/RFC/pages/101"}
             }))).mount(&remote).await;
         }
+        Mock::given(method("GET"))
+            .and(mock_path("/wiki/api/v2/spaces"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"results":[{"id":"7","key":"RFC"}]})),
+            )
+            .mount(&remote)
+            .await;
         let account = otto_state::IssuesRepo::new(pool.clone())
             .create_account(otto_state::NewIssueAccount {
                 user_id: user.id.clone(),
@@ -319,9 +334,9 @@ async fn review4_product_publish_gate_forwards_snapshot_and_publishes_frozen_des
             assert_eq!(body["fields"]["project"]["key"], "PRJ");
             assert_eq!(body["fields"]["summary"], "Reviewed title");
         } else {
-            assert_eq!(body["space"]["key"], "RFC");
+            assert_eq!(body["spaceId"], "7");
             assert_eq!(body["title"], "Reviewed RFC");
-            assert_eq!(body["ancestors"][0]["id"], "42");
+            assert_eq!(body["parentId"], "42");
         }
     }
 }
@@ -559,9 +574,9 @@ async fn review4_product_publish_real_api_rejects_stale_same_run_gate_after_retr
             );
         } else {
             assert_eq!(payload["title"], "Reviewed RFC");
-            assert_eq!(payload["space"]["key"], "RFC");
+            assert_eq!(payload["spaceId"], "7");
             assert_eq!(
-                payload["body"]["storage"]["value"],
+                payload["body"]["value"],
                 otto_issues::markdown_to_storage("Reviewed P2 body").unwrap()
             );
         }

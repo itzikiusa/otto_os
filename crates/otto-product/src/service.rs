@@ -4152,8 +4152,15 @@ mod tests {
     #[tokio::test]
     async fn publish_as_rfc_persists_page_version_for_publish_guard() {
         let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{ "id": "7", "key": "ENG" }]
+            })))
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
-            .and(path("/wiki/rest/api/content"))
+            .and(path("/wiki/api/v2/pages"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "555",
                 "title": "My RFC",
@@ -4165,7 +4172,7 @@ mod tests {
             .await;
         // Subsequent publish_version sees Confluence moved to version 2.
         Mock::given(method("GET"))
-            .and(path("/wiki/rest/api/content/555"))
+            .and(path("/wiki/api/v2/pages/555"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "555",
                 "title": "My RFC",
@@ -4344,7 +4351,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode("test@example.com:conf-secret")
         );
         Mock::given(method("POST"))
-            .and(path("/wiki/rest/api/content"))
+            .and(path("/wiki/api/v2/footer-comments"))
             .and(header("authorization", expected_conf_auth.as_str()))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "c-1",
