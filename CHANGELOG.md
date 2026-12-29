@@ -7,6 +7,25 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+Otto 0.8.6 brings together everything from the release candidates since 0.8.5. This is the short version; each candidate's full notes follow. Candidates 6 and 7 were taken back in 0.8.6-rc.8, and 0.8.6-rc.19 was never published: its changes are in 0.8.6-rc.20.
+
+- **Factory (new).** Hand over a request and follow it from plan to pull request. The plan finds the other repositories that have to change, checks run by Otto itself decide what passes, and every pull request is shown to you before it is opened. Make your own flows, set limits and models, and follow several items at once. Otto never merges or deploys.
+- **Your other Mac, from here.** Control it from **Rooms** with mouse, keyboard and copied text, any display or a single app, encrypted and off by default. Or send a build or a test run to it and get back the files you name.
+- **Otto signs in for you.** For services behind **Cloudflare Access** with a Microsoft (Azure) account, Otto fills in the name and password and you do only the second factor. Jenkins, Argo CD, Kubernetes and the API page use the session.
+- **A full browser.** Sign-in windows, uploads, downloads, camera and microphone, find, print, private tabs, history and developer tools. Local HTML files run as real pages, and an agent can pin a status page to Home.
+- **Redesigned pages.** Twelve pages and the sidebar put what you came for first. Home opens on what needs you, all connections share one list, Git actions are one click, and every sidebar page keeps its state when you switch.
+- **Agent status you can rely on.** Working, Needs you and Idle follow what the agent and everything it started really do, in Claude, Codex, Antigravity, Grok and OpenCode. Open pages update by themselves, and what you are typing stays.
+- **Threads.** See what the agent received in **Agent setup…**, review context before you send it, and follow the progress of subagents.
+- **A bigger API page.** Build a collection from a repository's code, save presets for logins and headers, write scripts in six languages, send messages to SQS, Kafka, ActiveMQ and RabbitMQ, and send requests into a Kubernetes cluster.
+- **Deeper, faster security scans.** Code scans follow a value across files and frameworks, dependency checks cover twelve ecosystems, weak alerts are set apart with the reason, and scans run in parallel.
+- **Otto for Mac runs on Rune.** The new desktop host keeps your workspaces, sessions and update channel.
+- **Lighter and safer.** Terminals use much less memory and processor time. Changing the address of a connection or provider asks for its secret again, and an agent can't send a stored secret to a host that nobody allowed.
+- **Rooms, phone and remote.** A room starts in one step, shared screens go up to 1440p at 60 frames per second, a paired phone can reach Otto through a Cloudflare tunnel of your own, and a sign-in over Tailscale Serve can be remembered.
+
+New since 0.8.6-rc.23:
+
+- **Confluence pages work again.** Atlassian removed the interface that Otto used, so reading, creating and updating pages and their comments failed with "410 Gone". Otto now uses the current one, also for the list of spaces. Comments show the name of the author and the date they were written, also after an edit. A new page without a parent goes under the space's home page.
+
 #### 0.8.6-rc.23
 
 - **Sharper SAST, SCA, and secret scanning.** Static analysis across all ten languages now models Rust cross-file path confinement (`hex::encode` path builders, `super::`/`Self::` module paths, and 1-hop transitive wrappers), Rust `if`/`match` tail expressions and match-arm guard isolation, Java PBE static-salt/low-iteration and weak-cipher checks, and Bitbucket app passwords, while keeping `src/target/` source modules scanned, deduplicating co-located JS lockfiles, and demoting synthetic Trivy test-fixture secrets without silencing live cloud keys.

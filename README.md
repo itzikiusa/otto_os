@@ -32,32 +32,30 @@ restart. To try preview builds, turn on **Settings → Updates → Include relea
 candidates**. See the [update guide](docs/features/updates.md) for what happens
 to running sessions.
 
-### Preview 0.8.6-rc.4
+### New in 0.8.6
 
-The [release candidate](https://github.com/itzikiusa/otto_os/releases/tag/v0.8.6-rc.4)
-brings Otto’s desktop window to [Rune](https://github.com/anomalyco/rune).
-It keeps the existing workspace, terminal tools, web interface and local
-data paths. To try RC4, enable release candidates or download the preview
-directly. The main download above always points to a stable build.
+- **[Factory](docs/features/factory.md)** takes a request from plan to pull
+  request, across several repositories when the work needs it. You see every
+  pull request before it is opened, and Otto never merges or deploys.
+- **[Your other Mac](docs/features/session-rooms.md#my-computers-use-your-other-mac).**
+  Control it from Rooms, or [send it a build or a test run](docs/features/remote-work.md).
+  Both are off until a person at that Mac allows them.
+- **[Sign-ins](docs/features/sign-ins.md)** opens services behind Cloudflare
+  Access with a Microsoft account. You do only the second factor.
+- **[Browser](docs/features/browser.md)** opens whole pages on the Mac, with
+  downloads, private tabs and developer tools. Local HTML files run as real pages.
+- **[API](docs/features/api-client.md)** builds a collection from a repository's
+  code, sends to message queues and runs scripts in six languages.
+- **[Security scans](docs/features/security-scans.md)** follow a value across
+  files and frameworks and check dependencies in twelve ecosystems.
+- **Redesigned pages.** Home, Agents, Threads, Git, IDE, Connections and six more
+  put what needs you first. Open pages update by themselves.
+- **A new desktop host.** Otto for Mac runs on
+  [Rune](https://github.com/anomalyco/rune) and keeps your workspaces, terminal
+  tools and data paths.
 
-- **Remember sign-in over Tailscale Serve.** In **Settings → Remote computers**,
-  open the other Mac’s HTTPS name and choose **Remember sign-in and open**.
-  Reopen it from **Saved computers** on macOS 14 or later.
-- **Set MCP Code Mode once.** In **MCP → Access → For every tool**, choose Code
-  Mode as the default for existing and future workspaces. Each workspace
-  can follow the default or keep its own mode across restarts.
-- **See what reached the agent.** Open **Threads → ⋯ → View → Agent setup…**
-  to compare the current account, folder, model and reasoning level with
-  previous turns and pending edits. Check which instructions Otto added.
-- **Bring context along.** Review a diff, Vault note or thread excerpt
-  before sending it. Switch providers in the same conversation or recover
-  a failed resume with an editable excerpt.
-- **Choose your pages.** Design Hall opens independently. Product is off by
-  default. To reopen saved stories, enable **Product** under **Settings →
-  Appearance → Built-in plugins on this device**.
-
-See the [RC4 release notes](CHANGELOG.md#086-rc4) and the
-[Threads guide](docs/features/threads.md#thread).
+The [changelog](CHANGELOG.md#whats-new-in-086) has the complete list, with the
+notes of every release candidate.
 
 ## Your first workspace
 
@@ -80,8 +78,8 @@ commands or changing files. Try a question you can check against the code.
 > that explain the behavior. Leave the working tree unchanged.
 
 Open the linked files to check the answer. For a change that needs several
-agents, pick a [Thread Flow](docs/features/thread-flows.md) and enable **Pause
-after planning** to review the checklist before implementation. Use **Git**
+agents, start an item in [Factory](docs/features/factory.md) and set its autonomy
+to **Ask at every gate** to review the plan before implementation. Use **Git**
 to inspect the changes and decide what to stage.
 
 ### Compare a thread with the terminal
@@ -128,7 +126,8 @@ if you want to keep a session in view while working elsewhere.
 
 - **[Threads](docs/features/threads.md)** brings questions and approvals to the top of the inbox. Compare agents in a split view, delegate part of a task or leave review notes on a diff.
 - **[Agents](docs/features/agent-sessions.md)** opens interactive terminals for coding CLIs, custom providers and shells. Split panes, leave a session running in the background or return to an archived conversation.
-- **[Rooms](docs/features/session-rooms.md)** lets a teammate join a live session. Share your screen, annotate it and hand over terminal control.
+- **[Factory](docs/features/factory.md)** keeps a queue of work items from request to pull request. Each one runs a [flow](docs/features/thread-flows.md) that plans, builds, checks and reviews on its own branch. Start from a built-in flow or make your own.
+- **[Rooms](docs/features/session-rooms.md)** lets a teammate join a live session. Share your screen, annotate it and hand over terminal control. **My computers** opens your other Mac from here.
 - **[Workflows](docs/features/workflows.md)** connects agent steps, scripts, requests and approvals. Run independent steps in parallel, inspect a failed step or set a [goal](docs/features/goal-loops.md) with acceptance criteria and a budget.
 - **[Personal Agents](docs/features/personal-agents.md)** have their own instructions, memory and schedules. Set up [recurring reports](docs/features/scheduled-tasks.md) or connect [Slack or Telegram](docs/features/channels-slack-telegram.md) to work from a conversation.
 
@@ -142,8 +141,8 @@ if you want to keep a session in view while working elsewhere.
 ### Inspect systems and usage
 
 - **[Connections](docs/features/connections-ssh-sftp.md)** brings SSH, SFTP, [Kafka](docs/features/message-brokers.md) and [Database Explorer](docs/features/database-explorer.md) together. Query MySQL, PostgreSQL, Redis, MongoDB and ClickHouse, including through SSH tunnels.
-- **[API](docs/features/api-client.md)** organizes requests, environments and history for HTTP, GraphQL, SSE, WebSocket and gRPC. Open [Browser](docs/features/browser.md) to annotate a page and send it to a session.
-- **[CI/CD](docs/features/ci.md)** covers Jenkins, [GitHub Actions](docs/features/github-actions.md) and [Argo CD](docs/features/argocd.md). Inspect local containers, [AWS resources](docs/features/aws-console.md) and [Kubernetes workloads](docs/features/kubernetes-console.md) from the same sidebar.
+- **[API](docs/features/api-client.md)** organizes requests, environments and history for HTTP, GraphQL, SSE, WebSocket, gRPC and message queues, and builds a collection from a repository. Open [Browser](docs/features/browser.md) to use a site, annotate a page and send it to a session.
+- **[CI/CD](docs/features/ci.md)** covers Jenkins, [GitHub Actions](docs/features/github-actions.md) and [Argo CD](docs/features/argocd.md). [Sign-ins](docs/features/sign-ins.md) keeps connections behind Cloudflare Access open. Inspect local containers, [AWS resources](docs/features/aws-console.md) and [Kubernetes workloads](docs/features/kubernetes-console.md) from the same sidebar.
 - **[Usage](docs/features/usage-and-cost.md)** shows reported tokens, plan limits and session history. Local ClickHouse powers the breakdowns. Costs are estimates and can differ from your bill. Add a view to [Home](docs/features/home.md) or schedule an [Insights](docs/features/insights.md) report.
 
 ## Screenshots
@@ -165,7 +164,7 @@ open **Help → Walkthroughs** in Otto.
 ## Configuration & secrets
 
 - **Local data.** On macOS the default data directory is `~/Library/Application Support/Otto`. Check **Settings → Trust & safety** for the active secret store. macOS supports Keychain items or an encrypted store with its master key in Keychain. [Backups](docs/features/backup-restore.md) exclude stored credentials and repository working trees.
-- **Remote access.** The daemon listens on `127.0.0.1:7700` by default. Pair another Mac in **Settings → Remote computers**. To continue a session on your phone, [pair over Tailscale](docs/features/phone-access.md) and approve the device on your Mac. See [remote access](docs/remote-access-runbook.md) and [roles and permissions](docs/MULTI-USER-RBAC.md) before sharing access.
+- **Remote access.** The daemon listens on `127.0.0.1:7700` by default. Pair another Mac in **Settings → Remote computers**. To continue a session on your phone, [pair over Tailscale or a Cloudflare tunnel of your own](docs/features/phone-access.md) and approve the device on your Mac. See [remote access](docs/remote-access-runbook.md) and [roles and permissions](docs/MULTI-USER-RBAC.md) before sharing access.
 - **Agent tools.** The [MCP page](docs/features/mcp-control-plane.md) manages tools, approval rules and scoped tokens. Connect [external clients](docs/features/remote-mcp.md) or grant an agent [control of Otto’s UI](docs/features/agent-ui-control.md) for a session. Agent providers and integrations can receive the prompts and data you send them.
 
 ## Build from source
