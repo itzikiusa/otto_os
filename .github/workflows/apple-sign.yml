@@ -1,0 +1,87 @@
+name: Apple distribution
+run-name: Apple distribution · ${{ github.ref_name }}
+on:
+  push:
+    tags: ['v-apple-sign-*']
+permissions: {}
+concurrency:
+  group: apple-distribution-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  sign:
+    if: >-
+      github.repository == 'itzikiusa/otto_os' && github.repository_id == '1269162099' &&
+      github.actor_id == '37109688' && github.triggering_actor == 'itzikiusa' &&
+      github.ref_type == 'tag' && github.ref_protected && github.event.created && !github.event.deleted
+    runs-on: macos-latest
+    environment: release
+    timeout-minutes: 120
+    permissions:
+      actions: read
+      # Reading and returning unpublished draft assets requires push access.
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the protected signer, never the submitting project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Check actor, environment review, protected signer, digest and app layout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B runner.py fetch
+      - name: Sign the approved applications
+        env:
+          CERTIFICATE: ${{ secrets.OTTO_SIGN_P12_BASE64 }}
+          PASSWORD: ${{ secrets.OTTO_SIGN_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          kc="$RUNNER_TEMP/apple-signing.keychain-db"
+          password=$(openssl rand -hex 32)
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/release.p12"
+          security create-keychain -p "$password" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$password" "$kc"
+          security import "$RUNNER_TEMP/release.p12" -k "$kc" -P "$PASSWORD" -f pkcs12 -T /usr/bin/codesign >/dev/null
+          unset PASSWORD CERTIFICATE
+          rm -f "$RUNNER_TEMP/release.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$kc" >/dev/null
+          unset password
+          # Only the disposable runner's user search list changes.
+          original=()
+          while IFS= read -r line; do
+            original+=("$line")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//;s/"$//')
+          security list-keychains -d user -s "$kc" "${original[@]}"
+          python3 -B runner.py sign
+          security list-keychains -d user -s "${original[@]}"
+          security delete-keychain "$kc"
+      - name: Submit to Apple and wait
+        env:
+          NOTARY_KEY: ${{ secrets.OTTO_NOTARY_KEY_BASE64 }}
+          NOTARY_ID: ${{ secrets.OTTO_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.OTTO_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          unset NOTARY_KEY
+          python3 -B runner.py notarize
+      - name: Remove signing material before archiving
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/release.p12"
+          if [[ -f "$RUNNER_TEMP/apple-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/apple-signing.keychain-db"
+          fi
+      - name: Staple tickets and verify every extracted app
+        run: python3 -B runner.py staple
+      - name: Return only the signed ZIP files to the original draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B runner.py return
