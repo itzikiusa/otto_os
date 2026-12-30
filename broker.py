@@ -1,16 +1,14 @@
-"""One explicit owner-approved request per protected tag. No keys in the client."""
+"""One explicit owner-approved request per empty commit on a dedicated branch."""
 import argparse
-import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess as sp
-import sys
 import time
 import zipfile
 
-from bundles import (ANCHOR, ENV_ID, HOST, HOST_ID, LIMIT, OWNER, OWNER_ID, REVISION,
+from bundles import (BRANCH, ENV_ID, HOST, HOST_ID, LIMIT, OWNER, OWNER_ID, REVISION,
                      describe, digest, manifest, pack, prepare, require, unpack, command)
 
 
@@ -36,10 +34,44 @@ def host(path):
     return "repos/" + HOST + "/" + path
 
 
-def anchor():
-    r = api(host("git/ref/tags/" + ANCHOR))
-    require(r["object"]["type"] == "commit" and re.fullmatch(REVISION, r["object"]["sha"]), "invalid signer tag")
-    return r["object"]["sha"]
+def current():
+    branch = api(host("branches/" + BRANCH))
+    sha = branch["commit"]["sha"]
+    require(branch["name"] == BRANCH and branch["protected"] is True and re.fullmatch(REVISION, sha),
+            "signing branch missing or unprotected")
+    return sha
+
+
+def check_rules():
+    # Require both the owner-only writer rule and independent, non-bypassable
+    # deletion/force-push protections. A ref name alone is not a trust boundary.
+    rules = api(host("rules/branches/" + BRANCH))
+    required = {"creation", "update", "deletion", "non_fast_forward"}
+    for rid in {r["ruleset_id"] for r in rules if r["type"] in required}:
+        rule = api(host("rulesets/" + str(rid)))
+        if rule["target"] != "branch" or rule["enforcement"] != "active":
+            continue
+        actors = rule.get("bypass_actors")
+        types = {r["type"] for r in rule["rules"]}
+        if actors == [dict(actor_type="User", actor_id=OWNER_ID, bypass_mode="always")]:
+            required -= types & {"creation", "update"}
+        elif actors == []:
+            required -= types & {"deletion", "non_fast_forward"}
+    require(not required, "owner-only signing branch protection required")
+
+
+def git_commit(sha):
+    require(re.fullmatch(REVISION, sha), "bad commit ID")
+    commit = api(host("git/commits/" + sha))
+    require(commit["sha"] == sha and re.fullmatch(REVISION, commit["tree"]["sha"]), "wrong signer commit")
+    return commit
+
+
+def local_tree():
+    root = Path(__file__).resolve().parent
+    require(not command("/usr/bin/git", "-C", root, "status", "--porcelain", "--untracked-files=no"),
+            "local signer checkout has changes")
+    return command("/usr/bin/git", "-C", root, "rev-parse", "HEAD^{tree}").decode().strip()
 
 
 def owner():
@@ -54,7 +86,13 @@ def owner():
     require(env["id"] == ENV_ID and [(r["type"], r["reviewer"]["id"]) for r in reviewers] == [("User", OWNER_ID)],
             "expected the owner as the only release reviewer")
     require(env["deployment_branch_policy"]["custom_branch_policies"], "release ref protection missing")
-    return anchor()
+    policies = api(host("environments/release/deployment-branch-policies"))["branch_policies"]
+    require(any(r["type"] == "branch" and r["name"] == BRANCH for r in policies),
+            "the dedicated signing branch is not enabled")
+    check_rules()
+    base = current()
+    require(git_commit(base)["tree"]["sha"] == local_tree(), "signer tree differs from the reviewed client")
+    return base
 
 
 def validate_source(data):
@@ -67,15 +105,41 @@ def validate_source(data):
     require(api(repo + "/commits/" + data["revision"])["sha"] == data["revision"], "incorrect source commit")
 
 
-def tag_for(stage, sha):
-    require(type(stage) is int and stage > 0 and re.fullmatch("[a-f0-9]{64}", sha), "invalid release or digest")
-    return "v-apple-sign-" + str(stage) + "-" + sha
+def request_message(stage, sha):
+    require(type(stage) is int and 0 < stage < 10**18 and re.fullmatch("[a-f0-9]{64}", sha),
+            "invalid release or digest")
+    return "Apple signing request " + str(stage) + "\n\nSHA-256 " + sha
 
 
-def tag_parts(tag):
-    m = re.fullmatch(r"v-apple-sign-([1-9]\d{0,17})-([a-f0-9]{64})", tag)
-    require(m, "unexpected signing ref")
+def request_parts(message):
+    m = re.fullmatch(r"Apple signing request ([1-9][0-9]{0,17})\n\nSHA-256 ([a-f0-9]{64})", message)
+    require(m, "unexpected signing request")
     return int(m.group(1)), m.group(2)
+
+
+def verified_request(request, base):
+    require(request != base, "request must be a new commit")
+    info = git_commit(request)
+    require([x["sha"] for x in info["parents"]] == [base], "invalid request parent")
+    require(info["tree"]["sha"] == git_commit(base)["tree"]["sha"], "signing request changed files")
+    return request_parts(info["message"])
+
+
+def request_push(base, stage, sha, folder):
+    """An empty commit binds the digest to a push without adding a tag or exposing the source."""
+    require(current() == base, "signing branch advanced")
+    identity = dict(name=OWNER, email=str(OWNER_ID) + "+" + OWNER + "@users.noreply.github.com")
+    new = api(host("git/commits"), "POST", dict(message=request_message(stage, sha),
+              tree=git_commit(base)["tree"]["sha"], parents=[base], author=identity, committer=identity))
+    request = new["sha"]
+    require(verified_request(request, base) == (stage, sha), "request commit differs")
+    with (folder / "request-commit").open("x") as f:
+        f.write(request)
+    # A competing update from the same base cannot be overwritten by this push.
+    changed = api(host("git/refs/heads/" + BRANCH), "PATCH", dict(sha=request, force=False))
+    require(changed["ref"] == "refs/heads/" + BRANCH and changed["object"]["sha"] == request,
+            "wrong request commit")
+    return request
 
 
 def draft_tag(sha):
@@ -126,16 +190,30 @@ def approved(rows):
     return False
 
 
-def runner(folder, publish=False):
+def event_request():
+    """Check the exact ref and original push event, including in steps without API access."""
     require(os.environ["GITHUB_REPOSITORY_ID"] == str(HOST_ID)
             and os.environ["GITHUB_REPOSITORY"] == HOST
             and os.environ["GITHUB_ACTOR_ID"] == str(OWNER_ID)
             and os.environ["GITHUB_TRIGGERING_ACTOR"] == OWNER
-            and os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_TYPE"] == "tag"
+            and os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_TYPE"] == "branch"
+            and os.environ["GITHUB_REF"] == "refs/heads/" + BRANCH and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF_PROTECTED"] == "true", "unapproved event")
-    target, tag = os.environ["GITHUB_SHA"], os.environ["GITHUB_REF_NAME"]
-    stage, sha = tag_parts(tag)
-    require(anchor() == target == api(host("git/ref/tags/" + tag))["object"]["sha"], "signer changed")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    require(event["ref"] == os.environ["GITHUB_REF"] and event["created"] is False
+            and event["forced"] is False and event["deleted"] is False
+            and event["after"] == os.environ["GITHUB_SHA"] == event["head_commit"]["id"]
+            and re.fullmatch(REVISION, event["before"]) and re.fullmatch(REVISION, event["after"])
+            and event["sender"]["id"] == OWNER_ID, "invalid request event")
+    stage, sha = request_parts(event["head_commit"]["message"])
+    return event["before"], event["after"], stage, sha
+
+
+def runner(folder, publish=False):
+    target, request, stage, sha = event_request()
+    require(current() == request and verified_request(request, target) == (stage, sha), "signer changed")
+    require(command("/usr/bin/git", "-C", Path(__file__).resolve().parent, "rev-parse", "HEAD")
+            .decode().strip() == target, "signer checkout must be the request parent")
     run = str(int(os.environ["GITHUB_RUN_ID"]))
     for delay in (0, 2, 4, 8, 12):
         if delay:
@@ -169,40 +247,43 @@ def submit(folder):
                 target_commitish=target, name="Temporary Apple signing transfer",
                 body="Owner-only staging. Never publish this transfer."))
     stage = entry["id"]
-    tag = tag_for(stage, sha)
     with (folder / "request-state.json").open("x") as f:
-        json.dump(dict(stage=stage, sha=sha, signer=target), f)
+        json.dump(dict(stage=stage, sha=sha, base=target), f)
     require(not verify_stage(entry, stage, sha, target), "new transfer is not empty")
     print("Private transfer", stage, "signer", target, flush=True)
     upload(package, stage, sha, target)
-    created = api(host("git/refs"), "POST", dict(ref="refs/tags/" + tag, sha=target))
-    require(created["object"]["sha"] == target, "unexpected request commit")
-    print("Requested", tag)
+    print("Requested", request_push(target, stage, sha, folder))
 
 
-def state_for(folder):
+def state_for(folder, *, pending=False):
     s = json.loads((folder / "request-state.json").read_text())
-    require(s["signer"] == owner() and digest(folder / "request.zip") == s["sha"], "changed client input")
+    s["request"] = (folder / "request-commit").read_text()
+    head = owner()
+    if pending:
+        require(head == s["request"], "a newer signing request exists")
+    require(digest(folder / "request.zip") == s["sha"], "changed client input")
+    require(git_commit(s["base"])["tree"]["sha"] == local_tree(), "unexpected request signer")
+    require(verified_request(s["request"], s["base"]) == (s["stage"], s["sha"]), "request mismatch")
     with zipfile.ZipFile(folder / "request.zip") as z:
         data = manifest(json.loads(z.read("request.json")))
     validate_source(data)
     return s, data
 
 
-def check_run(run, tag, target):
-    require(run["event"] == "push" and run["head_sha"] == target and run["head_branch"] == tag
+def check_run(run, request):
+    require(run["event"] == "push" and run["head_sha"] == request and run["head_branch"] == BRANCH
+            and run["run_attempt"] == 1
             and run["repository"]["id"] == HOST_ID and run["actor"]["id"] == OWNER_ID
             and run["triggering_actor"]["id"] == OWNER_ID and run["path"] == ".github/workflows/apple-sign.yml",
             "wrong run, trigger or actor")
 
 
 def approve(folder, run_id, expected):
-    s, data = state_for(folder)
-    tag = tag_for(s["stage"], s["sha"])
+    s, data = state_for(folder, pending=True)
     require(expected == s["sha"] and run_id > 0, "provide the digest you reviewed")
-    require(set(stage_assets(s["stage"], s["sha"], s["signer"])) == {"request.zip"}, "unexpected inputs")
+    require(set(stage_assets(s["stage"], s["sha"], s["base"])) == {"request.zip"}, "unexpected inputs")
     route = host("actions/runs/" + str(run_id))
-    check_run(api(route), tag, s["signer"])
+    check_run(api(route), s["request"])
     pending = api(route + "/pending_deployments")
     require(len(pending) == 1 and pending[0]["environment"]["id"] == ENV_ID
             and pending[0]["current_user_can_approve"] is True, "not awaiting the owner")
@@ -215,9 +296,9 @@ def collect(folder, run_id):
     s, data = state_for(folder)
     route = host("actions/runs/" + str(run_id))
     run = api(route)
-    check_run(run, tag_for(s["stage"], s["sha"]), s["signer"])
+    check_run(run, s["request"])
     require(run["conclusion"] == "success" and approved(api(route + "/approvals")), "incomplete approved run")
-    assets = stage_assets(s["stage"], s["sha"], s["signer"])
+    assets = stage_assets(s["stage"], s["sha"], s["base"])
     require(set(assets) == {"request.zip","signed.zip"}, "incomplete transfer")
     archive = folder / "signed.zip"
     if not archive.exists():
@@ -247,7 +328,7 @@ def collect(folder, run_id):
 def retire(folder):
     s, data = state_for(folder)
     proof = json.loads((folder / "verified.json").read_text())
-    assets = stage_assets(s["stage"], s["sha"], s["signer"])
+    assets = stage_assets(s["stage"], s["sha"], s["base"])
     require(proof["input"] == s["sha"] and set(assets) == {"request.zip","signed.zip"}
             and proof["signed"] == digest(folder / "signed.zip")
             and assets["signed.zip"]["digest"] == "sha256:" + proof["signed"],

@@ -1,8 +1,8 @@
 name: Apple distribution
-run-name: Apple distribution · ${{ github.ref_name }}
+run-name: Apple distribution · ${{ github.sha }}
 on:
   push:
-    tags: ['v-apple-sign-*']
+    branches: ['apple-distribution']
 permissions: {}
 concurrency:
   group: apple-distribution-${{ github.ref }}
@@ -12,7 +12,9 @@ jobs:
     if: >-
       github.repository == 'itzikiusa/otto_os' && github.repository_id == '1269162099' &&
       github.actor_id == '37109688' && github.triggering_actor == 'itzikiusa' &&
-      github.ref_type == 'tag' && github.ref_protected && github.event.created && !github.event.deleted
+      github.ref == 'refs/heads/apple-distribution' && github.ref_protected &&
+      !github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == '1' && startsWith(github.event.head_commit.message, 'Apple signing request ')
     runs-on: macos-latest
     environment: release
     timeout-minutes: 120
@@ -28,7 +30,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.before }}
       - name: Check actor, environment review, protected signer, digest and app layout
         env:
           GH_TOKEN: ${{ github.token }}

@@ -13,7 +13,7 @@ from bundles import TEAM, apply, command, describe, digest, manifest, require, s
 
 
 def check(folder):
-    stage, expected = broker.tag_parts(os.environ["GITHUB_REF_NAME"])
+    _, _, _, expected = broker.event_request()
     require(digest(folder / "request.zip") == expected, "input digest changed")
     with zipfile.ZipFile(folder / "request.zip") as z:
         data = manifest(json.loads(z.read("request.json")))
